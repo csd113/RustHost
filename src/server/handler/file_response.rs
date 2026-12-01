@@ -1,13 +1,16 @@
 //! Response bodies, headers, and file representation selection.
 
-use std::{borrow::Cow, path::Path, time::UNIX_EPOCH};
+use std::{borrow::Cow, path::Path, sync::OnceLock, time::UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::TryStreamExt as _;
 use http_body_util::{BodyExt as _, Full, StreamBody};
 use httpdate::{fmt_http_date, parse_http_date};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
-use tokio::io::AsyncReadExt as _;
+use tokio::{
+    io::AsyncReadExt as _,
+    sync::{Semaphore, SemaphorePermit},
+};
 use tokio_util::io::ReaderStream;
 
 use super::super::{mime, site_snapshot::CustomErrorPage};
@@ -16,6 +19,41 @@ use crate::runtime::state::{SharedMetrics, SharedState};
 
 pub(super) type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
 const IDENTITY_STREAM_CHUNK_BYTES: usize = 128 * 1024;
+const LIVE_COMPRESSION_CPU_NUMERATOR: usize = 3;
+const LIVE_COMPRESSION_CPU_DENOMINATOR: usize = 4;
+
+/// Live compression is CPU-bound and runs on the async runtime's worker
+/// threads. Reserve a quarter of the available parallelism so unrelated
+/// requests retain service capacity while large compressed responses are built.
+fn live_compression_semaphore() -> &'static Semaphore {
+    static SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| {
+        let limit = std::thread::available_parallelism()
+            .map_or(1, |count| {
+                count.get().saturating_mul(LIVE_COMPRESSION_CPU_NUMERATOR)
+                    / LIVE_COMPRESSION_CPU_DENOMINATOR
+            })
+            .max(1);
+        log::info!("Live compression concurrency limit: {limit}");
+        Semaphore::new(limit)
+    })
+}
+
+async fn acquire_live_compression_permit(
+    is_head: bool,
+    encoding: Encoding,
+) -> std::io::Result<Option<SemaphorePermit<'static>>> {
+    if is_head || encoding == Encoding::Identity {
+        return Ok(None);
+    }
+    let permit = live_compression_semaphore()
+        .acquire()
+        .await
+        .map_err(|error| {
+            std::io::Error::other(format!("live compression semaphore closed: {error}"))
+        })?;
+    Ok(Some(permit))
+}
 
 fn full_body(data: impl Into<Bytes>) -> BoxBody {
     Full::new(data.into()).map_err(|e| match e {}).boxed()
@@ -208,15 +246,16 @@ pub(super) async fn serve_file(
 
     let accepted_encoding = best_encoding(ctx.req);
 
-    // Sidecar I/O errors retain their existing propagation to Hyper. Base-file
-    // open errors are mapped to HTTP responses before representation selection.
+    // Sidecars are optional representations. If a candidate is stale or cannot
+    // be prepared, skip it and let the request continue with the current source.
     if let Some(sidecar) = open_precompressed_variant(
         abs_path,
+        &metadata,
         accepted_encoding,
         content_type,
         ctx.canonical_root,
     )
-    .await?
+    .await
     {
         return respond_with_sidecar(sidecar, ctx, &response_ctx);
     }
@@ -274,7 +313,14 @@ pub(super) async fn serve_file(
 
     // ── Full-file response ────────────────────────────────────────────────────
     ctx.metrics.add_request();
-    build_full_response(preferred_encoding, file, file_len, &response_ctx)
+    let live_permit = acquire_live_compression_permit(ctx.is_head, preferred_encoding).await?;
+    build_full_response(
+        preferred_encoding,
+        file,
+        file_len,
+        &response_ctx,
+        live_permit,
+    )
 }
 
 fn respond_with_sidecar(
@@ -313,12 +359,13 @@ struct PrecompressedVariant {
 
 async fn open_precompressed_variant(
     abs_path: &std::path::Path,
+    source_metadata: &std::fs::Metadata,
     preferred: Encoding,
     content_type: &str,
     canonical_root: &Path,
-) -> std::result::Result<Option<PrecompressedVariant>, std::io::Error> {
+) -> Option<PrecompressedVariant> {
     if preferred == Encoding::Identity || !is_compressible_content_type(content_type) {
-        return Ok(None);
+        return None;
     }
 
     let candidates: &[(&str, &str)] = match preferred {
@@ -346,22 +393,55 @@ async fn open_precompressed_variant(
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                log::debug!(
+                    "Ignoring precompressed sidecar {}: {e}",
+                    variant_path.display()
+                );
+                continue;
+            }
         };
         let (file, metadata) = match open_regular_file(&canonical_variant).await {
             Ok(pair) => pair,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                log::debug!(
+                    "Ignoring unusable precompressed sidecar {}: {e}",
+                    canonical_variant.display()
+                );
+                continue;
+            }
         };
-        return Ok(Some(PrecompressedVariant {
+        if !sidecar_is_fresh(source_metadata, &metadata) {
+            log::debug!(
+                "Ignoring stale precompressed sidecar {} (source: {})",
+                canonical_variant.display(),
+                abs_path.display()
+            );
+            continue;
+        }
+        return Some(PrecompressedVariant {
             file,
             metadata,
             content_encoding,
             encoding_token: suffix,
-        }));
+        });
     }
 
-    Ok(None)
+    None
+}
+
+/// Treat a sidecar as fresh only when its modification time is strictly newer
+/// than the source it represents.
+///
+/// This is a conservative freshness heuristic, not proof that the sidecar bytes
+/// were generated from the current source. Equal, older, or unavailable
+/// timestamps are untrusted and cause the sidecar to be skipped.
+fn sidecar_is_fresh(source: &std::fs::Metadata, sidecar: &std::fs::Metadata) -> bool {
+    match (source.modified(), sidecar.modified()) {
+        (Ok(source_modified), Ok(sidecar_modified)) => sidecar_modified > source_modified,
+        _ => false,
+    }
 }
 
 async fn build_range_response(
@@ -408,12 +488,23 @@ fn build_full_response(
     file: tokio::fs::File,
     file_len: u64,
     ctx: &FileResponseContext<'_>,
+    live_permit: Option<SemaphorePermit<'static>>,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
     let content_encoding = encoding_header(encoding);
     let body = if ctx.is_head {
         empty_body()
     } else {
-        stream_body(file, file_len, encoding)
+        let body = stream_body(file, file_len, encoding);
+        match live_permit {
+            // Hold the permit until the body finishes or the client disconnects.
+            Some(permit) => body
+                .map_frame(move |frame| {
+                    let _ = &permit;
+                    frame
+                })
+                .boxed(),
+            None => body,
+        }
     };
 
     let mut builder = Response::builder()
