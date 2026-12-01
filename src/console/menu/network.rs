@@ -8,7 +8,7 @@ use std::{
 use crate::{
     config::Config,
     console::{
-        menu::doctor::{status_style_label, DoctorStatus},
+        menu::doctor::{DoctorStatus, status_style_label},
         ui,
     },
     runtime::state::AppState,

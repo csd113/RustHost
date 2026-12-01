@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::{
+    Page,
     diagnostics::DiagnosticsReport,
     doctor::DoctorReport,
     help::HelpPageState,
@@ -9,7 +10,6 @@ use super::{
     settings::SettingsPageState,
     site::{SitePageState, SiteReport},
     tor::TorPageState,
-    Page,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

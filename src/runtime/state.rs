@@ -7,8 +7,8 @@
 //! atomics so the server never acquires a lock per request.
 
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
     Arc,
+    atomic::{AtomicU64, Ordering},
 };
 use std::{
     collections::hash_map::RandomState,

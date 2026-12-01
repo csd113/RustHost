@@ -1,8 +1,8 @@
 use std::{
     net::IpAddr,
     sync::{
-        atomic::{AtomicU32, Ordering},
         Arc,
+        atomic::{AtomicU32, Ordering},
     },
 };
 

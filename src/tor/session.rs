@@ -8,9 +8,9 @@ use std::{
 };
 
 use anyhow::Context as _;
-use arti_client::{config::TorClientConfigBuilder, TorClient};
+use arti_client::{TorClient, config::TorClientConfigBuilder};
 use tokio::{sync::watch, task::JoinHandle};
-use tor_hsservice::{config::OnionServiceConfigBuilder, handle_rend_requests, HsId, StreamRequest};
+use tor_hsservice::{HsId, StreamRequest, config::OnionServiceConfigBuilder, handle_rend_requests};
 use tor_rtcompat::PreferredRuntime;
 
 use super::{
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::runtime::{
     service_status::{RuntimeState, TorPhase},
-    shutdown::{deadline, ServiceOutcome, Shutdown},
+    shutdown::{ServiceOutcome, Shutdown, deadline},
     state::SharedState,
 };
 
@@ -97,7 +97,7 @@ pub async fn serve(
         {
             SessionEnd::Stopped(outcome) => return outcome,
             SessionEnd::Failed(error) => {
-                return failed(&state, format_startup_failure(&error)).await
+                return failed(&state, format_startup_failure(&error)).await;
             }
             SessionEnd::Reconnect => {}
         }
@@ -238,6 +238,8 @@ async fn run_session(
     grace: Duration,
 ) -> SessionEnd {
     state.set_tor(TorPhase::Starting, None).await;
+    // Declare the relay before the guards to preserve their teardown order.
+    let mut relay;
     let TorSession {
         tor_client: _client,
         onion_service_guard: _service,
@@ -254,8 +256,9 @@ async fn run_session(
     log_onion_banner(&onion_name);
     state.set_tor(TorPhase::Ready, Some(onion_name)).await;
 
+    relay = Relay::new(max_connections);
     forward_session(
-        &mut Relay::new(max_connections),
+        &mut relay,
         stream_requests,
         local_addr,
         state,

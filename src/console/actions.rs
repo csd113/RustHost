@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::{
+    Result,
     config::Config,
     console::menu::MenuOpenTarget,
-    console::menu::{self, tor::TorAction, DoctorContext, DoctorLiveState, Page},
+    console::menu::{self, DoctorContext, DoctorLiveState, Page, tor::TorAction},
     runtime::state::{AppState, ConsoleMode, SharedMetrics, SharedState, StatusMessage},
     runtime::{service_status::RuntimeState, site_reload::reload_site},
-    Result,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

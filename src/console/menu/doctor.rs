@@ -9,9 +9,9 @@ use std::{
 use chrono::Local;
 
 use crate::{
+    AppError,
     config::{self, Config},
     path_display::display_path,
-    AppError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

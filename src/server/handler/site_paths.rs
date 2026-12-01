@@ -76,10 +76,10 @@ pub(super) fn resolve_path(opts: &ResolveOptions<'_>) -> Resolved {
 
     if !expose_dotfiles {
         for component in Path::new(url_path).components() {
-            if let std::path::Component::Normal(name) = component {
-                if name.to_str().is_some_and(|s| s.starts_with('.')) {
-                    return Resolved::Forbidden;
-                }
+            if let std::path::Component::Normal(name) = component
+                && name.to_str().is_some_and(|s| s.starts_with('.'))
+            {
+                return Resolved::Forbidden;
             }
         }
     }

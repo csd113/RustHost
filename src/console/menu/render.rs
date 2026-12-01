@@ -5,10 +5,10 @@ use std::path::Path;
 use crate::{config::Config, console::ui, runtime::state::AppState};
 
 use super::{
-    doctor::{status_style_label, DoctorStatus},
+    MenuState,
+    doctor::{DoctorStatus, status_style_label},
     pages::Page,
     state::pulse_visible,
-    MenuState,
 };
 
 #[must_use]

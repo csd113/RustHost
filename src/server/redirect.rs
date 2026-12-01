@@ -11,25 +11,25 @@
 use std::{
     fmt::Write as _,
     net::{IpAddr, SocketAddr},
-    sync::{atomic::AtomicU32, Arc},
+    sync::{Arc, atomic::AtomicU32},
     time::Duration,
 };
 
 use super::{
-    admission::{admit_connection, AdmissionRejection},
-    listeners::{accept_connections, bind_failed, finish_listener, BindResult, ConnectionBudget},
+    admission::{AdmissionRejection, admit_connection},
+    listeners::{BindResult, ConnectionBudget, accept_connections, bind_failed, finish_listener},
 };
 use dashmap::DashMap;
 use tokio::{
     io::AsyncWriteExt as _,
     net::TcpListener,
-    sync::{oneshot, watch, Semaphore},
+    sync::{Semaphore, oneshot, watch},
     task::JoinSet,
 };
 
 use crate::runtime::{
     service_status::{ListenerRole, ListenerStatus, RuntimeState},
-    shutdown::{deadline, ServiceOutcome, Shutdown},
+    shutdown::{ServiceOutcome, Shutdown, deadline},
     state::SharedState,
 };
 
@@ -137,29 +137,50 @@ pub(crate) async fn serve_redirect(
     );
     let mut tasks = JoinSet::new();
     let allowed_hosts: Arc<[String]> = config.allowed_hosts.into();
-    let result = accept_connections(&listener, role, &mut tasks, &mut shutdown, |mut stream, peer, tasks| {
-        let peer_ip = peer.ip();
-        let admission = match admit_connection(
-            &budget.semaphore, &budget.per_ip_map, peer_ip, Some(config.max_per_ip),
-        ) {
-            Ok(admission) => admission,
-            Err(AdmissionRejection::PerIpLimit { limit }) => {
-                log::warn!("Per-IP limit ({limit}) reached for {peer_ip}; dropping redirect connection");
-                return;
-            }
-            Err(AdmissionRejection::GlobalLimit) => {
-                log::warn!("Connection limit reached; rejecting redirect connection from {peer_ip}");
-                return;
-            }
-        };
-        let allowed_hosts = Arc::clone(&allowed_hosts);
-        let bind_addr = config.bind_addr;
-        let tls_port = config.tls_port;
-        tasks.spawn(async move {
-            let _admission = admission;
-            handle_redirect_connection(&mut stream, peer_ip, bind_addr, tls_port, &allowed_hosts).await;
-        });
-    }).await;
+    let result = accept_connections(
+        &listener,
+        role,
+        &mut tasks,
+        &mut shutdown,
+        |mut stream, peer, tasks| {
+            let peer_ip = peer.ip();
+            let admission = match admit_connection(
+                &budget.semaphore,
+                &budget.per_ip_map,
+                peer_ip,
+                Some(config.max_per_ip),
+            ) {
+                Ok(admission) => admission,
+                Err(AdmissionRejection::PerIpLimit { limit }) => {
+                    log::warn!(
+                        "Per-IP limit ({limit}) reached for {peer_ip}; dropping redirect connection"
+                    );
+                    return;
+                }
+                Err(AdmissionRejection::GlobalLimit) => {
+                    log::warn!(
+                        "Connection limit reached; rejecting redirect connection from {peer_ip}"
+                    );
+                    return;
+                }
+            };
+            let allowed_hosts = Arc::clone(&allowed_hosts);
+            let bind_addr = config.bind_addr;
+            let tls_port = config.tls_port;
+            tasks.spawn(async move {
+                let _admission = admission;
+                handle_redirect_connection(
+                    &mut stream,
+                    peer_ip,
+                    bind_addr,
+                    tls_port,
+                    &allowed_hosts,
+                )
+                .await;
+            });
+        },
+    )
+    .await;
     drop(listener);
     match result {
         Ok(started) => {
@@ -235,13 +256,13 @@ async fn handle_redirect_connection(
                     if trimmed.is_empty() {
                         break;
                     }
-                    if let Some((name, value)) = trimmed.split_once(':') {
-                        if name.eq_ignore_ascii_case("host") {
-                            host = match (&host, parse_host_header(value)) {
-                                (HostHeader::Missing, Ok(parsed)) => HostHeader::Valid(parsed),
-                                _ => HostHeader::Invalid,
-                            };
-                        }
+                    if let Some((name, value)) = trimmed.split_once(':')
+                        && name.eq_ignore_ascii_case("host")
+                    {
+                        host = match (&host, parse_host_header(value)) {
+                            (HostHeader::Missing, Ok(parsed)) => HostHeader::Valid(parsed),
+                            _ => HostHeader::Invalid,
+                        };
                     }
                 }
             }

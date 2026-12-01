@@ -24,7 +24,7 @@ pub mod menu;
 pub mod ui;
 
 use std::{
-    io::{stdout, Write as _},
+    io::{Write as _, stdout},
     path::PathBuf,
     sync::Arc,
 };
@@ -33,12 +33,12 @@ use crossterm::{cursor, execute, terminal};
 use tokio::sync::watch;
 
 use crate::{
+    AppError, Result,
     config::Config,
     runtime::{
         service_status::RuntimeState,
         state::{ConsoleMode, SharedMetrics, SharedState},
     },
-    AppError, Result,
 };
 
 use self::actions::KeyEvent;

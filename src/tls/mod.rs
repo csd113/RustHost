@@ -6,8 +6,8 @@ pub mod self_signed;
 use std::{path::Path, sync::Arc};
 
 use rustls::{
-    pki_types::{pem::PemObject as _, CertificateDer, PrivateKeyDer},
     ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject as _},
 };
 use tokio_rustls::TlsAcceptor;
 
@@ -120,7 +120,9 @@ pub(crate) async fn prepare(cfg: &TlsConfig, data_dir: &Path) -> Result<Option<P
 
     log::info!("TLS: no cert configured — generating/loading self-signed dev certificate");
     let acceptor = self_signed::generate_or_load(data_dir).await?;
-    log::warn!("TLS: using self-signed localhost dev cert (INSECURE FOR PROD — configure manual_cert or acme)");
+    log::warn!(
+        "TLS: using self-signed localhost dev cert (INSECURE FOR PROD — configure manual_cert or acme)"
+    );
     Ok(Some(PreparedTls {
         acceptor: Acceptor::Static(acceptor),
         cert_status: CertStatus::SelfSigned,

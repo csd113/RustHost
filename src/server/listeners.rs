@@ -4,29 +4,30 @@ use dashmap::DashMap;
 use std::{
     net::{IpAddr, SocketAddr, TcpListener as StdTcpListener},
     path::PathBuf,
-    sync::{atomic::AtomicU32, Arc},
+    sync::{Arc, atomic::AtomicU32},
     time::Duration,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{oneshot, watch, Semaphore},
+    sync::{Semaphore, oneshot, watch},
     task::JoinSet,
     time::Instant,
 };
 
 use super::{
-    admission::{admit_connection, AdmissionRejection},
-    handler, SiteSnapshot,
+    SiteSnapshot,
+    admission::{AdmissionRejection, admit_connection},
+    handler,
 };
 use crate::{
+    AppError, Result,
     config::Config,
     runtime::{
         service_status::{ListenerRole, ListenerStatus, RuntimeState},
-        shutdown::{deadline, drain_tasks, ServiceOutcome, Shutdown},
+        shutdown::{ServiceOutcome, Shutdown, deadline, drain_tasks},
         state::{SharedMetrics, SharedState},
     },
     tls::Acceptor,
-    AppError, Result,
 };
 
 #[derive(Clone)]

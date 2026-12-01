@@ -1,7 +1,7 @@
 [package]
 name = "rusthost"
 version = "1.2.0"
-edition = "2021"
+edition = "2024"
 # Requires Rust 1.100.1+.
 rust-version = "1.100.1"
 description = "Single-binary, zero-setup static site hosting appliance with Tor support"

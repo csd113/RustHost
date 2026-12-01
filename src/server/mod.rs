@@ -18,4 +18,4 @@ pub mod mime;
 pub mod redirect;
 
 pub use listeners::{run, run_https, run_tor_ingress, tor_loopback_addr};
-pub use site_snapshot::{scan_site, SiteSnapshot};
+pub use site_snapshot::{SiteSnapshot, scan_site};

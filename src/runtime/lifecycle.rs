@@ -20,9 +20,10 @@ use std::{
     sync::Arc,
 };
 
-use tokio::sync::{mpsc, watch, RwLock};
+use tokio::sync::{RwLock, mpsc, watch};
 
 use crate::{
+    Result,
     config::{self, Config},
     console::{self, actions},
     logging,
@@ -38,9 +39,8 @@ use crate::{
         self,
         listeners::{ConnectionBudget, ListenerContext},
     },
-    Result,
 };
-use services::{maybe_open_browser, Services};
+use services::{Services, maybe_open_browser};
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -491,7 +491,7 @@ async fn start_console(
 
 #[cfg(unix)]
 fn make_sighup_signal() -> Option<tokio::signal::unix::Signal> {
-    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::signal::unix::{SignalKind, signal};
 
     match signal(SignalKind::hangup()) {
         Ok(stream) => Some(stream),
@@ -532,7 +532,7 @@ const fn make_sighup_signal() -> Option<()> {
 /// See the module-level comment above for the cross-platform design rationale.
 #[cfg(unix)]
 async fn next_sigterm() {
-    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::signal::unix::{SignalKind, signal};
     match signal(SignalKind::terminate()) {
         Ok(mut stream) => {
             // recv() returns Option<()>; None means the stream was dropped,

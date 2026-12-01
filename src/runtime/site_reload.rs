@@ -3,9 +3,10 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use crate::{
+    Result,
     config::Config,
     runtime::state::{SharedState, StatusMessage},
-    server, Result,
+    server,
 };
 
 const RELOAD_STATUS_DURATION: Duration = Duration::from_secs(3);

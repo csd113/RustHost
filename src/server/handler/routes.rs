@@ -2,25 +2,25 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hyper::{body::Incoming, header, Method, Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use std::{
     fs::OpenOptions,
     io::Write as _,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicU64, Ordering},
     },
 };
 
-use super::super::{fallback, SiteSnapshot};
+use super::super::{SiteSnapshot, fallback};
 use super::file_response::{
-    external_redirect_response, html_response, inject_security_headers, method_not_allowed,
-    method_not_allowed_with_allow, operational_text_response, options_response, redirect_response,
-    sanitize_header_value, serve_favicon, serve_file, text_response, BoxBody, FileRequest,
+    BoxBody, FileRequest, external_redirect_response, html_response, inject_security_headers,
+    method_not_allowed, method_not_allowed_with_allow, operational_text_response, options_response,
+    redirect_response, sanitize_header_value, serve_favicon, serve_file, text_response,
 };
 use super::site_paths::{
-    build_directory_listing, percent_decode, resolve_path, ResolveOptions, Resolved,
+    ResolveOptions, Resolved, build_directory_listing, percent_decode, resolve_path,
 };
 use super::{FaviconConfig, FeatureFlags, HandlerConfig, ReadinessConfig, RequestIngress};
 use crate::runtime::state::{SharedMetrics, SharedState, VisitorIdentity};
@@ -480,7 +480,7 @@ fn log_request<B>(
     peer_addr: std::net::SocketAddr,
     trusted_proxies: &[std::net::IpAddr],
 ) {
-    use crate::logging::{log_access, AccessRecord};
+    use crate::logging::{AccessRecord, log_access};
 
     let remote = resolved_remote_addr(req, peer_addr, trusted_proxies);
 
@@ -555,7 +555,7 @@ fn resolve_favicon_candidate(
     let resolved = match candidate.canonicalize() {
         Ok(path) => path,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return FaviconResolution::NotFound
+            return FaviconResolution::NotFound;
         }
         Err(_) => return FaviconResolution::Forbidden,
     };

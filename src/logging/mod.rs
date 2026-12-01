@@ -18,9 +18,9 @@ use std::{
     io::Write as _,
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
         Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread,
 };
@@ -30,7 +30,7 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 
 #[cfg(windows)]
 use crate::windows_identity::current_windows_identity;
-use crate::{config::LoggingConfig, AppError, Result};
+use crate::{AppError, Result, config::LoggingConfig};
 
 // ─── Structured access log ────────────────────────────────────────────────────
 
@@ -215,13 +215,12 @@ pub fn log_access(record: &AccessRecord<'_>) {
 /// This lets long-running test processes or embedded runtimes reinitialize the
 /// access log against a new data directory after shutdown.
 pub fn shutdown_access_log() {
-    if let Some(log) = ACCESS_LOG.get() {
-        if let Ok(mut guard) = log.lock() {
-            if let Some(state) = guard.take() {
-                drop(guard);
-                stop_access_log_worker(state);
-            }
-        }
+    if let Some(log) = ACCESS_LOG.get()
+        && let Ok(mut guard) = log.lock()
+        && let Some(state) = guard.take()
+    {
+        drop(guard);
+        stop_access_log_worker(state);
     }
 }
 
@@ -235,11 +234,11 @@ static LOG_BUFFER: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 ///
 /// Called by the console log view on each render tick.
 pub fn recent_lines(limit: usize) -> Vec<String> {
-    if let Some(buf) = LOG_BUFFER.get() {
-        if let Ok(guard) = buf.lock() {
-            let start = guard.len().saturating_sub(limit);
-            return guard.range(start..).cloned().collect();
-        }
+    if let Some(buf) = LOG_BUFFER.get()
+        && let Ok(guard) = buf.lock()
+    {
+        let start = guard.len().saturating_sub(limit);
+        return guard.range(start..).cloned().collect();
     }
     Vec::new()
 }
@@ -325,14 +324,14 @@ impl LogFile {
 
         // Delete the oldest backup to make room.
         let oldest = self.path.with_extension(format!("log.{MAX_LOG_BACKUPS}"));
-        if let Err(e) = std::fs::remove_file(&oldest) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Could not remove old log backup {}: {e}",
-                    oldest.display()
-                );
-            }
+        if let Err(e) = std::fs::remove_file(&oldest)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Could not remove old log backup {}: {e}",
+                oldest.display()
+            );
         }
 
         // Shift .log.N → .log.(N+1) from highest to lowest to avoid overwriting.
@@ -341,15 +340,15 @@ impl LogFile {
             let to = self
                 .path
                 .with_extension(format!("log.{}", n.saturating_add(1)));
-            if from.exists() {
-                if let Err(e) = std::fs::rename(&from, &to) {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "Could not rotate log backup {} -> {}: {e}",
-                        from.display(),
-                        to.display()
-                    );
-                }
+            if from.exists()
+                && let Err(e) = std::fs::rename(&from, &to)
+            {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Could not rotate log backup {} -> {}: {e}",
+                    from.display(),
+                    to.display()
+                );
             }
         }
 
@@ -497,24 +496,23 @@ impl Log for RustHostLogger {
         }
 
         // Write to file.
-        if let Some(file_mutex) = &self.file {
-            if let Ok(mut lf) = file_mutex.lock() {
-                lf.write_line(&line);
-            }
+        if let Some(file_mutex) = &self.file
+            && let Ok(mut lf) = file_mutex.lock()
+        {
+            lf.write_line(&line);
         }
     }
 
     fn flush(&self) {
-        if let Some(file_mutex) = &self.file {
-            if let Ok(mut lf) = file_mutex.lock() {
-                if let Err(e) = lf.file.flush() {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "warn: failed to flush log file {}: {e}",
-                        lf.path.display()
-                    );
-                }
-            }
+        if let Some(file_mutex) = &self.file
+            && let Ok(mut lf) = file_mutex.lock()
+            && let Err(e) = lf.file.flush()
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "warn: failed to flush log file {}: {e}",
+                lf.path.display()
+            );
         }
     }
 }

@@ -1,6 +1,6 @@
 //! # Self-Signed TLS Certificates
-use crate::error::AppError;
 use crate::Result;
+use crate::error::AppError;
 use std::{path::Path, sync::Arc, time::SystemTime};
 use tokio_rustls::TlsAcceptor;
 
@@ -225,7 +225,7 @@ fn san_for(s: &str) -> Result<rcgen::SanType> {
 // ---------------------------------------------------------------------------
 /// Parse the first certificate in a validated bundle to check its expiry.
 fn remaining_validity_days(pem_bytes: &[u8]) -> Option<u64> {
-    use rustls::pki_types::{pem::PemObject as _, CertificateDer};
+    use rustls::pki_types::{CertificateDer, pem::PemObject as _};
     use x509_cert::der::Decode as _;
     let pem = CertificateDer::from_pem_slice(pem_bytes).ok()?;
 

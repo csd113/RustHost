@@ -58,11 +58,7 @@ pub fn build_report(
 }
 
 const fn enabled_label(enabled: bool) -> &'static str {
-    if enabled {
-        "enabled"
-    } else {
-        "disabled"
-    }
+    if enabled { "enabled" } else { "disabled" }
 }
 
 const fn mode_label(config: &Config) -> &'static str {

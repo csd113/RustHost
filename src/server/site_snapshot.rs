@@ -1,6 +1,6 @@
 //! A prepared site generation, published once and selected afresh per request.
 use super::handler::FaviconConfig;
-use crate::{config::Config, Result};
+use crate::{Result, config::Config};
 use bytes::Bytes;
 use hyper::StatusCode;
 use std::{

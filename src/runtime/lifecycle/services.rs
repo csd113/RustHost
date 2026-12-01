@@ -7,18 +7,19 @@ use tokio::{
 };
 
 use crate::{
+    AppError, Result,
     config::Config,
     console, logging,
     runtime::{
         service_status::{AcmeStatus, ListenerRole, ListenerStatus, RuntimeState, TorPhase},
-        shutdown::{deadline, ServiceOutcome, ShutdownClass},
+        shutdown::{ServiceOutcome, ShutdownClass, deadline},
         state::ConsoleMode,
     },
     server::{
         self,
         listeners::{self, BindResult, ListenerContext},
     },
-    tls, tor, AppError, Result,
+    tls, tor,
 };
 
 #[derive(Clone, Copy)]

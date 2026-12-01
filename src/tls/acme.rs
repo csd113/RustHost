@@ -1,12 +1,12 @@
 //! # ACME TLS Support
-use crate::{config::AcmeConfig, error::AppError};
 use crate::{
+    Result,
     runtime::{
         service_status::{AcmeStatus, RuntimeState},
         shutdown::{ServiceOutcome, Shutdown},
     },
-    Result,
 };
+use crate::{config::AcmeConfig, error::AppError};
 use futures::StreamExt as _;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_acme::AcmeAcceptor;
@@ -41,10 +41,10 @@ impl Drop for AcmeInitGuard {
         if !self.active {
             return;
         }
-        if let Some(lock) = ACME_INITIALIZED.get() {
-            if let Ok(mut initialized) = lock.lock() {
-                *initialized = false;
-            }
+        if let Some(lock) = ACME_INITIALIZED.get()
+            && let Ok(mut initialized) = lock.lock()
+        {
+            *initialized = false;
         }
     }
 }
@@ -322,7 +322,9 @@ impl AcmeEvents {
                 Some(Err(err)) => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
                     let backoff = Duration::from_secs(u64::from(consecutive_errors).min(60));
-                    log::warn!("TLS/ACME [{env}] error ({consecutive_errors} consecutive): {err} — backing off for {backoff:?}");
+                    log::warn!(
+                        "TLS/ACME [{env}] error ({consecutive_errors} consecutive): {err} — backing off for {backoff:?}"
+                    );
                     publish(status_state.as_ref(), AcmeStatus::Retrying(err.to_string())).await;
                     tokio::select! {
                         biased;

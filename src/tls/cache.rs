@@ -1,5 +1,5 @@
 //! Atomic, bounded ACME cache; filenames remain compatible with rustls-acme.
-use crate::persistence::{read_bounded, Directory};
+use crate::persistence::{Directory, read_bounded};
 use std::{
     future::Future,
     io,

@@ -8,7 +8,7 @@ use tokio::{net::TcpStream, sync::Semaphore, task::JoinSet, time::Instant};
 use tor_cell::relaycell::msg::Connected;
 use tor_hsservice::StreamRequest;
 
-use crate::runtime::shutdown::{drain_tasks, ServiceOutcome, Shutdown};
+use crate::runtime::shutdown::{ServiceOutcome, Shutdown, drain_tasks};
 
 const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);

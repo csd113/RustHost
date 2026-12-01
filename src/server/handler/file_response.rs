@@ -6,12 +6,12 @@ use bytes::Bytes;
 use futures::TryStreamExt as _;
 use http_body_util::{BodyExt as _, Full, StreamBody};
 use httpdate::{fmt_http_date, parse_http_date};
-use hyper::{body::Incoming, header, Method, Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use tokio::io::AsyncReadExt as _;
 use tokio_util::io::ReaderStream;
 
 use super::super::{mime, site_snapshot::CustomErrorPage};
-use super::encoding::{best_encoding, is_compressible_content_type, should_compress, Encoding};
+use super::encoding::{Encoding, best_encoding, is_compressible_content_type, should_compress};
 use crate::runtime::state::{SharedMetrics, SharedState};
 
 pub(super) type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
@@ -187,7 +187,7 @@ pub(super) async fn serve_file(
                 ctx.csp,
                 ctx.is_head,
                 ctx.error_503_page,
-            ))
+            ));
         }
     };
 
@@ -253,23 +253,23 @@ pub(super) async fn serve_file(
     }
 
     // ── Range request ────────────────────────────────────────────────────────
-    if preferred_encoding == Encoding::Identity {
-        if let Some(range_result) = parse_range(ctx.req, file_len) {
-            return if let Ok(range) = range_result {
-                let response = build_range_response(file, range, file_len, &response_ctx).await?;
-                ctx.metrics.add_request();
-                Ok(response)
-            } else {
-                ctx.metrics.add_error();
-                Ok(finalize_response(
-                    Response::builder()
-                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                        .header("Content-Range", format!("bytes */{file_len}")),
-                    empty_body(),
-                    "range not satisfiable response",
-                )?)
-            };
-        }
+    if preferred_encoding == Encoding::Identity
+        && let Some(range_result) = parse_range(ctx.req, file_len)
+    {
+        return if let Ok(range) = range_result {
+            let response = build_range_response(file, range, file_len, &response_ctx).await?;
+            ctx.metrics.add_request();
+            Ok(response)
+        } else {
+            ctx.metrics.add_error();
+            Ok(finalize_response(
+                Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header("Content-Range", format!("bytes */{file_len}")),
+                empty_body(),
+                "range not satisfiable response",
+            )?)
+        };
     }
 
     // ── Full-file response ────────────────────────────────────────────────────

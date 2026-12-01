@@ -2,7 +2,7 @@
 
 use std::{
     io::Cursor,
-    sync::{atomic::AtomicU64, Arc},
+    sync::{Arc, atomic::AtomicU64},
     time::Duration,
 };
 
@@ -11,12 +11,12 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
 use super::{
-    routes::{route, RouteConfig},
     HandlerConfig, RequestIngress,
+    routes::{RouteConfig, route},
 };
 use crate::{
-    runtime::{shutdown::Shutdown, state::SharedMetrics},
     Result,
+    runtime::{shutdown::Shutdown, state::SharedMetrics},
 };
 
 const MAX_REQUEST_BUFFER_BYTES: usize = 16 * 1024;

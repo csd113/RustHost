@@ -6,7 +6,7 @@ use crate::{
     path_display::display_path,
     runtime::{
         service_status::{AcmeStatus, ListenerStatus, RuntimeStatus, TorPhase},
-        state::{format_bytes, format_uptime, AppState, CertStatus, MetricsSnapshot},
+        state::{AppState, CertStatus, MetricsSnapshot, format_bytes, format_uptime},
     },
 };
 use std::fmt::Write as _;
