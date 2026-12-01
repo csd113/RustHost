@@ -83,12 +83,6 @@ Open a focused pull request and let the required checks pass before merging. Do 
 
 For a compiler upgrade, update the toolchain, manifest minimum, CI, release, audit, and container pins together, then run the gates above. Keep the release compiler pinned even though CI also checks stable.
 
-The release workflow requires the `v` tag to match the package version and a matching `[vX.Y.Z]` changelog entry. It packages binaries, README, and LICENSE for five targets and publishes a verified `SHA256SUMS.txt`. Container automation publishes release version/minor tags and main-branch `edge` builds. These workflows are the source of truth for packaging; tagging and publishing are separate release actions.
+The release workflow requires the `v` tag to match the package version and a matching `[vX.Y.Z]` changelog entry. It packages binaries, the README with its images, and LICENSE for five targets. It publishes one verified `SHA256SUMS.txt` covering every ZIP, including macOS Intel. Container automation publishes release version/minor tags and main-branch `edge` builds. Tagging and publishing are separate release actions.
 
-The manual `macos-intel-backfill.yml` workflow adds Intel packaging to the existing v1.2.0 release. It checks out exactly `cd4b838707e337d809e7a72761d54d3c32f84cbb`, verifies the existing tag still resolves to that commit, and uses Rust 1.99.1 on the ARM64 `macos-15` runner. Its ZIP includes the tagged README/LICENSE and a `BUILD.txt` provenance record. It validates the archived Mach-O and a dedicated `SHA256SUMS-macos-intel.txt`; the original release manifest and assets remain untouched. Dispatch with `publish=false` to retain Actions artifacts only, or `publish=true` from `main` to add the two Intel assets to an already published release. Publication refuses existing Intel asset names and never creates or moves a tag. An upload interrupted between the two files needs operator inspection before another attempt.
-
-For the v1.2.0 Intel download, verify its separate manifest from the directory containing both downloaded files:
-
-```sh
-shasum -a 256 -c SHA256SUMS-macos-intel.txt
-```
+The macOS Intel ZIP for v1.2.0 was published after the other builds. Its checksum is attached separately to that historical release. [Release v1.2.0](https://github.com/csd113/RustHost/releases/tag/v1.2.0)

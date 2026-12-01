@@ -139,9 +139,10 @@ jobs:
           asset_basename="rusthost-cli-${RELEASE_TAG}-${ASSET_SUFFIX}"
           package_root="dist/package/${asset_basename}"
 
-          mkdir -p "${package_root}"
+          mkdir -p "${package_root}/docs"
           cp "${binary_path}" "${package_root}/rusthost-cli${BINARY_SUFFIX}"
           cp README.md LICENSE "${package_root}/"
+          cp -R docs/images "${package_root}/docs/"
 
           if [ "${RUNNER_OS}" = "Windows" ]; then
             PACKAGE_ROOT="${package_root}" \
@@ -208,6 +209,8 @@ jobs:
 
       - name: Generate checksum manifest
         shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cd release-assets
@@ -216,6 +219,10 @@ jobs:
 
           if [ "${#archives[@]}" -eq 0 ]; then
             echo "No release archives were downloaded" >&2
+            exit 1
+          fi
+          if [ ! -f "rusthost-cli-${RELEASE_TAG}-macos-intel.zip" ]; then
+            echo "The macOS Intel archive is missing from the release assets" >&2
             exit 1
           fi
 
@@ -240,4 +247,7 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: Release ${{ github.ref_name }}
           body_path: release-notes.md
-          files: release-assets/*
+          files: |
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
+          fail_on_unmatched_files: true
