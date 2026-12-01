@@ -29,7 +29,7 @@ use chrono::Local;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 #[cfg(windows)]
-use crate::windows_identity::current_windows_identity;
+use crate::platform::windows_identity::current_windows_identity;
 use crate::{AppError, Result, config::LoggingConfig};
 
 // ─── Structured access log ────────────────────────────────────────────────────
@@ -590,7 +590,7 @@ pub fn init(config: &LoggingConfig, data_dir: &Path) -> Result<()> {
                 //   (OI) = object inherit, (CI) = container inherit, F = full control.
                 let grant_arg = format!("{userdomain}\\{username}:(OI)(CI)F");
                 let path_str = parent.to_string_lossy();
-                let status = crate::process::run_bounded(
+                let status = crate::platform::process::run_bounded(
                     std::process::Command::new("icacls").args([
                         path_str.as_ref(),
                         "/inheritance:r",

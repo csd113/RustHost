@@ -63,13 +63,16 @@ The existing advisory exceptions cover RSA used by Arti for signature verificati
 
 | Location | Responsibility |
 | --- | --- |
-| `src/main.rs` | CLI parsing and process entry |
-| `src/runtime/` | Startup, shutdown, events, shared status |
+| `src/main.rs` | Process entry and exit handling |
+| `src/cli/` | Binary-only argument parsing, help output and cleanup |
+| `src/runtime/` | Startup, shutdown, signals, events, shared status |
+| `src/diagnostics/` | Doctor preflight and runtime diagnostics |
+| `src/platform/` | Terminal relaunch, browser launch, process and Windows identity integration |
 | `src/config/` | Typed settings, validation, generated defaults |
 | `src/server/` | HTTP handling, admission, site snapshots, files and redirects |
 | `src/tls/` | Manual and development certificates, ACME and its cache |
 | `src/tor/` | In-process Arti lifecycle and onion stream relay |
-| `src/console/` | Dashboard, input, menus, Doctor and diagnostics |
+| `src/console/` | Dashboard, input and menus |
 | `src/logging/` | File logging and console log buffer |
 | `src/persistence.rs` | Atomic publication and cooperating-writer locks |
 | `src/io_timeout.rs` | Connection progress and I/O deadlines |

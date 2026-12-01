@@ -1,7 +1,6 @@
 //! HTTP/1.1 connection and request handling.
 
 mod connection;
-mod encoding;
 mod file_response;
 mod routes;
 mod site_paths;

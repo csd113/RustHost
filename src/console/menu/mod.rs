@@ -1,5 +1,5 @@
 pub mod diagnostics;
-pub mod doctor;
+pub use crate::diagnostics::doctor;
 pub mod help;
 pub mod network;
 mod pages;

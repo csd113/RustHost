@@ -15,22 +15,21 @@
 // Public modules used by the CLI and library callers.
 pub mod config;
 pub mod console;
+mod diagnostics;
 pub mod error;
 pub(crate) mod io_timeout;
 pub mod logging;
 pub(crate) mod path_display;
 pub(crate) mod persistence;
-#[cfg(windows)]
-pub(crate) mod process;
+mod platform;
 pub mod runtime;
 pub mod server;
-pub mod terminal;
 pub mod tls;
 pub mod tor;
 pub mod version;
-pub(crate) mod windows_identity;
 
 pub use error::AppError;
+pub use platform::terminal;
 
 /// Common `Result` alias used throughout the codebase.
 ///

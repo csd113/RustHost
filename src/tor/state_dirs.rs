@@ -1,7 +1,7 @@
 //! # Tor Filesystem Helpers
 
 #[cfg(windows)]
-use crate::windows_identity::current_windows_identity;
+use crate::platform::windows_identity::current_windows_identity;
 
 /// Create a directory intended to be private to the current user and harden
 /// its permissions.
@@ -142,7 +142,7 @@ fn harden_windows_permissions(path: &std::path::Path) -> std::io::Result<()> {
     let grant_arg = format!("{userdomain}\\{username}:(OI)(CI)F");
 
     let path_str = path.to_string_lossy();
-    let status = crate::process::run_bounded(
+    let status = crate::platform::process::run_bounded(
         std::process::Command::new("icacls").args([
             path_str.as_ref(),
             "/inheritance:r",
