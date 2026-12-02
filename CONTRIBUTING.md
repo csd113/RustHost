@@ -57,7 +57,7 @@ The manifest denies Clippy's `all`, `pedantic`, `nursery`, and `cargo` groups pl
 
 [clippy.toml](clippy.toml) lists known duplicate crate names required by incompatible Arti/Tor, TLS/ACME, crypto, and derive-macro dependency lines. Unexpected duplicate names still fail the lint. [deny.toml](deny.toml) records the dependency-policy subset. Remove exceptions as upstream versions converge; do not force incompatible libraries onto one version merely to silence a warning.
 
-The existing advisory exceptions cover RSA used by Arti for signature verification (not RSA decryption) and the upstream unmaintained `paste` dependency. Both advisory tools ignore the RSA entry. Cargo-deny skips the `paste` entry, and cargo-audit reports it as an unmaintained warning. Re-evaluate these when upgrading dependencies. Bundled rusqlite stays on 0.40.2 because Arti 0.48 requires `<0.41`. Clippy inventories the lockfile's optional Jiff versions through `serde_with`. Cargo-deny's active graph excludes them.
+The existing advisory exceptions cover RSA used by Arti for signature verification (not RSA decryption) and the upstream unmaintained `paste` dependency. Both advisory tools ignore the RSA entry. Cargo-deny skips the `paste` entry, and cargo-audit reports it as an unmaintained warning. Re-evaluate these when upgrading dependencies. Arti 0.49 and RustHost share bundled rusqlite 0.42; Arti requires `<0.43`. Clippy inventories the lockfile's optional Jiff versions through `serde_with`. Cargo-deny's active graph excludes them.
 
 ## Find the code
 

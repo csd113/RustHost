@@ -15,6 +15,8 @@ allowed-duplicate-crates = [
     "darling_macro",
     "der",
     "digest",
+    # Arti uses dirs 7 through fs-mistrust and dirs 6 through shellexpand.
+    "dirs",
     "foldhash",
     "getrandom",
     "hashbrown",
@@ -49,6 +51,8 @@ allowed-duplicate-crates = [
     "toml",
     "toml_datetime",
     "toml_edit",
+    # dirs-sys selects current Windows bindings; other crates still use 0.61.
+    "windows-link",
     "windows-sys",
     "winnow",
     "yasna",
