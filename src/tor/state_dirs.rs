@@ -1,5 +1,7 @@
 //! # Tor Filesystem Helpers
 
+use std::path::PathBuf;
+
 #[cfg(windows)]
 use crate::platform::windows_identity::current_windows_identity;
 
@@ -27,27 +29,34 @@ use crate::platform::windows_identity::current_windows_identity;
 /// **Future work (Windows)**: replace the `icacls` subprocess with a direct
 /// call to `SetNamedSecurityInfoW` via the `windows-sys` crate. That
 /// eliminates the subprocess entirely and removes all injection surface.
-pub(super) fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        ensure_directory_chain(parent)?;
+pub(super) async fn ensure_private_dir(path: PathBuf) -> std::io::Result<PathBuf> {
+    let path = tokio::task::spawn_blocking(move || ensure_directory_chain(path)).await??;
+    // Recheck the leaf without yielding before chmod or launching icacls.
+    let ft = std::fs::symlink_metadata(&path)?.file_type();
+    if ft.is_symlink() || !ft.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "private dir path is not a real directory after creation: {}",
+                path.display()
+            ),
+        ));
     }
 
     #[cfg(unix)]
-    create_private_dir_unix(path)?;
-    #[cfg(not(unix))]
-    std::fs::create_dir_all(path)?;
-
-    #[cfg(unix)]
-    harden_unix_permissions(path)?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+    }
 
     #[cfg(windows)]
-    harden_windows_permissions(path)?;
+    harden_windows_permissions(&path).await?;
 
-    Ok(())
+    Ok(path)
 }
 
-fn ensure_directory_chain(path: &std::path::Path) -> std::io::Result<()> {
-    let mut current = std::path::PathBuf::new();
+fn ensure_directory_chain(path: PathBuf) -> std::io::Result<PathBuf> {
+    let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
         if current.as_os_str().is_empty() {
@@ -55,7 +64,7 @@ fn ensure_directory_chain(path: &std::path::Path) -> std::io::Result<()> {
         }
         ensure_real_directory(&current)?;
     }
-    Ok(())
+    Ok(path)
 }
 
 fn ensure_real_directory(path: &std::path::Path) -> std::io::Result<()> {
@@ -105,52 +114,31 @@ fn create_single_directory(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(unix)]
-fn create_private_dir_unix(path: &std::path::Path) -> std::io::Result<()> {
-    use std::fs::DirBuilder;
-    use std::os::unix::fs::DirBuilderExt as _;
-
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-#[cfg(unix)]
-fn harden_unix_permissions(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let meta = std::fs::symlink_metadata(path)?;
-    let ft = meta.file_type();
-    if ft.is_symlink() || !ft.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "private dir path is not a real directory after creation: {}",
-                path.display()
-            ),
-        ));
-    }
-
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-}
-
 #[cfg(windows)]
-fn harden_windows_permissions(path: &std::path::Path) -> std::io::Result<()> {
+async fn harden_windows_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    use std::{process::Stdio, time::Duration};
+
     let (userdomain, username) = current_windows_identity(&[])?;
     let grant_arg = format!("{userdomain}\\{username}:(OI)(CI)F");
 
-    let path_str = path.to_string_lossy();
-    let status = crate::platform::process::run_bounded(
-        std::process::Command::new("icacls").args([
-            path_str.as_ref(),
-            "/inheritance:r",
-            "/grant:r",
-            grant_arg.as_str(),
-        ]),
-        std::time::Duration::from_secs(5),
-    )?;
+    // Let the runtime serve local requests while Windows applies the ACL.
+    // Cancellation at the service deadline must also terminate the helper.
+    let mut child = tokio::process::Command::new("icacls")
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r", &grant_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let Ok(status) = tokio::time::timeout(Duration::from_secs(5), child.wait()).await else {
+        let _ = child.kill().await;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "icacls timed out",
+        ));
+    };
+    let status = status?;
     if !status.success() {
         return Err(std::io::Error::other(format!(
             "icacls failed (exit {:?})",

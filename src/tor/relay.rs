@@ -69,7 +69,7 @@ impl Relay {
         };
         self.tasks.spawn(async move {
             let _permit = permit;
-            if let Err(error) = Box::pin(proxy_stream(request, local_addr)).await {
+            if let Err(error) = proxy_stream(request, local_addr).await {
                 log::debug!("Tor: stream closed: {error:#}");
             }
         });
@@ -81,23 +81,14 @@ impl Relay {
 }
 
 async fn proxy_stream(stream_req: StreamRequest, local_addr: SocketAddr) -> anyhow::Result<()> {
-    // Attempt the local TCP connection BEFORE accepting the Tor stream.
-    //
-    // On failure the StreamRequest must be explicitly dropped so that Arti
-    // sends a RELAY_END cell to the remote Tor client. Silently returning
-    // with stream_req still live relies on an undocumented drop-time side
-    // effect and leaves the client hanging until its own circuit timeout.
-    //
-    // NOTE: if a future arti release stabilises StreamRequest::reject() with
-    // an explicit EndReason, prefer it over drop() here to send a typed error
-    // code (e.g. EXITPOLICY for refused, TIMEOUT for timed-out connections).
+    // Connect locally before accepting. Dropping an unaccepted request lets
+    // Arti end the stream without exposing a local failure reason to the peer.
     let local_result =
         tokio::time::timeout(LOCAL_CONNECT_TIMEOUT, TcpStream::connect(local_addr)).await;
 
     let local = match local_result {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => {
-            // drop(stream_req) sends RELAY_END to the Tor client.
             drop(stream_req);
             return Err(
                 anyhow::Error::new(e).context(format!("local connect to {local_addr} failed"))
@@ -123,13 +114,9 @@ async fn proxy_stream(stream_req: StreamRequest, local_addr: SocketAddr) -> anyh
     .context("Tor stream acceptance timed out")?
     .context("failed to accept Tor stream")?;
 
-    Box::pin(proxy_bidirectional_with_idle_timeout(
-        tor_stream,
-        local,
-        IDLE_TIMEOUT,
-    ))
-    .await
-    .context("bidirectional proxy error")?;
+    proxy_bidirectional_with_idle_timeout(tor_stream, local, IDLE_TIMEOUT)
+        .await
+        .context("bidirectional proxy error")?;
     Ok(())
 }
 

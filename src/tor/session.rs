@@ -155,17 +155,16 @@ async fn bootstrap_and_launch(
     if shutdown.is_requested() {
         return Ok(None);
     }
-    ensure_private_dir(&data_dir.join("runtime/tor/arti_state"))
+    let state_dir = ensure_private_dir(data_dir.join("runtime/tor/arti_state"))
+        .await
         .context("cannot create secure Tor state directory")?;
-    ensure_private_dir(&data_dir.join("runtime/tor/arti_cache"))
+    let cache_dir = ensure_private_dir(data_dir.join("runtime/tor/arti_cache"))
+        .await
         .context("cannot create secure Tor cache directory")?;
 
-    let config = TorClientConfigBuilder::from_directories(
-        data_dir.join("runtime/tor/arti_state"),
-        data_dir.join("runtime/tor/arti_cache"),
-    )
-    .build()
-    .context("failed to build Tor client configuration")?;
+    let config = TorClientConfigBuilder::from_directories(state_dir, cache_dir)
+        .build()
+        .context("failed to build Tor client configuration")?;
 
     log::info!("Tor: bootstrapping — first run downloads ~2 MB of directory data (~30 s)");
 
@@ -192,7 +191,7 @@ async fn bootstrap_and_launch(
         .launch_onion_service(svc_config)
         .context("failed to launch onion service")?;
     let Some((onion_service_guard, rend_requests)) = launched else {
-        anyhow::bail!("Tor: onion service returned None — possible key generation failure");
+        anyhow::bail!("Tor: onion service is disabled in the Arti configuration");
     };
 
     let hsid = onion_service_guard.onion_address().ok_or_else(|| {
