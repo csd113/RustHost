@@ -9,6 +9,10 @@ RustHost uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Refresh HTTP, TLS and runtime dependencies. Update Serde to 1.0.230 and serde_json to 1.0.157 to address three deserialization advisories.
+
 ### Fixed
 
 - Keep local listeners responsive while Windows applies permissions to Tor state and cache directories. Reject linked Tor directories before applying permissions.
