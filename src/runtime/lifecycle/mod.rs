@@ -357,6 +357,12 @@ async fn event_loop(
     #[cfg(not(unix))]
     let sighup = make_sighup_signal();
 
+    let mut site_rescan = (context.config.site.rescan_interval_secs != 0).then(|| {
+        let period =
+            std::time::Duration::from_secs(u64::from(context.config.site.rescan_interval_secs));
+        tokio::time::interval_at(tokio::time::Instant::now() + period, period)
+    });
+
     loop {
         // Build a future that yields the next key, or pends forever once the
         // channel closes (avoids repeated None-match after input task death).
@@ -407,6 +413,21 @@ async fn event_loop(
                          Use Ctrl-C to quit."
                     );
                     key_rx = None;
+                }
+            }
+            () = async {
+                if let Some(timer) = &mut site_rescan {
+                    timer.tick().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                site_reload::reload_site(&context.config, Arc::clone(&context.state.app), context.data_dir.clone(), &root_tx).await?;
+                if let Some(timer) = &mut site_rescan {
+                    timer.reset();
+                }
+                if let Some(notify) = &render_notify {
+                    notify.notify_one();
                 }
             }
             maybe_hup = sighup_fut => {

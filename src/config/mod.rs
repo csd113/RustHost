@@ -375,6 +375,10 @@ pub struct SiteConfig {
     #[serde(default)]
     pub enable_directory_listing: bool,
 
+    /// Seconds between automatic site rescans; zero disables them.
+    #[serde(default)]
+    pub rescan_interval_secs: u32,
+
     /// When `true`, directory listings and direct requests expose dot-files
     /// (e.g. `.git/`, `.env`). Defaults to `false` so hidden files are not
     /// accidentally served.
@@ -478,6 +482,7 @@ impl Default for Config {
                 favicon: default_favicon_path(),
                 enable_png_favicon: false,
                 enable_directory_listing: false,
+                rescan_interval_secs: 0,
                 expose_dotfiles: false,
                 spa_routing: false,
                 error_404: None,

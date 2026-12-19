@@ -49,6 +49,8 @@ enabled = false
 
 For a single-page app, add `spa_routing = true` under `[site]`. Unknown routes then serve the index page. Optional `error_404` and `error_503` values name custom HTML files relative to the site folder.
 
+To automatically refresh the site snapshot when files change, set `rescan_interval_secs = 30` under `[site]` in `settings.toml` and restart RustHost. The interval is in seconds; omit it or set it to `0` to keep scheduled rescans off. Manual refresh remains available. RustHost waits for each rescan to finish before scheduling the next and keeps serving requests during the scan.
+
 Directory listings and dotfile access are off in managed mode. Their settings are `enable_directory_listing` and `expose_dotfiles` under `[site]`. Keep private files outside the site folder.
 
 For a PNG favicon, edit `[site]`:

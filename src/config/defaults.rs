@@ -56,6 +56,9 @@ enable_png_favicon = false
 # Show directory listing instead of index_file.
 enable_directory_listing = false
 
+# Seconds between background site rescans. Zero disables scheduled rescans.
+rescan_interval_secs = 0
+
 # ─── [tor] ────────────────────────────────────────────────────────────────────
 
 [tor]
