@@ -12,6 +12,7 @@ RustHost uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Refresh HTTP, TLS and runtime dependencies. Update Serde to 1.0.230 and serde_json to 1.0.157 to address three deserialization advisories.
+- Use `time` for application and access logs, Doctor reports, and site file dates. This removes RustHost's direct use of unmaintained `chrono`. ACME renewal still depends on it.
 
 ### Fixed
 

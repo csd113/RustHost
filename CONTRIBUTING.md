@@ -59,6 +59,23 @@ The manifest denies Clippy's `all`, `pedantic`, `nursery`, and `cargo` groups pl
 
 The existing advisory exceptions cover RSA used by Arti for signature verification (not RSA decryption) and the upstream unmaintained `paste` dependency. Both advisory tools ignore the RSA entry. Cargo-deny skips the `paste` entry, and cargo-audit reports it as an unmaintained warning. Re-evaluate these when upgrading dependencies. Arti 0.49 and RustHost share bundled rusqlite 0.42; Arti requires `<0.43`. Clippy inventories the lockfile's optional Jiff versions through `serde_with`. Cargo-deny's active graph excludes them.
 
+### Open upstream advisories
+
+As of 2026-12-19, `cargo deny` passes and `cargo audit` still fails. Neither finding has an exception.
+
+**[`chrono` 0.4.46](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) — RUSTSEC-2026-0543.** All versions are unmaintained. RustHost now uses `time` for display. [Cargo-deny's default policy](https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html#unmaintained) fails on unmaintained direct dependencies. The full audit still warns because [`rustls-acme` 0.15.4 requires `chrono ^0.4.24`](https://github.com/FlorianUekermann/rustls-acme/blob/b74626e54e16019a3056a7421caf1ebb68553b2f/Cargo.toml#L27) for renewal, even when ACME is disabled at runtime. The lockfile also lists an inactive optional dependency from `serde_with` 3.25.0.
+
+Watch for a `rustls-acme` release that removes `chrono`. Switching to `tokio-rustls-acme` 0.11.0 would change the public `tls::Acceptor::Acme` type, handshake I/O and [renewal scheduling](https://github.com/n0-computer/tokio-rustls-acme/blob/4ebb73f52621d2b7d5e434c582e51d6a2fd3cbf6/src/state.rs#L50). Such a migration needs separate cache, issuance and renewal validation.
+
+**[`crypto-bigint` 0.5.5](https://rustsec.org/advisories/RUSTSEC-2026-0387.html) — RUSTSEC-2026-0387.** The lockfile audit fails on this version. RustSec recommends 0.7.9 or newer. Arti 0.49.0 uses [`ssh-key-fork-arti` 0.6.7](https://docs.rs/crate/ssh-key-fork-arti/0.6.7), which selects the 0.13 series of the optional `p256`, `p384` and `p521` crates. These require `elliptic-curve` 0.13. Its locked version 0.13.8 requires `crypto-bigint ^0.5`, excluding the latest 0.7.12. Recheck when Arti's SSH dependency accepts the newer curve crates or drops these optional dependencies.
+
+RustHost enables none of those three curve features. [Cargo tracks weak feature references in the lockfile and metadata](https://github.com/rust-lang/cargo/issues/10801), including the SSH crate's `p256?/std`, `p384?/std` and `p521?/std`. After dependency or feature changes, compare the active trees below with the full audit above. The first tree currently leads to ACME. The second has no active path.
+
+```sh
+cargo tree --locked --workspace --all-features --target all -i chrono
+cargo tree --locked --workspace --all-features --target all -i crypto-bigint
+```
+
 ## Find the code
 
 | Location | Responsibility |

@@ -43,7 +43,7 @@ unnecessary_rest_pattern = "deny"
 [dependencies]
 
 x509-cert      = "0.3.2"      # cert expiry parsing — used in self_signed.rs
-time           = "0.3.55"      # OffsetDateTime for rcgen cert params
+time           = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
 
 # TLS / HTTPS support.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
@@ -93,7 +93,6 @@ serde         = { version = "1.0.230",   features = ["derive"] }
 toml          = "1.2.3"
 log           = "0.4.35"
 crossterm     = "0.29.0"
-chrono        = { version = "0.4.46", features = ["clock"] }
 
 # OS error codes used in the accept-loop backoff to distinguish EMFILE/ENFILE
 # (resource exhaustion → log error) from transient errors (log debug).

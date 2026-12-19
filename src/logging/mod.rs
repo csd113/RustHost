@@ -25,12 +25,12 @@ use std::{
     thread,
 };
 
-use chrono::Local;
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use time::macros::format_description;
 
 #[cfg(windows)]
 use crate::platform::windows_identity::current_windows_identity;
-use crate::{AppError, Result, config::LoggingConfig};
+use crate::{AppError, Result, config::LoggingConfig, platform::local_time};
 
 // ─── Structured access log ────────────────────────────────────────────────────
 
@@ -55,7 +55,11 @@ pub struct AccessRecord<'a> {
 
 impl std::fmt::Display for AccessRecord<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let now = chrono::Local::now().format("%d/%b/%Y:%H:%M:%S %z");
+        let now = local_time::now()
+            .format(format_description!(
+                "[day]/[month repr:short]/[year]:[hour]:[minute]:[second] [offset_hour sign:mandatory][offset_minute]"
+            ))
+            .unwrap_or_else(|_| "-".to_owned());
         let method = escape_clf_field(self.method);
         let path = escape_clf_field(self.path);
         let protocol = escape_clf_field(self.protocol);
@@ -478,9 +482,12 @@ impl Log for RustHostLogger {
             return;
         }
 
-        let timestamp = Local::now().format("%H:%M:%S").to_string();
+        let (hour, minute, second) = local_time::now().to_hms();
         let level = level_label(record.level());
-        let line = format!("[{level}] [{timestamp}] {}", record.args());
+        let line = format!(
+            "[{level}] [{hour:02}:{minute:02}:{second:02}] {}",
+            record.args()
+        );
 
         // Push to ring buffer.
         // Clone before acquiring the lock so allocation stays outside the
