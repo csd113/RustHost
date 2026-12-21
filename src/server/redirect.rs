@@ -153,15 +153,11 @@ pub(crate) async fn serve_redirect(
             ) {
                 Ok(admission) => admission,
                 Err(AdmissionRejection::PerIpLimit { limit }) => {
-                    log::warn!(
-                        "Per-IP limit ({limit}) reached for {peer_ip}; dropping redirect connection"
-                    );
+                    log::warn!("Per-IP limit ({limit}) reached; dropping redirect connection");
                     return;
                 }
                 Err(AdmissionRejection::GlobalLimit) => {
-                    log::warn!(
-                        "Connection limit reached; rejecting redirect connection from {peer_ip}"
-                    );
+                    log::warn!("Connection limit reached; rejecting redirect connection");
                     return;
                 }
             };
@@ -170,16 +166,11 @@ pub(crate) async fn serve_redirect(
             let tls_port = config.tls_port;
             tasks.spawn(async move {
                 let _admission = admission;
-                if let Err(error) = handle_redirect_connection(
-                    &mut stream,
-                    peer_ip,
-                    bind_addr,
-                    tls_port,
-                    &allowed_hosts,
-                )
-                .await
+                if let Err(error) =
+                    handle_redirect_connection(&mut stream, bind_addr, tls_port, &allowed_hosts)
+                        .await
                 {
-                    log::debug!("Redirect response to {peer_ip} failed: {error}");
+                    log::debug!("Redirect response failed ({:?})", error.kind());
                 }
             });
         },
@@ -211,7 +202,6 @@ pub(crate) async fn serve_redirect(
 /// Drop incomplete requests and report response write failures to the caller.
 async fn handle_redirect_connection(
     stream: &mut tokio::net::TcpStream,
-    peer_ip: IpAddr,
     bind_addr: IpAddr,
     https_port: u16,
     allowed_hosts: &[String],
@@ -280,7 +270,7 @@ async fn handle_redirect_connection(
         Ok(ReadOutcome::Ready { path, host }) => (path, host),
         Ok(ReadOutcome::HeaderTooLarge) => {
             log::warn!(
-                "Rejected redirect request with oversized headers from {peer_ip} \
+                "Rejected redirect request with oversized headers \
                  (limit: {MAX_HEADER_BYTES} bytes)"
             );
             return write_status_response(stream, 431, "Request Header Fields Too Large", None)
@@ -290,7 +280,7 @@ async fn handle_redirect_connection(
     };
 
     let Ok(host) = validated_redirect_host(host, bind_addr, allowed_hosts) else {
-        log::warn!("Rejected redirect request with invalid Host header from {peer_ip}");
+        log::warn!("Rejected redirect request with invalid Host header");
         return write_status_response(stream, 400, "Bad Request", None).await;
     };
 

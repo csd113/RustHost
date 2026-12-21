@@ -89,7 +89,7 @@ async fn serve_with_grace(
         .set_listener(role, ListenerStatus::Listening(address))
         .await;
     ready(Ok(address));
-    log::info!("{} listener listening on {address}", role.label());
+    log::info!("{} listener ready", role.label());
 
     let handler = handler_settings(role, &context, address);
     let mut connections = JoinSet::new();
@@ -181,8 +181,8 @@ fn spawn_connection(
     connections: &mut JoinSet<()>,
 ) {
     let peer = settings.peer_addr;
-    let max_per_ip = (settings.ingress != handler::RequestIngress::Tor)
-        .then_some(context.config.server.max_connections_per_ip);
+    let log_request_error = settings.ingress != handler::RequestIngress::Tor;
+    let max_per_ip = log_request_error.then_some(context.config.server.max_connections_per_ip);
     let admission = match admit_connection(
         &context.budget.semaphore,
         &context.budget.per_ip_map,
@@ -191,17 +191,13 @@ fn spawn_connection(
     ) {
         Ok(admission) => admission,
         Err(AdmissionRejection::PerIpLimit { limit }) => {
-            log::warn!(
-                "Per-IP limit ({limit}) reached for {}; dropping connection",
-                peer.ip()
-            );
+            log::warn!("Per-IP limit ({limit}) reached; dropping connection");
             return;
         }
         Err(AdmissionRejection::GlobalLimit) => {
-            log::warn!(
-                "Connection limit reached; dropping connection from {}",
-                peer.ip()
-            );
+            if log_request_error {
+                log::warn!("Connection limit reached; dropping connection");
+            }
             return;
         }
     };
@@ -209,10 +205,8 @@ fn spawn_connection(
     connections.spawn(async move {
         let _admission = admission;
         let result = if let Some(acceptor) = acceptor {
-            let handshake = tokio::time::timeout(
-                TLS_HANDSHAKE_TIMEOUT,
-                accept_tls_stream(stream, acceptor, peer),
-            );
+            let handshake =
+                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, accept_tls_stream(stream, acceptor));
             let stream = tokio::select! {
                 biased;
                 _ = shutdown.wait() => return,
@@ -220,7 +214,7 @@ fn spawn_connection(
                     Ok(Some(stream)) => stream,
                     Ok(None) => return,
                     Err(_) => {
-                        log::debug!("TLS handshake timed out from {peer}");
+                        log::debug!("TLS handshake timed out");
                         return;
                     }
                 }
@@ -229,8 +223,8 @@ fn spawn_connection(
         } else {
             handler::handle(stream, settings, metrics, shutdown).await
         };
-        if let Err(error) = result {
-            log::debug!("Handler error from {peer}: {error}");
+        if result.is_err() && log_request_error {
+            log::debug!("Request handling failed");
         }
     });
 }
@@ -298,17 +292,16 @@ pub(super) async fn accept_connections(
             biased;
             started = shutdown.wait() => return Ok(started),
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                if let Err(error) = result {
-                    log::warn!("{} connection task failed: {error}", role.label());
+                if result.is_err() && role != ListenerRole::TorIngress {
+                    log::warn!("{} connection task failed", role.label());
                 }
             }
             result = listener.accept() => match result {
                 Ok((stream, peer)) => {
                     backoff_ms = 1;
-                    if let Err(error) = stream.set_nodelay(true) {
-                        log::debug!("Could not enable TCP_NODELAY for {peer}: {error}");
+                    if stream.set_nodelay(true).is_err() && role != ListenerRole::TorIngress {
+                        log::debug!("Could not enable TCP_NODELAY");
                     }
-                    log::debug!("{} connection from {peer}", role.label());
                     spawn(stream, peer, tasks);
                 }
                 Err(error) => {
@@ -481,42 +474,38 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TlsStream f
 async fn accept_tls_stream(
     tcp_stream: tokio::net::TcpStream,
     acceptor: Acceptor,
-    peer: std::net::SocketAddr,
 ) -> Option<Box<dyn TlsStream>> {
     use tokio_util::compat::{FuturesAsyncReadCompatExt as _, TokioAsyncReadCompatExt as _};
     let stream: Box<dyn TlsStream> = match acceptor {
-        Acceptor::Static(a) => match a.accept(tcp_stream).await {
-            Ok(s) => Box::new(s),
-            Err(e) => {
-                log::debug!("TLS handshake failed from {peer}: {e}");
+        Acceptor::Static(a) => {
+            let Ok(stream) = a.accept(tcp_stream).await else {
+                log::debug!("TLS handshake failed");
                 return None;
-            }
-        },
+            };
+            Box::new(stream)
+        }
         Acceptor::Acme(a, server_cfg) => {
             // AcmeAcceptor::accept needs futures-io AsyncRead/AsyncWrite,
             // so adapt the tokio TcpStream before passing it in.
             let compat_stream = tcp_stream.compat();
             match a.accept(compat_stream).await {
                 Ok(Some(handshake)) => {
-                    match handshake.into_stream(server_cfg).await {
-                        // compat() flips the resulting futures-io
-                        // TLS stream back to tokio traits.
-                        Ok(s) => Box::new(s.compat()),
-                        Err(e) => {
-                            log::debug!("ACME TLS handshake failed from {peer}: {e}");
-                            return None;
-                        }
-                    }
+                    let Ok(stream) = handshake.into_stream(server_cfg).await else {
+                        log::debug!("ACME TLS handshake failed");
+                        return None;
+                    };
+                    // Convert the futures-io TLS stream back to Tokio traits.
+                    Box::new(stream.compat())
                 }
                 // None means rustls-acme consumed this connection
                 // internally to complete a TLS-ALPN-01 challenge.
                 // No application data to serve — return cleanly.
                 Ok(None) => {
-                    log::debug!("ACME challenge connection handled for {peer}");
+                    log::debug!("ACME challenge connection handled");
                     return None;
                 }
-                Err(e) => {
-                    log::debug!("ACME accept error from {peer}: {e}");
+                Err(_) => {
+                    log::debug!("ACME accept error");
                     return None;
                 }
             }

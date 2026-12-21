@@ -170,7 +170,6 @@ pub(in crate::server::handler) fn options_response() -> Response<BoxBody> {
 }
 
 pub(super) fn open_error_response(
-    abs_path: &std::path::Path,
     e: &std::io::Error,
     metrics: &SharedMetrics,
     csp: &str,
@@ -180,18 +179,15 @@ pub(super) fn open_error_response(
     metrics.add_error();
     match e.kind() {
         std::io::ErrorKind::PermissionDenied => {
-            log::warn!("403 Forbidden (permission denied): {}", abs_path.display());
+            log::warn!("403 Forbidden (file permission denied)");
             text_response(StatusCode::FORBIDDEN, "Forbidden", csp, "")
         }
         std::io::ErrorKind::NotFound => {
-            log::warn!(
-                "404 Not Found (file disappeared after resolve): {}",
-                abs_path.display()
-            );
+            log::warn!("404 Not Found (file disappeared after resolve)");
             text_response(StatusCode::NOT_FOUND, "Not Found", csp, "")
         }
         _ => {
-            log::error!("Unexpected error opening {}: {e}", abs_path.display());
+            log::error!("Unexpected file open error ({:?})", e.kind());
             internal_error_response(csp, is_head, error_503_page)
         }
     }

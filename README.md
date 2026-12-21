@@ -13,6 +13,14 @@ RustHost serves **static sites**. These are sites made of files that are ready f
 - **Preview on your own computer.** The quick start below uses `127.0.0.1`, an address that points back to the computer where you open it.
 - **Share with other people.** For devices on your network, configure RustHost to listen on that network and allow connections through your firewall. A public website needs a way for internet traffic to reach the machine running RustHost. If you want a domain name, set up DNS records to point that name to the machine. RustHost can also publish a `.onion` address for people using Tor Browser. Keep private files outside the folder you serve. [Setup guide](https://github.com/csd113/RustHost/blob/main/SETUP.md)
 
+## Privacy
+
+RustHost does not log visitor IP addresses, forwarded addresses, request URLs, referrers, user agents, or Tor client, relay, circuit or stream details. Its HTTP/HTTPS access log records only the time, response status, and known response size. Requests through the built-in onion service do not produce access log entries. Connection limits may use an address in memory, and the dashboard's approximate visitor count uses memory-only keys. Neither is written to disk.
+
+RustHost does not phone home: no telemetry, analytics, crash uploads, automatic update checks, or visitor data sent to the project. Tor makes the network connections needed to publish and serve the onion site when enabled; If you enable ACME, certificate issuance and renewal contact Let’s Encrypt. RustHost's privacy policy does not control reverse-proxy logs or anything your site's own HTML or JavaScript loads in a visitor's browser.
+
+These guarantees apply to new records. Older installs may still have identifying information in existing or rotated logs. Review those files separately before sharing them.
+
 ## Download and run
 
 ### 1. Get the ZIP for your computer

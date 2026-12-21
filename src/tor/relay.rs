@@ -2,7 +2,6 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::Context as _;
 use futures::StreamExt as _;
 use tokio::{net::TcpStream, sync::Semaphore, task::JoinSet, time::Instant};
 use tor_cell::relaycell::msg::Connected;
@@ -20,7 +19,6 @@ pub(super) enum RelayEnd {
 }
 
 pub(super) struct Relay {
-    max_connections: usize,
     permits: Arc<Semaphore>,
     tasks: JoinSet<()>,
 }
@@ -28,7 +26,6 @@ pub(super) struct Relay {
 impl Relay {
     pub(super) fn new(max_connections: usize) -> Self {
         Self {
-            max_connections,
             permits: Arc::new(Semaphore::new(max_connections)),
             tasks: JoinSet::new(),
         }
@@ -44,11 +41,7 @@ impl Relay {
             tokio::select! {
                 biased;
                 started = shutdown.wait() => break RelayEnd::Shutdown(started),
-                Some(result) = self.tasks.join_next(), if !self.tasks.is_empty() => {
-                    if let Err(error) = result {
-                        log::warn!("Tor stream task failed: {error}");
-                    }
-                }
+                Some(_) = self.tasks.join_next(), if !self.tasks.is_empty() => {}
                 next = requests.next() => match next {
                     Some(request) => self.spawn(request, local_addr),
                     None => break RelayEnd::StreamEnded,
@@ -61,17 +54,11 @@ impl Relay {
 
     fn spawn(&mut self, request: StreamRequest, local_addr: SocketAddr) {
         let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
-            log::warn!(
-                "Tor: at capacity ({}), dropping stream",
-                self.max_connections
-            );
             return;
         };
         self.tasks.spawn(async move {
             let _permit = permit;
-            if let Err(error) = proxy_stream(request, local_addr).await {
-                log::debug!("Tor: stream closed: {error:#}");
-            }
+            proxy_stream(request, local_addr).await;
         });
     }
 
@@ -80,44 +67,25 @@ impl Relay {
     }
 }
 
-async fn proxy_stream(stream_req: StreamRequest, local_addr: SocketAddr) -> anyhow::Result<()> {
+async fn proxy_stream(stream_req: StreamRequest, local_addr: SocketAddr) {
     // Connect locally before accepting. Dropping an unaccepted request lets
     // Arti end the stream without exposing a local failure reason to the peer.
-    let local_result =
-        tokio::time::timeout(LOCAL_CONNECT_TIMEOUT, TcpStream::connect(local_addr)).await;
-
-    let local = match local_result {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => {
-            drop(stream_req);
-            return Err(
-                anyhow::Error::new(e).context(format!("local connect to {local_addr} failed"))
-            );
-        }
-        Err(_elapsed) => {
-            drop(stream_req);
-            anyhow::bail!(
-                "timed out connecting to local server at {local_addr} after {}s",
-                LOCAL_CONNECT_TIMEOUT.as_secs()
-            );
-        }
+    let Ok(Ok(local)) =
+        tokio::time::timeout(LOCAL_CONNECT_TIMEOUT, TcpStream::connect(local_addr)).await
+    else {
+        return;
     };
-    if let Err(e) = local.set_nodelay(true) {
-        log::debug!("Tor: could not enable TCP_NODELAY on local proxy socket: {e}");
-    }
-
-    let tor_stream = tokio::time::timeout(
+    let _ = local.set_nodelay(true);
+    let Ok(Ok(tor_stream)) = tokio::time::timeout(
         Duration::from_secs(10),
         stream_req.accept(Connected::new_empty()),
     )
     .await
-    .context("Tor stream acceptance timed out")?
-    .context("failed to accept Tor stream")?;
-
-    proxy_bidirectional_with_idle_timeout(tor_stream, local, IDLE_TIMEOUT)
-        .await
-        .context("bidirectional proxy error")?;
-    Ok(())
+    else {
+        return;
+    };
+    // Do not log or retain per-stream lifecycle or error details.
+    let _ = proxy_bidirectional_with_idle_timeout(tor_stream, local, IDLE_TIMEOUT).await;
 }
 
 async fn proxy_bidirectional_with_idle_timeout<A, B>(

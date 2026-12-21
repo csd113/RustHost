@@ -79,7 +79,7 @@ level = "info"
 # Log file relative to ./rusthost-data/
 file = "runtime/logs/rusthost.log"
 
-# Hide noisy third-party logs (Arti, Tokio, etc.) by default.
+# Legacy compatibility only: third-party records are always suppressed.
 filter_dependencies = true
 
 # ─── [console] ────────────────────────────────────────────────────────────────

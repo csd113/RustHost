@@ -45,7 +45,7 @@ where
     } else {
         Duration::from_secs(5)
     };
-    let peer_addr = config.peer_addr;
+    let log_request_error = config.ingress != RequestIngress::Tor;
     let progress = Arc::new(AtomicU64::new(0));
     let mut stream = crate::io_timeout::ProgressStream::new(
         stream,
@@ -55,7 +55,7 @@ where
     let prefetched = tokio::select! {
         biased;
         _ = shutdown.wait() => return Ok(()),
-        result = preflight_initial_headers(&mut stream, peer_addr) => result?,
+        result = preflight_initial_headers(&mut stream, log_request_error) => result?,
     };
     let Some(prefetched) = prefetched else {
         return Ok(());
@@ -99,10 +99,11 @@ where
     match result {
         Ok(()) => Ok(()),
         Err(error) if error.is_parse_too_large() => {
-            log::warn!(
-                "Rejected request with oversized headers from {peer_addr} \
-                 (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
-            );
+            if log_request_error {
+                log::warn!(
+                    "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
+                );
+            }
             Ok(())
         }
         Err(error) => Err(crate::AppError::Io(std::io::Error::other(
@@ -181,20 +182,22 @@ where
 
 async fn preflight_initial_headers<S>(
     stream: &mut S,
-    peer_addr: std::net::SocketAddr,
+    log_request_error: bool,
 ) -> std::io::Result<Option<Vec<u8>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if let Ok(result) = tokio::time::timeout(
         HEADER_READ_TIMEOUT,
-        preflight_initial_headers_inner(stream, peer_addr),
+        preflight_initial_headers_inner(stream, log_request_error),
     )
     .await
     {
         result
     } else {
-        log::warn!("Timed out reading initial request headers from {peer_addr}");
+        if log_request_error {
+            log::warn!("Timed out reading initial request headers");
+        }
         write_simple_response(stream, StatusCode::REQUEST_TIMEOUT, "Request Timeout").await?;
         Ok(None)
     }
@@ -202,7 +205,7 @@ where
 
 async fn preflight_initial_headers_inner<S>(
     stream: &mut S,
-    peer_addr: std::net::SocketAddr,
+    log_request_error: bool,
 ) -> std::io::Result<Option<Vec<u8>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -218,10 +221,11 @@ where
 
         if let Some(end) = buffered.get(start..).and_then(find_header_end) {
             if start.saturating_add(end) > MAX_REQUEST_BUFFER_BYTES {
-                log::warn!(
-                    "Rejected request with oversized headers from {peer_addr} \
-                     (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
-                );
+                if log_request_error {
+                    log::warn!(
+                        "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
+                    );
+                }
                 write_simple_response(
                     stream,
                     StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
@@ -234,17 +238,18 @@ where
         }
 
         if buffered.len() > MAX_REQUEST_BUFFER_BYTES {
-            log::warn!(
-                "Rejected request with oversized headers from {peer_addr} \
-                 (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
-            );
+            if log_request_error {
+                log::warn!(
+                    "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
+                );
+            }
             write_simple_response(
                 stream,
                 StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                 "Request Header Fields Too Large",
             )
             .await?;
-            drain_rejected_headers(stream, buffered).await;
+            drain_rejected_headers(stream, buffered, log_request_error).await;
             return Ok(None);
         }
     }
@@ -256,7 +261,7 @@ where
 /// which can discard the response before the client observes it. The strict
 /// time and byte bounds keep this best-effort drain from becoming a slow-client
 /// resource sink.
-async fn drain_rejected_headers<S>(stream: &mut S, mut scan: Vec<u8>)
+async fn drain_rejected_headers<S>(stream: &mut S, mut scan: Vec<u8>, log_request_error: bool)
 where
     S: AsyncRead + Unpin,
 {
@@ -270,9 +275,9 @@ where
         }
     };
     match tokio::time::timeout(REJECTED_HEADER_DRAIN_TIMEOUT, drain).await {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => log::debug!("Rejected header drain ended: {error}"),
-        Err(_) => log::debug!("Rejected header drain reached its deadline"),
+        Ok(Err(_)) if log_request_error => log::debug!("Rejected header drain ended early"),
+        Err(_) if log_request_error => log::debug!("Rejected header drain reached its deadline"),
+        _ => {}
     }
 }
 
@@ -302,7 +307,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::{MAX_REQUEST_BUFFER_BYTES, PrefixedStream, preflight_initial_headers_inner};
-    use std::{io, net::SocketAddr};
+    use std::io;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
 
     #[tokio::test]
@@ -312,8 +317,7 @@ mod tests {
         let (mut client, mut server) = duplex(request.len());
         client.write_all(&request).await?;
         client.shutdown().await?;
-        let peer = SocketAddr::from(([127, 0, 0, 1], 8080));
-        let prefix = preflight_initial_headers_inner(&mut server, peer)
+        let prefix = preflight_initial_headers_inner(&mut server, true)
             .await?
             .ok_or_else(|| io::Error::other("split header was rejected"))?;
         let mut stream = PrefixedStream::new(prefix, server);
@@ -326,14 +330,13 @@ mod tests {
 
     #[tokio::test]
     async fn header_limit_includes_the_terminator() -> io::Result<()> {
-        let peer = SocketAddr::from(([127, 0, 0, 1], 8080));
         for size in [MAX_REQUEST_BUFFER_BYTES, MAX_REQUEST_BUFFER_BYTES + 1] {
             let (mut client, mut server) = duplex(size);
             let mut request = vec![b'a'; size.saturating_sub(4)];
             request.extend_from_slice(b"\r\n\r\n");
             client.write_all(&request).await?;
             client.shutdown().await?;
-            let prefix = preflight_initial_headers_inner(&mut server, peer).await?;
+            let prefix = preflight_initial_headers_inner(&mut server, true).await?;
             drop(server);
             if size == MAX_REQUEST_BUFFER_BYTES {
                 assert_eq!(prefix, Some(request));

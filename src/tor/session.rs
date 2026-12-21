@@ -31,12 +31,25 @@ const RECONNECT_DRAIN: Duration = Duration::from_secs(10);
 
 type SharedTorClient = Arc<TorClient<PreferredRuntime>>;
 
-fn format_startup_failure(err: &anyhow::Error) -> String {
-    let detail = format!("{err:#}");
-    if detail.contains("refusing to use symlink in private directory path") {
-        return "Tor onion service did not start: secure Tor state directory check failed because the path contains a symlink. HTTP/HTTPS serving will continue. Use a data directory whose path contains no symlinks; set tor.enabled=false to disable onion support.".to_owned();
+fn format_startup_failure(err: &anyhow::Error) -> &'static str {
+    if err.chain().any(|cause| {
+        cause
+            .to_string()
+            .contains("refusing to use symlink in private directory path")
+    }) {
+        return "Tor onion service did not start: secure state directory contains a symlink. Use a data directory without symlinks.";
     }
-    format!("Tor onion service did not start: {detail}. HTTP/HTTPS serving will continue.")
+
+    match err.to_string().as_str() {
+        "cannot create secure Tor state directory" | "cannot create secure Tor cache directory" => {
+            "Tor onion service did not start: secure storage is unavailable."
+        }
+        "Tor bootstrap failed" => "Tor onion service did not start: bootstrap failed.",
+        detail if detail.starts_with("Tor bootstrap timed out") => {
+            "Tor onion service did not start: bootstrap timed out."
+        }
+        _ => "Tor onion service did not start: service initialization failed.",
+    }
 }
 
 // ─── Public entry point ───────────────────────────────────────────────────────
@@ -97,7 +110,7 @@ pub async fn serve(
         {
             SessionEnd::Stopped(outcome) => return outcome,
             SessionEnd::Failed(error) => {
-                return failed(&state, format_startup_failure(&error)).await;
+                return failed(&state, format_startup_failure(&error).to_owned()).await;
             }
             SessionEnd::Reconnect => {}
         }
@@ -252,7 +265,7 @@ async fn run_session(
         }
         Err(error) => return SessionEnd::Failed(error),
     };
-    log_onion_banner(&onion_name);
+    log::info!("Tor onion service ready");
     state.set_tor(TorPhase::Ready, Some(onion_name)).await;
 
     relay = Relay::new(max_connections);
@@ -318,20 +331,6 @@ async fn stop_forwarding(
     SessionEnd::Stopped(outcome)
 }
 
-fn log_onion_banner(onion_name: &str) {
-    // Fall back to the stripped *host* portion, not the full "host.onion"
-    // string. If .onion is absent, use the raw name. If the host is shorter
-    // than 12 chars, show all of it.
-    let display_prefix = onion_name
-        .strip_suffix(".onion")
-        .map_or(onion_name, |host| host.get(..12).unwrap_or(host));
-
-    log::info!(
-        "Tor onion service active: {display_prefix}….onion (full address visible in dashboard)"
-    );
-    log::info!("Tor onion service address: {onion_name}");
-}
-
 // ─── Onion address encoding ───────────────────────────────────────────────────
 
 fn hsid_to_onion_address(hsid: HsId) -> String {
@@ -380,4 +379,22 @@ fn backoff_delay(attempt: u32, base_secs: u64, max_secs: u64) -> Duration {
     let multiplier = 1u64 << exp.min(63); // exp ≤ 63, shift is always valid
     let secs = base_secs.saturating_mul(multiplier);
     Duration::from_secs(secs.min(max_secs))
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::format_startup_failure;
+
+    #[test]
+    fn startup_diagnostics_never_echo_dependency_error_details() {
+        let marker = "198.51.100.42 tor-connection-id";
+        let bootstrap = anyhow::anyhow!("{marker}").context("Tor bootstrap failed");
+        let unexpected = anyhow::anyhow!("{marker}");
+        for error in [&bootstrap, &unexpected] {
+            let message = format_startup_failure(error);
+            assert!(!message.contains(marker));
+            assert!(!message.contains("198.51.100.42"));
+        }
+        assert!(format_startup_failure(&bootstrap).contains("bootstrap failed"));
+    }
 }

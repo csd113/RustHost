@@ -82,15 +82,14 @@ pub async fn drain_tasks(
     let mut failed = false;
     while !tasks.is_empty() {
         match tokio::time::timeout_at(deadline, tasks.join_next()).await {
-            Ok(Some(Err(error))) => {
-                log::warn!("{label} child task failed during drain: {error}");
+            Ok(Some(Err(_))) => {
+                log::warn!("{label} child task failed during drain");
                 failed = true;
             }
             Ok(_) => {}
             Err(_) => {
-                let remaining = tasks.len();
                 tasks.shutdown().await;
-                log::warn!("{label} aborted {remaining} child task(s) at its shutdown deadline");
+                log::warn!("{label} reached its shutdown deadline");
                 return ServiceOutcome::Aborted;
             }
         }

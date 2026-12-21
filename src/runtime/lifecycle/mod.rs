@@ -316,13 +316,12 @@ async fn start_console(
         )?;
         Ok(Some(session))
     } else {
-        let (role, http, https, tor_ingress) = {
+        let (role, http, https) = {
             let snapshot = state.status().await;
             (
                 snapshot.public_http_role,
                 snapshot.public_http.bound_addr(),
                 snapshot.https.bound_addr(),
-                snapshot.tor_ingress.bound_addr(),
             )
         };
         let mut stdout = std::io::stdout();
@@ -332,9 +331,6 @@ async fn start_console(
         }
         if let Some(address) = https {
             let _ = writeln!(stdout, " HTTPS: https://{address}");
-        }
-        if let Some(address) = tor_ingress {
-            let _ = writeln!(stdout, " Tor ingress : http://{address}");
         }
         let _ = writeln!(
             stdout,

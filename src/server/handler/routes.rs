@@ -51,8 +51,7 @@ pub(super) struct RouteConfig {
     /// Operator redirect or rewrite rules checked before filesystem resolution.
     redirects: Arc<Vec<crate::config::RedirectRule>>,
     /// Real socket address of the accepted TCP connection.
-    /// Used as the authoritative remote-IP in access logs unless the peer is in
-    /// `trusted_proxies`, in which case X-Forwarded-For is substituted.
+    /// Used only by in-memory visitor metrics.
     peer_addr: std::net::SocketAddr,
     /// Set of IPs allowed to supply X-Forwarded-For headers.
     /// An empty Vec means XFF is ignored on every connection (default).
@@ -84,13 +83,12 @@ pub(super) async fn route(
     metrics: &SharedMetrics,
 ) -> std::io::Result<Response<BoxBody>> {
     let response = route_request(&req, cfg, metrics).await?;
-    log_request(
-        &req,
-        response.status().as_u16(),
-        response_size(&response),
-        cfg.peer_addr,
-        &cfg.trusted_proxies,
-    );
+    if cfg.ingress != RequestIngress::Tor {
+        crate::logging::log_access(&crate::logging::AccessRecord {
+            status: response.status().as_u16(),
+            bytes_sent: response_size(&response),
+        });
+    }
     Ok(inject_security_headers(response, &req, cfg.flags.is_https, &cfg.csp, &cfg.state).await)
 }
 
@@ -412,8 +410,6 @@ async fn dispatch_resolved(
             .await?
         }
         Resolved::NotFound => {
-            let decoded_for_log = sanitize_header_value(decoded);
-            log::debug!("404 Not Found: {decoded_for_log}");
             metrics.add_request();
             text_response(StatusCode::NOT_FOUND, "Not Found", &cfg.csp, "")
         }
@@ -442,8 +438,6 @@ async fn dispatch_resolved(
             )
         }
         Resolved::Forbidden => {
-            let decoded_for_log = sanitize_header_value(decoded);
-            log::warn!("403 Forbidden: {decoded_for_log}");
             metrics.add_error();
             text_response(StatusCode::FORBIDDEN, "Forbidden", &cfg.csp, "")
         }
@@ -462,7 +456,7 @@ async fn dispatch_resolved(
                 }
                 Err(error) => {
                     metrics.add_error();
-                    log::warn!("Directory listing failed: {error}");
+                    log::warn!("Directory listing failed ({:?})", error.kind());
                     cfg.site.error_503_page.as_deref().map_or_else(
                         || {
                             operational_text_response(
@@ -482,48 +476,6 @@ async fn dispatch_resolved(
             page.response(is_head, &cfg.csp, "")
         }
     })
-}
-
-/// Emit one access-log line.
-///
-/// The `peer_addr` parameter is the real socket address of the
-/// accepted TCP connection. It is used as the authoritative remote-IP **unless**
-/// `peer_addr.ip()` is in `trusted_proxies`, in which case the first entry of
-/// `X-Forwarded-For` is consulted instead.
-///
-/// This prevents any client from forging `X-Forwarded-For: 127.0.0.1` to
-/// appear as localhost in access logs on a direct-edge server where no
-/// trusted proxy exists (i.e. the default empty list).
-fn log_request<B>(
-    req: &Request<B>,
-    status: u16,
-    bytes_sent: Option<u64>,
-    peer_addr: std::net::SocketAddr,
-    trusted_proxies: &[std::net::IpAddr],
-) {
-    use crate::logging::{AccessRecord, log_access};
-
-    let remote = resolved_remote_addr(req, peer_addr, trusted_proxies);
-
-    let ua = req
-        .headers()
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok());
-    let referer = req
-        .headers()
-        .get(header::REFERER)
-        .and_then(|v| v.to_str().ok());
-
-    log_access(&AccessRecord {
-        remote_addr: remote,
-        method: req.method().as_str(),
-        path: req.uri().path(),
-        protocol: "HTTP/1.1",
-        status,
-        bytes_sent,
-        user_agent: ua,
-        referer,
-    });
 }
 
 fn resolved_remote_addr<B>(

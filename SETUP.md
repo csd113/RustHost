@@ -124,7 +124,7 @@ Port 80 is needed for the HTTP redirect in this example, not for certificate val
 
 ## Use Tor
 
-Tor runs inside RustHost through Arti. No external daemon or `torrc` is needed. The dashboard shows bootstrap progress and the onion address; use Tor Browser to visit that address. First startup may take longer while directory data downloads.
+Tor runs inside RustHost through Arti. No external daemon or `torrc` is needed. The dashboard shows bootstrap progress and the onion address; use Tor Browser to visit that address. The address is not written to logs. For a headless deployment, obtain the address in an interactive run with the same data directory and identity before switching to headless mode; never run both instances against the directory at the same time. First startup may take longer while directory data downloads.
 
 Tor serves the same site through its own internal HTTP ingress. Keep `runtime/tor/arti_state/` to preserve the onion identity, and back up the whole data directory while stopped. Do not copy an active identity between simultaneously running instances. Tor state and cache live under `runtime/tor/`.
 

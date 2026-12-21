@@ -167,7 +167,6 @@ pub(super) async fn serve_file(
         Ok(pair) => pair,
         Err(e) => {
             return Ok(open_error_response(
-                abs_path,
                 &e,
                 ctx.metrics,
                 ctx.csp,

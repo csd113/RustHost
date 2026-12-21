@@ -106,8 +106,10 @@ fn main() -> std::process::ExitCode {
         // tied to a specific release without needing additional context.
         let _ = writeln!(
             std::io::stderr(),
-            "\nPanic (RustHost {}): {info}",
-            rusthost::version::package_version()
+            "\nPanic (RustHost {}) at {}",
+            rusthost::version::package_version(),
+            info.location()
+                .map_or_else(|| "unknown location".to_owned(), ToString::to_string)
         );
 
         let bt = std::backtrace::Backtrace::capture();

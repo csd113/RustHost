@@ -433,10 +433,8 @@ pub struct LoggingConfig {
     #[serde(default = "default_logging_file")]
     pub file: String,
 
-    /// When `true` (default), suppress `Info`-and-below records from
-    /// third-party crates (Arti, Tokio, TLS internals) so the log file stays
-    /// focused on application events. Warnings and errors from all crates are
-    /// always passed through. Set `false` for full dependency tracing.
+    /// Legacy setting accepted for compatibility. Dependency records are always
+    /// suppressed because they may contain visitor or network identifiers.
     #[serde(default = "default_true")]
     pub filter_dependencies: bool,
 }

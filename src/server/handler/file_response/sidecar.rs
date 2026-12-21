@@ -33,20 +33,13 @@ pub(super) async fn open_precompressed_variant(
         let variant_path = abs_path.with_added_extension(suffix);
         let canonical_variant = match tokio::fs::canonicalize(&variant_path).await {
             Ok(path) if path.starts_with(canonical_root) => path,
-            Ok(path) => {
-                log::warn!(
-                    "Ignoring precompressed sidecar outside site root: {} -> {}",
-                    variant_path.display(),
-                    path.display()
-                );
+            Ok(_) => {
+                log::warn!("Ignoring precompressed sidecar outside site root");
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                log::debug!(
-                    "Ignoring precompressed sidecar {}: {e}",
-                    variant_path.display()
-                );
+                log::debug!("Ignoring precompressed sidecar ({:?})", e.kind());
                 continue;
             }
         };
@@ -54,19 +47,12 @@ pub(super) async fn open_precompressed_variant(
             Ok(pair) => pair,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                log::debug!(
-                    "Ignoring unusable precompressed sidecar {}: {e}",
-                    canonical_variant.display()
-                );
+                log::debug!("Ignoring unusable precompressed sidecar ({:?})", e.kind());
                 continue;
             }
         };
         if !sidecar_is_fresh(source_metadata, &metadata) {
-            log::debug!(
-                "Ignoring stale precompressed sidecar {} (source: {})",
-                canonical_variant.display(),
-                abs_path.display()
-            );
+            log::debug!("Ignoring stale precompressed sidecar");
             continue;
         }
         return Some(PrecompressedVariant {

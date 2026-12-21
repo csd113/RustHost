@@ -195,7 +195,7 @@ impl Services {
             Ok(result) => result,
             Err(error) => (
                 error.id(),
-                ServiceOutcome::Failed(format!("task join failed: {error}")),
+                ServiceOutcome::Failed("task join failed".to_owned()),
             ),
         };
         let Some(service) = self.task_roles.remove(&id) else {
