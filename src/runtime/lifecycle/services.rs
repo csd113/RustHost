@@ -12,7 +12,7 @@ use crate::{
     console, logging,
     runtime::{
         service_status::{AcmeStatus, ListenerRole, ListenerStatus, RuntimeState, TorPhase},
-        shutdown::{ServiceOutcome, ShutdownClass, deadline},
+        shutdown::{ServiceOutcome, ShutdownClass, deadline, drain_tasks},
         state::ConsoleMode,
     },
     server::{
@@ -51,6 +51,7 @@ impl Service {
 #[derive(Default)]
 pub(super) struct Services {
     tasks: JoinSet<ServiceOutcome>,
+    pub(super) console_tasks: JoinSet<()>,
     task_roles: HashMap<Id, Service>,
     acme_guard: Option<tls::acme::AcmeInitGuard>,
 }
@@ -89,7 +90,7 @@ impl Services {
                 tor::serve(
                     context.data_dir.clone(),
                     address,
-                    config.server.max_connections as usize,
+                    super::connection_limit(config)?,
                     context.state.clone(),
                     context.shutdown.clone(),
                     Service::Tor.grace(config),
@@ -133,9 +134,7 @@ impl Services {
         self.spawn(
             Service::Listener(role),
             context,
-            listeners::serve(role, acceptor, context.clone(), |result| {
-                let _ = tx.send(result);
-            }),
+            listeners::serve(role, acceptor, context.clone(), acknowledge_bind(tx, role)),
         );
         wait_for_bind(rx, role).await
     }
@@ -159,9 +158,7 @@ impl Services {
                 context.state.clone(),
                 context.shutdown.clone(),
                 context.budget.clone(),
-                |result| {
-                    let _ = tx.send(result);
-                },
+                acknowledge_bind(tx, role),
             ),
         );
         wait_for_bind(rx, role).await?;
@@ -213,17 +210,24 @@ impl Services {
                 None
             }
             ServiceOutcome::Drained => Some(format!("{label} stopped unexpectedly")),
-            ServiceOutcome::Aborted => {
+            ServiceOutcome::Aborted if stopping => {
                 log::warn!("{label} aborted at its shutdown deadline");
                 publish_aborted(state, service).await;
                 None
             }
+            ServiceOutcome::Aborted => Some(format!("{label} aborted unexpectedly")),
             ServiceOutcome::Failed(message) => Some(message),
         };
         if let Some(message) = failure {
             log::error!("{label} failed: {message}");
             publish_failure(state, service, message.clone()).await;
             if matches!(service, Service::Listener(_)) {
+                if stopping {
+                    return Some(Err(std::io::Error::other(format!(
+                        "{label} shutdown failed: {message}"
+                    ))
+                    .into()));
+                }
                 return Some(Err(AppError::ServerStartup(message)));
             }
         }
@@ -239,13 +243,22 @@ impl Services {
         ))
     }
 
+    async fn drain(&mut self, state: &RuntimeState) -> Result<()> {
+        let mut result = Ok(());
+        while let Some(exit) = self.observe_exit(state, true).await {
+            // Preserve the first failure and still reap every service.
+            result = result.and(exit);
+        }
+        result
+    }
+
     pub(super) async fn shutdown(
         mut self,
         context: &ListenerContext,
         trigger: &watch::Sender<bool>,
-    ) {
+    ) -> Result<()> {
         let config = &context.config;
-        context.shutdown.begin(trigger);
+        let started = context.shutdown.begin(trigger);
         {
             let mut state = context.state.app.write().await;
             state.runtime_ready = false;
@@ -259,12 +272,35 @@ impl Services {
             );
         }
         console::show_shutdown_message(config.tor.enabled);
-        while self.observe_exit(&context.state, true).await.is_some() {}
+        let mut result = self.drain(&context.state).await;
+        // The input and render tasks must release the terminal before cleanup.
+        let console_deadline = deadline(started, ShutdownClass::Clearnet.grace(config));
+        if let ServiceOutcome::Failed(message) =
+            drain_tasks(&mut self.console_tasks, console_deadline, "Console").await
+        {
+            result = result.and(Err(AppError::Console(message)));
+        }
         drop(self.acme_guard.take());
-        logging::shutdown_access_log();
+        let access_log = tokio::task::spawn_blocking(logging::shutdown_access_log)
+            .await
+            .map_err(|error| {
+                AppError::LogInit(format!("Access log shutdown task failed: {error}"))
+            });
         log::info!("RustHost shutdown complete.");
         logging::flush();
         console::cleanup();
+        result.and(access_log)
+    }
+}
+
+fn acknowledge_bind(
+    tx: oneshot::Sender<BindResult>,
+    role: ListenerRole,
+) -> impl FnOnce(BindResult) {
+    move |result| {
+        if tx.send(result).is_err() {
+            log::debug!("{} bind acknowledgement receiver closed", role.label());
+        }
     }
 }
 
@@ -351,5 +387,54 @@ fn normalize_redirect_host(raw: &str) -> Option<String> {
         Some(host.to_ascii_lowercase())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ListenerRole, ListenerStatus, RuntimeState, Service, ServiceOutcome, Services};
+    use crate::runtime::state::AppState;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    fn add_listener(services: &mut Services, role: ListenerRole, outcome: ServiceOutcome) {
+        let task = services.tasks.spawn(async move { outcome });
+        services
+            .task_roles
+            .insert(task.id(), Service::Listener(role));
+    }
+
+    #[tokio::test]
+    async fn drain_preserves_failure_and_reaps_the_other_listeners() {
+        let state = RuntimeState::new(Arc::new(RwLock::new(AppState::new())));
+        let mut services = Services::default();
+        add_listener(
+            &mut services,
+            ListenerRole::Http,
+            ServiceOutcome::Failed("child task failed".into()),
+        );
+        add_listener(&mut services, ListenerRole::Https, ServiceOutcome::Drained);
+        assert!(
+            matches!(services.drain(&state).await, Err(error) if error.to_string().contains("child task failed"))
+        );
+        assert!(services.tasks.is_empty() && services.task_roles.is_empty());
+        assert!(matches!(
+            state.status().await.public_http,
+            ListenerStatus::Failed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn deadline_abort_is_expected_only_during_shutdown() {
+        let state = RuntimeState::new(Arc::new(RwLock::new(AppState::new())));
+        let mut services = Services::default();
+        add_listener(&mut services, ListenerRole::Http, ServiceOutcome::Aborted);
+        assert!(services.drain(&state).await.is_ok());
+        assert_eq!(state.status().await.public_http, ListenerStatus::Stopped);
+        add_listener(&mut services, ListenerRole::Http, ServiceOutcome::Aborted);
+        assert!(matches!(
+            services.observe_exit(&state, false).await,
+            Some(Err(_))
+        ));
     }
 }

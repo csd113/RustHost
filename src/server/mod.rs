@@ -8,6 +8,11 @@
 //! - [`handler`] — per-connection request handling and file serving
 //! - [`mime`] — file-extension → MIME type mapping
 //! - [`fallback`] — built-in "No site found" page
+
+// Require checked arithmetic and explicit handling of fallible operations on
+// the wire, in listener supervision and during snapshot preparation.
+#![deny(clippy::arithmetic_side_effects, clippy::let_underscore_must_use)]
+
 mod admission;
 pub(crate) mod listeners;
 mod site_snapshot;

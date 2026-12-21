@@ -15,13 +15,10 @@ use crate::runtime::state::SharedState;
 use super::site_snapshot::CustomErrorPage;
 pub(crate) use connection::handle;
 
-/// Boolean feature flags for connection/request handling.
-///
-/// Grouped into a struct to avoid tripping `clippy::fn_params_excessive_bools`
-/// and `clippy::struct_excessive_bools`.
+/// Independent site and transport settings for a connection.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "These request-handling toggles are a closed set carried together."
+    reason = "Keep the public flags for independent site, TLS and keep-alive policies."
 )]
 #[derive(Clone, Copy, Debug)]
 pub struct FeatureFlags {
@@ -56,7 +53,7 @@ pub(crate) struct HandlerConfig {
 #[derive(Clone)]
 pub(crate) struct ReadinessConfig {
     pub(crate) data_dir: Arc<Path>,
-    pub(crate) log_dir: Arc<Path>,
+    pub(crate) log_dir: Option<Arc<Path>>,
 }
 
 #[derive(Clone)]

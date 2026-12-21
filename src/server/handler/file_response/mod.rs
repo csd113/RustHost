@@ -104,7 +104,7 @@ pub(super) async fn serve_favicon(
             builder = builder.header(header::LAST_MODIFIED, last_modified);
         }
         builder = security_headers(builder, csp, content_type);
-        return Ok(builder.body(empty_body()).unwrap_or_default());
+        return finalize_response(builder, empty_body(), "favicon 304 response");
     }
 
     let mut builder = Response::builder()

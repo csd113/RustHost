@@ -49,6 +49,16 @@ pub struct ListenerContext {
 
 pub type BindResult = std::result::Result<SocketAddr, String>;
 
+pub(super) fn acknowledge_port(
+    tx: oneshot::Sender<std::result::Result<u16, String>>,
+) -> impl FnOnce(BindResult) {
+    move |result| {
+        if tx.send(result.map(|addr| addr.port())).is_err() {
+            log::debug!("Listener port acknowledgement receiver closed");
+        }
+    }
+}
+
 pub async fn serve(
     role: ListenerRole,
     acceptor: Option<Acceptor>,
@@ -153,7 +163,7 @@ fn handler_settings(
         state: Arc::clone(&context.state.app),
         readiness: handler::ReadinessConfig {
             data_dir: Arc::from(context.data_dir.as_path()),
-            log_dir: Arc::from(log_dir),
+            log_dir: config.logging.enabled.then(|| Arc::from(log_dir)),
         },
         csp: Arc::from(config.server.csp_level.as_header_value()),
         redirects: Arc::new(config.redirects.clone()),
@@ -344,7 +354,7 @@ pub(super) async fn finish_listener(
 /// listener wiring. The application runtime uses socket-address acknowledgements.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Preserve the public listener signature."
+    reason = "Keep the public HTTP API for callers supplying their own budget and port channel."
 )]
 pub async fn run(
     config: Arc<Config>,
@@ -369,10 +379,7 @@ pub async fn run(
             per_ip_map: shared_per_ip_map,
         },
     };
-    let outcome = serve(ListenerRole::Http, None, context, move |result| {
-        let _ = port_tx.send(result.map(|addr| addr.port()));
-    })
-    .await;
+    let outcome = serve(ListenerRole::Http, None, context, acknowledge_port(port_tx)).await;
     if let ServiceOutcome::Failed(message) = outcome {
         log::error!("{message}");
     }
@@ -384,7 +391,7 @@ pub async fn run(
 /// listener wiring. The application runtime uses socket-address acknowledgements.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Preserve the public listener signature."
+    reason = "Keep the public HTTPS API with a caller-supplied TLS acceptor and listener budget."
 )]
 pub async fn run_https(
     config: Arc<Config>,
@@ -414,9 +421,7 @@ pub async fn run_https(
         ListenerRole::Https,
         Some(tls_acceptor),
         context,
-        move |result| {
-            let _ = port_tx.send(result.map(|addr| addr.port()));
-        },
+        acknowledge_port(port_tx),
     )
     .await;
     if let ServiceOutcome::Failed(message) = outcome {
@@ -430,7 +435,7 @@ pub async fn run_https(
 /// listener wiring and uses the grace period from `[server]`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Preserve the public listener signature."
+    reason = "Keep the public Tor ingress API with its own semaphore and port channel."
 )]
 pub async fn run_tor_ingress(
     config: Arc<Config>,
@@ -460,9 +465,7 @@ pub async fn run_tor_ingress(
         None,
         context,
         grace,
-        move |result| {
-            let _ = port_tx.send(result.map(|addr| addr.port()));
-        },
+        acknowledge_port(port_tx),
     )
     .await;
     if let ServiceOutcome::Failed(message) = outcome {

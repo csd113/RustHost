@@ -16,16 +16,6 @@
 //! -h, --help          Print usage and exit
 //! ```
 
-#![deny(warnings)]
-#![deny(clippy::all, clippy::pedantic)]
-#![deny(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented
-)]
-
 mod cli;
 
 use std::io::Write as _;
@@ -37,8 +27,7 @@ use cli::{
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
 fn main() -> std::process::ExitCode {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let parsed_args = parse_args_from(raw_args.iter().cloned());
+    let parsed_args = parse_args_from(std::env::args_os().skip(1));
 
     // ── Terminal auto-launcher ────────────────────────────────────────────────
     // Must happen before startup side effects. Relaunch is only attempted for

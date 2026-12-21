@@ -178,14 +178,18 @@ fn resolve_not_found(
     Resolved::NotFound
 }
 
-pub(super) fn build_directory_listing(dir: &Path, url_path: &str, expose_dotfiles: bool) -> String {
+pub(super) fn build_directory_listing(
+    dir: &Path,
+    url_path: &str,
+    expose_dotfiles: bool,
+) -> std::io::Result<String> {
     let mut items = String::new();
     let mut truncated = false;
 
-    if let Ok(entries) = std::fs::read_dir(dir) {
+    {
         let mut names = BTreeSet::new();
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().into_string().ok() else {
+        for entry in std::fs::read_dir(dir)? {
+            let Ok(name) = entry?.file_name().into_string() else {
                 continue;
             };
             if !expose_dotfiles && name.starts_with('.') {
@@ -200,8 +204,7 @@ pub(super) fn build_directory_listing(dir: &Path, url_path: &str, expose_dotfile
             truncated = true;
             let should_replace = names.last().is_some_and(|largest| name < *largest);
             if should_replace {
-                let largest = names.last().cloned().unwrap_or_default();
-                names.remove(&largest);
+                names.pop_last();
                 names.insert(name);
             }
         }
@@ -209,17 +212,18 @@ pub(super) fn build_directory_listing(dir: &Path, url_path: &str, expose_dotfile
         let encoded_base = encode_url_path(url_path);
         let base = html_escape(encoded_base.trim_end_matches('/'));
         for name in names {
-            let encoded_name = percent_encode_path(&name);
+            let encoded_name = percent_encoding::utf8_percent_encode(&name, COMPONENT_ESCAPES);
             let escaped_name = html_escape(&name);
-            let _ = writeln!(
+            writeln!(
                 items,
                 "  <li><a href=\"{base}/{encoded_name}\">{escaped_name}</a></li>"
-            );
+            )
+            .map_err(std::io::Error::other)?;
         }
     }
 
     let escaped_path = html_escape(url_path);
-    format!(
+    Ok(format!(
         r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -244,7 +248,7 @@ pub(super) fn build_directory_listing(dir: &Path, url_path: &str, expose_dotfile
         } else {
             ""
         }
-    )
+    ))
 }
 
 fn html_escape(s: &str) -> String {
@@ -262,34 +266,20 @@ fn html_escape(s: &str) -> String {
     out
 }
 
+const COMPONENT_ESCAPES: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
 /// Encode a decoded filesystem URL path with exactly one leading slash so it
 /// cannot become a scheme-relative redirect or reinterpret filename delimiters.
 fn encode_url_path(path: &str) -> String {
-    const ESCAPES: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-        .remove(b'-')
-        .remove(b'.')
-        .remove(b'_')
-        .remove(b'~')
-        .remove(b'/');
+    const ESCAPES: &percent_encoding::AsciiSet = &COMPONENT_ESCAPES.remove(b'/');
     format!(
         "/{}",
         percent_encoding::utf8_percent_encode(path.trim_start_matches('/'), ESCAPES)
     )
-}
-
-fn percent_encode_path(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for byte in s.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                out.push(char::from(byte));
-            }
-            b => {
-                let _ = write!(out, "%{b:02X}");
-            }
-        }
-    }
-    out
 }
 
 #[must_use]
@@ -307,4 +297,15 @@ pub(super) fn percent_decode(input: &str) -> String {
             }
         })
         .unwrap_or_else(|| input.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Path, build_directory_listing};
+
+    #[test]
+    fn failed_read_does_not_render_an_empty_directory() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(build_directory_listing(&file, "/", false).is_err());
+    }
 }

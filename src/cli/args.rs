@@ -213,7 +213,22 @@ pub enum ParseOutcome {
 ///
 /// Returns an [`ArgError`] for unrecognised flags, missing values, duplicate
 /// flags, invalid values, or unsupported flag combinations.
-pub fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<ParseOutcome, ArgError> {
+pub fn parse_args_from(
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<ParseOutcome, ArgError> {
+    // Validate before relaunch or filesystem access. Lossy conversion could
+    // silently select a different site or settings file.
+    let args = args
+        .map(|arg| {
+            arg.into_string().map_err(|_invalid| {
+                ArgError::InvalidValue("arguments must be valid UTF-8".to_owned())
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    parse_valid_args(args.into_iter())
+}
+
+fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutcome, ArgError> {
     let mut config_path: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut serve_dir: Option<PathBuf> = None;
@@ -333,5 +348,20 @@ pub const fn relaunch_intent_for_parse_result(
         Ok(ParseOutcome::Help) => RelaunchIntent::Help,
         Ok(ParseOutcome::Version) => RelaunchIntent::Version,
         Err(_) => RelaunchIntent::InvalidArguments,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{ArgError, parse_args_from};
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+
+    #[test]
+    fn rejects_non_utf8_paths_before_startup() {
+        let args = [OsString::from("--data-dir"), OsString::from_vec(vec![0xff])];
+        assert!(matches!(
+            parse_args_from(args.into_iter()),
+            Err(ArgError::InvalidValue(_))
+        ));
     }
 }

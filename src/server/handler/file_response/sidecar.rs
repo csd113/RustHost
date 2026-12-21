@@ -30,14 +30,8 @@ pub(super) async fn open_precompressed_variant(
     };
 
     for (suffix, content_encoding) in candidates {
-        let variant_path = abs_path.with_extension(format!(
-            "{}.{suffix}",
-            abs_path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .unwrap_or("")
-        ));
-        let canonical_variant = match variant_path.canonicalize() {
+        let variant_path = abs_path.with_added_extension(suffix);
+        let canonical_variant = match tokio::fs::canonicalize(&variant_path).await {
             Ok(path) if path.starts_with(canonical_root) => path,
             Ok(path) => {
                 log::warn!(

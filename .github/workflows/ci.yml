@@ -2,7 +2,7 @@ name: CI
 
 on:
   pull_request:
-    branches: [main, master]
+    branches: [main, master, dev]
   push:
     branches: [main, master, dev]
   merge_group:
@@ -48,9 +48,10 @@ jobs:
         with:
           shared-key: quality
 
-      - name: Check formatting
+      - name: Check formatting (Rust 2024 style)
         run: cargo fmt --all --check
 
+      # The package currently declares no feature switches.
       - name: Run Clippy
         run: >-
           cargo clippy --locked --workspace --all-targets --all-features --
@@ -64,13 +65,14 @@ jobs:
   quality-gate:
     name: Quality
     if: ${{ always() }}
-    needs: quality
+    needs: [quality, platform-smoke]
     runs-on: ubuntu-24.04
     steps:
       - name: Require all lint jobs to pass
         env:
           QUALITY_RESULT: ${{ needs.quality.result }}
-        run: test "$QUALITY_RESULT" = success
+          PLATFORM_RESULT: ${{ needs.platform-smoke.result }}
+        run: test "$QUALITY_RESULT" = success && test "$PLATFORM_RESULT" = success
 
   platform-smoke:
     name: Platform smoke (${{ matrix.name }})
@@ -104,12 +106,21 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: ${{ matrix.target }}
+          components: clippy
 
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: platform-smoke
           key: ${{ matrix.target }}
+
+      # Quality covers Windows and Linux x86_64 on both compilers.
+      - name: Lint remaining release targets
+        if: matrix.target != 'x86_64-pc-windows-msvc'
+        run: >-
+          cargo clippy --locked --workspace --all-targets --all-features
+          --target ${{ matrix.target }} -- -D warnings
+          -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
 
       - name: Build
         run: cargo build --locked --all-features --target ${{ matrix.target }} --verbose
@@ -123,7 +134,7 @@ jobs:
           test "$(lipo -archs "$binary")" = x86_64
           otool -hv "$binary"
 
-  # Legacy protected-branch status name; validates production compilation only.
+  # Preserve the protected-branch status and the production check.
   msrv:
     name: Tests
     env:
@@ -136,3 +147,9 @@ jobs:
           toolchain: "1.100.1"
       - name: Check minimum supported Rust
         run: cargo check --locked --workspace --all-features
+      - name: Run regression tests and doctests
+        run: cargo test --locked --workspace --all-features
+      - name: Check public and private documentation
+        run: |
+          cargo doc --locked --workspace --all-features --no-deps
+          cargo doc --locked --workspace --all-features --no-deps --document-private-items

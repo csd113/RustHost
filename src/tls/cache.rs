@@ -110,7 +110,7 @@ impl AtomicCache {
         let path = self.path.clone();
         let directory = Arc::clone(&self.directory);
         // Bound before copying; upstream normally supplies only a few KiB.
-        let bytes = if bytes.len() as u64 <= MAX_CACHE_BYTES {
+        let bytes = if u64::try_from(bytes.len()).is_ok_and(|len| len <= MAX_CACHE_BYTES) {
             Ok(bytes.to_vec())
         } else {
             Err(io::Error::other("ACME cache exceeds size limit"))

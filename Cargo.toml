@@ -20,25 +20,39 @@ name = "rusthost-cli"
 path = "src/main.rs"
 
 # ─── Lint configuration ───────────────────────────────────────────────────────
-# Gate all, pedantic, nursery and cargo; intentional expectations are scoped
-# to the affected item with a reason. Known upstream semver duplicates are
-# inventoried per crate in clippy.toml rather than suppressing the cargo lint.
+# Apply the same policy to the library, CLI, build script and test targets.
+# Keep exceptions on the affected item with a reason.
 
 [lints.rust]
+warnings = { level = "deny", priority = -1 }
 unsafe_code = "forbid"
 raw_borrows_via_references = "deny"
 
 [lints.clippy]
 all      = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
-# Gate the experimental and package-policy groups alongside all/pedantic.
 nursery  = { level = "deny", priority = -1 }
 cargo    = { level = "deny", priority = -1 }
-# Explicit restriction checks: accidental debugging and silently ignored fields.
+# Restrictions are opt-in. Guard input parsing, buffers and size conversions.
+as_conversions = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+# Leave failures visible and give the runtime a chance to drain.
+exit = "deny"
+map_err_ignore = "deny"
+unused_result_ok = "deny"
 dbg_macro = "deny"
 mem_forget = "deny"
 rest_pattern_accessible_field = "deny"
 unnecessary_rest_pattern = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 
 [dependencies]
 

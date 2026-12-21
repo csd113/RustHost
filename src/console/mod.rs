@@ -72,7 +72,11 @@ pub fn start(
     tokio::sync::mpsc::Receiver<KeyEvent>,
     Arc<tokio::sync::Notify>,
 )> {
-    start_with_runtime(config, state, None, metrics, shutdown, data_dir)
+    // The public entry point returns only channels. Its caller signals shutdown.
+    let mut tasks = tokio::task::JoinSet::new();
+    let session = start_with_runtime(config, state, None, metrics, shutdown, data_dir, &mut tasks)?;
+    tasks.detach_all();
+    Ok(session)
 }
 
 pub(crate) fn start_managed(
@@ -81,6 +85,7 @@ pub(crate) fn start_managed(
     metrics: SharedMetrics,
     shutdown: watch::Receiver<bool>,
     data_dir: PathBuf,
+    tasks: &mut tokio::task::JoinSet<()>,
 ) -> Result<(
     tokio::sync::mpsc::Receiver<KeyEvent>,
     Arc<tokio::sync::Notify>,
@@ -92,6 +97,7 @@ pub(crate) fn start_managed(
         metrics,
         shutdown,
         data_dir,
+        tasks,
     )
 }
 
@@ -102,6 +108,7 @@ fn start_with_runtime(
     metrics: SharedMetrics,
     mut shutdown: watch::Receiver<bool>,
     data_dir: PathBuf,
+    tasks: &mut tokio::task::JoinSet<()>,
 ) -> Result<(
     tokio::sync::mpsc::Receiver<KeyEvent>,
     Arc<tokio::sync::Notify>,
@@ -138,24 +145,22 @@ fn start_with_runtime(
     let render_notify = Arc::new(tokio::sync::Notify::new());
 
     // ── Input task (blocking thread) ──────────────────────────────────────────
-    input::spawn(key_tx, shutdown.clone(), Arc::clone(&render_notify));
+    input::spawn_into(tasks, key_tx, shutdown.clone(), Arc::clone(&render_notify));
 
     // ── Render task ───────────────────────────────────────────────────────────
     let rate = config.console.refresh_rate_ms;
     let task_notify = Arc::clone(&render_notify);
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(rate));
         let mut last_rendered = String::new();
         let mut last_size: Option<(u16, u16)> = None;
 
         loop {
             tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|&requested| requested) => break,
                 _ = interval.tick() => {}
                 () = task_notify.notified() => {}
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() { break; }
-                    continue;
-                }
             }
             if let Err(e) = render(
                 &config,

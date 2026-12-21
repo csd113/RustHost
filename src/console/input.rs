@@ -9,7 +9,19 @@ use tokio::sync::{Notify, mpsc::Sender, watch};
 use super::actions::KeyEvent;
 
 pub fn spawn(tx: Sender<KeyEvent>, shutdown: watch::Receiver<bool>, render_notify: Arc<Notify>) {
-    tokio::task::spawn_blocking(move || {
+    // Standalone callers own cancellation through the watch and key channels.
+    let mut tasks = tokio::task::JoinSet::new();
+    spawn_into(&mut tasks, tx, shutdown, render_notify);
+    tasks.detach_all();
+}
+
+pub(super) fn spawn_into(
+    tasks: &mut tokio::task::JoinSet<()>,
+    tx: Sender<KeyEvent>,
+    shutdown: watch::Receiver<bool>,
+    render_notify: Arc<Notify>,
+) {
+    tasks.spawn_blocking(move || {
         loop {
             if *shutdown.borrow() || shutdown.has_changed().is_err() || tx.is_closed() {
                 break;

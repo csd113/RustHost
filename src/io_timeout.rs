@@ -19,11 +19,15 @@ use tokio::{
 pub const MAX_CONNECTION_AGE: Duration = Duration::from_hours(24);
 pub const TRANSFER_IDLE: Duration = Duration::from_secs(60);
 
+type Deadline = Option<Pin<Box<Sleep>>>;
+
 pub struct ProgressStream<S> {
     inner: S,
     progress: Arc<AtomicU64>,
     write_timeout: Duration,
-    write_deadlines: [Option<Pin<Box<Sleep>>>; 3],
+    write_deadline: Deadline,
+    flush_deadline: Deadline,
+    shutdown_deadline: Deadline,
 }
 
 impl<S> ProgressStream<S> {
@@ -32,26 +36,27 @@ impl<S> ProgressStream<S> {
             inner,
             progress,
             write_timeout,
-            write_deadlines: [None, None, None],
+            write_deadline: None,
+            flush_deadline: None,
+            shutdown_deadline: None,
         }
     }
 
     fn write_result<T>(
-        &mut self,
-        operation: usize,
+        timeout: Duration,
+        deadline: &mut Deadline,
         cx: &mut Context<'_>,
         result: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         if result.is_ready() {
-            self.write_deadlines[operation] = None;
+            *deadline = None;
             return result;
         }
-        let timer = self.write_deadlines[operation]
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.write_timeout)));
+        let timer = deadline.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
         if timer.as_mut().poll(cx).is_ready() {
             // Clear the spent timer so a caller that retries after a transient
             // timeout gets a fresh deadline instead of failing immediately.
-            self.write_deadlines[operation] = None;
+            *deadline = None;
             Poll::Ready(Err(timed_out()))
         } else {
             Poll::Pending
@@ -84,15 +89,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProgressStream<S> {
         if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
             self.progress.fetch_add(1, Ordering::Relaxed);
         }
-        self.write_result(0, cx, result)
+        Self::write_result(self.write_timeout, &mut self.write_deadline, cx, result)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.inner).poll_flush(cx);
-        self.write_result(1, cx, result)
+        Self::write_result(self.write_timeout, &mut self.flush_deadline, cx, result)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.inner).poll_shutdown(cx);
-        self.write_result(2, cx, result)
+        Self::write_result(self.write_timeout, &mut self.shutdown_deadline, cx, result)
     }
 }
 
@@ -133,4 +138,29 @@ pub async fn with_idle_timeout<F: Future>(
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AtomicU64, Duration, ProgressStream, io};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
+
+    #[tokio::test]
+    async fn blocked_write_times_out_and_can_be_retried() -> io::Result<()> {
+        let (writer, mut reader) = duplex(1);
+        let mut stream = ProgressStream::new(
+            writer,
+            Arc::new(AtomicU64::new(0)),
+            Duration::from_millis(10),
+        );
+        stream.write_all(b"a").await?;
+        let blocked = tokio::time::timeout(Duration::from_secs(2), stream.write_all(b"b")).await?;
+        assert!(matches!(blocked, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+        assert_eq!(reader.read_u8().await?, b'a');
+        stream.write_all(b"b").await?;
+        stream.shutdown().await?;
+        assert_eq!(reader.read_u8().await?, b'b');
+        Ok(())
+    }
 }

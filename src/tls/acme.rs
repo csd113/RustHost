@@ -92,7 +92,7 @@ type AcmeBuildResult = Result<(
 /// - `cfg.enabled` is `false`,
 /// - `build_acme_acceptor` has already been called in this process,
 /// - there is no active Tokio runtime,
-/// - [`validate_acme_config`] rejects the provided [`AcmeConfig`], or
+/// - the provided [`AcmeConfig`] fails validation, or
 /// - the ACME cache directory cannot be created or secured on disk.
 ///
 /// # Panics
@@ -251,7 +251,7 @@ pub(crate) fn prepare(cfg: &AcmeConfig, data_dir: &Path) -> Result<PreparedAcme>
     // integration. Keep this isolated so the migration is one call site.
     #[expect(
         deprecated,
-        reason = "rustls-acme still requires the deprecated acceptor() entrypoint here."
+        reason = "rustls-acme 0.15.4 exposes our public AcmeAcceptor through this method only."
     )]
     let acme_acceptor = Arc::new(state.acceptor());
 

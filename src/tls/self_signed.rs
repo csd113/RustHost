@@ -186,13 +186,13 @@ fn build_cert_params() -> Result<rcgen::CertificateParams> {
     Ok(params)
 }
 
-/// Decide the correct [`SanType`] for a raw string: IPv4/6 literals become
+/// Decide the correct [`rcgen::SanType`] for a raw string. IPv4/6 literals become
 /// `IpAddress`, everything else becomes `DnsName`.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Tls`] if `s` is not a valid IP address and rcgen
-/// rejects it as a [`DnsName`].
+/// rejects it as a [`rcgen::SanType::DnsName`].
 //
 // san_for is called in the production cert-generation path; a panic here
 // would crash the process at startup. Errors are now surfaced as AppError::Tls.

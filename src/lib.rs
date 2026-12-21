@@ -2,16 +2,6 @@
 //! Exposes the public API surface used by the binary entry point in
 //! `src/main.rs` and downstream callers.
 
-#![deny(warnings)]
-#![deny(clippy::all, clippy::pedantic)]
-#![deny(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::todo,
-    clippy::unimplemented
-)]
-
 // Public modules used by the CLI and library callers.
 pub mod config;
 pub mod console;

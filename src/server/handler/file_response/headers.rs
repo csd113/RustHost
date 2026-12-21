@@ -10,7 +10,7 @@ use super::BoxBody;
 
 /// Mutate a completed response to add transport-dependent security headers.
 ///
-/// Called once per request in [`route`] after the full response is built so
+/// Called once per request in [`super::super::routes::route`] after the response is built so
 /// that *every* response — file, directory listing, error, redirect — receives
 /// the same headers regardless of which code path produced it.
 ///
@@ -74,13 +74,15 @@ async fn onion_location_header_value(
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .map_or("", str::trim);
-    if host.eq_ignore_ascii_case("") {
+    if host.is_empty() {
         return None;
     }
-    if host.split(':').next().is_some_and(|value| {
-        value.len() >= ".onion".len()
-            && value[value.len() - ".onion".len()..].eq_ignore_ascii_case(".onion")
-    }) {
+    if host
+        .split(':')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("onion"))
+    {
         return None;
     }
 

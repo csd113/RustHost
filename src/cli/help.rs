@@ -5,8 +5,9 @@ use std::io::Write as _;
 pub fn print_help() {
     // Prefer the actual argv[0] so the usage line stays accurate when the
     // binary is installed under an alias or symlink.
-    let bin = std::env::args()
+    let bin = std::env::args_os()
         .next()
+        .and_then(|name| name.into_string().ok())
         .unwrap_or_else(|| "rusthost-cli".to_owned());
 
     let _ = write!(

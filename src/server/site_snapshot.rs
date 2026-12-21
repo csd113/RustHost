@@ -175,7 +175,7 @@ pub fn scan_site(site_root: &Path) -> crate::Result<(u32, u64)> {
         }
         let entries = std::fs::read_dir(&dir)?;
         for entry in entries {
-            scanned_entries += 1;
+            scanned_entries = scanned_entries.saturating_add(1);
             if scanned_entries > 1_000_000 {
                 return Err(std::io::Error::other("site scan exceeds one million entries").into());
             }
@@ -187,7 +187,9 @@ pub fn scan_site(site_root: &Path) -> crate::Result<(u32, u64)> {
             }
             if link_meta.is_file() {
                 count = count.saturating_add(1);
-                bytes = bytes.saturating_add(link_meta.len());
+                bytes = bytes.checked_add(link_meta.len()).ok_or_else(|| {
+                    std::io::Error::other("site size exceeds the supported byte count")
+                })?;
             } else if link_meta.is_dir() {
                 #[cfg(unix)]
                 {

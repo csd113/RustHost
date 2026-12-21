@@ -43,14 +43,12 @@
 //!
 //! ## Usage
 //!
-//! Call [`maybe_relaunch`] at the very top of `main`, before any other
-//! initialisation:
+//! Call [`maybe_relaunch`] after parsing the invocation intent, before startup.
+//! A headless invocation must never open a terminal.
 //!
-//! ```rust,ignore
-//! fn main() {
-//!     rusthost::terminal::maybe_relaunch();
-//!     // … rest of main …
-//! }
+//! ```
+//! use rusthost::terminal::{RelaunchIntent, maybe_relaunch};
+//! assert!(!maybe_relaunch(RelaunchIntent::Headless));
 //! ```
 
 use std::env;
@@ -250,7 +248,11 @@ fn spawn_in_terminal() -> Result<(), BoxError> {
     let exe = current_exe()?;
     // Forward every CLI argument the parent received so the child inherits the
     // exact same invocation (e.g. `--serve ./public --port 3000`).
-    let cli_args: Vec<String> = env::args().skip(1).collect();
+    let cli_args = env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_invalid| "cannot relaunch with non-UTF-8 arguments")?;
 
     #[cfg(target_os = "windows")]
     return spawn_windows(&exe, &cli_args);
@@ -320,9 +322,12 @@ fn spawn_macos(exe: &std::path::Path, cli_args: &[String]) -> Result<(), BoxErro
     use std::process::Command;
 
     // Build a shell command where every component is POSIX single-quoted.
-    let shell_cmd: String = std::iter::once(exe.to_string_lossy().into_owned())
-        .chain(cli_args.iter().cloned())
-        .map(|s| posix_quote(&s))
+    let executable = exe
+        .to_str()
+        .ok_or("cannot quote a non-UTF-8 executable path")?;
+    let shell_cmd = std::iter::once(executable)
+        .chain(cli_args.iter().map(String::as_str))
+        .map(posix_quote)
         .collect::<Vec<_>>()
         .join(" ");
 
@@ -373,12 +378,6 @@ fn spawn_linux(exe: &std::path::Path, cli_args: &[String]) -> Result<(), BoxErro
         "xterm",
     ];
 
-    let exe_str = exe.to_string_lossy().into_owned();
-
-    // Build `[exe, cli_args…]` as the command the terminal should execute.
-    let mut exec_argv: Vec<String> = vec![exe_str];
-    exec_argv.extend_from_slice(cli_args);
-
     for &term in CANDIDATES {
         // Verify the emulator is on PATH *and* has the executable bit set
         // before attempting to spawn, so a non-executable file does not
@@ -387,7 +386,7 @@ fn spawn_linux(exe: &std::path::Path, cli_args: &[String]) -> Result<(), BoxErro
             continue;
         }
 
-        let mut cmd = build_terminal_command(term, &exec_argv);
+        let mut cmd = build_terminal_command(term, exe, cli_args);
         cmd.env(SPAWNED_VAR, "1");
 
         match cmd.spawn() {
@@ -419,7 +418,11 @@ fn spawn_linux(exe: &std::path::Path, cli_args: &[String]) -> Result<(), BoxErro
 /// | `gnome-terminal` | `gnome-terminal -- <cmd> [args]` |
 /// | everything else  | `<terminal> -e <cmd> [args]`     |
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn build_terminal_command(term: &str, exec_argv: &[String]) -> std::process::Command {
+fn build_terminal_command(
+    term: &str,
+    exe: &std::path::Path,
+    cli_args: &[String],
+) -> std::process::Command {
     let mut cmd = std::process::Command::new(term);
 
     if term == "gnome-terminal" {
@@ -428,11 +431,7 @@ fn build_terminal_command(term: &str, exec_argv: &[String]) -> std::process::Com
         cmd.arg("-e");
     }
 
-    if let Some((head, tail)) = exec_argv.split_first() {
-        cmd.arg(head);
-        cmd.args(tail);
-    }
-
+    cmd.arg(exe).args(cli_args);
     cmd
 }
 

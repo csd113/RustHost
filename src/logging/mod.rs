@@ -32,6 +32,17 @@ use time::macros::format_description;
 use crate::platform::windows_identity::current_windows_identity;
 use crate::{AppError, Result, config::LoggingConfig, platform::local_time};
 
+#[cfg(unix)]
+fn restrict_log_directory(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
+        AppError::LogInit(format!(
+            "Cannot restrict log directory {}: {error}",
+            directory.display()
+        ))
+    })
+}
+
 // ─── Structured access log ────────────────────────────────────────────────────
 
 /// An HTTP access log record in Combined Log Format (CLF).
@@ -130,10 +141,7 @@ pub fn init_access_log(config: &LoggingConfig, data_dir: &Path) -> Result<()> {
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
+        restrict_log_directory(parent)?;
     }
 
     #[cfg(unix)]
@@ -561,10 +569,7 @@ pub fn init(config: &LoggingConfig, data_dir: &Path) -> Result<()> {
         if let Some(parent) = log_path.parent() {
             std::fs::create_dir_all(parent)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
+            restrict_log_directory(parent)?;
             // Use env-var lookup rather than spawning `whoami`.
             //
             // Rationale: `whoami` depends on PATH availability (not guaranteed on
@@ -596,13 +601,11 @@ pub fn init(config: &LoggingConfig, data_dir: &Path) -> Result<()> {
                 // Format: "DOMAIN\user:(OI)(CI)F"
                 //   (OI) = object inherit, (CI) = container inherit, F = full control.
                 let grant_arg = format!("{userdomain}\\{username}:(OI)(CI)F");
-                let path_str = parent.to_string_lossy();
                 let status = crate::platform::process::run_bounded(
-                    std::process::Command::new("icacls").args([
-                        path_str.as_ref(),
+                    std::process::Command::new("icacls").arg(parent).args([
                         "/inheritance:r",
                         "/grant:r",
-                        grant_arg.as_str(),
+                        &grant_arg,
                     ]),
                     std::time::Duration::from_secs(5),
                 )

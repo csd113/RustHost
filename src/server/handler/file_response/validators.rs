@@ -1,11 +1,12 @@
 //! `ETag` and conditional-request validation.
 
-use std::time::UNIX_EPOCH;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use httpdate::{fmt_http_date, parse_http_date};
 use hyper::{Request, Response, StatusCode, header};
 
 use super::headers::cache_control_for;
+use super::replies::build_or_500;
 use super::{BoxBody, empty_body};
 
 // ─── ETag helpers ────────────────────────────────────────────────────────────
@@ -37,7 +38,15 @@ pub(super) fn weak_variant_etag(metadata: &std::fs::Metadata, suffix: &str) -> S
 }
 
 pub(super) fn last_modified_header(metadata: &std::fs::Metadata) -> Option<String> {
-    metadata.modified().ok().map(fmt_http_date)
+    http_date(metadata.modified().ok()?)
+}
+
+// httpdate panics before the Unix epoch or at year 10000. Omit this
+// optional validator when the file's timestamp cannot be represented.
+fn http_date(modified: SystemTime) -> Option<String> {
+    const YEAR_10000: u64 = 253_402_300_800;
+    let seconds = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    (seconds < YEAR_10000).then(|| fmt_http_date(modified))
 }
 
 /// Return `true` when the client's `If-None-Match` header matches `etag`.
@@ -114,7 +123,7 @@ pub(super) fn not_modified_response(
     if let Some(last_modified) = last_modified {
         builder = builder.header(header::LAST_MODIFIED, last_modified);
     }
-    builder.body(empty_body()).unwrap_or_default()
+    build_or_500(builder, empty_body())
 }
 
 pub(super) fn not_modified_variant_response(
@@ -133,5 +142,25 @@ pub(super) fn not_modified_variant_response(
     if let Some(last_modified) = last_modified {
         builder = builder.header(header::LAST_MODIFIED, last_modified);
     }
-    builder.body(empty_body()).unwrap_or_default()
+    build_or_500(builder, empty_body())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UNIX_EPOCH, http_date};
+    use std::time::Duration;
+
+    #[test]
+    fn omits_dates_outside_the_http_formatter_range() {
+        assert_eq!(
+            http_date(UNIX_EPOCH).as_deref(),
+            Some("Thu, 01 Jan 1970 00:00:00 GMT")
+        );
+        if let Some(earlier) = UNIX_EPOCH.checked_sub(Duration::from_secs(1)) {
+            assert_eq!(http_date(earlier), None);
+        }
+        if let Some(later) = UNIX_EPOCH.checked_add(Duration::from_hours(70_389_528)) {
+            assert_eq!(http_date(later), None);
+        }
+    }
 }

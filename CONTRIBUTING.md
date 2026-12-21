@@ -33,7 +33,11 @@ Run the gates used by the project:
 ```sh
 cargo fmt --all --check
 cargo check --locked --workspace --all-targets --all-features
+cargo clippy --locked --workspace --all-targets -- -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
+cargo test --locked --workspace --all-features
+cargo doc --locked --workspace --all-features --no-deps
+cargo doc --locked --workspace --all-features --no-deps --document-private-items
 cargo build --locked --release --workspace --all-features
 cargo deny check advisories bans licenses sources
 cargo audit --deny unsound --file Cargo.lock
@@ -41,9 +45,11 @@ cargo audit --deny unsound --file Cargo.lock
 
 Audit the lockfile, not `.cargo/audit.toml`: the latter is policy configuration. Confirm the audit reports a nonzero dependency count.
 
-Project-owned unit and integration harnesses were retired in 1.2.0. Validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, persisted certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
+[rustfmt.toml](rustfmt.toml) pins both parsing and formatting to 2024. To verify the style explicitly, run `cargo fmt --all -- --check --config style_edition=2024`. Check standalone Rust files outside the Cargo module trees with `rustfmt --check`. RustHost declares no package features, so CI runs the identical default and all-feature Clippy checks once per target and toolchain. Revisit the matrix when adding features.
 
-CI runs Linux/Windows formatting and lint jobs and Linux ARM64, macOS Apple Silicon, macOS Intel, and Windows build jobs. The Intel target cross-compiles on the ARM64 `macos-15` runner with Rust 1.100.1 and the macOS SDK; `file`, `lipo`, and `otool` inspect the resulting x86_64 Mach-O. This is build validation, not native Intel runtime validation. The required status named `Tests` is a legacy name for a production Cargo check; it does not run the retired tests. `Quality` aggregates the lint matrix. Docker CI separately builds both architectures and checks container readiness and persistent-volume setup. A build or local smoke check does not establish live Tor, ACME renewal, power-loss recovery, or production-load behavior.
+Add focused regression tests beside the behavior they exercise. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, persisted certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
+
+CI checks formatting and Clippy on Linux and Windows x86_64 with both compilers. Platform builds cover Linux ARM64, macOS Apple Silicon, macOS Intel and Windows, with Clippy on the additional targets. The Intel target cross-compiles on the ARM64 `macos-15` runner with Rust 1.100.1 and the macOS SDK. `file`, `lipo` and `otool` inspect the x86_64 Mach-O without executing it. `Quality` aggregates both matrices. `Tests` checks production compilation, regression tests, doctests and documentation on the pinned Linux toolchain. Docker CI separately builds both architectures and checks container readiness and persistent-volume setup. A build or local smoke check does not establish live Tor, ACME renewal, power-loss recovery, or production-load behavior.
 
 ## Code and dependency policy
 
@@ -53,7 +59,9 @@ CI runs Linux/Windows formatting and lint jobs and Linux ARM64, macOS Apple Sili
 - Update config types, validation, generated defaults, and user documentation together when settings change.
 - Add user-facing changes to the changelog. Preserve historical entries as records of their releases.
 
-The manifest denies Clippy's `all`, `pedantic`, `nursery`, and `cargo` groups plus selected restrictions. It also denies `raw_borrows_via_references`; the selected 1.99 restrictions include `rest_pattern_accessible_field` and `unnecessary_rest_pattern`. The entire restriction group is not enabled: rules can conflict or impose unrelated style choices. `definition_in_module_root` was evaluated and left disabled because it prescribes a different module layout without adding a runtime safeguard.
+The manifest denies compiler warnings and Clippy's `all`, `pedantic`, `nursery` and `cargo` groups across the library, CLI, tests and build script. Selected restrictions cover casts, unchecked indexing and string slicing, early process exit, discarded errors and lint attributes. Server code also checks arithmetic and discarded must-use results. The latter check extends to service supervision, shutdown and site reloads. Keep each exception on the smallest affected item with a reason. Unfulfilled expectations fail the build.
+
+[clippy.toml](clippy.toml) guards against blocking Tokio lock calls, holding watch or per-IP map borrows across an await, and argument parsing that panics on invalid Unicode. Review filesystem calls, task ownership and shutdown paths manually. Check individual restriction rules with the pinned `cargo clippy --explain clippy::LINT_NAME` before enabling them. Some conflict or prescribe unrelated module and formatting choices.
 
 [clippy.toml](clippy.toml) lists known duplicate crate names required by incompatible Arti/Tor, TLS/ACME, crypto, and derive-macro dependency lines. Unexpected duplicate names still fail the lint. [deny.toml](deny.toml) records the dependency-policy subset. Remove exceptions as upstream versions converge; do not force incompatible libraries onto one version merely to silence a warning.
 

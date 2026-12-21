@@ -9,6 +9,19 @@ use crate::server::site_snapshot::CustomErrorPage;
 use super::headers::{cache_control_for, security_headers};
 use super::{BoxBody, empty_body, full_body};
 
+// Response::default() is 200 OK, even if a header or status failed to build.
+pub(super) fn build_or_500(
+    builder: hyper::http::response::Builder,
+    body: BoxBody,
+) -> Response<BoxBody> {
+    builder.body(body).unwrap_or_else(|error| {
+        log::error!("Failed to build HTTP response: {error}");
+        let mut response = Response::new(empty_body());
+        *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        response
+    })
+}
+
 impl CustomErrorPage {
     pub(in crate::server::handler) fn response(
         &self,
@@ -30,7 +43,7 @@ impl CustomErrorPage {
         } else {
             full_body(self.body.clone())
         };
-        builder.body(body).unwrap_or_default()
+        build_or_500(builder, body)
     }
 }
 
@@ -39,11 +52,9 @@ pub(in crate::server::handler) fn external_redirect_response(
     status: u16,
     csp: &str,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
-    let body = format!("Redirecting to {location}");
-    let data = Bytes::copy_from_slice(body.as_bytes());
-    let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::MOVED_PERMANENTLY);
+    let data = Bytes::from(format!("Redirecting to {location}"));
     let mut builder = Response::builder()
-        .status(sc)
+        .status(status)
         .header(header::LOCATION, location)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CONTENT_LENGTH, data.len())
@@ -74,7 +85,7 @@ pub(in crate::server::handler) fn text_response(
         .header(header::CONTENT_LENGTH, body.len())
         .header("Cache-Control", cache_control_for("text/plain", url_path));
     builder = security_headers(builder, csp, "text/plain");
-    builder.body(full_body(body)).unwrap_or_default()
+    build_or_500(builder, full_body(body))
 }
 
 pub(in crate::server::handler) fn html_response(
@@ -85,19 +96,18 @@ pub(in crate::server::handler) fn html_response(
     url_path: &str,
 ) -> Response<BoxBody> {
     const CT: &str = "text/html; charset=utf-8";
-    let data = Bytes::copy_from_slice(body.as_bytes());
     let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, CT)
-        .header(header::CONTENT_LENGTH, data.len())
+        .header(header::CONTENT_LENGTH, body.len())
         .header("Cache-Control", cache_control_for(CT, url_path));
     builder = security_headers(builder, csp, CT);
     let body = if suppress {
         empty_body()
     } else {
-        full_body(data)
+        full_body(Bytes::copy_from_slice(body.as_bytes()))
     };
-    builder.body(body).unwrap_or_default()
+    build_or_500(builder, body)
 }
 
 pub(in crate::server::handler) fn redirect_response(
@@ -106,8 +116,7 @@ pub(in crate::server::handler) fn redirect_response(
 ) -> Response<BoxBody> {
     // Emit security headers on 301 so the .onion address does not leak via
     // Referer when the browser follows the redirect.
-    let body = format!("Redirecting to {location}");
-    let data = Bytes::copy_from_slice(body.as_bytes());
+    let data = Bytes::from(format!("Redirecting to {location}"));
     let mut builder = Response::builder()
         .status(StatusCode::MOVED_PERMANENTLY)
         .header(header::LOCATION, location)
@@ -115,7 +124,7 @@ pub(in crate::server::handler) fn redirect_response(
         .header(header::CONTENT_LENGTH, data.len())
         .header("Cache-Control", "no-cache");
     builder = security_headers(builder, csp, "text/plain");
-    builder.body(full_body(data)).unwrap_or_default()
+    build_or_500(builder, full_body(data))
 }
 
 pub(in crate::server::handler) fn operational_text_response(
@@ -124,19 +133,18 @@ pub(in crate::server::handler) fn operational_text_response(
     is_head: bool,
     csp: &str,
 ) -> Response<BoxBody> {
-    let data = Bytes::copy_from_slice(body.as_bytes());
     let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::CONTENT_LENGTH, data.len())
+        .header(header::CONTENT_LENGTH, body.len())
         .header("Cache-Control", "no-store, no-cache, max-age=0");
     builder = security_headers(builder, csp, "text/plain");
     let body = if is_head {
         empty_body()
     } else {
-        full_body(data)
+        full_body(Bytes::copy_from_slice(body.as_bytes()))
     };
-    builder.body(body).unwrap_or_default()
+    build_or_500(builder, body)
 }
 
 pub(in crate::server::handler) fn method_not_allowed() -> Response<BoxBody> {
@@ -146,21 +154,19 @@ pub(in crate::server::handler) fn method_not_allowed() -> Response<BoxBody> {
 pub(in crate::server::handler) fn method_not_allowed_with_allow(
     allow: &'static str,
 ) -> Response<BoxBody> {
-    Response::builder()
+    let builder = Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
         .header(header::ALLOW, allow)
-        .header(header::CONTENT_LENGTH, "0")
-        .body(empty_body())
-        .unwrap_or_default()
+        .header(header::CONTENT_LENGTH, "0");
+    build_or_500(builder, empty_body())
 }
 
 pub(in crate::server::handler) fn options_response() -> Response<BoxBody> {
-    Response::builder()
+    let builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::ALLOW, "GET, HEAD, OPTIONS")
-        .header(header::CONTENT_LENGTH, "0")
-        .body(empty_body())
-        .unwrap_or_default()
+        .header(header::CONTENT_LENGTH, "0");
+    build_or_500(builder, empty_body())
 }
 
 pub(super) fn open_error_response(
@@ -207,4 +213,15 @@ fn internal_error_response(
         },
         |page| page.response(is_head, csp, ""),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StatusCode, method_not_allowed_with_allow};
+
+    #[test]
+    fn invalid_response_headers_cannot_turn_into_success() {
+        let response = method_not_allowed_with_allow("GET\r\ninvalid");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }

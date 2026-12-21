@@ -17,7 +17,10 @@ use std::{
 
 use super::{
     admission::{AdmissionRejection, admit_connection},
-    listeners::{BindResult, ConnectionBudget, accept_connections, bind_failed, finish_listener},
+    listeners::{
+        BindResult, ConnectionBudget, accept_connections, acknowledge_port, bind_failed,
+        finish_listener,
+    },
 };
 use dashmap::DashMap;
 use tokio::{
@@ -91,9 +94,7 @@ pub async fn run_redirect_server(
             semaphore,
             per_ip_map,
         },
-        move |result| {
-            let _ = port_tx.send(result.map(|addr| addr.port()));
-        },
+        acknowledge_port(port_tx),
     )
     .await;
     if let ServiceOutcome::Failed(message) = outcome {
@@ -169,14 +170,17 @@ pub(crate) async fn serve_redirect(
             let tls_port = config.tls_port;
             tasks.spawn(async move {
                 let _admission = admission;
-                handle_redirect_connection(
+                if let Err(error) = handle_redirect_connection(
                     &mut stream,
                     peer_ip,
                     bind_addr,
                     tls_port,
                     &allowed_hosts,
                 )
-                .await;
+                .await
+                {
+                    log::debug!("Redirect response to {peer_ip} failed: {error}");
+                }
             });
         },
     )
@@ -204,15 +208,14 @@ pub(crate) async fn serve_redirect(
 
 /// Read the `Host` header and request path from `stream`, then emit a `301`.
 ///
-/// The function is best-effort: if the client sends a malformed request or
-/// the write fails we simply drop the connection — there is no retry.
+/// Drop incomplete requests and report response write failures to the caller.
 async fn handle_redirect_connection(
     stream: &mut tokio::net::TcpStream,
     peer_ip: IpAddr,
     bind_addr: IpAddr,
     https_port: u16,
     allowed_hosts: &[String],
-) {
+) -> std::io::Result<()> {
     use tokio::io::BufReader;
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
 
@@ -243,8 +246,9 @@ async fn handle_redirect_connection(
             .nth(1)
             .map_or_else(|| "/".to_owned(), sanitize_path);
 
+        let mut line = String::new();
         loop {
-            let mut line = String::new();
+            line.clear();
             match reader.read_line(&mut line).await {
                 Ok(0) | Err(_) => return ReadOutcome::Malformed,
                 Ok(n) => {
@@ -279,17 +283,15 @@ async fn handle_redirect_connection(
                 "Rejected redirect request with oversized headers from {peer_ip} \
                  (limit: {MAX_HEADER_BYTES} bytes)"
             );
-            let _ =
-                write_status_response(stream, 431, "Request Header Fields Too Large", None).await;
-            return;
+            return write_status_response(stream, 431, "Request Header Fields Too Large", None)
+                .await;
         }
-        Ok(ReadOutcome::Malformed) | Err(_) => return,
+        Ok(ReadOutcome::Malformed) | Err(_) => return Ok(()),
     };
 
     let Ok(host) = validated_redirect_host(host, bind_addr, allowed_hosts) else {
         log::warn!("Rejected redirect request with invalid Host header from {peer_ip}");
-        let _ = write_status_response(stream, 400, "Bad Request", None).await;
-        return;
+        return write_status_response(stream, 400, "Bad Request", None).await;
     };
 
     let location = if https_port == 443 {
@@ -298,7 +300,7 @@ async fn handle_redirect_connection(
         format!("https://{host}:{https_port}{path}")
     };
 
-    let _ = write_status_response(stream, 301, "Moved Permanently", Some(&location)).await;
+    write_status_response(stream, 301, "Moved Permanently", Some(&location)).await
 }
 
 fn redirect_host_for(bind_addr: IpAddr) -> String {
@@ -337,10 +339,8 @@ fn parse_host_header(raw: &str) -> Result<String, ()> {
         return Err(());
     }
 
-    if host.starts_with('[') {
-        let end = host.find(']').ok_or(())?;
-        let core = &host[1..end];
-        let remainder = &host[end.saturating_add(1)..];
+    if let Some(literal) = host.strip_prefix('[') {
+        let (core, remainder) = literal.split_once(']').ok_or(())?;
         if !remainder.is_empty() {
             let Some(port) = remainder.strip_prefix(':') else {
                 return Err(());
@@ -414,15 +414,29 @@ async fn write_status_response(
          Connection: close\r\n"
     );
     if let Some(location) = location {
-        let _ = write!(response, "Location: {location}\r\n");
+        write!(response, "Location: {location}\r\n").map_err(std::io::Error::other)?;
     }
     response.push_str("\r\n");
 
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        stream.write_all(response.as_bytes()),
-    )
+    tokio::time::timeout(Duration::from_secs(10), async {
+        stream.write_all(response.as_bytes()).await?;
+        stream.flush().await
+    })
     .await
-    .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))??;
-    stream.flush().await
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_host_header;
+
+    #[test]
+    fn accepts_only_complete_ipv6_hosts_with_valid_optional_ports() {
+        for raw in ["[::1]", "[::1]:8443"] {
+            assert_eq!(parse_host_header(raw).as_deref(), Ok("[::1]"));
+        }
+        for raw in ["[::1", "[::1]extra", "[]", "[::1]:0", "[::1]:65536", "[é]"] {
+            assert!(parse_host_header(raw).is_err(), "{raw}");
+        }
+    }
 }

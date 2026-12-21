@@ -26,7 +26,7 @@ fn is_rooted_path(path: &Path) -> bool {
 }
 
 /// A TLS acceptor that is either a static [`TlsAcceptor`] (manual cert or
-/// self-signed) or an [`AcmeAcceptor`] (Let's Encrypt / rustls-acme).
+/// self-signed) or an [`rustls_acme::AcmeAcceptor`] (Let's Encrypt / rustls-acme).
 #[derive(Clone)]
 pub enum Acceptor {
     /// Static certificate — manual PEM files or a self-signed dev cert.

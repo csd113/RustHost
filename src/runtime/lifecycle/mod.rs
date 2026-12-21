@@ -11,6 +11,7 @@
 //! When absent the original defaults (relative to `current_exe()`) are used,
 //! preserving backward compatibility for zero-argument invocations.
 
+#[deny(clippy::let_underscore_must_use)]
 mod services;
 mod setup;
 mod signals;
@@ -77,7 +78,7 @@ pub use setup::resolve_config_paths;
 ///
 /// # Errors
 ///
-/// Returns an [`AppError`] if the config cannot be loaded, logging cannot be
+/// Returns an [`crate::AppError`] if the config cannot be loaded, logging cannot be
 /// initialised, or any other fatal startup condition occurs.
 /// Path overrides are supplied via [`CliArgs`].
 pub async fn run(args: CliArgs) -> Result<()> {
@@ -91,7 +92,12 @@ pub async fn run(args: CliArgs) -> Result<()> {
     // override takes precedence; the default is relative to current_exe().
     let (data_dir, settings_path) = resolve_config_paths(&args);
 
-    if !settings_path.exists() {
+    if !settings_path.try_exists().map_err(|error| {
+        crate::AppError::ConfigLoad(format!(
+            "Cannot inspect {}: {error}",
+            settings_path.display()
+        ))
+    })? {
         let install_kind = detect_install_kind(&data_dir);
         first_run_setup(&data_dir, &settings_path, install_kind, args.headless)?;
     }
@@ -197,9 +203,6 @@ async fn normal_run_with_config(
 ) -> Result<()> {
     ensure_data_directories(&data_dir)?;
     logging::init(&config.logging, &data_dir)?;
-    if let Err(error) = logging::init_access_log(&config.logging, &data_dir) {
-        log::warn!("Could not initialise access log: {error}");
-    }
     log::info!("RustHost starting — version {}", env!("CARGO_PKG_VERSION"));
     if config.server.bind.is_unspecified() {
         log::warn!(
@@ -211,10 +214,20 @@ async fn normal_run_with_config(
     let (trigger, signal) = watch::channel(false);
     let (context, root_tx) =
         prepare_runtime(config, data_dir, Shutdown::from_receiver(signal)).await?;
+    // Every return after starting the access log worker must join it.
+    if let Err(error) = logging::init_access_log(&context.config.logging, &context.data_dir) {
+        log::warn!("Could not initialise access log: {error}");
+    }
     let mut services = Services::default();
     let outcome = run_services(&context, settings_path, root_tx, &mut services).await;
-    services.shutdown(&context, &trigger).await;
-    outcome
+    let shutdown = services.shutdown(&context, &trigger).await;
+    outcome.and(shutdown)
+}
+
+fn connection_limit(config: &Config) -> Result<usize> {
+    usize::try_from(config.server.max_connections).map_err(|error| {
+        crate::AppError::ConfigLoad(format!("invalid [server] max_connections: {error}"))
+    })
 }
 
 async fn prepare_runtime(
@@ -240,9 +253,7 @@ async fn prepare_runtime(
     }
     let (root_tx, site_watch) = watch::channel(site);
     let budget = ConnectionBudget {
-        semaphore: Arc::new(tokio::sync::Semaphore::new(
-            config.server.max_connections as usize,
-        )),
+        semaphore: Arc::new(tokio::sync::Semaphore::new(connection_limit(&config)?)),
         per_ip_map: Arc::new(dashmap::DashMap::new()),
     };
     Ok((
@@ -272,6 +283,7 @@ async fn run_services(
         &context.metrics,
         context.shutdown.receiver(),
         &context.data_dir,
+        &mut services.console_tasks,
     )
     .await?;
     context.state.refresh_readiness(&context.config).await;
@@ -291,6 +303,7 @@ async fn start_console(
     metrics: &SharedMetrics,
     shutdown: watch::Receiver<bool>,
     data_dir: &Path,
+    tasks: &mut tokio::task::JoinSet<()>,
 ) -> Result<Option<(mpsc::Receiver<actions::KeyEvent>, Arc<tokio::sync::Notify>)>> {
     if config.console.interactive {
         let session = console::start_managed(
@@ -299,6 +312,7 @@ async fn start_console(
             Arc::clone(metrics),
             shutdown,
             data_dir.to_path_buf(),
+            tasks,
         )?;
         Ok(Some(session))
     } else {

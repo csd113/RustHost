@@ -16,6 +16,9 @@ RustHost uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Check only active log directories for readiness. A one-shot server with logging disabled can now return `READY` without a logs directory.
+- Omit unrepresentable HTTP dates, report failed directory reads and response construction, and surface listener failures during graceful shutdown.
+- Reject invalid argument encoding and invalid index filenames before startup.
 - Keep local listeners responsive while Windows applies permissions to Tor state and cache directories. Reject linked Tor directories before applying permissions.
 - Report the bound HTTP, HTTPS, redirect and Tor ingress addresses and listener states. Report certificate issuance and renewal separately from HTTPS availability.
 - Close listeners at shutdown and let active HTTP responses finish within the configured grace period. Apply the configured Tor grace period to active onion streams and clear the onion address while reconnecting or stopping.

@@ -2,7 +2,7 @@
 //! Owns the application lifecycle, shared state, and top-level event
 //! dispatch.  Sub-modules:
 //!
-//! - [`state`]     — [`AppState`] struct and [`TorStatus`] / [`ConsoleMode`] enums
+//! - [`state`]     — [`state::AppState`], [`state::TorStatus`] and [`state::ConsoleMode`]
 //! - [`lifecycle`] — first-run setup and normal startup sequence
 //! - [`events`]    — key-event dispatch (H / R / T / O / L / Q)
 
@@ -11,7 +11,9 @@ pub use crate::platform::browser::open_browser;
 pub mod events;
 pub mod lifecycle;
 pub(crate) mod service_status;
+#[deny(clippy::let_underscore_must_use)]
 pub(crate) mod shutdown;
+#[deny(clippy::let_underscore_must_use)]
 pub(crate) mod site_reload;
 pub mod state;
 

@@ -599,9 +599,8 @@ async fn handle_help_page_event(event: KeyEvent, state: SharedState) -> Option<b
 ///
 /// # Errors
 ///
-/// Returns [`AppError`] if a site rescan (`KeyEvent::Reload`) fails to spawn
-/// a blocking task or if a browser-open (`KeyEvent::Open`) returns an I/O
-/// error.
+/// Returns [`crate::AppError`] if a menu page initialization task fails.
+/// A failed rescan reports the error and keeps the current site active.
 pub async fn handle(
     event: KeyEvent,
     config: &Config,

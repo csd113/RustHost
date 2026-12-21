@@ -28,7 +28,6 @@ use crate::runtime::state::{SharedMetrics, SharedState, VisitorIdentity};
 static READINESS_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 enum FaviconResolution {
-    NotFavicon,
     File(PathBuf),
     NotFound,
     Forbidden,
@@ -151,16 +150,15 @@ async fn route_favicon(
     metrics: &SharedMetrics,
     decoded: &str,
 ) -> std::io::Result<Option<Response<BoxBody>>> {
-    if requested_favicon_kind(decoded).is_none() {
+    let Some(kind) = requested_favicon_kind(decoded) else {
         return Ok(None);
-    }
+    };
     // Filesystem resolution only needs the blocking pool for favicon requests.
     let favicon = Arc::clone(&cfg.site.favicon);
-    let path = decoded.to_owned();
-    let resolution = tokio::task::spawn_blocking(move || resolve_favicon_request(&path, &favicon))
+    let resolution = tokio::task::spawn_blocking(move || resolve_favicon_request(kind, &favicon))
         .await
         .map_err(|error| {
-            std::io::Error::other(format!("favicon resolution task panicked: {error}"))
+            std::io::Error::other(format!("favicon resolution task failed: {error}"))
         })?;
     let response = match resolution {
         FaviconResolution::File(path) => {
@@ -175,7 +173,6 @@ async fn route_favicon(
             metrics.add_error();
             text_response(StatusCode::FORBIDDEN, "Forbidden", &cfg.csp, decoded)
         }
-        FaviconResolution::NotFavicon => return Ok(None),
     };
     Ok(Some(response))
 }
@@ -188,26 +185,25 @@ async fn route_static(
 ) -> std::io::Result<Response<BoxBody>> {
     let canonical_root = Arc::clone(&cfg.site.canonical_root);
     let index_file = Arc::clone(&cfg.index_file);
-    let decoded_for_resolve = decoded.clone();
     let error_404_page = cfg.site.error_404_page.clone();
     let dir_listing = cfg.flags.dir_listing;
     let expose_dotfiles = cfg.flags.expose_dotfiles;
     let spa_routing = cfg.flags.spa_routing;
 
-    let resolved = tokio::task::spawn_blocking(move || {
+    let (resolved, decoded) = tokio::task::spawn_blocking(move || {
         let opts = ResolveOptions {
             canonical_root: canonical_root.as_ref(),
-            url_path: &decoded_for_resolve,
+            url_path: &decoded,
             index_file: index_file.as_ref(),
             dir_listing,
             expose_dotfiles,
             spa_routing,
             error_404_page,
         };
-        resolve_path(&opts)
+        (resolve_path(&opts), decoded)
     })
     .await
-    .map_err(|e| std::io::Error::other(format!("path resolution task panicked: {e}")))?;
+    .map_err(|e| std::io::Error::other(format!("path resolution task failed: {e}")))?;
 
     dispatch_resolved(resolved, req, cfg, metrics, &decoded).await
 }
@@ -258,7 +254,7 @@ async fn route_operational_endpoint(
                 readiness_status(runtime_ready, canonical_root.as_ref(), &readiness)
             })
             .await
-            .map_err(|e| std::io::Error::other(format!("readiness check task panicked: {e}")))?;
+            .map_err(|e| std::io::Error::other(format!("readiness check task failed: {e}")))?;
 
             match status {
                 Ok(()) => {
@@ -318,7 +314,9 @@ fn readiness_status(
     if !is_accessible_dir(canonical_root) {
         return Err(ReadinessFailure::SiteRootUnavailable);
     }
-    if !log_dir_is_writable(readiness.log_dir.as_ref()) {
+    if let Some(log_dir) = &readiness.log_dir
+        && !log_dir_is_writable(log_dir)
+    {
         return Err(ReadinessFailure::LogDirUnavailable);
     }
     Ok(())
@@ -342,13 +340,17 @@ fn log_dir_is_writable(path: &Path) -> bool {
         ".rusthost-ready-check-{}-{suffix}-{counter}",
         std::process::id()
     ));
-    let result = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .and_then(|mut file| file.write_all(b"ready\n"));
+    write_readiness_probe(&probe)
+}
 
-    let cleanup = std::fs::remove_file(&probe);
+fn write_readiness_probe(probe: &Path) -> bool {
+    // Only clean up a file we created, including after a failed write.
+    let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(probe) else {
+        return false;
+    };
+    let result = file.write_all(b"ready\n");
+    drop(file);
+    let cleanup = std::fs::remove_file(probe);
     let cleanup_ok = cleanup.is_ok()
         || matches!(&cleanup, Err(error) if error.kind() == std::io::ErrorKind::NotFound);
     result.is_ok() && cleanup_ok
@@ -448,13 +450,32 @@ async fn dispatch_resolved(
         Resolved::DirectoryListing(dir_path) => {
             let decoded_owned = decoded.to_owned();
             let expose_dotfiles = cfg.flags.expose_dotfiles;
-            let html = tokio::task::spawn_blocking(move || {
+            let listing = tokio::task::spawn_blocking(move || {
                 build_directory_listing(&dir_path, &decoded_owned, expose_dotfiles)
             })
             .await
-            .map_err(|e| std::io::Error::other(format!("directory listing task panicked: {e}")))?;
-            metrics.add_request();
-            html_response(StatusCode::OK, &html, is_head, &cfg.csp, decoded)
+            .map_err(|e| std::io::Error::other(format!("directory listing task failed: {e}")))?;
+            match listing {
+                Ok(html) => {
+                    metrics.add_request();
+                    html_response(StatusCode::OK, &html, is_head, &cfg.csp, decoded)
+                }
+                Err(error) => {
+                    metrics.add_error();
+                    log::warn!("Directory listing failed: {error}");
+                    cfg.site.error_503_page.as_deref().map_or_else(
+                        || {
+                            operational_text_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "Service Unavailable",
+                                is_head,
+                                &cfg.csp,
+                            )
+                        },
+                        |page| page.response(is_head, &cfg.csp, ""),
+                    )
+                }
+            }
         }
         Resolved::CustomError(page) => {
             metrics.add_request();
@@ -523,14 +544,7 @@ fn resolved_remote_addr<B>(
     }
 }
 
-/// Build a redirect response for operator-configured rules.
-///
-/// Uses the `status` from the rule (301 or 302) rather than always 301.
-fn resolve_favicon_request(path: &str, cfg: &FaviconConfig) -> FaviconResolution {
-    let Some(requested_kind) = requested_favicon_kind(path) else {
-        return FaviconResolution::NotFavicon;
-    };
-
+fn resolve_favicon_request(requested_kind: FaviconKind, cfg: &FaviconConfig) -> FaviconResolution {
     if requested_kind == FaviconKind::Png && !cfg.enable_png {
         return FaviconResolution::NotFound;
     }
@@ -575,9 +589,6 @@ fn resolve_favicon_candidate(
     };
 
     if requested_kind != extension_kind {
-        return FaviconResolution::NotFound;
-    }
-    if extension_kind == FaviconKind::Png && !cfg.enable_png {
         return FaviconResolution::NotFound;
     }
     if !resolved.starts_with(cfg.site_root.as_ref()) {
@@ -637,4 +648,49 @@ fn response_size(resp: &Response<BoxBody>) -> Option<u64> {
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        OpenOptions, ReadinessConfig, ReadinessFailure, readiness_status, write_readiness_probe,
+    };
+    use std::{fs, io, io::Write as _, path::Path, sync::Arc};
+
+    #[test]
+    fn readiness_requires_only_active_directories() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut readiness = ReadinessConfig {
+            data_dir: Arc::from(root),
+            log_dir: None,
+        };
+        assert!(readiness_status(true, root, &readiness).is_ok());
+        assert!(matches!(
+            readiness_status(false, root, &readiness),
+            Err(ReadinessFailure::StartupIncomplete)
+        ));
+        readiness.log_dir = Some(root.join("Cargo.toml").into());
+        assert!(matches!(
+            readiness_status(true, root, &readiness),
+            Err(ReadinessFailure::LogDirUnavailable)
+        ));
+    }
+
+    #[test]
+    fn readiness_probe_never_removes_a_preexisting_file() -> io::Result<()> {
+        let probe =
+            std::env::temp_dir().join(format!("rusthost-ready-test-{}", std::process::id()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)?;
+        file.write_all(b"existing")?;
+        drop(file);
+        assert!(!write_readiness_probe(&probe));
+        assert_eq!(fs::read(&probe)?, b"existing");
+        fs::remove_file(&probe)?;
+        assert!(write_readiness_probe(&probe));
+        assert!(!probe.try_exists()?);
+        Ok(())
+    }
 }
