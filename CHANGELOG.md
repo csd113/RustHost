@@ -41,6 +41,8 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 
 ### Fixed
 
+- A terminal that nobody reads, for example a paused one, no longer stops the server and its shutdown.
+- RustHost no longer uses a whole CPU core and ignores SIGTERM after its terminal has disappeared. It closes the dashboard and keeps serving.
 - Downloads are no longer cut off when a visitor pauses for more than five seconds, neither directly nor behind a plugin.
 - A passing shortage of file descriptors no longer ends the private connection between RustHost and a running plugin.
 - An unsigned plugin package no longer gets the settings, secrets and state of another unsigned package with the same ID unless you add `--reuse-data`.

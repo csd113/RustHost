@@ -16,7 +16,6 @@ use crate::{
         viewport::Viewport,
     },
     management::{Management, Request, Response, TorState, TorView, text},
-    runtime::shutdown::Shutdown,
 };
 
 /// The exact words of issue #68.
@@ -64,8 +63,8 @@ impl TorPage {
     }
 }
 
-/// Keep the shown state current while anyone looks, until the shutdown.
-pub async fn follow(console: ConsoleHandle, management: Management, mut shutdown: Shutdown) {
+/// Keep the shown state current while anyone looks.
+pub async fn follow(console: &ConsoleHandle, management: &Management) {
     loop {
         let is_shown = console.update(|state| {
             matches!(
@@ -73,16 +72,10 @@ pub async fn follow(console: ConsoleHandle, management: Management, mut shutdown
                 Screen::Dashboard | Screen::Page(Page::Home | Page::Tor)
             )
         });
-        let work = async {
-            if is_shown {
-                load(&console, &management).await;
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        };
-        tokio::select! {
-            _ = shutdown.wait() => return,
-            () = work => {}
+        if is_shown {
+            load(console, management).await;
         }
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 

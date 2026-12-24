@@ -6,9 +6,9 @@
 
 mod cli;
 
-use std::io::Write as _;
+use std::{fmt::Write as _, io::Write as _};
 
-use cli::{ParseOutcome, parse_args_from, print_help, run_command, safe_cleanup};
+use cli::{ParseOutcome, leave_console, parse_args_from, print_help, run_command};
 
 const BLOCKING_TASK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -56,41 +56,26 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    // Register a panic hook so the terminal is always restored even when a
-    // panic fires on an executor thread. `safe_cleanup` uses `Once` and is
-    // therefore thread-safe and idempotent.
+    // Restore the terminal even when a panic fires on an executor thread. The
+    // version ties the report to a release without further context.
     std::panic::set_hook(Box::new(|info| {
-        safe_cleanup();
-
-        // Use `writeln!` on a raw stderr handle throughout this hook rather
-        // than `eprintln!`, which goes through the same formatting machinery
-        // but with a higher risk of a secondary panic when stderr is in a
-        // broken state (e.g. a closed pipe). Explicit `let _ =` suppresses
-        // the unused-result lint without risking a secondary panic on write
-        // failure.
-        //
-        // The version is embedded so that panic reports are unambiguously
-        // tied to a specific release without needing additional context.
-        let _ = writeln!(
-            std::io::stderr(),
-            "\nPanic (RustHost {}) at {}",
+        let mut report = format!(
+            "\nPanic (RustHost {}) at {}\n",
             rusthost::version::package_version(),
             info.location()
                 .map_or_else(|| "unknown location".to_owned(), ToString::to_string)
         );
-
         let bt = std::backtrace::Backtrace::capture();
         if bt.status() == std::backtrace::BacktraceStatus::Captured {
-            let _ = writeln!(std::io::stderr(), "\nstack backtrace:\n{bt}");
+            let _ = writeln!(report, "\nstack backtrace:\n{bt}");
         } else {
             // Mirror the hint from the default panic hook so users know how
             // to obtain a backtrace; without this it is silently absent.
-            let _ = writeln!(
-                std::io::stderr(),
-                "\nnote: run with RUST_BACKTRACE=1 environment variable to \
-                 display a backtrace"
+            report.push_str(
+                "\nnote: run with RUST_BACKTRACE=1 environment variable to display a backtrace\n",
             );
         }
+        leave_console(report);
     }));
 
     // Build the async runtime. Worker threads are given unique, indexed names
@@ -132,10 +117,7 @@ fn main() -> std::process::ExitCode {
     rt.shutdown_timeout(BLOCKING_TASK_GRACE);
 
     if let Err(err) = result {
-        // `safe_cleanup` is idempotent — it is a no-op if the panic hook
-        // already ran it.
-        safe_cleanup();
-        let _ = writeln!(std::io::stderr(), "\nFatal error: {err}");
+        leave_console(format!("\nFatal error: {err}\n"));
         return std::process::ExitCode::from(1);
     }
 

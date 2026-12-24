@@ -1,84 +1,43 @@
-//! Idempotent console cleanup used by the binary entry point.
+//! The last words of the binary entry point.
 
-use std::io::Write as _;
-use std::panic::AssertUnwindSafe;
-use std::sync::Once;
+use std::{
+    io::Write as _,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 
-// ─── Safe cleanup wrapper ─────────────────────────────────────────────────────
+const TIME_LIMIT: Duration = Duration::from_secs(2);
 
-/// Ensure `console::cleanup()` runs at most once, regardless of which thread
-/// calls it.
+/// Restore the terminal, then print `message` on standard error.
 ///
-/// Guards against double-cleanup (panic hook + error branch), calls from
-/// arbitrary Tokio worker threads, and calls before the console was ever
-/// initialized. [`std::sync::Once`] is thread-safe and guarantees
-/// exactly-one execution.
-///
-/// Cleanup is performed on a dedicated thread with a 2-second timeout.
-/// This prevents an infinite hang if `cleanup()` deadlocks (e.g. on a
-/// poisoned `Mutex`): a stalled cleanup must never prevent the process from
-/// exiting.
-///
-/// Any panic inside `cleanup()` is caught and written to stderr so that a
-/// failing cleanup never triggers a double-panic abort when called from the
-/// panic hook.
-///
-/// # Note on `AssertUnwindSafe`
-///
-/// `rusthost::restore_terminal()` is assumed to be unwind-safe: it must not
-/// leave shared state inconsistent if it panics. If that assumption ever
-/// changes this wrapper must be revisited. Any `Mutex` acquired inside
-/// `cleanup()` must not be held across the point where a panic could occur.
-pub fn safe_cleanup() {
-    static CLEANUP: Once = Once::new();
-    CLEANUP.call_once(|| {
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-
-        let spawn_result = std::thread::Builder::new()
-            .name("rusthost-cleanup".to_owned())
-            .spawn(move || {
-                if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    rusthost::restore_terminal();
-                })) {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("<non-string panic payload>");
-                    let _ = writeln!(std::io::stderr(), "\nconsole cleanup panicked: {msg}");
-                }
-                // Signal completion; ignore send errors (receiver may be gone
-                // if the timeout already elapsed).
-                let _ = done_tx.send(());
-            });
-
-        match spawn_result {
-            Ok(_handle) => {
-                // Wait up to 2 s for cleanup to finish. If it times out, log
-                // and move on — a deadlocked cleanup must not stall exit.
-                if done_rx
-                    .recv_timeout(std::time::Duration::from_secs(2))
-                    .is_err()
-                {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "\nwarn: console cleanup timed out after 2 s; \
-                         terminal state may not be fully restored"
-                    );
-                }
-            }
-            Err(e) => {
-                // Thread spawn failed (extremely unlikely: system thread limit).
-                // Fall back to running cleanup inline at the risk of hanging.
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "\nwarn: could not spawn cleanup thread ({e}); \
-                     running cleanup inline"
-                );
-                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    rusthost::restore_terminal();
-                }));
-            }
-        }
+/// Both wait while nobody reads the terminal, which must keep neither the
+/// process nor the thread of a panic. Standard error may lead elsewhere, so the
+/// message does not depend on the terminal. Once a message is stuck, later ones
+/// are dropped, as is one from a panic in here.
+pub fn leave_console(message: String) {
+    static IS_BUSY: AtomicBool = AtomicBool::new(false);
+    if IS_BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // Only the first call has something to restore.
+    finishes_in_time(rusthost::restore_terminal);
+    let is_told = finishes_in_time(move || {
+        let _ = write!(std::io::stderr(), "{message}");
     });
+    IS_BUSY.store(!is_told, Ordering::SeqCst);
+}
+
+/// Run `work` on a thread of its own, which is left behind if it takes too long.
+fn finishes_in_time(work: impl FnOnce() + Send + 'static) -> bool {
+    let (done, finished) = mpsc::channel::<()>();
+    let helper = std::thread::Builder::new()
+        .name("rusthost-cleanup".to_owned())
+        .spawn(move || {
+            work();
+            drop(done);
+        });
+    helper.is_err() || finished.recv_timeout(TIME_LIMIT) != Err(mpsc::RecvTimeoutError::Timeout)
 }

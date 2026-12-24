@@ -8,7 +8,7 @@ mod run;
 mod secret;
 
 pub use args::{ParseOutcome, parse_args_from};
-pub use cleanup::safe_cleanup;
+pub use cleanup::leave_console;
 pub use commands::Parsed;
 pub use help::print_help;
 pub use run::run as run_command;

@@ -289,7 +289,7 @@ impl Scratch {
         })
     }
 
-    fn command(&self, arguments: &[&str]) -> Command {
+    pub fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(PROGRAM);
         // Management commands take the option after their own words. The path is
         // relative because plugins, which run in another folder, must work then
@@ -422,7 +422,7 @@ fn free_port() -> TestResult<u16> {
 
 /// A running `RustHost`, stopped at the end.
 pub struct Instance {
-    process: Child,
+    pub process: Child,
     port: u16,
 }
 
@@ -430,6 +430,11 @@ impl Instance {
     pub fn start(scratch: &Scratch) -> TestResult<Self> {
         let mut command = scratch.command(&["--headless"]);
         command.stdout(Stdio::null()).stderr(Stdio::null());
+        Self::start_by(command, scratch)
+    }
+
+    /// Start it with a command that serves the site of `scratch`.
+    pub fn start_by(mut command: Command, scratch: &Scratch) -> TestResult<Self> {
         let mut instance = Self {
             process: command.spawn()?,
             port: scratch.port,

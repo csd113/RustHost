@@ -10,11 +10,11 @@ use tokio_rustls::TlsAcceptor;
 use crate::{
     AppError, Result,
     config::Config,
-    console::{self, ConsoleHandle},
+    console::{Console, ConsoleHandle},
     logging,
     management::{self, Management},
     runtime::{
-        shutdown::{ServiceOutcome, Shutdown, deadline, drain_tasks},
+        shutdown::{ServiceOutcome, Shutdown, deadline},
         status::{ListenerRole, ListenerStatus, RuntimeState},
     },
     server::{
@@ -27,7 +27,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Services {
     tasks: JoinSet<ServiceOutcome>,
-    pub(super) console_tasks: JoinSet<()>,
+    pub(super) console: Option<Console>,
     task_roles: HashMap<Id, ListenerRole>,
     plugins: Option<management::Running>,
 }
@@ -214,7 +214,7 @@ impl Services {
         shutdown: &Shutdown,
         trigger: &watch::Sender<bool>,
     ) -> Result<()> {
-        let started = shutdown.begin(trigger);
+        shutdown.begin(trigger);
         runtime.set_ready(false);
         log::info!("Shutdown requested — stopping web server and background services...");
         console.show_shutdown();
@@ -225,12 +225,8 @@ impl Services {
             }
         };
         let (mut result, ()) = tokio::join!(self.drain(runtime), stop_plugins);
-        // The input and render tasks must release the terminal before cleanup.
-        let console_deadline = deadline(started, grace(config));
-        if let ServiceOutcome::Failed(message) =
-            drain_tasks(&mut self.console_tasks, console_deadline, "Console").await
-        {
-            result = result.and(Err(AppError::Console(message)));
+        if let Some(console) = self.console.take() {
+            result = result.and(console.close().await);
         }
         let access_log = tokio::task::spawn_blocking(logging::shutdown_access_log)
             .await
@@ -239,7 +235,6 @@ impl Services {
             });
         log::info!("RustHost shutdown complete.");
         logging::flush();
-        console::cleanup();
         result.and(access_log)
     }
 }

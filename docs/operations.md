@@ -61,6 +61,8 @@ curl -i http://127.0.0.1:8080/ready
 
 The dashboard's Home, Logs, Doctor, Network, Site, Settings, Tor, Plugins, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
 
+The site does not depend on the terminal. If its window is paused, the dashboard waits and later shows the current state. If the terminal disappears on macOS or Linux, the dashboard closes and the server keeps running; stop it with SIGTERM, for example `kill <pid>`. On Windows, closing the console window ends RustHost. Use `--headless` for anything that should run in the background.
+
 `R` and SIGHUP prepare a new site snapshot, including favicon and custom error pages. Each request selects one complete generation, even on existing keep-alive connections. A failed scan keeps the previous generation. It cannot undo external file changes: retain old deployment directories until in-flight requests finish, and switch a stable symlink or equivalent when publishing a new tree. Editing files in place is not a filesystem snapshot.
 
 RustHost's HTTP/HTTPS access log preserves the conventional field order, but stores only timestamps, status codes and known response sizes; client and request fields use placeholders. Opaque dependency records are suppressed at every log level. Existing active and rotated files are not retroactively anonymized. Reverse proxies and external logging are outside RustHost's control.

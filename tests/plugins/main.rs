@@ -3,6 +3,8 @@
 //!
 //! Keys, packages, sites and folders are made for each test and removed again.
 
+#[cfg(unix)]
+mod console;
 mod support;
 mod tor;
 

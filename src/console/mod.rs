@@ -1,9 +1,10 @@
 //! The interactive terminal console.
 //!
-//! An input task turns key presses into [`keys::KeyEvent`]s for the lifecycle
-//! event loop, and a render task draws the current [`state::ConsoleState`].
-//! Rendering only formats state already in memory, so it never waits for a
-//! disk or a socket.
+//! A session task turns key presses into [`keys::KeyEvent`]s for the lifecycle
+//! event loop and asks for frames. A thread of its own draws the current
+//! [`state::ConsoleState`], because a terminal that nobody reads makes every
+//! write to it wait. On a thread of the async runtime, that would stop the
+//! server. Nothing else waits for the terminal, not even the shutdown.
 
 pub mod dashboard;
 mod input;
@@ -15,26 +16,29 @@ mod ui;
 mod viewport;
 
 use std::{
-    io::{Write as _, stdout},
+    io::{self, ErrorKind, Write as _, stderr, stdout},
     path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
+    thread,
     time::Duration,
 };
 
 use crossterm::{cursor, execute, terminal};
 use tokio::{
-    sync::{Notify, mpsc},
-    task::JoinSet,
+    sync::{Notify, mpsc, oneshot},
+    task::JoinHandle,
 };
 
 use crate::{
     AppError, Result,
     config::Config,
     logging,
-    runtime::{metrics::SharedMetrics, status::RuntimeState},
+    management::Management,
+    runtime::{metrics::SharedMetrics, shutdown::Shutdown, status::RuntimeState},
     server::listeners::ListenerContext,
 };
 use keys::KeyEvent;
@@ -42,6 +46,9 @@ use pages::Page;
 use state::{ConsoleState, Screen};
 
 const KEY_BUFFER: usize = 64;
+
+/// How long the shutdown waits for the terminal to take the last output.
+const CLOSING_TIME: Duration = Duration::from_secs(1);
 
 /// Set while the terminal is in raw mode, so [`cleanup`] can restore it even
 /// from a panic hook.
@@ -62,36 +69,64 @@ impl ConsoleHandle {
         result
     }
 
-    /// Show the final screen now: the render task is about to stop.
+    /// Show the final screen until the console is closed.
     pub fn show_shutdown(&self) {
         self.update(|state| state.screen = Screen::ShuttingDown);
-        if RAW_MODE_ACTIVE.load(Ordering::SeqCst)
-            && let Err(error) = draw(&dashboard::render_shutdown())
+    }
+}
+
+/// The open console. It closes by itself when its terminal is gone.
+pub struct Console {
+    /// Reads keys and asks for frames.
+    session: JoinHandle<()>,
+    /// Draws, and restores the terminal when the session has ended.
+    screen: thread::JoinHandle<()>,
+    /// Resolves when `screen` is done.
+    closed: oneshot::Receiver<()>,
+}
+
+impl Console {
+    /// Restore the terminal, unless it takes no output. Then only its input
+    /// mode is restored, and the drawing thread ends with the process.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Console`] if a part of the console had failed.
+    pub async fn close(self) -> Result<()> {
+        self.session.abort();
+        let session = self.session.await;
+        if tokio::time::timeout(CLOSING_TIME, self.closed)
+            .await
+            .is_err()
         {
-            log::debug!("Render error: {error}");
+            log::warn!("The terminal takes no output, so its screen could not be restored.");
+            let _ = terminal::disable_raw_mode();
+            return Ok(());
+        }
+        let is_sound =
+            self.screen.join().is_ok() && session.err().is_none_or(|error| error.is_cancelled());
+        if is_sound {
+            Ok(())
+        } else {
+            Err(AppError::Console("The console failed".to_owned()))
         }
     }
 }
 
-/// Take over the terminal and spawn the render and input tasks into `tasks`.
+/// Take over the terminal. The receiver ends when the console closes.
 ///
 /// # Errors
-/// Returns [`AppError::Console`] if the terminal cannot be put into raw mode
-/// or the alternate screen cannot be entered.
+/// Returns [`AppError::Console`] if the terminal cannot be put into raw mode or
+/// the drawing thread cannot be started.
 pub fn start(
     console: &ConsoleHandle,
     context: &ListenerContext,
-    tasks: &mut JoinSet<()>,
-) -> Result<mpsc::Receiver<KeyEvent>> {
-    enter_terminal()?;
-    let (key_tx, key_rx) = mpsc::channel(KEY_BUFFER);
-    input::spawn(
-        tasks,
-        key_tx,
-        context.shutdown.clone(),
-        Arc::clone(&console.changed),
-    );
-    let mut renderer = Renderer {
+    management: Option<Management>,
+) -> Result<(Console, mpsc::Receiver<KeyEvent>)> {
+    terminal::enable_raw_mode()
+        .map_err(|e| AppError::Console(format!("Failed to enable raw mode: {e}")))?;
+    RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+    logging::set_terminal_in_use(true);
+    let renderer = Renderer {
         console: console.clone(),
         config: Arc::clone(&context.config),
         runtime: context.state.clone(),
@@ -100,31 +135,88 @@ pub fn start(
         last_frame: String::new(),
         last_size: None,
     };
-    let mut shutdown = context.shutdown.clone();
-    tasks.spawn(async move {
-        let rate = Duration::from_millis(renderer.config.console.refresh_rate_ms);
-        let mut refresh = tokio::time::interval(rate);
-        loop {
-            tokio::select! {
-                biased;
-                _ = shutdown.wait() => break,
-                _ = refresh.tick() => {}
-                () = renderer.console.changed.notified() => {}
-            }
-            if let Err(error) = renderer.render() {
-                log::debug!("Render error: {error}");
-            }
-        }
-    });
-    Ok(key_rx)
+    let shutdown = context.shutdown.clone();
+    // One request is enough: a frame shows the state at the time it is drawn.
+    let (frames, requests) = sync_channel(1);
+    let (closing, closed) = oneshot::channel();
+    let screen = thread::Builder::new()
+        .name("rusthost-console".to_owned())
+        .spawn(move || {
+            show(renderer, &requests, &shutdown);
+            drop(closing);
+        })
+        .map_err(|error| {
+            cleanup();
+            AppError::Console(format!("Failed to start the console: {error}"))
+        })?;
+    let (keys, received) = mpsc::channel(KEY_BUFFER);
+    let rate = Duration::from_millis(context.config.console.refresh_rate_ms);
+    let session = tokio::spawn(run_session(console.clone(), keys, rate, frames, management));
+    let console = Console {
+        session,
+        screen,
+        closed,
+    };
+    Ok((console, received))
 }
 
-fn enter_terminal() -> Result<()> {
-    terminal::enable_raw_mode()
-        .map_err(|e| AppError::Console(format!("Failed to enable raw mode: {e}")))?;
-    // Set before any escape sequence so every later failure is cleaned up.
-    RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
-    logging::set_terminal_in_use(true);
+/// Runs until the terminal has no more input or takes no more output.
+async fn run_session(
+    console: ConsoleHandle,
+    keys: mpsc::Sender<KeyEvent>,
+    rate: Duration,
+    frames: SyncSender<()>,
+    management: Option<Management>,
+) {
+    let follow_tor = async {
+        match &management {
+            Some(management) => pages::tor::follow(&console, management).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        input = input::forward(keys, &console.changed) => {
+            if let Err(error) = input {
+                log::warn!("The terminal cannot be read: {error}");
+            }
+        }
+        () = request_frames(&console.changed, rate, &frames) => {}
+        () = follow_tor => {}
+    }
+}
+
+/// Ask for a frame after every change, and regularly for the figures that
+/// change by themselves. Returns when nobody draws any more.
+async fn request_frames(changed: &Notify, rate: Duration, frames: &SyncSender<()>) {
+    let mut refresh = tokio::time::interval(rate);
+    loop {
+        tokio::select! {
+            _ = refresh.tick() => {}
+            () = changed.notified() => {}
+        }
+        if matches!(frames.try_send(()), Err(TrySendError::Disconnected(()))) {
+            return;
+        }
+    }
+}
+
+/// The drawing thread: the only one that may have to wait for the terminal.
+fn show(mut renderer: Renderer, requests: &Receiver<()>, shutdown: &Shutdown) {
+    let shown = renderer.run(requests);
+    cleanup();
+    if let Err(error) = shown {
+        log::warn!("The terminal cannot be written: {error}");
+    }
+    if !shutdown.is_requested() {
+        // Standard error may lead elsewhere than the lost terminal.
+        let _ = writeln!(
+            stderr(),
+            "RustHost: the console has closed. The server keeps running; stop it with Ctrl-C or a termination signal."
+        );
+    }
+}
+
+fn open_screen() -> io::Result<()> {
     execute!(
         stdout(),
         terminal::EnterAlternateScreen,
@@ -132,10 +224,6 @@ fn enter_terminal() -> Result<()> {
         terminal::Clear(terminal::ClearType::All),
         cursor::MoveTo(0, 0)
     )
-    .map_err(|error| {
-        cleanup();
-        AppError::Console(format!("Failed to enter alternate screen: {error}"))
-    })
 }
 
 struct Renderer {
@@ -149,7 +237,21 @@ struct Renderer {
 }
 
 impl Renderer {
-    fn render(&mut self) -> std::io::Result<()> {
+    /// Draw a frame for each request until the session ends.
+    fn run(&mut self, requests: &Receiver<()>) -> io::Result<()> {
+        open_screen()?;
+        while requests.recv().is_ok() {
+            match self.render() {
+                // Another program made the terminal non-blocking, and only a
+                // part was drawn. Draw all of it at the next request.
+                Err(error) if error.kind() == ErrorKind::WouldBlock => self.last_size = None,
+                drawn => drawn?,
+            }
+        }
+        Ok(())
+    }
+
+    fn render(&mut self) -> io::Result<()> {
         // Fall back to the classic window when the size is unknown.
         let size = terminal::size().unwrap_or((80, 24));
         let frame = self.frame(size);
@@ -203,7 +305,7 @@ impl Renderer {
     }
 }
 
-fn draw(frame: &str) -> std::io::Result<()> {
+fn draw(frame: &str) -> io::Result<()> {
     let mut out = stdout();
     execute!(
         out,
@@ -214,11 +316,13 @@ fn draw(frame: &str) -> std::io::Result<()> {
     out.flush()
 }
 
-/// Restore the terminal. Safe to call repeatedly and from a panic hook.
+/// Restore the terminal. Safe to call repeatedly and from a panic hook, but it
+/// waits while the terminal takes no output.
 pub fn cleanup() {
     if RAW_MODE_ACTIVE.swap(false, Ordering::SeqCst) {
-        let _ = execute!(stdout(), cursor::Show, terminal::LeaveAlternateScreen);
+        // First, because it never waits.
         let _ = terminal::disable_raw_mode();
+        let _ = execute!(stdout(), cursor::Show, terminal::LeaveAlternateScreen);
         let _ = writeln!(stdout());
         logging::set_terminal_in_use(false);
     }

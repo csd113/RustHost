@@ -125,14 +125,8 @@ async fn operate(
         if offer_tor {
             console.update(ConsoleState::offer_tor);
         }
-        let keys = console::start(console, &context, &mut services.console_tasks)?;
-        if let Some(management) = &management {
-            services.console_tasks.spawn(pages::tor::follow(
-                console.clone(),
-                management.clone(),
-                context.shutdown.clone(),
-            ));
-        }
+        let (opened, keys) = console::start(console, &context, management.clone())?;
+        services.console = Some(opened);
         Some(keys)
     } else {
         None
@@ -207,7 +201,7 @@ impl EventLoop<'_> {
                             return;
                         }
                     } else {
-                        log::warn!("Console input stopped — press Ctrl-C to quit.");
+                        log::warn!("The console has closed. The server keeps running.");
                         self.keys = None;
                     }
                 }
