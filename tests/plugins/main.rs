@@ -7,12 +7,39 @@ mod support;
 
 use std::path::Path;
 
-use support::{Field as _, Instance, Package, Scratch, TestResult, catalogue_host, sign};
+use support::{Field as _, Instance, Package, Scratch, TestResult, catalogue_host, names, sign};
 
 const UNSIGNED: [&str; 2] = ["--yes", "--trust-unverified"];
 
+/// What a source answers whose catalogue was signed with another key.
+const WRONG_KEY: &str = "test: catalogue.json: the signature is not valid";
+
+/// The active version of `thing` works and still has the operator's setting.
+fn runs(scratch: &Scratch, version: &str) -> TestResult {
+    let answer = scratch.json(&["plugin", "call", "thing.bops"])?;
+    assert_eq!(answer.text("/data/result/version"), version);
+    assert_eq!(answer.text("/data/result/greeting"), "good day");
+    Ok(())
+}
+
 fn install_all<'a>(files: &[&'a str]) -> Vec<&'a str> {
     [&["plugin", "install"], files, &UNSIGNED].concat()
+}
+
+/// Detects a check of a refusal that passes because the command itself contains
+/// the reason, or because the command failed for another one.
+#[test]
+fn a_refusal_counts_only_for_its_own_reason() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let set = ["plugin", "settings", "thing", "--set", "greeting="];
+    let call = ["plugin", "call", "thing.bops"];
+    assert!(scratch.refused(&set, "greeting").is_err());
+    assert!(scratch.refused(&set, "[settings-invalid]").is_err());
+    assert!(scratch.refused(&call, "[unknown-operation]").is_err());
+    assert!(scratch.refused(&["plugin", "list"], "No plugins").is_err());
+    scratch.refused(&set, "[not-installed]")?;
+    scratch.refused(&call, "[not-installed]")?;
+    Ok(())
 }
 
 /// Detects a plugin that needs a change to core, an operation or a value that
@@ -26,8 +53,9 @@ fn an_unknown_operation_works_and_only_as_declared() -> TestResult {
     scratch.ok(&["package", "inspect", file])?;
 
     // Nothing is installed without an answer to every question.
-    scratch.refused(&["plugin", "install", file], "--trust-unverified")?;
-    scratch.refused(&["plugin", "install", file, "--yes"], "--trust-unverified")?;
+    let unsigned = "add --trust-unverified if you accept them";
+    scratch.refused(&["plugin", "install", file], unsigned)?;
+    scratch.refused(&["plugin", "install", file, "--yes"], unsigned)?;
     scratch.refused(&["plugin", "call", "thing.bops"], "[not-installed]")?;
     scratch.ok(&["plugin", "install", file, "--yes", "--trust-unverified"])?;
 
@@ -38,13 +66,16 @@ fn an_unknown_operation_works_and_only_as_declared() -> TestResult {
     scratch.refused(&["plugin", "call", "thing.secret"], "[unknown-operation]")?;
     scratch.refused(
         &[&bops[..], &["--args", "{\"count\":-1}"]].concat(),
-        "[invalid-arguments]",
+        "count must be at least 0 [invalid-arguments]",
     )?;
     scratch.refused(
         &[&bops[..], &["--args", "{\"size\":1}"]].concat(),
-        "[invalid-arguments]",
+        "size is not known [invalid-arguments]",
     )?;
-    scratch.refused(&["plugin", "call", "thing.wrong"], "[internal]")?;
+    scratch.refused(
+        &["plugin", "call", "thing.wrong"],
+        "does not match its schema: odd is not known [internal]",
+    )?;
 
     // A crash ends one call only.
     scratch.refused(&["plugin", "call", "thing.crash"], "[plugin-crashed]")?;
@@ -73,12 +104,15 @@ fn an_unknown_operation_works_and_only_as_declared() -> TestResult {
         "limits.max_job_output=5 B",
     ])?;
     std::fs::remove_dir_all(&out)?;
-    scratch.refused(&copy, "[limit-exceeded]")?;
+    scratch.refused(&copy, "max_job_output = 5 B [limit-exceeded]")?;
     assert!(!std::path::Path::new(&out).join("copy.txt").exists());
 
     // Settings are checked, used and kept without the plugin.
     let settings = ["plugin", "settings", "thing", "--set"];
-    scratch.refused(&[&settings[..], &["greeting="]].concat(), "greeting")?;
+    scratch.refused(
+        &[&settings[..], &["greeting="]].concat(),
+        "greeting the value must have at least 1 characters [settings-invalid]",
+    )?;
     scratch.ok(&[&settings[..], &["greeting=good day"]].concat())?;
     scratch.ok(&["plugin", "disable", "thing"])?;
     scratch.refused(&bops, "[disabled]")?;
@@ -91,17 +125,21 @@ fn an_unknown_operation_works_and_only_as_declared() -> TestResult {
 }
 
 /// Detects calls between plugins that wait for a slot their own caller holds,
-/// go around a limit or an approval, and dependencies that are ignored.
+/// go around a limit or an approval, a file that its owner cannot change after
+/// passing it on, and dependencies that are ignored.
 #[test]
 fn plugins_use_each_other_within_shared_limits() -> TestResult {
     let scratch = Scratch::new("[plugins]\nmax_active_jobs = 1\nmax_call_depth = 1\n")?;
     let last = scratch.build(&Package::new("last", "0.1.0", &["bops", "copy"]))?;
-    let middle = Package::new("middle", "0.1.0", &["relay", "convert"]);
+    let middle = Package::new("middle", "0.1.0", &["relay", "convert", "revise"]);
     let middle = scratch.build(&middle.needs("last", &["copy", "bops"]))?;
     let first = Package::new("first", "0.1.0", &["relay"]).needs("middle", &["relay"]);
     let first = scratch.build(&first)?;
 
-    scratch.refused(&install_all(&[&middle]), "last")?;
+    scratch.refused(
+        &install_all(&[&middle]),
+        "middle needs last ^0.1; it is not installed",
+    )?;
     // The order of the files does not matter.
     scratch.ok(&install_all(&[&first, &middle, &last]))?;
 
@@ -119,16 +157,33 @@ fn plugins_use_each_other_within_shared_limits() -> TestResult {
     ];
     scratch.ok(&convert)?;
     assert_eq!(scratch.read("results/copy.txt")?, "SMALL TEXT");
-    scratch.refused(&["plugin", "call", "first.relay"], "[limit-exceeded]")?;
+    // What a plugin passes on stays its own.
+    let revised = scratch.path("revised");
+    let mut revise = convert;
+    let [_, _, operation, _, _, _, out] = &mut revise;
+    (*operation, *out) = ("middle.revise", &revised);
+    scratch.ok(&revise)?;
+    assert_eq!(scratch.read("revised/copy.txt")?, "DRAFT; draft, revised");
+    assert_eq!(names(&scratch.path("data/runtime/jobs"))?, [""; 0]);
+    scratch.refused(
+        &["plugin", "call", "first.relay"],
+        "max_call_depth = 1 is reached [limit-exceeded]",
+    )?;
 
     // A new version that needs its own user would close a circle.
     let circle = Package::new("last", "0.1.1", &["bops", "copy"]).needs("first", &["relay"]);
     let circle = scratch.build(&circle)?;
-    scratch.refused(&install_all(&[&circle]), "first")?;
+    scratch.refused(
+        &install_all(&[&circle]),
+        "may not depend on each other: first → middle → last → first [dependency]",
+    )?;
 
-    scratch.refused(&["plugin", "disable", "last"], "--yes")?;
+    scratch.refused(&["plugin", "disable", "last"], "Add --yes to confirm.")?;
     scratch.ok(&["plugin", "disable", "last", "--yes"])?;
-    scratch.refused(&convert, "last")?;
+    scratch.refused(
+        &convert,
+        "middle needs last ^0.1, which is disabled [unavailable]",
+    )?;
     let plugins = scratch.json(&["plugin", "list"])?;
     assert_eq!(
         plugins.item("/data/plugins", "id", "middle").text("/state"),
@@ -220,7 +275,10 @@ fn an_instance_keeps_serving_whatever_its_plugins_do() -> TestResult {
     }
 
     // One data folder has one owner.
-    scratch.refused(&["--headless"], "already")?;
+    scratch.refused(
+        &["--headless"],
+        "RustHost is already running with the data directory",
+    )?;
     instance.stop()?;
     assert!(!scratch.is_answering(&instance));
 
@@ -232,10 +290,10 @@ fn an_instance_keeps_serving_whatever_its_plugins_do() -> TestResult {
 }
 
 /// Detects a limit of the operator that does not reach a plugin with several
-/// threads, or that lets more jobs start than it allows.
+/// threads, or that lets more jobs start or wait than it allows.
 #[test]
 fn an_operator_limits_threads_and_jobs() -> TestResult {
-    let scratch = Scratch::new("")?;
+    let scratch = Scratch::new("[plugins]\nmax_queued_jobs = 1\n")?;
     scratch.write("data/site/index.html", "the start page")?;
     let busy = scratch.build(&Package::new("busy", "0.1.0", &["work"]))?;
     let instance = Instance::start(&scratch)?;
@@ -261,6 +319,10 @@ fn an_operator_limits_threads_and_jobs() -> TestResult {
             };
             (count("running"), count("queued")) == expected
         })?;
+        if expected == (1, 1) {
+            let full = "[plugins] max_queued_jobs = 1 is reached; try again later [queue-full]";
+            scratch.refused(&work, full)?;
+        }
         assert_eq!(instance.get("/")?, "the start page");
         for job in jobs.list("/data") {
             if ["running", "queued"].contains(&job.text("/state").as_str()) {
@@ -273,6 +335,71 @@ fn an_operator_limits_threads_and_jobs() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// Detects an update that forgets the last working version, keeps one that never
+/// worked or a third one, or touches the operator's data.
+#[test]
+fn an_update_keeps_one_working_version() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let folder = |name: &str| scratch.path(&format!("data/plugins/thing/{name}"));
+    let package = |version: &str, operations: &[&str]| {
+        scratch.build(&Package::new("thing", version, operations))
+    };
+    // Both packages are checked in full, and nothing else is left behind.
+    let keeps = |active: &str, previous: Option<&str>| -> TestResult {
+        runs(&scratch, active)?;
+        let mut expected = vec!["install.toml", "package"];
+        for (name, version) in [("package", Some(active)), ("package.previous", previous)] {
+            let Some(version) = version else { continue };
+            let kept = scratch.json(&["package", "inspect", &folder(name)])?;
+            let built = scratch.json(&["package", "inspect", &package(version, &["bops"])?])?;
+            assert_eq!(kept.text("/version"), version);
+            assert_eq!(kept.text("/digest"), built.text("/digest"));
+        }
+        expected.extend(previous.map(|_| "package.previous"));
+        expected.extend(["settings.toml", "state"]);
+        let mut found = names(&folder(""))?;
+        found.retain(|name| !name.starts_with('.'));
+        assert_eq!(found, expected);
+        assert_eq!(
+            names(&scratch.path("data/runtime/plugins/staging"))?,
+            [""; 0]
+        );
+        assert_eq!(scratch.read("data/plugins/thing/state/identity")?, "mine");
+        Ok(())
+    };
+    let install = |file: &str| scratch.ok(&install_all(&[file]));
+
+    install(&package("0.1.0", &["bops"])?)?;
+    scratch.ok(&["plugin", "settings", "thing", "--set", "greeting=good day"])?;
+    scratch.write("data/plugins/thing/state/identity", "mine")?;
+    keeps("0.1.0", None)?;
+    install(&package("0.2.0", &["bops"])?)?;
+    keeps("0.2.0", Some("0.1.0"))?;
+    let broken = package("0.3.0", &["bops", "nonsense"])?;
+    scratch.refused(
+        &install_all(&[&broken]),
+        "the plugin ended before it was ready",
+    )?;
+    keeps("0.2.0", Some("0.1.0"))?;
+    let newest = package("0.4.0", &["bops"])?;
+    install(&newest)?;
+    keeps("0.4.0", Some("0.2.0"))?;
+
+    // RustHost ended while the new version was tried, and right after it worked.
+    std::fs::rename(folder("package.previous"), folder("package.older"))?;
+    std::fs::rename(folder("package"), folder("package.previous"))?;
+    scratch.write("data/plugins/thing/package/plugin.toml", "unfinished")?;
+    keeps("0.4.0", Some("0.2.0"))?;
+    scratch.write("data/plugins/thing/package.older/plugin.toml", "old")?;
+    keeps("0.4.0", Some("0.2.0"))?;
+
+    // Damaged files are neither used nor kept, and are no reason to go back.
+    scratch.write("data/plugins/thing/package/README.md", "changed")?;
+    scratch.refused(&["plugin", "call", "thing.bops"], "[package-invalid]")?;
+    install(&newest)?;
+    keeps("0.4.0", Some("0.2.0"))
 }
 
 /// Detects updates that come from the wrong publisher or with the wrong
@@ -301,56 +428,55 @@ fn a_signed_catalogue_installs_and_updates() -> TestResult {
     let check = ["plugin", "check-updates"];
     let other = stranger.public.clone();
     scratch.ok(&[&add[..], &[&other]].concat())?;
-    scratch.refused(&check, "test")?;
+    scratch.refused(&check, WRONG_KEY)?;
     scratch.ok(&["source", "remove", "test"])?;
     scratch.ok(&[&add[..], &[&publisher]].concat())?;
     scratch.ok(&check)?;
 
-    let bops = ["plugin", "call", "thing.bops"];
-    let runs = |version: &str| -> TestResult {
-        let answer = scratch.json(&bops)?;
-        assert_eq!(answer.text("/data/result/version"), version);
-        assert_eq!(answer.text("/data/result/greeting"), "good day");
-        Ok(())
-    };
+    let update = ["plugin", "update", "--yes"];
     scratch.ok(&["plugin", "install", "thing", "--yes"])?;
     scratch.ok(&["plugin", "settings", "thing", "--set", "greeting=good day"])?;
-    runs("0.1.0")?;
+    runs(&scratch, "0.1.0")?;
 
     // Looking for updates installs nothing.
     release("0.2.0", &["bops", "crash"], 2)?;
     scratch.ok(&check)?;
-    runs("0.1.0")?;
-    scratch.ok(&["plugin", "update", "--yes"])?;
-    runs("0.2.0")?;
+    runs(&scratch, "0.1.0")?;
+    scratch.ok(&update)?;
+    runs(&scratch, "0.2.0")?;
 
     // A version that does not start is undone.
     let broken = release("0.3.0", &["bops", "nonsense"], 3)?;
     scratch.ok(&check)?;
-    scratch.refused(&["plugin", "update", "--yes"], "0.3.0")?;
-    runs("0.2.0")?;
+    scratch.refused(
+        &update,
+        "thing 0.3.0 failed: the plugin ended before it was ready",
+    )?;
+    runs(&scratch, "0.2.0")?;
 
     // Content that is not what the publisher listed.
     let mut bytes = std::fs::read(&broken)?;
     let end = bytes.last_mut().ok_or("the package is empty")?;
     *end = end.wrapping_add(1);
     std::fs::write(&broken, bytes)?;
-    scratch.refused(&["plugin", "update", "--yes"], "catalogue")?;
+    scratch.refused(
+        &update,
+        "the download of thing does not match its catalogue",
+    )?;
 
     // Another publisher cannot take the plugin over, signed or not.
     let foreign = scratch.build(&Package::new("thing", "0.4.0", &["bops"]))?;
     let install = ["plugin", "install", &foreign, "--yes", "--trust-unverified"];
-    scratch.refused(&install, "publisher")?;
+    let other_publisher = "thing is installed from another publisher and is not replaced";
+    scratch.refused(&install, other_publisher)?;
     sign(&foreign, &stranger)?;
-    scratch.refused(
-        &[&install[..], &["--trust-key", &other]].concat(),
-        "publisher",
-    )?;
+    let signed = [&install[..], &["--trust-key", &other]].concat();
+    scratch.refused(&signed, other_publisher)?;
 
     // An old catalogue is not accepted again.
     host.publish_again(2, &key)?;
-    scratch.refused(&check, "older")?;
-    runs("0.2.0")?;
+    scratch.refused(&check, "test: the catalogue has serial 2, older than 3")?;
+    runs(&scratch, "0.2.0")?;
 
     // What a plugin needs is shown first, and then comes from the same source.
     let user = Package::new("user", "0.1.0", &["relay"]).needs("helper", &["bops"]);
@@ -358,38 +484,63 @@ fn a_signed_catalogue_installs_and_updates() -> TestResult {
     let helper = Package::new("helper", "0.1.0", &["bops"]);
     host.publish(&scratch.build(&helper)?, 5, &key)?;
     scratch.ok(&check)?;
-    scratch.refused(&["plugin", "install", "user"], "helper")?;
+    let shown = scratch.refused(&["plugin", "install", "user"], "Add --yes to confirm.")?;
+    assert!(
+        shown.contains("helper ^0.1 for user (required): will be installed"),
+        "{shown}"
+    );
     scratch.refused(&["plugin", "call", "helper.bops"], "[not-installed]")?;
     scratch.ok(&["plugin", "install", "user", "--yes"])?;
     scratch.ok(&["plugin", "call", "user.relay"])?;
 
-    // The publisher moves to a new key, which counts once the operator says so.
+    runs(&scratch, "0.2.0")
+}
+
+/// Detects a new key of a publisher that counts before the operator says so,
+/// and a revoked key that still counts afterwards.
+#[test]
+fn only_the_operator_changes_a_publishers_key() -> TestResult {
+    let host = catalogue_host()?;
+    let scratch = Scratch::new("")?.trusting(&host);
+    let (key, successor) = (scratch.key("old.key")?, scratch.key("new.key")?);
+    let (url, other) = (host.url(), successor.public.clone());
+    let old = scratch.build(&Package::new("thing", "0.1.0", &["bops"]))?;
+    let old = host.publish(&old, 1, &key)?;
+    let add = ["source", "add", &url, "--name", "test", "--yes", "--key"];
+    let check = ["plugin", "check-updates"];
+    scratch.ok(&[&add[..], &[&key.public]].concat())?;
+    scratch.ok(&check)?;
+    scratch.ok(&["plugin", "install", "thing", "--yes"])?;
+    scratch.ok(&["plugin", "settings", "thing", "--set", "greeting=good day"])?;
+
     // Packages under the old key leave the catalogue.
-    let site = Path::new(&broken).parent().ok_or("no folder")?;
-    for entry in std::fs::read_dir(site)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|extension| extension == "rhp") {
-            std::fs::remove_file(path)?;
-        }
-    }
+    std::fs::remove_file(old)?;
     let moved = scratch.build(&Package::new("thing", "0.5.0", &["bops"]))?;
-    host.publish(&moved, 6, &stranger)?;
-    scratch.refused(&check, "test")?;
+    host.publish(&moved, 2, &successor)?;
+    scratch.refused(&check, WRONG_KEY)?;
+    runs(&scratch, "0.1.0")?;
     scratch.ok(&["source", "change-key", "test", "--key", &other, "--yes"])?;
     scratch.ok(&check)?;
     scratch.ok(&["plugin", "update", "thing", "--yes"])?;
-    runs("0.5.0")?;
+    runs(&scratch, "0.5.0")?;
 
     // Nothing signed with a revoked key is accepted. What is installed stays.
     scratch.ok(&["source", "revoke-key", &other, "--yes"])?;
-    scratch.refused(&check, "revoked")?;
-    let update = scratch.build(&Package::new("thing", "0.6.0", &["bops"]))?;
-    sign(&update, &stranger)?;
+    scratch.refused(&check, "test: the key of this source is revoked")?;
+    let revoked = scratch.build(&Package::new("thing", "0.6.0", &["bops"]))?;
+    sign(&revoked, &successor)?;
     scratch.refused(
-        &["plugin", "install", &update, "--yes", "--trust-key", &other],
-        "revoked",
+        &[
+            "plugin",
+            "install",
+            &revoked,
+            "--yes",
+            "--trust-key",
+            &other,
+        ],
+        "thing is signed by a revoked key",
     )?;
     let shown = scratch.ok(&["plugin", "show", "thing"])?;
     assert!(shown.contains("signed by a revoked key"), "{shown}");
-    runs("0.5.0")
+    runs(&scratch, "0.5.0")
 }

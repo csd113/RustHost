@@ -75,7 +75,7 @@ impl Package {
                     "job",
                     "params = \"schemas/amount.json\"\nresult = \"schemas/amount.json\"",
                 ),
-                "copy" | "convert" | "break" => (
+                "copy" | "convert" | "revise" | "break" => (
                     "job",
                     "params = \"schemas/amount.json\"\nresult = \"schemas/amount.json\"\n\
                      inputs = [{ slot = \"source\", media = [\"text/plain\"] }]\n\
@@ -312,14 +312,20 @@ impl Scratch {
         Err(describe(arguments, &output).into())
     }
 
-    /// Run a command that must fail and mention `reason`.
-    pub fn refused(&self, arguments: &[&str], reason: &str) -> TestResult {
-        let output = self.run(arguments)?;
-        let description = describe(arguments, &output);
-        if !output.status.success() && description.contains(reason) {
-            return Ok(());
+    /// Run a command that must be refused for `reason`, and return what it
+    /// printed. Commands repeat some of their arguments, so a reason that is in
+    /// an argument would prove nothing. Status 1 is a refusal: 2 is a command
+    /// that was not understood, and a crash has yet another one.
+    pub fn refused(&self, arguments: &[&str], reason: &str) -> TestResult<String> {
+        if arguments.iter().any(|argument| argument.contains(reason)) {
+            return Err(format!("'{reason}' is part of the command {arguments:?}").into());
         }
-        Err(format!("expected '{reason}': {description}").into())
+        let output = self.run(arguments)?;
+        let printed = printed(&output);
+        if output.status.code() == Some(1) && printed.contains(reason) {
+            return Ok(printed);
+        }
+        Err(format!("expected '{reason}': {}", describe(arguments, &output)).into())
     }
 
     pub fn json(&self, arguments: &[&str]) -> TestResult<Value> {
@@ -357,13 +363,30 @@ impl Drop for Scratch {
     }
 }
 
-fn describe(arguments: &[&str], output: &Output) -> String {
+fn printed(output: &Output) -> String {
     format!(
-        "{arguments:?} ended with {}\n{}{}",
-        output.status,
+        "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+/// For the message of a failed test only: it repeats the command.
+fn describe(arguments: &[&str], output: &Output) -> String {
+    let printed = printed(output);
+    format!("{arguments:?} ended with {}\n{printed}", output.status)
+}
+
+/// What is in a folder, sorted. A missing folder is empty.
+pub fn names(folder: &str) -> TestResult<Vec<String>> {
+    let mut names = Vec::new();
+    if Path::new(folder).exists() {
+        for entry in fs::read_dir(folder)? {
+            names.push(entry?.file_name().to_string_lossy().into_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 fn free_port() -> TestResult<u16> {

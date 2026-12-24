@@ -818,7 +818,7 @@ impl Manager {
             self.engine.stop(plugin).await;
         }
         let had_package = self.engine.store.package_dir(id).exists();
-        let had_data = self.engine.store.has_kept_data(id);
+        let is_new = !had_package && old.is_none() && !self.engine.store.has_kept_data(id);
         let mut record = Record {
             id: id.clone(),
             version: staged.candidate.version.clone(),
@@ -850,11 +850,16 @@ impl Manager {
                 calls: calls(&staged.package),
             },
         };
-        let started = self.try_new_version(staged, &record, phase).await;
+        if let Err(error) = self.put_in_place(staged).await {
+            self.restore(id, old, is_new).await;
+            return Err(error);
+        }
+        let started = self.try_new_version(&record, phase).await;
         let plugin = match started {
             Ok(plugin) => plugin,
             Err(error) => {
-                self.restore(id, old, had_package, had_data).await;
+                self.undo(id, had_package).await;
+                self.restore(id, old, is_new).await;
                 return Err(error);
             }
         };
@@ -866,10 +871,23 @@ impl Manager {
         // before it can work.
         record.enabled &= note.is_none() || active.is_some();
         if let Err(error) = self.engine.store.save_record(&record) {
-            self.restore(id, old, had_package, had_data).await;
+            self.undo(id, had_package).await;
+            self.restore(id, old, is_new).await;
             return Err(error);
         }
-        self.engine.store.finish_swap(id);
+        if had_package {
+            let replaced = active.map(|entry| entry.record.digest.clone());
+            let (engine, id) = (Arc::clone(&self.engine), id.clone());
+            let finished = blocking(move || {
+                let worked = |digest: &str| replaced.as_deref() == Some(digest);
+                engine.store.finish_swap(&id, worked);
+                Ok(())
+            });
+            // The update is complete already; the next start would clean up.
+            if let Err(error) = finished.await {
+                log::error!("{}", error.message);
+            }
+        }
         let enabled = record.enabled;
         self.engine.set_entry(Entry {
             record,
@@ -882,20 +900,27 @@ impl Manager {
         Ok((enabled, note))
     }
 
-    /// Put the new files in place and start them once.
+    /// Exchange the files. On failure, the old ones are in place again.
+    async fn put_in_place(&self, staged: &Staged) -> Result<()> {
+        let (engine, id) = (Arc::clone(&self.engine), staged.candidate.id.clone());
+        let folder = staged.folder.clone();
+        blocking(move || {
+            engine.store.prepare_folder(&id)?;
+            engine.store.swap_in(&id, &folder)
+        })
+        .await
+    }
+
+    /// Start the new files once.
     async fn try_new_version(
         self: &Arc<Self>,
-        staged: &Staged,
         record: &Record,
         phase: &Phase,
     ) -> Result<Arc<Plugin>> {
-        let (engine, id) = (Arc::clone(&self.engine), record.id.clone());
-        let (folder, record) = (staged.folder.clone(), record.clone());
+        let (engine, record) = (Arc::clone(&self.engine), record.clone());
         let plugin = blocking(move || {
-            engine.store.prepare_folder(&id)?;
-            engine.store.swap_in(&id, &folder)?;
             let plugin = engine.activate(&record)?;
-            if engine.store.settings(&id)?.is_none() {
+            if engine.store.settings(&record.id)?.is_none() {
                 engine
                     .store
                     .save_settings(&plugin.package, &super::settings::SettingsFile::default())?;
@@ -909,21 +934,19 @@ impl Manager {
         Ok(plugin)
     }
 
-    /// Undo a failed activation.
-    async fn restore(
-        self: &Arc<Self>,
-        id: &PackageId,
-        old: Option<Entry>,
-        had_package: bool,
-        had_data: bool,
-    ) {
+    /// Take the new files out again after [`Self::put_in_place`].
+    async fn undo(&self, id: &PackageId, had_package: bool) {
+        let (engine, id) = (Arc::clone(&self.engine), id.clone());
+        if let Err(error) = blocking(move || engine.store.swap_back(&id, had_package)).await {
+            log::error!("{}", error.message);
+        }
+    }
+
+    /// Use the old files again, or leave nothing of a plugin that is new.
+    async fn restore(self: &Arc<Self>, id: &PackageId, old: Option<Entry>, is_new: bool) {
         let (engine, id) = (Arc::clone(&self.engine), id.clone());
         let restored = blocking(move || {
-            if had_package {
-                engine.store.swap_back(&id)?;
-            } else if had_data || old.is_some() {
-                engine.store.remove_package(&id)?;
-            } else {
+            if is_new {
                 engine.store.delete_data(&id)?;
             }
             Ok(old.map(|old| engine.load(old.record)))

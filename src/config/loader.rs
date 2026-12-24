@@ -143,6 +143,7 @@ fn validate_plugins(cfg: &Config, errors: &mut Vec<String>) {
     let (plugins, packages) = (&cfg.plugins, &cfg.packages);
     for (name, value) in [
         ("[plugins] max_active_jobs", u64::from(plugins.active_jobs)),
+        ("[plugins] max_queued_jobs", u64::from(plugins.queued_jobs)),
         ("[packages] max_plugin_size", packages.plugin_size),
         ("[packages] max_unpacked_size", packages.unpacked_size),
         ("[packages] max_files", u64::from(packages.files)),

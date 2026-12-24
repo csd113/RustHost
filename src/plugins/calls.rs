@@ -667,7 +667,7 @@ fn operator_files(request: &CallRequest) -> Result<Vec<Source>> {
                 slot: input.slot.clone(),
                 path: input.path.clone(),
                 media: input.media.clone().unwrap_or_else(|| known.to_owned()),
-                may_link: false,
+                is_stored: false,
             })
         })
         .collect()

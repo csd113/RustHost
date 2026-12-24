@@ -116,6 +116,10 @@ http_port = 8080
 # Jobs that run at the same time. Default: the number of CPU cores, at least 2.
 # max_active_jobs = 4
 
+# Jobs that wait until one of them ends, for all plugins together, at least 1.
+# Further jobs are refused. Jobs that run and calls between plugins do not count.
+# max_queued_jobs = 50
+
 # Limits for plugins that call other plugins: levels, calls open at once and
 # calls in total for one job, and calls open at once in the whole instance
 # (default: twice max_active_jobs).

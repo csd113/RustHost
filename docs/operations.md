@@ -34,7 +34,7 @@ Start with the generated `settings.toml`. The required top-level sections are `[
 | `identity` | `instance_name` |
 | `tls` | `enabled`, `port`, `redirect_http`, `http_port`, `manual_cert` |
 | `tls.manual_cert` | `cert_path`, `key_path` |
-| `plugins` | `max_active_jobs`, `max_call_depth`, `max_nested_per_tree`, `max_calls_per_tree`, `max_nested_calls` |
+| `plugins` | `max_active_jobs`, `max_queued_jobs`, `max_call_depth`, `max_nested_per_tree`, `max_calls_per_tree`, `max_nested_calls` |
 | `packages` | `max_plugin_size`, `max_unpacked_size`, `max_files`, `max_expansion` |
 
 The [types and defaults](../src/config/mod.rs), [validation](../src/config/loader.rs), and [generated settings](../src/config/defaults.rs) define exact accepted values. Unknown fields are rejected. Restart for all settings changes.
@@ -88,7 +88,7 @@ rusthost-cli plugin disable thing
 | Unsigned packages | Need `--trust-unverified`, or a separate yes when asked. `--yes` does not cover it |
 | Publisher | Fixed by the first installation. A package from another publisher is refused, also under the same name |
 | Dependencies | Shown before anything is installed. Optional ones are added with `--with <id>`. They are never removed for you |
-| Updates | `plugin update` checks the new version by starting it. If that fails, the previous version, its settings and its state stay in use. There is no command to go back to an older version later |
+| Updates | `plugin update` checks the new version by starting it. If that fails, the previous version, its settings and its state stay in use. If it works, the version it replaced stays in `plugins/<id>/package.previous/`, and any older one is deleted. There is no command to go back to an older version later |
 | Settings | In `plugins/<id>/settings.toml`, kept when a plugin is updated or removed. Limits have the prefix `limits.`. New values apply to the next job unless a restart is asked for |
 | Secrets | `plugin secret <id> <name>` reads the value from the terminal or a pipe and stores it in `secrets.toml`. It is never shown again |
 | Removal | `plugin remove` keeps settings, secrets and state. `plugin delete-data` deletes them |
@@ -125,7 +125,7 @@ HTTP supports GET, HEAD, and OPTIONS. Compression respects encoding negotiation;
 | Logs | Rotated at 100 MiB with five backups. If rotation or writing fails, lines are dropped, retried about once a second, and reported on standard error and in the console log view |
 | Access logs / display / key input | Bounded queues of 4,096 records / 1,000 messages / 64 keys |
 | Certificate and key files | At most 1 MiB each |
-| Plugin jobs | One per plugin and one per CPU core in total, at least two; others wait, and a full queue refuses. Ten minutes and 4 GiB of output per job |
+| Plugin jobs | One per plugin and one per CPU core in total, at least two; others wait, at most 50 for all plugins together (`[plugins] max_queued_jobs`, at least 1), and further ones are refused. Ten minutes and 4 GiB of output per job |
 | Plugin requests | Two at a time per plugin, ten seconds each; never queued |
 | Calls between plugins | Four levels, four open at once and 64 in total for one first call |
 | Plugin messages | 1 MiB; larger data travels as files |

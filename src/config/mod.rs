@@ -249,6 +249,10 @@ pub struct PluginsConfig {
     /// Jobs that run at the same time, calls between plugins not counted.
     #[serde(rename = "max_active_jobs")]
     pub active_jobs: u32,
+    /// Jobs that wait for a free slot, for all plugins together. Neither jobs
+    /// that run nor calls between plugins count.
+    #[serde(rename = "max_queued_jobs")]
+    pub queued_jobs: u32,
     /// Levels of plugins calling plugins below the first call.
     #[serde(rename = "max_call_depth")]
     pub call_depth: u32,
@@ -268,6 +272,7 @@ impl Default for PluginsConfig {
         let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
         Self {
             active_jobs: u32::try_from(cores).unwrap_or(u32::MAX).max(2),
+            queued_jobs: 50,
             call_depth: 4,
             nested_per_tree: 4,
             calls_per_tree: 64,

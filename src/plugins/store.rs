@@ -1,7 +1,10 @@
 //! The folder of each plugin, and the swap that activates a package.
 //!
-//! `install.toml` is written last. Until then the old package is in
-//! `package.previous/`, so an interrupted update is undone at the next start.
+//! An update moves the active package to `package.previous/`, where it stays as
+//! the last working version. `install.toml` is written once the new version has
+//! started. Until then the package that was in `package.previous/` before waits
+//! in `package.older/`, so a failed or interrupted update leaves both versions
+//! as they were.
 
 use std::{
     collections::BTreeSet,
@@ -10,7 +13,7 @@ use std::{
 };
 
 use rusthost_package::{
-    Version,
+    Error as PackageError, Version,
     container::{
         ContainerLimits,
         sums::{SUMS, sha256},
@@ -30,6 +33,7 @@ use crate::storage::{files, private_dir::restrict_to_owner};
 
 const PACKAGE: &str = "package";
 const PREVIOUS: &str = "package.previous";
+const OLDER: &str = "package.older";
 const RECORD: &str = "install.toml";
 const SETTINGS: &str = "settings.toml";
 const SECRETS: &str = "secrets.toml";
@@ -255,11 +259,19 @@ impl Store {
     }
 
     /// Put `staged` in place and keep the active package as the previous one.
+    /// If this fails, everything is as before. Otherwise [`Self::finish_swap`]
+    /// or [`Self::swap_back`] has to follow.
     pub fn swap_in(&self, id: &PackageId, staged: &Path) -> Result<()> {
-        let (package, previous) = (self.package_dir(id), self.folder(id).join(PREVIOUS));
+        let folder = self.folder(id);
+        let (package, previous) = (folder.join(PACKAGE), folder.join(PREVIOUS));
+        let replaces = package.exists();
         let swap = || {
-            if package.exists() {
-                remove_dir(&previous)?;
+            if replaces {
+                if previous.exists() {
+                    let older = folder.join(OLDER);
+                    remove_dir(&older)?;
+                    fs::rename(&previous, &older)?;
+                }
                 fs::rename(&package, &previous)?;
             }
             fs::rename(staged, &package)
@@ -271,39 +283,81 @@ impl Store {
                 ""
             };
             // Whatever was moved goes back, so the old version stays usable.
-            if !package.exists()
-                && let Err(error) = self.swap_back(id)
-            {
+            let undone = if replaces && !package.exists() {
+                self.swap_back(id, true)
+            } else {
+                self.bring_back_older(id)
+                    .map_err(failed("The previous version could not be kept"))
+            };
+            if let Err(error) = undone {
                 log::error!("Plugin {id}: {}", error.message);
             }
             failed("The new version could not be moved into place")(format!("{error}{hint}"))
         })
     }
 
-    /// The new package works, so the previous one is no longer needed.
-    pub fn finish_swap(&self, id: &PackageId) {
-        if let Err(error) = remove_dir(&self.folder(id).join(PREVIOUS)) {
-            log::warn!("Plugin {id}: the previous version could not be deleted: {error}");
+    /// The new package works and is recorded. Keep the one it replaced as the
+    /// only previous version if `worked` recognises its digest. A package that
+    /// is damaged or was never installed does not push out the last good one.
+    ///
+    /// Blocking: it checks every file of the previous package.
+    pub fn finish_swap(&self, id: &PackageId, worked: impl FnOnce(&str) -> bool) {
+        let folder = self.folder(id);
+        let previous = folder.join(PREVIOUS);
+        let keep = if previous.exists() {
+            match PluginPackage::open(&previous, &self.limits) {
+                Ok(package) => worked(&package.digest()),
+                Err(PackageError::Invalid(_)) => false,
+                Err(PackageError::Io(error)) => {
+                    // It may be fine, so nothing is deleted. The next start
+                    // tries again.
+                    log::warn!("Plugin {id}: the previous version could not be read: {error}");
+                    return;
+                }
+            }
+        } else {
+            false
+        };
+        let settled = if keep {
+            remove_dir(&folder.join(OLDER))
+        } else {
+            remove_dir(&previous).and_then(|()| self.bring_back_older(id))
+        };
+        if let Err(error) = settled {
+            log::warn!("Plugin {id}: an old version could not be deleted: {error}");
         }
     }
 
-    /// Undo [`Self::swap_in`].
-    pub fn swap_back(&self, id: &PackageId) -> Result<()> {
-        let (package, previous) = (self.package_dir(id), self.folder(id).join(PREVIOUS));
+    /// Undo a complete [`Self::swap_in`]. `replaced` says whether there was an
+    /// active package, which is the previous one now.
+    pub fn swap_back(&self, id: &PackageId, replaced: bool) -> Result<()> {
+        let folder = self.folder(id);
         let restore = || {
-            if previous.exists() {
-                remove_dir(&package)?;
-                fs::rename(&previous, &package)?;
+            let package = folder.join(PACKAGE);
+            remove_dir(&package)?;
+            if replaced {
+                fs::rename(folder.join(PREVIOUS), &package)?;
             }
-            Ok::<_, io::Error>(())
+            self.bring_back_older(id)
         };
         restore().map_err(failed("The previous version could not be restored"))
     }
 
-    /// Delete the package and keep settings, secrets and state.
+    fn bring_back_older(&self, id: &PackageId) -> io::Result<()> {
+        let folder = self.folder(id);
+        let (previous, older) = (folder.join(PREVIOUS), folder.join(OLDER));
+        if older.exists() && !previous.exists() {
+            fs::rename(older, previous)?;
+        }
+        Ok(())
+    }
+
+    /// Delete the package and its previous version, and keep settings, secrets
+    /// and state.
     pub fn remove_package(&self, id: &PackageId) -> Result<()> {
-        remove_dir(&self.package_dir(id))
-            .and_then(|()| remove_dir(&self.folder(id).join(PREVIOUS)))
+        [PACKAGE, PREVIOUS, OLDER]
+            .iter()
+            .try_for_each(|name| remove_dir(&self.folder(id).join(name)))
             .map_err(failed("The package could not be deleted"))
     }
 
@@ -312,10 +366,12 @@ impl Store {
         remove_dir(&self.folder(id)).map_err(failed("The plugin's data could not be deleted"))
     }
 
-    /// Undo an update that was interrupted before its record was written.
+    /// Undo an update that was interrupted before its record was written, or
+    /// complete it if only the cleanup is missing.
     ///
     /// # Errors
-    /// Fails if neither package matches the record.
+    /// Fails if neither package matches the record. A previous version is not
+    /// a replacement for damaged files.
     pub fn recover(&self, record: &Record) -> Result<()> {
         let folder = self.folder(&record.id);
         let matches = |name: &str| {
@@ -323,7 +379,9 @@ impl Store {
                 .is_ok_and(|sums| sha256(&sums) == record.digest)
         };
         if matches(PACKAGE) {
-            self.finish_swap(&record.id);
+            if folder.join(OLDER).exists() {
+                self.finish_swap(&record.id, |_digest| true);
+            }
             return Ok(());
         }
         if matches(PREVIOUS) {
@@ -332,7 +390,7 @@ impl Store {
                 record.id,
                 record.version
             );
-            return self.swap_back(&record.id);
+            return self.swap_back(&record.id, true);
         }
         Err(refuse(
             super::failure::PACKAGE_INVALID,

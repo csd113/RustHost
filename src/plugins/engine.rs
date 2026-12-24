@@ -91,7 +91,7 @@ impl Engine {
             .map_err(failed("The plugins folder could not be prepared"))?;
         let engine = Arc::new(Self {
             sources: Mutex::new(Sources::load(cache)?),
-            scheduler: Scheduler::new(config.plugins.active_jobs),
+            scheduler: Scheduler::new(&config.plugins),
             jobs: Jobs::default(),
             nested_open: Arc::new(AtomicU32::new(0)),
             entries: RwLock::default(),

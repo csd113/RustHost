@@ -928,7 +928,7 @@ Shared error codes: `invalid-arguments`, `unknown-operation`, `not-approved`, `n
 Large data never travels as JSON.
 
 - Each job gets a private folder with `in/`, `out/` and `work/`. The plugin sees neither original names nor `app-data/` paths.
-- Inputs appear in `in/` as hard links on Unix, where stored files have mode `0400`, so a faulty plugin cannot alter the original in place. On Windows, and where links are unavailable, they are copies.
+- Inputs appear in `in/` as hard links on Unix, where stored files have mode `0400`, so a faulty plugin cannot alter the original in place. On Windows, and where links are unavailable, they are copies. So are files that a plugin passes on from its `work/` or `out/`, because it may still change them; they keep their mode.
 - The plugin writes only to `out/` and `work/`.
 - On success the host checks each declared output: a regular file inside `out/`, a declared slot, an allowed media type and size. It then moves the files into the caller's store and records them with the job result in one transaction. The caller sees all outputs or none.
 - The host measures the folder during the job and stops a plugin that exceeds `max_output_bytes`.
@@ -1068,7 +1068,7 @@ Managed downloads must be signed inside as well, by the same key as the catalogu
 
 An `.rhp` copied into `plugins/`, or unpacked by hand into `plugins/<plugin-id>/package/`, is listed as "found, not installed". It goes through the same validation and approval.
 
-**Update.** Checking and installing are separate actions. After confirmation, RustHost drains the plugin, moves `package/` to `package.previous/`, activates the new version and waits for `ready`. If that fails, the previous version comes back. `install.toml` records the active package digest and is replaced only after `ready`; at startup, a `package/` that does not match it is replaced by `package.previous/`. A plugin must not change its `state/` in a way the previous version cannot read before it has reported `ready`. Core and other plugins keep running.
+**Update.** Checking and installing are separate actions. After confirmation, RustHost drains the plugin, moves `package/` to `package.previous/`, activates the new version and waits for `ready`. If that fails, the previous version comes back. After a successful update, `package.previous/` stays, and the version that was in it before is deleted; until then it is set aside in `package.older/`, so a failed update leaves both versions as they were. Files that do not match their `package.sums` are never kept as the previous version. `install.toml` records the active package digest and is replaced only after `ready`; at startup, a `package/` that does not match it is replaced by `package.previous/`. A plugin must not change its `state/` in a way the previous version cannot read before it has reported `ready`. Core and other plugins keep running.
 
 **Disable and remove** list the affected application features and dependent plugins first. The operator may proceed anyway. The application then gets `disabled` or `not-installed` errors, or becomes `unavailable` if the plugin was required. Removal keeps settings, secrets and state; deleting those is a separate confirmed action.
 
@@ -1235,8 +1235,11 @@ Application limit keys, in table order: `handler_time`, `request_timeout`, `hand
 | Job deadline | Plugin | From its manifest | Elapsed time. Cancelled at the deadline, killed after the grace period (9.6) |
 | Job output size | Plugin | 4 GiB | Checked during and after the job |
 | Active root jobs, all plugins | `settings.toml` `[plugins]`, `max_active_jobs` | Number of CPU cores, at least 2 | Strict |
+| Queued root jobs, all plugins | `settings.toml` `[plugins]`, `max_queued_jobs` | 50; at least 1 | Strict |
 | Nested calls | `settings.toml` `[plugins]` | See 9.7 | Strict |
 | Plugin memory or CPU ceiling | — | — | Not enforced. No portable method; shown in monitoring |
+
+The two queue limits are independent. The application's `max_queued_jobs` bounds what one application may have waiting. The one in `[plugins]` bounds every root job that waits in the instance, whoever started it, and an application's jobs count against both. Only waiting counts: a job that can start at once is accepted while the queue is full, and nested calls never use a place in it.
 
 An application cannot raise its own limits. A full queue returns `queue-full` at once. Jobs start in order within a plugin, and plugins take turns, so a long video queue does not delay an image. Messages name the limit, its value and where to change it.
 

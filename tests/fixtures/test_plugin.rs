@@ -4,6 +4,7 @@
 use std::{
     error::Error,
     fs,
+    io::Write as _,
     path::Path,
     time::{Duration, Instant},
 };
@@ -38,7 +39,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let text = fs::read_to_string(package.join("plugin.toml"))?;
     let manifest = PluginManifest::parse_source(&text)?;
     let version = manifest.version.to_string();
-    // `convert` uses the first operation that is asked for, and `relay` the last.
+    // `convert` and `revise` use the first operation that is asked for, and
+    // `relay` the last.
     let others: Vec<String> = manifest
         .plugins
         .iter()
@@ -65,6 +67,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             Some("work") => plugin.job(id, |call: &Call, args| work(call, &args)),
             Some("break") => plugin.job(id, break_off),
             Some("convert") => plugin.job(id, move |call, args| convert(call, &args, &first)),
+            Some("revise") => plugin.job(id, move |call, args| revise(call, &args, &first)),
             Some("watch") => plugin.service(id, watch),
             _ => return Err(format!("{id} has no behaviour in this fixture").into()),
         };
@@ -142,6 +145,28 @@ fn convert(call: &Call, args: &Amount, other: &str) -> Result<Amount, CallError>
     let made = reply.output(call.job_dir()?, "copy");
     let made = made.ok_or_else(|| failed("no file came back"))?;
     fs::copy(made, call.output("copy", "copy.txt", "text/plain")?).map_err(failed)?;
+    Ok(reply.result)
+}
+
+/// Pass a draft to another plugin, then go on writing to the same file. Deliver
+/// what came back and the final draft.
+fn revise(call: &Call, args: &Amount, other: &str) -> Result<Amount, CallError> {
+    let draft = call.job_dir()?.join("work").join("draft.txt");
+    fs::write(&draft, "draft").map_err(failed)?;
+    let nested = call.nested(other).args(args);
+    let reply = nested
+        .input("source", "work/draft.txt", "text/plain")
+        .send::<Amount>()?;
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&draft)
+        .map_err(failed)?;
+    file.write_all(b", revised").map_err(failed)?;
+    let made = reply.output(call.job_dir()?, "copy");
+    let made = fs::read_to_string(made.ok_or_else(|| failed("no file came back"))?);
+    let draft = fs::read_to_string(&draft).map_err(failed)?;
+    let text = format!("{}; {draft}", made.map_err(failed)?);
+    fs::write(call.output("copy", "copy.txt", "text/plain")?, text).map_err(failed)?;
     Ok(reply.result)
 }
 

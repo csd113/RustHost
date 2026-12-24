@@ -14,9 +14,7 @@ use rusthost_package::id::PackageId;
 use tokio::sync::oneshot;
 
 use super::failure::{CallError, Result, code};
-
-/// First calls that may wait at once. Provisional.
-const MAX_QUEUED: usize = 50;
+use crate::config::PluginsConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
@@ -76,6 +74,8 @@ struct State {
 
 pub struct Scheduler {
     max_active_jobs: u64,
+    /// First jobs that may wait at once, for all plugins together.
+    max_queued_jobs: u32,
     state: Mutex<State>,
 }
 
@@ -111,9 +111,10 @@ impl Waiting {
 }
 
 impl Scheduler {
-    pub fn new(max_active_jobs: u32) -> Arc<Self> {
+    pub fn new(limits: &PluginsConfig) -> Arc<Self> {
         Arc::new(Self {
-            max_active_jobs: u64::from(max_active_jobs),
+            max_active_jobs: u64::from(limits.active_jobs),
+            max_queued_jobs: limits.queued_jobs,
             state: Mutex::new(State {
                 lanes: BTreeMap::new(),
                 active_jobs: 0,
@@ -147,29 +148,37 @@ impl Scheduler {
         }
     }
 
-    /// Queue a first job.
+    /// Start a first job, or queue it if no slot is free.
     ///
     /// # Errors
-    /// Fails at once if too many are waiting already.
+    /// Fails at once if it would have to wait and too many do already.
     pub fn root_job(self: &Arc<Self>, plugin: &PackageId) -> Result<Waiting> {
         let (waiter, waiting) = oneshot::channel();
         let mut state = self.lock();
-        let mut queued = 0_usize;
-        for lane in state.lanes.values_mut() {
-            lane.root_jobs.retain(|waiter| !waiter.is_closed());
-            queued = queued.saturating_add(lane.root_jobs.len());
-        }
-        if queued >= MAX_QUEUED {
-            return Err(CallError::retryable(
-                code::QUEUE_FULL,
-                format!("{MAX_QUEUED} jobs are waiting already; try again later"),
-            ));
-        }
         if let Some(lane) = state.lanes.get_mut(plugin) {
             lane.root_jobs.push_back(waiter);
         }
+        // What can run now does not wait, so it is not counted.
+        let started: Vec<_> = std::iter::from_fn(|| state.next(self.max_active_jobs)).collect();
+        // Jobs of one plugin start in order: if this one waits, it is the last.
+        let is_refused = state.queued_jobs() > u64::from(self.max_queued_jobs)
+            && state
+                .lanes
+                .get_mut(plugin)
+                .is_some_and(|lane| lane.root_jobs.pop_back().is_some());
         drop(state);
-        self.dispatch();
+        for (waiter, taken) in started {
+            self.grant(waiter, taken);
+        }
+        if is_refused {
+            return Err(CallError::retryable(
+                code::QUEUE_FULL,
+                format!(
+                    "[plugins] max_queued_jobs = {} is reached; try again later",
+                    self.max_queued_jobs
+                ),
+            ));
+        }
         Ok(Waiting(waiting))
     }
 
@@ -221,10 +230,14 @@ impl Scheduler {
             let Some((waiter, taken)) = next else {
                 return;
             };
-            // The lock is free again: if the waiter just left, its permit is
-            // dropped here, and that locks too.
-            drop(waiter.send(Arc::clone(self).permit(taken)));
+            self.grant(waiter, taken);
         }
+    }
+
+    /// Call this without the lock: if the waiter just left, its permit is
+    /// dropped here, and that locks too.
+    fn grant(self: &Arc<Self>, waiter: Waiter, taken: Taken) {
+        drop(waiter.send(Arc::clone(self).permit(taken)));
     }
 }
 
@@ -252,6 +265,15 @@ impl State {
         if taken.counted {
             self.active_jobs = self.active_jobs.saturating_sub(1);
         }
+    }
+
+    /// First jobs that wait, without those whose caller has left.
+    fn queued_jobs(&mut self) -> u64 {
+        self.lanes.values_mut().fold(0, |queued, lane| {
+            lane.root_jobs.retain(|waiter| !waiter.is_closed());
+            let waiting = u64::try_from(lane.root_jobs.len()).unwrap_or(u64::MAX);
+            queued.saturating_add(waiting)
+        })
     }
 
     /// Take the slots for the next call that may start.

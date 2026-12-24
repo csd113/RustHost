@@ -19,6 +19,9 @@ use crate::storage::{files, private_dir::restrict_to_owner};
 const IN: &str = "in";
 const OUT: &str = "out";
 const WORK: &str = "work";
+/// The mode of every input: nobody writes to it, not even its owner.
+#[cfg(unix)]
+const READ_ONLY: u32 = 0o400;
 
 /// Deleted when dropped.
 pub struct JobFolder {
@@ -31,9 +34,10 @@ pub struct Source {
     pub slot: String,
     pub path: PathBuf,
     pub media: String,
-    /// Written by a plugin, so it may be linked instead of copied. Files of the
-    /// operator are always copied, because linking would change their mode.
-    pub may_link: bool,
+    /// An input that `RustHost` stored for another job. Nothing writes to it
+    /// any more, so it may be linked. Everything else is copied: the operator's
+    /// files, and what a plugin wrote and may still change.
+    pub is_stored: bool,
 }
 
 /// A checked output file.
@@ -74,11 +78,12 @@ impl JobFolder {
                 // The plugin does not learn the original name.
                 let relative = format!("{IN}/{}", index.saturating_add(1));
                 let target = self.path.join(&relative);
-                if !(source.may_link && link(&source.path, &target)) {
+                if !(source.is_stored && link(&source.path, &target)) {
                     fs::copy(&source.path, &target)?;
+                    // Only ever the mode of the copy.
+                    #[cfg(unix)]
+                    make_read_only(&target)?;
                 }
-                #[cfg(unix)]
-                make_read_only(&target)?;
                 Ok(JobInput {
                     slot: source.slot.clone(),
                     path: relative,
@@ -139,7 +144,7 @@ impl JobFolder {
                     slot: input.slot.clone(),
                     path: self.resolve(&input.path, &[IN, WORK, OUT])?,
                     media: input.media.clone(),
-                    may_link: true,
+                    is_stored: Path::new(&input.path).starts_with(IN),
                 })
             })
             .collect()
@@ -290,10 +295,15 @@ fn free_name(folder: &Path, name: &str) -> io::Result<PathBuf> {
     Err(io::ErrorKind::AlreadyExists.into())
 }
 
-/// Hard links share the mode, so a plugin cannot change the original in place.
+/// Hard links share content and mode. Only a file that is read-only already is
+/// linked, so neither side changes for the other.
 #[cfg(unix)]
 fn link(source: &Path, target: &Path) -> bool {
-    fs::hard_link(source, target).is_ok()
+    use std::os::unix::fs::PermissionsExt as _;
+    let is_read_only = fs::symlink_metadata(source).is_ok_and(|metadata| {
+        metadata.is_file() && metadata.permissions().mode() & 0o7777 == READ_ONLY
+    });
+    is_read_only && fs::hard_link(source, target).is_ok()
 }
 
 #[cfg(not(unix))]
@@ -304,7 +314,7 @@ const fn link(_source: &Path, _target: &Path) -> bool {
 #[cfg(unix)]
 fn make_read_only(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o400))
+    fs::set_permissions(path, fs::Permissions::from_mode(READ_ONLY))
 }
 
 /// Files that vanish while counting are simply not counted.
@@ -325,3 +335,7 @@ fn folder_size(folder: &Path) -> u64 {
     }
     total
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugins/job_files.rs"]
+mod tests;
