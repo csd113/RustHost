@@ -77,6 +77,7 @@ pub fn install_request() -> Result<PrepareRequest> {
     Ok(PrepareRequest {
         wanted: vec![Wanted::Plugin {
             id: plugin_id()?,
+            version: None,
             source: None,
         }],
         refresh: true,

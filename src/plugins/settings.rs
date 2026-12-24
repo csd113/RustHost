@@ -206,6 +206,13 @@ impl SettingsFile {
         problems
     }
 
+    /// Names of saved values that this version does not know.
+    pub fn unused(&self, package: &PluginPackage) -> Vec<String> {
+        let is_known = |name: &str| properties(package).any(|(known, _)| known == name);
+        let names = self.settings.keys().filter(|name| !is_known(name));
+        names.cloned().collect()
+    }
+
     pub fn effective(&self, package: &PluginPackage, secrets: &Secrets) -> Effective {
         Effective {
             limits: LimitKey::ALL

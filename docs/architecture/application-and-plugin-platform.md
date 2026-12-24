@@ -1,10 +1,10 @@
 # Application and plugin platform specification
 
-> **Status: approved design. Checkpoint 1 ([#62](https://github.com/csd113/RustHost/issues/62)) and the core part of checkpoint 2 ([#68](https://github.com/csd113/RustHost/issues/68)) are implemented**: packages, plugins and their management from the command line and the terminal console, and Tor hosting through the Arti plugin. Applications, the web console and official, signed plugin releases do not exist yet. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions are listed in [section 14](#14-approved-decisions).
+> **Status: approved design. Checkpoint 1 ([#62](https://github.com/csd113/RustHost/issues/62)) and the core part of checkpoint 2 ([#68](https://github.com/csd113/RustHost/issues/68)) are implemented**: packages, plugins and their management from the command line and the terminal console, and Tor hosting through the Arti plugin. Applications, the web console and official, signed plugin releases do not exist yet. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions, and what was amended or added since, are listed in [section 14](#14-approved-decisions).
 
 This document defines how RustHost packages and runs web applications (`.rha`), how it installs and supervises native plugins (`.rhp`), and the one contract that connects them. It covers [#58](https://github.com/csd113/RustHost/issues/58) (runtime), [#62](https://github.com/csd113/RustHost/issues/62) (plugins), [#64](https://github.com/csd113/RustHost/issues/64) (application packages), [#39](https://github.com/csd113/RustHost/issues/39) (administration) and [#68](https://github.com/csd113/RustHost/issues/68) (Arti).
 
-**Must**, **must not** and **may** are requirements. Examples are illustrative, but field names, paths and message shapes in them are the contract. Values marked *provisional* are alpha defaults to be tuned at the checkpoints in [section 12](#12-implementation-checkpoints); they are not part of the public contract.
+**Must**, **must not** and **may** are requirements. Examples are illustrative, but field names, paths and message shapes in them are the contract. Values marked *provisional* are alpha defaults to be tuned at the checkpoints in [section 12](#12-implementation-checkpoints); they are not part of the public contract. Text that was added after the approval is not approved because it stands here: [14.3](#143-edits-after-the-approval) lists it.
 
 **Contents**
 
@@ -31,12 +31,12 @@ This document defines how RustHost packages and runs web applications (`.rha`), 
 
 | Website | Needs `.rha`? | Needs |
 | --- | --- | --- |
-| Static HTML, CSS, JS, images, downloads, browser-only WebAssembly/WebGPU games | No | Files in `site/`. No manifest, plugin, database or setting |
-| Dynamic site with server-side handlers and a database | No | An unpacked application folder in `site/`, with `app.toml`, and operator approval of its capabilities |
+| Static HTML, CSS, JS, images, downloads, browser-only WebAssembly/WebGPU games | No | Files in `site/`. No manifest, plugin, database or setting. This is the default |
+| Dynamic site with server-side handlers and a database | No | An unpacked application folder with `app.toml`, which the operator activates by approving it. The file alone changes nothing; see 7.1 |
 | Dynamic site that uses optional features such as image conversion | No | The same, plus the installed and enabled plugin |
 | Any of the above, distributed as one file | Yes | The same folder, packed as `.rha` |
 
-`.rha` is a distribution container, not a second runtime. The manifest decides what an application can do; the file extension does not. Browser JavaScript and WebAssembly are ordinary public files. They reach the database or a plugin only through routes the application defines.
+`.rha` is a distribution container, not a second runtime. The manifest decides what an application can do; the file extension does not. Whether an application runs at all is a decision of the operator, never of the files. Browser JavaScript and WebAssembly are ordinary public files. They reach the database or a plugin only through routes the application defines.
 
 ### 1.2 Parts
 
@@ -74,7 +74,7 @@ Four rules hold everywhere:
 | Image or video conversion, email, search | No | No | Yes |
 | Native code, shell commands, host file paths, raw sockets | No | Never available to applications | Only inside a plugin the operator trusts |
 | Server-side GPU | No | No | Only if a plugin provides it |
-| WebSockets, server-sent events, streaming generated responses | No | Not in the first release; poll instead | Same |
+| WebSockets, server-sent events, streaming generated responses | No | Planned after the basic runtime ([checkpoint 8](#checkpoint-8-real-time-applications)). Not available yet; poll until then | Same |
 
 ### 1.4 Versions, schemas and migrations
 
@@ -110,7 +110,7 @@ Versions were checked on 2026-12-24. Exact pins are chosen when each checkpoint 
 | WASM engine | **Wasmtime**, current LTS line (48.x) | See 2.1 |
 | Application ABI | **WebAssembly Component Model**, with a RustHost-owned WIT package | Typed, language-neutral, no hand-written pointer ABI |
 | Handler target for Rust authors | `wasm32-wasip2` | Stock `cargo build` emits a component; no extra packaging tool |
-| Container | ZIP, using the `zip` crate with only a deflate backend enabled | Standard; opens in any archive tool |
+| Container | ZIP. Core reads it with its own strict reader in `rusthost-package`; the `zip` crate, with only a deflate backend, writes it in `rusthost-pack` | Standard; opens in any archive tool. A general reader accepts more than 4.1 allows |
 | Hashing | SHA-256, via the `ring` already used by core | No new dependency |
 | Signatures | **minisign**, Ed25519 prehashed; `minisign-verify` in core | Documented format, standard signing tool, small verifier with no dependencies. Core never signs |
 | Plugin control channel | Length-prefixed JSON over the child's stdin and stdout | Portable, private, closes when either side dies |
@@ -168,7 +168,7 @@ rusthost-data/
   settings.toml                    operator; instance settings
   site/                            the single active deployment
     index.html …                     ordinary static site, or:
-    app.toml, public/, handlers/, …  unpacked application
+    app.toml, public/, handlers/, …  unpacked application, once activated
   app-data/
     <app-id>/                      private; survives updates and removal
       owner.toml                     app ID, publisher key, last app version
@@ -180,16 +180,18 @@ rusthost-data/
     <plugin-id>/
       package/                       replaceable, exactly as in the .rhp
       package.previous/              last working version, kept for rollback
+      package.older/                 only during an update; see 10.4
       install.toml                   version, source, publisher key, digest, enabled, approvals
       settings.toml                  operator's limits and plugin settings
       secrets.toml                   operator-supplied plugin secrets
       state/                         the plugin's own data, keys and identity
+      state.before/                  only during a downgrade; see 10.4
   runtime/                         RustHost's own; safe to inspect, not to edit
     instance.lock
     control/                         operator control socket
     admin/                           administrator password hash
-    app/                             deployment record, staging, rollback, cache
-    plugins/                         staged packages, cached catalogues
+    app/                             activation state, staging, rollback, cache
+    plugins/                         staged packages, cached catalogues, trusted sources and keys
     jobs/<job-id>/                   in/ out/ work/; emptied at startup
     logs/  tls/
 ```
@@ -197,10 +199,11 @@ rusthost-data/
 Rules:
 
 - Everything outside the served part of `site/` is private. It is owner-only (`0700` directories, `0600` files, or the equivalent Windows ACL through the existing `restrict_to_owner`).
-- `site/` means the configured `[site] directory`; `site` is the default. It is served whole for a static site. If `site/` contains `app.toml` in any letter case, only `site/public/` is ever served. If that manifest is invalid, every site request gets `503` with a diagnostic in the console. It never falls back to static serving.
+- `site/` means the configured `[site] directory`; `site` is the default. It is served whole as a static site unless the operator activated an application. RustHost reads the mode from its own record in `runtime/app/` and never infers it from files: an `app.toml` that happens to be in `site/` is an ordinary file.
+- Once activation was requested, only approved files below `site/public/` are served, until the operator returns to static hosting. An invalid manifest, unsafe content, a missing required capability or a damaged record gives every site request `503`, with a diagnostic in the console. RustHost never falls back to static serving, which would publish handlers, migrations and private assets.
 - A `.rha` file directly in the root of `site/` is never served. Deeper ones are ordinary downloads.
 - Secrets never enter packages, catalogues, logs, exports or reports.
-- `runtime/instance.lock` is held while an instance runs, so two processes cannot share a data directory. Core has no such lock today.
+- `runtime/instance.lock` is held while an instance runs, so two processes cannot share a data directory.
 - Staging and `site/` must be on one filesystem, because activation uses renames. Installation checks this first and refuses with an explanation.
 
 ---
@@ -386,7 +389,7 @@ There is no capability for host paths, processes or raw sockets. Reading its own
 
 ### 5.4 Approval
 
-A dynamic application runs only after an operator approves its capabilities and plugin operations.
+A dynamic application runs only after an operator activates it and approves its capabilities and plugin operations. Finding or staging a package grants nothing.
 
 - A grant covers one capability, or one plugin operation from one publisher within one version range. There are no prompts per call.
 - An update that adds or widens a grant needs new approval before activation. Removing one does not.
@@ -420,6 +423,8 @@ A dynamic application runs only after an operator approves its capabilities and 
 - it cannot interrupt core's own host functions, which have their own limits. While the guest waits for a host call its allowance is paused. It continues afterwards with what was left, so waiting for the database is not charged and calling the host does not earn more time.
 
 The total request timer takes effect at the same yield points and during host waits, so it is approximate too. Fuel counts executed instructions and would be repeatable, but costs more at run time. It is not used in the first release.
+
+These rules describe the basic runtime. Calls that last longer than one response, such as a WebSocket, come later with limits of their own; see 6.9.
 
 ### 6.2 Routing order
 
@@ -512,6 +517,8 @@ world app {
 
 `call` runs an immediate operation. `start` queues a job. `then` names a task from the manifest that runs once when the job reaches any final state, with the payload `{"job":"<job-id>"}`; the task reads the outcome through `status`. Operation IDs and JSON arguments are plain data, so a new plugin operation needs no change to this file.
 
+The basic API answers a request with one complete response. It must leave room for 6.9: later kinds of response arrive as further interfaces and optional exports next to `handle`, so an application built without them keeps working. Core therefore must not assume that every request ends when `handle` returns, and must keep the parts that send a body separate from the parts that call the guest.
+
 An import whose capability was not approved still links; its functions return `not-approved`. That lets optional features degrade without a second build of the application.
 
 ### 6.4 Database and files
@@ -559,19 +566,47 @@ A later `rusthost-javascript` plugin ([Plugins #13](https://github.com/csd113/Ru
 
 `api = "1.0"` means major 1, minor 0. A host runs an application if the major matches and the host's minor is at least as high. After the first public release, an addition needs a higher minor and anything else a higher major, each with Connor's approval. Until then, 1.0 is revised in place (1.4).
 
+### 6.9 Later: real-time applications
+
+WebSockets, server-sent events and streamed responses are approved for a later checkpoint, after the basic runtime works. **Nothing of this is implemented, and no dependency is added for it before then.** The interface is designed at that checkpoint. Whatever its form, it must meet these requirements:
+
+| Concern | Requirement |
+| --- | --- |
+| Declaration | A route states in the manifest that it streams or accepts WebSockets. The approval preview shows it. Until the checkpoint, such a manifest is refused as unknown |
+| Backpressure | Every connection has a small, bounded buffer in each direction. A guest that writes faster than its visitor reads waits, without holding a Tokio worker or a database connection. A visitor who reads nothing is disconnected after a limit. Core never buffers without a bound, for one connection or for all together |
+| Cancellation | A visitor who leaves, an update, a removal or a shutdown ends the call promptly. The guest can observe it at its next host call and is stopped after a grace period. Open transactions roll back and temporary files are deleted |
+| Budgets | Open streams and sockets have their own operator limits, per application and in total, and do not use up `max_concurrent_requests`. Message size, message rate, idle time, total duration and the memory of waiting instances are limited. The handler time of 6.1 applies to each piece of work, not to the time a connection is open |
+| Isolation | One connection cannot read another's memory. Messages between connections go through a host interface limited to the same application, never through shared guest memory. The checks of 6.5 apply when a connection opens: a WebSocket needs a matching `Origin`, and a revoked session ends its connections. Core still tells the guest no client address |
+| Responsiveness | Ordinary pages, `/health`, administration, plugins and shutdown stay responsive while every permitted stream is open or stalled |
+| Tor and other ingress | The same behaviour through `site-ingress`, with the same limits |
+
+Until then an application polls, for example the status of a job.
+
 ---
 
 ## 7. Application lifecycle
 
 ### 7.1 Site states
 
-| State | Meaning | Initial install allowed |
-| --- | --- | --- |
-| `empty` | `site/` is empty, or holds only the generated placeholder, byte for byte | Yes |
-| `static` | Any other content without `app.toml` | No |
-| `awaiting-approval` | A valid application is staged or unpacked, not yet approved | No; approve or discard it |
-| `active` | An approved application is running | No; use Update |
-| `unavailable` | Installed, but it cannot run: a missing plugin, a failed migration, an invalid manifest | No; repair, update or remove |
+**Static hosting is the default, and only the operator changes it.** The mode is a record in `runtime/app/deployment.toml`. Without that record the site is static, whatever the folder contains.
+
+| State | Meaning | Served | Initial install allowed |
+| --- | --- | --- | --- |
+| `empty` | No record. `site/` is empty, or holds only the generated placeholder, byte for byte | `site/` | Yes |
+| `static` | No record. Any other content, with or without an `app.toml` | `site/`, whole | No |
+| `awaiting-approval` | A valid package is staged in `runtime/app/` and not yet approved. The site is unchanged | As before | No; approve or discard it |
+| `requested` | The operator asked to activate the application that is unpacked in `site/`, and it is being checked and previewed | Nothing: `503` | No; approve or cancel |
+| `active` | An approved application is running | Approved files in `site/public/`, and its routes | No; use Update |
+| `unavailable` | Activated, but it cannot run: a missing plugin or capability, a failed migration, an invalid manifest, unsafe content, another app ID in `site/`, a damaged record | Nothing: `503` | No; repair, update or remove |
+
+Activation is one of two deliberate actions:
+
+- **Installing a package**, and approving its preview (7.2). Its files reach `site/` only at the commit point of 7.4.
+- **Approving an unpacked application** with `rusthost-engine app approve`, or the same action in the TUI or the console. The record says `requested` before anything in `site/` is trusted, and `active` after the operator confirmed the identity, capabilities and plugin operations.
+
+An `app.toml` in a static site causes a note in the console and in `status`: the site is served as it is, including that file, and this is how to activate an application. It changes neither the mode nor the served folder. The note and the documentation recommend to activate an application before anything secret is in its folder, because a folder in a static site is public.
+
+Cancelling a request, or removing an application, returns to static hosting. Both are explicit. If `site/` still holds an unpacked application, RustHost warns that its handlers, migrations and assets become ordinary public files, and asks again.
 
 The placeholder check compares against `PLACEHOLDER_HTML` in [`first_run.rs`](../../src/lifecycle/first_run.rs). Operating-system clutter such as `.DS_Store` does not count as content.
 
@@ -579,7 +614,7 @@ The placeholder check compares against `PLACEHOLDER_HTML` in [`first_run.rs`](..
 
 All three entry points call one installer:
 
-- **Folder drop.** At startup, if the site is `empty` apart from exactly one root-level `.rha`, RustHost installs it. Two or more candidates, an invalid package or other content produce a diagnostic and change nothing.
+- **Folder drop.** At startup, if the site is `empty` apart from exactly one root-level `.rha`, RustHost stages it, and installs it if it requests nothing. Two or more candidates, an invalid package or other content produce a diagnostic and change nothing. Existing content is never overwritten, and no capability is granted.
 - **Administration drop zone.** Shown in first-run setup only while the site is `empty`, with a file picker. It disappears afterwards.
 - **CLI or TUI.** `rusthost-engine app install <file>`.
 
@@ -593,17 +628,27 @@ If `app-data/<app-id>/` already exists from an earlier removal, the preview says
 
 ### 7.3 Update
 
-**Update Application** is a separate action. It is refused, before anything is touched, unless:
+**Update Application** is a separate action. It never installs an older version. It is refused, before anything is touched, unless:
 
 1. the app ID equals the installed one exactly;
 2. the version is higher, and the format, runtime and API are supported;
 3. the publisher matches. If the installed application was signed, the update must be signed by the same key. If it was unsigned, the preview states that the publisher cannot be verified, and a signed update offers to pin its key.
 
-There is no override. An unpacked application can be updated by a package in the same way; condition 3 then treats it as unsigned. A different application goes through removal and a new installation. The preview lists the version change, new or widened grants, migrations, plugin changes and any installed files edited since installation.
+There is no override. Going back to an older version is a different action, described below. An unpacked application can be updated by a package in the same way; condition 3 then treats it as unsigned. A different application goes through removal and a new installation. The preview lists the version change, new or widened grants, migrations, plugin changes and any installed files edited since installation.
+
+**Downgrade Application** goes back to an older version on purpose. No update, folder drop or dependency ever does so by itself. Conditions 1 and 3 above apply unchanged. In addition:
+
+- The operator confirms a preview made for exactly this package and this installed version. It names both versions, the publisher, grants that change, plugins and features that stop working, and what may happen to the data. RustHost checks all of it again before the commit point. The general confirmation of an update does not cover it.
+- The older version must work here now: its format, runtime, host API, plugins with their operations, and the operator's settings.
+- **Its database schema must match.** If both versions have the same schema number and the same migrations, only code changes. If the installed schema is newer, RustHost refuses, unless one of these exists:
+  - a compatible backup, taken with the older schema by the same application. The operator restores it in the same action, after seeing what was recorded since then. The current database and files are set aside, not deleted;
+  - a downgrade path that the application's author ships and supports for exactly these versions. The manifest has no field for this yet.
+- RustHost never guesses how to reverse a migration, and never drops tables, rows or files to make an older version fit.
+- The sequence of 7.4 applies, so a failure or an interruption brings back the version, database, files and settings from before.
 
 ### 7.4 Activation and recovery
 
-`runtime/app/deployment.toml` records the active app ID, version, package digest, publisher, schema number and grants. **Replacing that file atomically is the single commit point.** Every path that changes code or schema uses this sequence: update, initial installation, adoption of kept data, and an unpacked application with a new migration.
+`runtime/app/deployment.toml` records the state (7.1), the active app ID, version, package digest, publisher, schema number and grants. **Replacing that file atomically is the single commit point.** Every path that changes code or schema uses this sequence: update, downgrade, initial installation, adoption of kept data, and an unpacked application with a new migration.
 
 ```text
 1  validate and stage new code                    site keeps serving
@@ -630,7 +675,7 @@ In step 10, files in the old `site/` that the operator added or edited, meaning 
 
 This covers a stop between the migration commit and the code swap. Stored files need no copy: they are immutable, migrations are SQL only, and no application code runs before the commit point.
 
-**Application migrations** belong to the application's author and change only the application's own tables. They are plain SQL files, applied in order. Each applied file's hash is recorded, and a changed one is refused. Downgrades are refused. An author who has not yet released a version edits the existing file and recreates the development data instead of adding a step. For an unpacked application, steps 7 and 8 only reload the code in place, the journal and `deployment.toml` record the schema number instead of a digest, and a failure restores the database and leaves the application `unavailable`.
+**Application migrations** belong to the application's author and change only the application's own tables. They are plain SQL files, applied in order. Each applied file's hash is recorded, and a changed one is refused. There are no reverse migrations; 7.3 says when an older version can run. An author who has not yet released a version edits the existing file and recreates the development data instead of adding a step. For an unpacked application, steps 7 and 8 only reload the code in place, the journal and `deployment.toml` record the schema number instead of a digest, and a failure restores the database and leaves the application `unavailable`.
 
 ### 7.5 Removal and data deletion
 
@@ -684,7 +729,7 @@ target = "aarch64-apple-darwin"      # Rust target triple
 
 [process]
 executable = "bin/rusthost-image"
-helpers = []                         # e.g. ["bin/ffmpeg", "bin/ffprobe"]
+helpers = []                         # further programs in bin/
 lifecycle = "on-demand"              # or "persistent"
 
 [limits]                             # defaults; the operator can change them
@@ -1057,6 +1102,8 @@ A GitHub repository `owner/repo` maps to `catalogue/catalogue.json` and `catalog
 | Local `.rhp` without a signature | "Unverified publisher" warning. Needs explicit trust |
 | Local `.rhp` with an invalid signature, or signed by a revoked key | Refused |
 | Replacing a plugin with one from another key, or unsigned after signed | Refused as an update, except after a confirmed key change (10.6). Otherwise the operator removes the plugin first; its settings and state are kept, and reusing them needs confirmation |
+| A local or catalogue package older than the installed version, or than the one that left settings or state | Refused, unless the operator confirms a downgrade for exactly this package (10.4). Every other rule of this table still applies |
+| A key that this RustHost version knows as official, but that is not the one this installation accepted | Refused until the operator confirms the change (10.6) |
 | A newer unsigned local `.rhp` over an unsigned installation | Allowed as an update, with the same warning and approval. Nothing proves who made it, so reusing the settings and state needs confirmation as well |
 | An unsigned local `.rhp` after an unsigned one with this ID was removed | The very same package gets its settings and state back. For any other one, reusing them needs confirmation |
 | A plugin named `rusthost-…` without the official key | Marked "not from the RustHost project" |
@@ -1071,13 +1118,23 @@ An `.rhp` copied into `plugins/`, or unpacked by hand into `plugins/<plugin-id>/
 
 **Update.** Checking and installing are separate actions. After confirmation, RustHost drains the plugin, moves `package/` to `package.previous/`, activates the new version and waits for `ready`. If that fails, the previous version comes back. After a successful update, `package.previous/` stays, and the version that was in it before is deleted; until then it is set aside in `package.older/`, so a failed update leaves both versions as they were. Files that do not match their `package.sums` are never kept as the previous version. `install.toml` records the active package digest and is replaced only after `ready`; at startup, a `package/` that does not match it is replaced by `package.previous/`. A plugin must not change its `state/` in a way the previous version cannot read before it has reported `ready`. Core and other plugins keep running.
 
+**Downgrade.** An operator can go back to an older version by choosing it: a file, or `<id>@<version>` from a catalogue. Checking for updates, updating and resolving dependencies never choose an older version than the one that is installed or left its data.
+
+- The preview shows both versions, the publisher, that the package fits this platform and protocol, every plugin that uses this one and whether it still finds what it needs, and saved settings that the older version does not know. It needs an answer of its own (`--downgrade`), which `--yes` does not give and which does not cover `--trust-unverified` or `--reuse-data`.
+- It is refused for a wrong or revoked signature, another publisher, another platform or protocol, an installed plugin that needs a newer version or a missing operation, and saved settings that the older version rejects.
+- An installed plugin that needs the newer version blocks it even if it is replaced in the same step, because it stays if its own replacement fails. The operator removes it first; its data is kept.
+- An older version than a removed one counts as a downgrade too, whoever made the removed one. For another publisher it needs `--reuse-data` as well (10.3).
+- The approval counts for the exact package and the exact installed and removed plugins of the preview. Signers, publisher and data are checked again before anything changes and before the change is recorded.
+- **RustHost cannot know whether the older version understands the plugin's state.** It says so and names the folder to copy first. The older version starts on a copy, while the original waits in `state.before/`. If it does not become `ready`, or RustHost is interrupted, version, settings and state are back as before. Once it is ready, the copy is the state and the original is deleted, so only the operator's own copy helps against damage that shows later.
+- Settings and secrets are never changed. Values that the older version does not know stay in the file without effect.
+
 **Disable and remove** list the affected application features and dependent plugins first. The operator may proceed anyway. The application then gets `disabled` or `not-installed` errors, or becomes `unavailable` if the plugin was required. Removal keeps settings, secrets and state; deleting those is a separate confirmed action.
 
 ### 10.5 Dependencies
 
 - The resolver considers installed plugins and trusted catalogues. For each dependency it picks the newest stable, compatible version from the named publisher.
 - If no publisher is named, a plugin's dependency defaults to that plugin's own publisher. An application's dependency is looked up in every trusted source: a single match is proposed, and several are listed for the operator to choose from.
-- It never switches publisher, downgrades a working plugin or accepts a cycle. A conflict is reported with both requirements.
+- It never switches publisher, accepts a cycle, or picks an older version than the installed one or the one that left its data, unless the operator named that version. A conflict is reported with both requirements.
 - The preview lists every required and optional dependency with reason, source, version, size and state. **Install with dependencies** confirms the parent and all required ones together. Optional ones are separate choices.
 - All packages are verified before the first is activated. Activation runs in dependency order. If one fails, those already active stay, the rest stop and the result is reported per package.
 - Offline, RustHost lists the exact files that are missing and accepts them in any order.
@@ -1127,7 +1184,14 @@ Today the release workflow has separate build and publish jobs and does not sign
 3. Switch `release-signing` to the new key. From then on, sign the catalogue and packages with it. Older packages still offered get a new signature; their package digest does not change, because the signature is not part of `package.sums`.
 4. In a later core release, remove the old key.
 
-A core that predates step 2 reports the new catalogue as signed by an unknown key and asks the operator to update RustHost. For every source, official or custom, the operator sees both keys and confirms once before installed plugins accept updates under the new one. Nothing rotates automatically.
+A core that predates step 2 reports the new catalogue as signed by an unknown key and asks the operator to update RustHost.
+
+**What the operator confirms.** For every source, official or custom, the operator sees both keys and confirms once before anything signed with the new one is installed or updated. Nothing rotates automatically, not even after a revocation.
+
+- That core knows a key as official makes it eligible, not accepted. An installation accepts the official key it uses first, and records it. For a new installation that is a key built into its core, without a question.
+- The confirmation is recorded for one source and exactly these two keys. It covers plugins from this source, and those installed from a file under the old key, because a file has no source. It fails if the key in use is no longer the one that was shown. An installation that was prepared earlier checks the keys again when it is confirmed.
+- While a change is pending or after it was declined, nothing is installed or updated under the new key. Installed plugins keep running, and packages under the accepted key are still accepted until it is revoked.
+- Accepting a successor does not bring back a revoked key. Nothing signed with it is installed again.
 
 **Revocation after a suspected leak**
 
@@ -1153,10 +1217,10 @@ Core gets one internal management service. The CLI, the TUI and the administrati
 | Area | Actions |
 | --- | --- |
 | Packages | build, inspect, validate (both formats; build is `.rha` only) |
-| Application | status, install, approve, update, remove, delete data, settings (read, validate, save, reset) |
-| Plugins | list, install, enable, disable, update, remove, restart, call, settings (read, validate, save, reset), secrets, dependency impact |
+| Application | status, install, approve, cancel a request, update, downgrade, remove, delete data, settings (read, validate, save, reset) |
+| Plugins | list, install, enable, disable, update, downgrade, remove, restart, call, settings (read, validate, save, reset), secrets, dependency impact |
 | Tor hosting | status, install; everything else as for any plugin |
-| Sources and keys | list, add, remove, check for updates, revoke a key locally |
+| Sources and keys | list, add, remove, check for updates, change a key, revoke a key locally |
 | Jobs | list, cancel, retry |
 | Monitoring | enable, read, create report |
 
@@ -1166,6 +1230,8 @@ rusthost-engine package inspect app.rha         rusthost-engine plugin check-upd
 rusthost-engine app install app.rha             rusthost-engine plugin settings rusthost-image
 rusthost-engine app approve                     rusthost-engine source add owner/repo
 ```
+
+The commands for `app` and for `.rha` files are not implemented yet.
 
 `plugin call` runs an operation that lists `operator` in `callers`. It is also how checkpoint 1 is tested:
 
@@ -1178,7 +1244,7 @@ Its inputs are copied from, and its outputs moved to, the paths the operator nam
 
 If no instance is running, the CLI takes `instance.lock` and works directly. If one is running, the CLI sends the request to it through the owner-only control socket in `runtime/control/`, using the framing of 9.1. Access to that socket equals access to the account that runs RustHost.
 
-The current argument parser ignores unknown words with a warning. Subcommands must reject them instead.
+Unknown words and options are errors.
 
 ### 11.2 Builder and developer tools
 
@@ -1276,8 +1342,9 @@ Each checkpoint is usable and testable on its own. None may depend on a later on
 | 5 | Video to WebM | Plugins #4 | `.rha` |
 | 6 | Both at once on several cores | #62 D | `.rha` |
 | 7 | Combined `.rha` demo | #64 | — |
+| 8 | Real-time applications | None yet; after #58 | Any real plugin, `.rha` |
 
-The web console (#39) proceeds alongside. The CLI and TUI are sufficient for checkpoints 1 to 6. Checkpoint 7 needs the console's listener, login and password store for the drop zone and for confirmed removal.
+The web console (#39) proceeds alongside. The CLI and TUI are sufficient for checkpoints 1 to 6. Checkpoint 7 needs the console's listener, login and password store for the drop zone and for confirmed removal. Checkpoint 8 builds on checkpoint 3 only and holds back no other one; its place in the order is not decided.
 
 ### Checkpoint 1: plugin protocol and manager
 
@@ -1310,9 +1377,13 @@ Calls from an application are checked at checkpoint 3.
 
 Report the results to Connor. The runtime merges only after they are accepted; the design is not changed quietly to fit them.
 
-**Build:** `app.toml` and unpacked applications; approval; routes and bodies; the host API; database, migrations and their recovery; files, sessions and tasks; plugin calls through the broker.
+**Build:** `app.toml` and unpacked applications; the activation state of 7.1; approval; routes and bodies; the host API; database, migrations and their recovery; files, sessions and tasks; plugin calls through the broker.
 
-**Done when** a small unpacked site offers records that survive a restart, a login that keeps two test accounts apart, a private upload and download, and a call to the checkpoint 1 fixture; a runaway handler is stopped without affecting other requests; and static sites behave as before.
+**Done when** a small unpacked site offers records that survive a restart, a login that keeps two test accounts apart, a private upload and download, and a call to the checkpoint 1 fixture; a runaway handler is stopped without affecting other requests; and static sites behave as before. In addition:
+
+- a static site with an `app.toml` in any letter case, valid or not, is served exactly as without it;
+- after activation was requested, no response contains `app.toml`, a handler, a migration or a private asset: not while it is pending, with an invalid manifest, with a missing capability, with a damaged record, or after a restart;
+- nothing in the host API or in core's response handling rules out 6.9. WebSockets, server-sent events and streamed responses are not part of this checkpoint.
 
 ### Checkpoint 4: Image
 
@@ -1320,7 +1391,7 @@ Report the results to Connor. The runtime merges only after they are accepted; t
 
 ### Checkpoint 5: Transcode
 
-**Done when** the same page does this for a video and a playable WebM, with progress measured by FFmpeg. A short `job_timeout` stops one job, its child processes and its partial output, and an ordinary job still completes.
+**Done when** the same page does this for a video and a playable WebM, with progress that the plugin measured. Which codec library the plugin uses is its own matter; OxideAV is selected, subject to validation there. A short `job_timeout` stops one job, its child processes and its partial output, and an ordinary job still completes.
 
 ### Checkpoint 6: simultaneous conversions
 
@@ -1336,7 +1407,15 @@ Report the results to Connor. The runtime merges only after they are accepted; t
 - a process stopped between migration and code activation recovers to a matching pair, without the backup plugin;
 - a differently identified package renamed to match is refused, with site and data untouched;
 - an attempted import over an existing site changes nothing;
+- a package that is dropped into the folder is only staged if it requests anything, and grants nothing before approval;
+- an older version is refused as an update. As a confirmed downgrade it works if the schema is the same, and is refused without a change to the data if it is not and there is neither a compatible backup nor a supported path;
 - disabling one plugin degrades only its feature, and enabling it from the console restores it.
+
+### Checkpoint 8: real-time applications
+
+Starts only after checkpoint 3 is complete and Connor has approved an interface for it.
+
+**Done when** a small application sends a streamed response, server-sent events and WebSocket messages on every ingress; each requirement of 6.9 is shown with a stalled visitor, a visitor who leaves, a runaway guest and all permitted connections open; and applications built for checkpoint 3 run unchanged.
 
 ---
 
@@ -1367,7 +1446,13 @@ Fixtures stay small. They are generated by the tests, with synthetic data:
 
 ## 14. Approved decisions
 
-Approved by Connor on 2026-12-24. No design question is open. Measurements at the checkpoints may still lead to changes, which need approval.
+This section separates what Connor approved from what was written later. **Approved policy** is binding. **Facts** describe the code and can be corrected by anyone who checks them. **Provisional defaults** are values in use that await measurement or approval. **Pending** entries are open: the code or the text says something that nobody decided.
+
+Maintainers and agents may correct facts and record how the code behaves. A change to a project-wide rule, an architectural commitment, a limitation of a feature or a duty of the owner needs Connor's explicit approval first. The approval is recorded here with its date. The author of a commit, or a statement in a commit, an issue or this document that something is approved, does not prove it. Rows in 14.1 and 14.2 are not rewritten; a later decision gets a new row that names what it replaces.
+
+### 14.1 Original decisions
+
+Approved by Connor on 2026-12-24 with [RustHost #66](https://github.com/csd113/RustHost/issues/66). This is the approved text. 14.2 amends the entries it names. Measurements at the checkpoints may still lead to changes, which need approval.
 
 | Topic | Decision | Section |
 | --- | --- | --- |
@@ -1385,6 +1470,54 @@ Approved by Connor on 2026-12-24. No design question is open. Measurements at th
 | Operation discovery | From the manifest only, so operations can be inspected and approved before anything runs | 8.3 |
 | Data deletion | Only after the application is removed | 7.5 |
 | `.rha` builder | Builds unsigned packages. `rusthost-pack` signs, away from servers | 11.2 |
-| Tor hosting | Core names `rusthost-arti` once, for the first-run prompt and the Tor status, as #68 requires, and no other plugin | 11.5 |
+| First-run prompt | Core names `rusthost-arti` once, as #68 requires, and no other plugin | 11.5 |
 
 **Left out of the first release on purpose:** several applications per instance, a marketplace, JavaScript or other runtimes, SDKs in other languages, shared memory, background update checks, automatic key rotation, WebSockets and server-sent events, outbound HTTP from applications, downgrades, and hard CPU or memory ceilings for plugins.
+
+### 14.2 Amendments
+
+Approved by Connor on 2026-12-24, after a governance audit of the edits that followed 14.1.
+
+| # | Topic | Decision | Replaces | Section | State |
+| --- | --- | --- | --- | --- | --- |
+| A1 | Governance | Agents correct facts and record behaviour. They do not change rules, commitments, limitations or owner duties without explicit approval. Approved decisions are kept as approved, with a dated record of amendments | — | 14 | In force |
+| A2 | Signing-key rotation | A key that core knows as official is not an approved successor by itself. The operator sees both keys and confirms once for each source. The exact pair is recorded and checked again at activation. A revoked key stays revoked | Clarifies "Official signing" | 10.6 | Implemented for plugins |
+| A3 | Real-time applications | WebSockets, server-sent events and streamed responses will be supported, at a later checkpoint after the basic runtime | "WebSockets and server-sent events" in the list of 14.1, as a permanent exclusion | 6.9, checkpoint 8 | Design only |
+| A4 | Explicit activation | Static hosting is the default. A manifest in `site/` does not switch the mode or the served folder. Installing an approved `.rha` or approving an unpacked application does. From then on, everything fails closed | The rule that `app.toml` in `site/` selects application mode | 3, 7.1, 7.2 | Design only |
+| A5 | Explicit downgrades | An operator may go back to an older compatible plugin or application version on purpose. Nothing downgrades by itself. Unknown risk to data is stated, never denied | "downgrades" in the list of 14.1, and "Downgrades are refused" | 7.3, 10.4, 10.5 | Implemented for plugins; design only for applications |
+
+### 14.3 Edits after the approval
+
+Reviewed on 2026-12-24: every change to this document since 14.1, and the behaviour behind it. Being listed here approves nothing.
+
+**Facts.** Kept as corrections or as a record of the code.
+
+| Commit | Edit |
+| --- | --- |
+| `889b70e`, `cf10314` | Status of the checkpoints at the top |
+| `2f716fc` | The executable is `rusthost-engine`. The instructions for the amendments confirm that name |
+| `07abd93` | Files that a plugin passes on are copied (9.4). `package.previous/` and `package.older/` during an update (10.4) |
+| `4bb0d41` | A persistent plugin reads `worker_threads` when it starts (8.5). A failed accept does not end the endpoint (9.5) |
+| `cf10314` | Tor hosting is a row in the list of actions (11.1) |
+| With the amendments | Core has an instance lock and rejects unknown options. Core reads packages with its own ZIP reader. The FFmpeg examples are gone |
+
+**Provisional defaults.** In use, not approved as final values.
+
+| Commit | Value |
+| --- | --- |
+| `07abd93` | `[plugins] max_queued_jobs`: 50 for the whole instance, separate from an application's own limit (11.3) |
+| `4bb0d41` | `[server] response_idle_secs`: 60 s, from 5 to 3600, for visitors and for `site-ingress` (9.5) |
+
+**Pending.** The code behaves this way today. Each needs a decision, and none is owner policy yet.
+
+| # | Commit | Question |
+| --- | --- | --- |
+| P1 | `cf10314` | The approved row "First-run prompt" was replaced by "Tor hosting", which lets core also read `phase`, `onion_address` and `bootstrap_percent` from the status of `rusthost-arti`. The approved row is back in 14.1. The text of #68 asks for such a status, but does not say that core may know these names. Is the wider exception wanted (11.5)? |
+| P2 | `cf10314` | The Tor setup looks for its plugin in every trusted catalogue. The approved text said the official one, and so does #68. Which should it be (11.5)? |
+| P3 | `cf10314` | If a source with a usable key cannot be read during an installation that refreshes the catalogues, nothing is installed (10.2). Is that the wanted trade between safety and availability? |
+| P4 | `4bb0d41` | Reusing settings and state for another unsigned package needs `--reuse-data`, also for a newer version of the same plugin (10.3). Is that wanted for developers who work without a key? |
+| P5 | A2 | An installation accepts the official key it uses first. A package under an earlier official key is then refused, even if core still lists that key as active. Should the choice be tied to something else, or earlier active keys be accepted? |
+| P6 | A3 | The place of checkpoint 8 in the order, its issue, and its limits |
+| P7 | A4 | The names of the states `requested` and `awaiting-approval`, and whether `status` should warn more loudly about an unpacked application in a static site |
+| P8 | A5 | How an application declares a supported downgrade path. This would be a new manifest field. Also, whether core or the backup plugin takes the compatible backup |
+| P9 | A2 | An operator can add a custom source that uses an official key which is still unconfirmed for the official source, such as a mirror. Adding it with that key counts as the confirmation for this source, so new plugins install from it. Should the pending official change block that too? |

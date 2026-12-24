@@ -48,6 +48,8 @@ PLUGINS:
     plugin install <file|id>...      Show what it may do, then install
            [--with <id>] [--without <service>] [--source <name>]
            [--no-enable] [--trust-key <key>] [--trust-unverified] [--reuse-data]
+    plugin install <file|id@version> --downgrade
+                                     Go back to an older version, at your risk
     plugin update [<id>...]          Install newer versions from the catalogues
     plugin enable|disable|restart <id>
     plugin remove <id>               Remove it and keep its settings and state
@@ -75,6 +77,7 @@ SOURCES AND PACKAGES:
     source add <owner/repo|url> --key <public key> [--name <name>]
     source remove <name>
     source change-key <name> --key <public key>
+                                     Show the old and new key, then accept it
     source revoke-key <public key>
     package inspect <file>           Check a package file and describe it
 

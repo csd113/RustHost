@@ -34,7 +34,7 @@ fn situation(offers: Vec<Candidate>) -> Situation<'static> {
     Situation {
         installed: BTreeMap::new(),
         offers,
-        is_successor: &|_, _| false,
+        is_successor: &|_, _, _| false,
         target: "test",
     }
 }
@@ -103,6 +103,7 @@ fn refuses_updates_that_break_others_and_cycles() -> TestResult {
         let present = Present {
             version: version.parse()?,
             publisher: None,
+            source: None,
             needs,
         };
         situation.installed.insert(id.parse()?, present);

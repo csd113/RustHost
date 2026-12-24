@@ -9,12 +9,14 @@ RustHost uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-First step from the static-site appliance towards the RustHost engine. Static hosting and HTTPS work as before.
+First step from the static-site appliance towards the RustHost engine. Static hosting and HTTPS with your own or a self-signed certificate remain. The engine does not read data or settings of v1.2.1 and earlier: see [upgrading](SETUP.md#upgrade).
 
 ### Added
 
 - **Plugins.** Optional native programs, packaged as `.rhp` files, can be installed, updated, configured and called from the command line and the console's new Plugins page, offline or from signed catalogues. Failed updates are undone, and a failing plugin does not affect the site. No official plugin has been released yet. See [operations](docs/operations.md#plugins).
 - **Tor hosting with the optional Arti plugin.** The first start of the dashboard offers to install it, a new Tor page and `tor status` show how it is doing, and `tor install` downloads the newest version from your sources. Nothing is downloaded without a yes. There is no official release of the plugin yet. See [operations](docs/operations.md#tor-hosting).
+- **Going back to an older plugin version** with `plugin install <id>@<version> --downgrade`. It shows the risk, needs its own confirmation, and restores version, settings and state if the older version does not start. Updates and dependencies never go back by themselves.
+- **New signing keys need your confirmation**, once for each source and also for the official one. `source change-key` and the Plugins page show the old and the new key. A key that you revoked stays revoked.
 - Downloads of plugins and catalogues can be cancelled.
 - The crates `rusthost-package`, with the packaging tool `rusthost-pack`, and `rusthost-plugin`, the plugin protocol and Rust SDK.
 - `[plugins]` and `[packages]` limits in `settings.toml`.
@@ -24,8 +26,14 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 
 ### Removed
 
-- **Automatic certificates.** RustHost no longer requests or renews Let's Encrypt certificates. Use your own certificate or a TLS-terminating proxy. Files in `runtime/tls/acme/` are kept, and an unused `[tls.acme]` section is ignored. If automatic certificates were enabled without a manual certificate, startup stops with an explanation. See [upgrading](SETUP.md#upgrading-from-built-in-lets-encrypt).
-- The `rustls-acme`, `webpki-roots` and `anyhow` dependencies and 17 packages only they needed.
+- **Built-in Tor.** RustHost no longer contains Arti. The `[tor]` settings, `--no-tor` and the files in `runtime/tor/` have no function any more. Tor hosting needs the optional plugin above, which starts with a new address.
+- **Docker.** The image, its settings and the publishing workflow are gone. Images of earlier releases are unchanged.
+- **Automatic certificates.** RustHost no longer requests or renews Let's Encrypt certificates. Use your own certificate or a TLS-terminating proxy.
+- The Diagnostics page, the extended Doctor checks and `doctor.log`. `doctor` and the Doctor page remain.
+- Opening a terminal window when RustHost is started without one.
+- The count of unique visitors. Requests and errors are still counted.
+- The import of the older self-signed `.crt` and `.key` pair.
+- These settings: `[tor]`, `[tls.acme]`, `server.trusted_proxies`, `site.enable_png_favicon` and `logging.filter_dependencies`. **They are not ignored:** RustHost does not start with a settings file that contains one of them, names it and leaves the file unchanged. A PNG favicon needs no setting now, and records of dependencies are always left out of the log.
 
 ### Changed
 
@@ -36,7 +44,6 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 - `--config` and `--data-dir` print a warning when `--serve` makes them irrelevant.
 - Visitor-facing failures now use one policy. An unreadable directory listing or favicon gives the same status and custom error page as an unreadable file. Every request is counted once; 404 counts as a request, and other 4xx and 5xx responses count as errors.
 - First run no longer leaves lock files beside `settings.toml` or in `site/`.
-- A container started with an empty bind mount now uses settings that can be reached from the host. Before, it listened only inside the container.
 - Reorganize the source by responsibility and move tests to `tests/unit/`.
 
 ### Fixed
@@ -47,7 +54,7 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 - A passing shortage of file descriptors no longer ends the private connection between RustHost and a running plugin.
 - An unsigned plugin package no longer gets the settings, secrets and state of another unsigned package with the same ID unless you add `--reuse-data`.
 - A failed startup, or a stop request during startup, now stops every service that had started and releases its ports.
-- Tor failures after a working connection are retried within limits, and the console no longer shows an outdated onion address.
+- A signed local package is recognised by the keys you already trust, and key IDs are shown. Both failed because the ID was never read from a key.
 - Log rotation counts the size of an existing file. A failed reopen no longer pushes out older backups, and lost lines are counted and reported at a limited rate.
 
 ## [v1.2.1] — 2026-12-23

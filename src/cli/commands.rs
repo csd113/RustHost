@@ -7,10 +7,13 @@ use std::{collections::BTreeSet, path::PathBuf, str::FromStr};
 use rusthost::{
     lifecycle::CliArgs,
     management::{
-        CallRequest, InputFile, PrepareRequest, Request, SettingChange, Wanted, tor_install_request,
+        CallRequest, Consent, InputFile, PrepareRequest, Request, SettingChange, Wanted,
+        tor_install_request,
     },
 };
-use rusthost_package::{id::PackageId, manifest::HostCapability, plugin::EXTENSION};
+use rusthost_package::{
+    id::PackageId, manifest::HostCapability, plugin::EXTENSION, signature::PublisherKey,
+};
 
 use super::args::ArgError;
 
@@ -27,6 +30,8 @@ pub enum Command {
     Update(Vec<PackageId>, Install),
     Disable(PackageId),
     Remove(PackageId),
+    /// Accept a new key for a source, after showing it next to the old one.
+    ChangeKey(String, PublisherKey),
     /// The value is read from standard input.
     SetSecret(PackageId, String),
 }
@@ -36,8 +41,8 @@ pub enum Command {
 pub struct Install {
     pub request: PrepareRequest,
     pub without: BTreeSet<HostCapability>,
-    pub trust_unverified: bool,
-    pub reuse_data: bool,
+    /// Given in advance.
+    pub accept: BTreeSet<Consent>,
     pub no_enable: bool,
 }
 
@@ -79,12 +84,20 @@ const VALUE_OPTIONS: &[&str] = &[
 const FLAGS: &[&str] = &[
     "--check",
     "--clear",
+    "--downgrade",
     "--json",
     "--no-enable",
     "--reset-all",
     "--reuse-data",
     "--trust-unverified",
     "--yes",
+];
+
+/// The options that answer a particular question in advance.
+pub const CONSENTS: [(&str, Consent); 3] = [
+    ("--trust-unverified", Consent::Unverified),
+    ("--reuse-data", Consent::ReuseData),
+    ("--downgrade", Consent::Downgrade),
 ];
 
 fn unknown(what: &str) -> ArgError {
@@ -287,8 +300,7 @@ fn command(words: &mut Words) -> Result<Command, ArgError> {
         "source list" => Request::Sources,
         "source add" => {
             let location = words.next("owner/repo or the address of a catalogue")?;
-            let key: rusthost_package::signature::PublisherKey =
-                parsed("public key", &words.required("--key")?)?;
+            let key: PublisherKey = parsed("public key", &words.required("--key")?)?;
             let question = format!(
                 "Trust plugins from {location} that are signed with this key?\n  {key}\n\
                  Compare the key with one you got from the publisher directly."
@@ -303,16 +315,8 @@ fn command(words: &mut Words) -> Result<Command, ArgError> {
         "source remove" => Request::RemoveSource(words.next("the name of a source")?),
         "source change-key" => {
             let name = words.next("the name of a source")?;
-            let key: rusthost_package::signature::PublisherKey =
-                parsed("public key", &words.required("--key")?)?;
-            let question = format!(
-                "Accept this new key for {name}, also for updates of plugins installed under \
-                 the old one?\n  {key}"
-            );
-            return Ok(Command::Confirm(
-                Request::ChangeSourceKey { name, key },
-                question,
-            ));
+            let key = parsed("public key", &words.required("--key")?)?;
+            return Ok(Command::ChangeKey(name, key));
         }
         "source revoke-key" => {
             let key = parsed("public key", &words.next("a public key")?)?;
@@ -337,11 +341,14 @@ fn absolute(path: &str) -> Result<PathBuf, ArgError> {
 }
 
 fn choices(words: &mut Words) -> Result<Install, ArgError> {
-    let mut choices = Install {
-        trust_unverified: words.flag("--trust-unverified"),
-        reuse_data: words.flag("--reuse-data"),
-        ..Install::default()
-    };
+    let mut choices = Install::default();
+    // An update never goes back, so it does not take --downgrade.
+    for (option, consent) in CONSENTS {
+        let is_allowed = consent != Consent::Downgrade || words.name == "plugin install";
+        if is_allowed && words.flag(option) {
+            choices.accept.insert(consent);
+        }
+    }
     for id in words.all("--with") {
         choices.request.with.insert(parsed("plugin ID", &id)?);
     }
@@ -368,8 +375,14 @@ fn install(words: &mut Words) -> Result<Install, ArgError> {
         install.request.wanted.push(if is_file {
             Wanted::File(absolute(&target)?)
         } else {
+            // `id` or `id@version`.
+            let (id, version) = match target.split_once('@') {
+                Some((id, version)) => (id, Some(parsed("version", version)?)),
+                None => (target.as_str(), None),
+            };
             Wanted::Plugin {
-                id: parsed("plugin ID", &target)?,
+                id: parsed("plugin ID", id)?,
+                version,
                 source: source.clone(),
             }
         });

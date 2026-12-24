@@ -13,9 +13,10 @@ use std::{
 };
 
 use rusthost_package::{
+    Version,
     catalogue::{Artifact, Entry as CatalogueEntry, Release},
     container::sums::Hashing,
-    id::PackageId,
+    id::{OperationId, PackageId},
     manifest::{HostCapability, PluginDependency},
     plugin::{EXTENSION, PluginPackage},
     signature::PublisherKey,
@@ -37,11 +38,11 @@ use super::{
     platform,
     plugin::{Plugin, lock},
     resolve::{Candidate, Listing, Origin, Present, Situation, resolve},
-    sources::{Offer, Sources},
+    sources::{Offer, Sources, show_key},
     store::{Approvals, Record, remove_dir},
     views::{
-        Change, DependencyView, InstallResult, OperationView, Plan, PlanItem, plain_text,
-        trust_label,
+        AffectedPlugin, Change, DependencyView, InstallResult, OperationView, Plan, PlanItem,
+        plain_text, trust_label,
     },
 };
 use crate::storage::{files, layout, private_dir::restrict_to_owner};
@@ -61,9 +62,11 @@ pub type Phase = Arc<dyn Fn(String, Option<f64>) + Send + Sync>;
 pub enum Wanted {
     /// A package file or an unpacked package folder.
     File(PathBuf),
-    /// The newest version from a catalogue.
+    /// A version from a catalogue: the newest, unless one is named.
     Plugin {
         id: PackageId,
+        #[serde(default)]
+        version: Option<Version>,
         /// Needed only if several publishers offer the same ID.
         source: Option<String>,
     },
@@ -83,6 +86,18 @@ pub struct PrepareRequest {
     pub trust_key: Option<PublisherKey>,
 }
 
+/// Something in a plan that needs an answer of its own, next to the general yes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Consent {
+    /// Trust packages that nobody signed.
+    Unverified,
+    /// Reuse settings and state that another publisher's plugin may have left.
+    ReuseData,
+    /// Go back to older versions than the ones that are installed.
+    Downgrade,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRequest {
     pub plan: String,
@@ -91,12 +106,9 @@ pub struct CommitRequest {
     /// Optional host services to withhold.
     #[serde(default)]
     pub without: BTreeSet<HostCapability>,
-    /// Accept packages that nobody signed.
+    /// What the operator accepts beyond the plan itself.
     #[serde(default)]
-    pub trust_unverified: bool,
-    /// Reuse settings and state that another publisher's plugin may have left.
-    #[serde(default)]
-    pub reuse_data: bool,
+    pub accept: BTreeSet<Consent>,
 }
 
 /// What to install, in the order of activation.
@@ -140,7 +152,7 @@ pub struct Prepared {
     plan: Plan,
     staged: Vec<Staged>,
     /// The installed packages it was made for.
-    basis: BTreeMap<PackageId, String>,
+    basis: BTreeMap<PackageId, (bool, String)>,
     /// Trusted from now on, once this is confirmed.
     trust_key: Option<PublisherKey>,
     _folder: StagingFolder,
@@ -168,11 +180,7 @@ fn judge(
         .iter()
         .find(|key| package.verify_signature(key).is_ok());
     match signer {
-        Some(key) if sources.is_revoked(key) => Err(refuse(
-            NOT_TRUSTED,
-            format!("{id} is signed by a revoked key: {key}"),
-        )),
-        Some(key) => Ok(Some(key.clone())),
+        Some(key) => sources.check_signer(id, key).map(|()| Some(key.clone())),
         None if known.is_empty() => Err(refuse(
             NOT_TRUSTED,
             format!(
@@ -237,6 +245,7 @@ pub fn installed(entries: &BTreeMap<PackageId, Entry>) -> BTreeMap<PackageId, Pr
             let present = Present {
                 version: entry.record.version.clone(),
                 publisher: entry.record.publisher.clone(),
+                source: entry.record.source.clone(),
                 needs,
             };
             (entry.record.id.clone(), present)
@@ -244,11 +253,13 @@ pub fn installed(entries: &BTreeMap<PackageId, Entry>) -> BTreeMap<PackageId, Pr
         .collect()
 }
 
-/// The newest version a catalogue has for a plugin. An installed plugin only
-/// gets newer versions of its own publisher.
+/// The newest version a catalogue has for a plugin, or the one the operator
+/// named. An installed plugin only gets versions of its own publisher, and older
+/// ones only by name.
 pub fn newest<'a>(
     id: &PackageId,
     source: Option<&str>,
+    version: Option<&Version>,
     present: Option<&Present>,
     offers: &'a [Candidate],
     sources: &Sources,
@@ -262,14 +273,16 @@ pub fn newest<'a>(
         .filter(|candidate| candidate.id == *id && candidate.version.pre.is_empty())
         .filter(from_source)
         .filter(|candidate| {
-            present.is_none_or(|present| {
-                candidate.version > present.version
-                    && same_publisher(
-                        present.publisher.as_ref(),
-                        candidate.publisher.as_ref(),
-                        sources,
-                    )
-            })
+            let is_wanted = version.is_none_or(|version| candidate.version == *version);
+            is_wanted
+                && present.is_none_or(|present| {
+                    (version.is_some() || candidate.version > present.version)
+                        && same_publisher(
+                            (present.publisher.as_ref(), present.source.as_deref()),
+                            candidate.publisher.as_ref(),
+                            sources,
+                        )
+                })
         })
         .collect();
     let publishers: BTreeSet<&PublisherKey> = matching
@@ -287,14 +300,15 @@ pub fn newest<'a>(
         .max_by(|left, right| left.version.cmp(&right.version)))
 }
 
+/// Whether `new` may continue what `old` installed from a source.
 fn same_publisher(
-    old: Option<&PublisherKey>,
+    (old, source): (Option<&PublisherKey>, Option<&str>),
     new: Option<&PublisherKey>,
     sources: &Sources,
 ) -> bool {
     match (old, new) {
         (None, None) => true,
-        (Some(old), Some(new)) => old == new || sources.is_successor(old, new),
+        (Some(old), Some(new)) => old == new || sources.is_successor(source, old, new),
         _ => false,
     }
 }
@@ -302,6 +316,7 @@ fn same_publisher(
 /// Why no catalogue has a version of `id` to install.
 fn not_offered(
     id: &PackageId,
+    version: Option<&Version>,
     present: Option<&Present>,
     offers: &[Offer],
     refreshed: bool,
@@ -310,6 +325,9 @@ fn not_offered(
         .iter()
         .any(|offer| offer.catalogue.plugins.iter().any(|entry| entry.id == *id));
     let reason = match present {
+        _ if let Some(version) = version => {
+            format!("no trusted source offers {id} {version} from its publisher for this computer")
+        }
         Some(present) => format!(
             "{id} {} is the newest version known from its publisher",
             present.version
@@ -328,35 +346,34 @@ fn not_offered(
     refuse(NOT_FOUND, format!("{reason}{advice}"))
 }
 
-/// Whether `candidate` may replace what is installed.
+/// Whether `candidate` may replace what is installed. An older version may, if
+/// the operator confirms that: see [`check_confirmation`].
 fn check_replacement(candidate: &Candidate, entry: &Entry, sources: &Sources) -> Result<()> {
     let (id, record) = (&candidate.id, &entry.record);
-    if !record.installed {
+    if !record.installed || continues(record, candidate.publisher.as_ref(), sources) {
         return Ok(());
     }
-    if !same_publisher(
-        record.publisher.as_ref(),
-        candidate.publisher.as_ref(),
-        sources,
-    ) {
-        return Err(refuse(
-            NOT_TRUSTED,
-            format!(
-                "{id} is installed from another publisher and is not replaced. Remove it first \
-                 if you want this one; its settings and state are kept"
-            ),
-        ));
-    }
-    if candidate.version < record.version {
-        return Err(refuse(
-            CONFLICT,
-            format!(
-                "{id} {} is installed, which is newer than {}",
-                record.version, candidate.version
-            ),
-        ));
-    }
-    Ok(())
+    let show = |key: &Option<PublisherKey>| {
+        key.as_ref()
+            .map_or_else(|| "nobody, it is not signed".to_owned(), show_key)
+    };
+    Err(refuse(
+        NOT_TRUSTED,
+        format!(
+            "{id} is installed from another publisher and is not replaced\n\
+             Installed: signed by {}\n\
+             This one:  signed by {}\n\
+             Remove the plugin first if you want this one; its settings and state are kept",
+            show(&record.publisher),
+            show(&candidate.publisher)
+        ),
+    ))
+}
+
+/// Whether a publisher is the one of an installed or removed plugin.
+fn continues(record: &Record, publisher: Option<&PublisherKey>, sources: &Sources) -> bool {
+    let old = (record.publisher.as_ref(), record.source.as_deref());
+    same_publisher(old, publisher, sources)
 }
 
 /// Wait for `download` until the operator cancels. Only for work that changes
@@ -385,11 +402,14 @@ pub async fn blocking<T: Send + 'static>(
         .map_err(failed("The operation stopped unexpectedly"))?
 }
 
-fn digests(entries: &BTreeMap<PackageId, Entry>) -> BTreeMap<PackageId, String> {
-    entries
-        .values()
-        .filter(|entry| entry.record.installed)
-        .map(|entry| (entry.record.id.clone(), entry.record.digest.clone()))
+/// Which package of each plugin is installed, or was removed and left its data.
+fn digests(entries: &BTreeMap<PackageId, Entry>) -> BTreeMap<PackageId, (bool, String)> {
+    let records = entries.values().map(|entry| &entry.record);
+    records
+        .map(|record| {
+            let version = (record.installed, record.digest.clone());
+            (record.id.clone(), version)
+        })
         .collect()
 }
 
@@ -554,7 +574,7 @@ impl Manager {
             dependencies: dependency_views(needs, &entries, &planned, &offers),
             items: staged
                 .iter()
-                .map(|staged| self.describe(staged, entries.get(&staged.candidate.id)))
+                .map(|item| self.describe(item, &staged, &entries))
                 .collect::<Result<_>>()?,
         };
         let is_used = |key: &PublisherKey| {
@@ -604,11 +624,16 @@ impl Manager {
                     files.insert(candidate.id.clone(), package);
                     candidate
                 }
-                Wanted::Plugin { id, source } => {
-                    let current = present.get(id);
-                    let found = newest(id, source.as_deref(), current, &offers, &sources)?;
+                Wanted::Plugin {
+                    id,
+                    version,
+                    source,
+                } => {
+                    let (current, version) = (present.get(id), version.as_ref());
+                    let source = source.as_deref();
+                    let found = newest(id, source, version, current, &offers, &sources)?;
                     found.cloned().ok_or_else(|| {
-                        not_offered(id, current, &sources.offers(), request.refresh)
+                        not_offered(id, version, current, &sources.offers(), request.refresh)
                     })?
                 }
             };
@@ -632,14 +657,29 @@ impl Manager {
                 return Err(refuse(CONFLICT, format!("{id} was named twice")));
             }
         }
+        let named: BTreeSet<PackageId> = goals.keys().cloned().collect();
         let situation = Situation {
             installed: present,
             offers,
-            is_successor: &|old, new| sources.is_successor(old, new),
+            is_successor: &|source, old, new| sources.is_successor(source, old, new),
             target: &platform::main_target(),
         };
         let candidates = resolve(goals.into_values().collect(), &request.with, &situation)
             .map_err(|problems| refuse(super::failure::DEPENDENCY, problems.join("\n")))?;
+        for candidate in &candidates {
+            let record = entries.get(&candidate.id).map(|entry| &entry.record);
+            let newer = record.and_then(|record| self.newer_version(record, candidate));
+            if let Some(newer) = newer.filter(|_| !named.contains(&candidate.id)) {
+                return Err(refuse(
+                    super::failure::DEPENDENCY,
+                    format!(
+                        "{0} {1} is needed, but {newer} was installed and left its settings or \
+                         state; name {0}@{1} as well if you want to go back to it",
+                        candidate.id, candidate.version
+                    ),
+                ));
+            }
+        }
         Ok(Choice {
             candidates,
             files,
@@ -694,12 +734,27 @@ impl Manager {
         Ok(())
     }
 
-    fn describe(&self, staged: &Staged, entry: Option<&Entry>) -> Result<PlanItem> {
+    /// The version that is installed, or that left settings or state behind, if
+    /// it is newer than `candidate`. That another publisher made the removed one
+    /// is a separate question, and no reason to be silent about this one.
+    fn newer_version(&self, record: &Record, candidate: &Candidate) -> Option<Version> {
+        let is_concerned = record.installed || self.engine.store.has_kept_data(&record.id);
+        (is_concerned && candidate.version < record.version).then(|| record.version.clone())
+    }
+
+    fn describe(
+        &self,
+        staged: &Staged,
+        plan: &[Staged],
+        entries: &BTreeMap<PackageId, Entry>,
+    ) -> Result<PlanItem> {
         let (candidate, manifest) = (&staged.candidate, &staged.package.manifest);
         let id = &candidate.id;
-        let record = entry.map(|entry| &entry.record);
+        let record = entries.get(id).map(|entry| &entry.record);
         let active = record.filter(|record| record.installed);
+        let newer = record.and_then(|record| self.newer_version(record, candidate));
         let change = match active {
+            _ if let Some(from) = newer => Change::Downgrade { from },
             None => Change::Install,
             Some(record) if record.version == candidate.version => Change::Reinstall,
             Some(record) => Change::Update {
@@ -724,6 +779,11 @@ impl Manager {
                 "Settings or state from another publisher's plugin with this ID exist".to_owned()
             });
         }
+        let mut affected = Vec::new();
+        if let Change::Downgrade { from } = &change {
+            affected = affected_by(staged, plan, entries)?;
+            warnings.extend(self.downgrade_warnings(&staged.package, from)?);
+        }
         let approved = active.map_or_else(Default::default, |record| {
             record.approved.operations.clone()
         });
@@ -740,7 +800,7 @@ impl Manager {
             description: manifest.description.clone(),
             change,
             publisher: candidate.publisher.clone(),
-            trust: trust_label(id, candidate.publisher.as_ref(), false),
+            trust: trust_label(id, candidate.publisher.as_ref(), &self.sources()),
             source: source_name(&candidate.origin).to_owned(),
             target: manifest.target.clone(),
             size: staged.package.size(),
@@ -756,7 +816,30 @@ impl Manager {
             warnings,
             rejected_settings: self.rejected_settings(&staged.package)?,
             foreign_data,
+            affected,
         })
+    }
+
+    /// What an older version may do to the data of a newer one. `RustHost` knows
+    /// the settings, but the state is the plugin's own.
+    fn downgrade_warnings(&self, package: &PluginPackage, from: &Version) -> Result<Vec<String>> {
+        let id = &package.manifest.id;
+        let version = &package.manifest.version;
+        let mut warnings = vec![format!(
+            "This is a downgrade. {from} may have changed the plugin's state, such as its keys \
+             and identity, in a way that {version} cannot read or damages. RustHost cannot check \
+             that. Copy {} first, while the plugin is disabled, unless you can lose it",
+            self.engine.store.state_dir(id).display()
+        )];
+        let settings = self.engine.store.settings(id)?.unwrap_or_default();
+        let unused = settings.unused(package);
+        if !unused.is_empty() {
+            warnings.push(format!(
+                "{version} does not know these settings. They are kept and have no effect: {}",
+                unused.join(", ")
+            ));
+        }
+        Ok(warnings)
     }
 
     /// Whether there are settings or state that this package has no claim to.
@@ -767,7 +850,7 @@ impl Manager {
         let new = staged.candidate.publisher.as_ref();
         let is_known = record.is_some_and(|record| match (&record.publisher, new) {
             (None, None) => record.digest == staged.package.digest(),
-            (old, new) => same_publisher(old.as_ref(), new, &self.sources()),
+            (_, new) => continues(record, new, &self.sources()),
         });
         !is_known && self.engine.store.has_kept_data(&staged.candidate.id)
     }
@@ -816,6 +899,7 @@ impl Manager {
                 let entry = self.engine.entry(&item.id);
                 item.foreign_data =
                     self.has_foreign_data(staged, entry.as_ref().map(|entry| &entry.record));
+                item.rejected_settings = self.rejected_settings(&staged.package)?;
             }
             check_confirmation(&prepared.plan, request)?;
         }
@@ -838,6 +922,12 @@ impl Manager {
         }
         if let Some(key) = &prepared.trust_key {
             self.sources().trust(key.clone())?;
+        }
+        for staged in &prepared.staged {
+            if let Some(key) = &staged.candidate.publisher {
+                self.sources().settle_official(key)?;
+            }
+            self.recheck(&staged.candidate)?;
         }
         let mut results = Vec::new();
         let mut broken: Option<PackageId> = None;
@@ -873,6 +963,18 @@ impl Manager {
         Ok(results)
     }
 
+    /// Whether the operator's trust still covers a package that was checked when
+    /// the installation was prepared.
+    fn recheck(&self, candidate: &Candidate) -> Result<()> {
+        let sources = self.sources().clone();
+        if let Some(key) = &candidate.publisher {
+            sources.recheck_signer(&candidate.id, key, candidate.source())?;
+        }
+        self.engine.entry(&candidate.id).map_or(Ok(()), |entry| {
+            check_replacement(candidate, &entry, &sources)
+        })
+    }
+
     /// Returns whether the plugin is enabled, and why not if it should be.
     async fn activate(
         self: &Arc<Self>,
@@ -883,6 +985,15 @@ impl Manager {
         let id = &staged.candidate.id;
         let old = self.engine.entry(id);
         let active = old.as_ref().filter(|entry| entry.record.installed);
+        self.recheck(&staged.candidate)?;
+        let is_downgrade = old.as_ref().is_some_and(|entry| {
+            let newer = self.newer_version(&entry.record, &staged.candidate);
+            newer.is_some()
+        });
+        // Another version may have been here since the plan was made.
+        if is_downgrade && !request.accept.contains(&Consent::Downgrade) {
+            return Err(unconfirmed_downgrade(id, &staged.candidate.version));
+        }
         phase(
             format!("Installing {id} {}", staged.candidate.version),
             None,
@@ -904,30 +1015,13 @@ impl Manager {
             installed: true,
             enabled: active.map_or(request.enable, |entry| entry.record.enabled),
             monitor: active.is_some_and(|entry| entry.record.monitor),
-            approved: Approvals {
-                operations: staged
-                    .package
-                    .manifest
-                    .operations
-                    .iter()
-                    .map(|operation| operation.id.clone())
-                    .collect(),
-                host: staged
-                    .package
-                    .manifest
-                    .host
-                    .iter()
-                    .map(|host| host.capability)
-                    .filter(|capability| !request.without.contains(capability))
-                    .collect(),
-                calls: calls(&staged.package),
-            },
+            approved: approvals(&staged.package, request),
         };
-        if let Err(error) = self.put_in_place(staged).await {
+        if let Err(error) = self.put_in_place(staged, old.as_ref()).await {
             self.restore(id, old, is_new).await;
             return Err(error);
         }
-        let started = self.try_new_version(&record, phase).await;
+        let started = self.try_new_version(&record, is_downgrade, phase).await;
         let plugin = match started {
             Ok(plugin) => plugin,
             Err(error) => {
@@ -943,20 +1037,24 @@ impl Manager {
         // An update keeps the operator's choice; a new plugin is not enabled
         // before it can work.
         record.enabled &= note.is_none() || active.is_some();
-        if let Err(error) = self.engine.store.save_record(&record) {
+        // Starting it took a while, and a key may have been revoked meanwhile.
+        let accepted = self.recheck(&staged.candidate);
+        if let Err(error) = accepted.and_then(|()| self.engine.store.save_record(&record)) {
             self.undo(id, had_package).await;
             self.restore(id, old, is_new).await;
             return Err(error);
         }
-        if had_package {
+        if is_downgrade || had_package {
             let replaced = active.map(|entry| entry.record.digest.clone());
-            let (engine, id) = (Arc::clone(&self.engine), id.clone());
+            let (engine, record) = (Arc::clone(&self.engine), record.clone());
             let finished = blocking(move || {
-                let worked = |digest: &str| replaced.as_deref() == Some(digest);
-                engine.store.finish_swap(&id, worked);
-                Ok(())
+                if had_package {
+                    let worked = |digest: &str| replaced.as_deref() == Some(digest);
+                    engine.store.finish_swap(&record.id, worked);
+                }
+                engine.store.settle_state(&record)
             });
-            // The update is complete already; the next start would clean up.
+            // It is complete already; the next change or start cleans up.
             if let Err(error) = finished.await {
                 log::error!("{}", error.message);
             }
@@ -974,24 +1072,32 @@ impl Manager {
     }
 
     /// Exchange the files. On failure, the old ones are in place again.
-    async fn put_in_place(&self, staged: &Staged) -> Result<()> {
+    async fn put_in_place(&self, staged: &Staged, old: Option<&Entry>) -> Result<()> {
         let (engine, id) = (Arc::clone(&self.engine), staged.candidate.id.clone());
+        let old = old.map(|entry| entry.record.clone());
         let folder = staged.folder.clone();
         blocking(move || {
+            if let Some(old) = &old {
+                engine.store.settle_state(old)?;
+            }
             engine.store.prepare_folder(&id)?;
             engine.store.swap_in(&id, &folder)
         })
         .await
     }
 
-    /// Start the new files once.
+    /// Start the new files once. An older version gets a copy of the state.
     async fn try_new_version(
         self: &Arc<Self>,
         record: &Record,
+        is_downgrade: bool,
         phase: &Phase,
     ) -> Result<Arc<Plugin>> {
         let (engine, record) = (Arc::clone(&self.engine), record.clone());
         let plugin = blocking(move || {
+            if is_downgrade {
+                engine.store.set_state_aside(&record.id)?;
+            }
             let plugin = engine.activate(&record)?;
             if engine.store.settings(&record.id)?.is_none() {
                 engine
@@ -1038,8 +1144,84 @@ impl Manager {
     }
 }
 
+/// Plugins that use one that is downgraded, as they will be after `plan`.
+///
+/// Installed versions count even if `plan` replaces them: they stay if that fails.
+///
+/// # Errors
+/// Fails if one of them needs something that the older version does not have.
+fn affected_by(
+    staged: &Staged,
+    plan: &[Staged],
+    entries: &BTreeMap<PackageId, Entry>,
+) -> Result<Vec<AffectedPlugin>> {
+    let (id, manifest) = (&staged.candidate.id, &staged.package.manifest);
+    let planned = plan
+        .iter()
+        .map(|other| (true, true, &other.package.manifest));
+    let installed = entries
+        .values()
+        .filter(|entry| entry.record.installed)
+        .filter_map(|entry| {
+            let plugin = entry.plugin.as_ref().ok()?;
+            let is_planned = |other: &Staged| other.candidate.id == entry.record.id;
+            let stays = !plan.iter().any(is_planned);
+            Some((stays, entry.record.enabled, &plugin.package.manifest))
+        });
+    let mut affected = Vec::new();
+    for (stays, enabled, user) in planned.chain(installed) {
+        let Some(need) = user.plugins.iter().find(|need| need.id == *id) else {
+            continue;
+        };
+        let offers = |wanted: &OperationId| manifest.operations.iter().any(|op| op.id == *wanted);
+        let fits = need.version.matches(&manifest.version) && need.operations.iter().all(offers);
+        if need.required && !fits {
+            return Err(refuse(
+                super::failure::DEPENDENCY,
+                format!(
+                    "{} {} needs {id} {} with {}, which {} does not have; remove it first, \
+                     its settings and state are kept",
+                    user.id,
+                    user.version,
+                    need.version,
+                    need.operations
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    manifest.version
+                ),
+            ));
+        }
+        if stays {
+            affected.push(AffectedPlugin {
+                id: user.id.clone(),
+                requirement: need.version.to_string(),
+                required: need.required,
+                enabled,
+                fits,
+            });
+        }
+    }
+    Ok(affected)
+}
+
+/// Everything in the manifest, except what the operator withheld.
+fn approvals(package: &PluginPackage, request: &CommitRequest) -> Approvals {
+    let manifest = &package.manifest;
+    let operations = manifest.operations.iter();
+    let host = manifest.host.iter().map(|host| host.capability);
+    Approvals {
+        operations: operations.map(|operation| operation.id.clone()).collect(),
+        host: host
+            .filter(|capability| !request.without.contains(capability))
+            .collect(),
+        calls: calls(package),
+    }
+}
+
 /// Operations of other plugins that a package declares.
-fn calls(package: &PluginPackage) -> BTreeSet<rusthost_package::id::OperationId> {
+fn calls(package: &PluginPackage) -> BTreeSet<OperationId> {
     package
         .manifest
         .plugins
@@ -1048,19 +1230,34 @@ fn calls(package: &PluginPackage) -> BTreeSet<rusthost_package::id::OperationId>
         .collect()
 }
 
+fn unconfirmed_downgrade(id: &PackageId, version: &Version) -> CallError {
+    refuse(
+        CONFLICT,
+        format!(
+            "{id} {version} is older than the version that is installed or left its data; confirm \
+             the downgrade"
+        ),
+    )
+}
+
 fn check_confirmation(plan: &Plan, request: &CommitRequest) -> Result<()> {
     for item in &plan.items {
-        let (id, needs) = (&item.id, |what: &str| {
-            Err(refuse(NOT_TRUSTED, format!("{}: {what}", item.id)))
-        });
-        if item.publisher.is_none() && !request.trust_unverified {
-            return needs("nobody signed this package; confirm that you trust it anyway");
+        let id = &item.id;
+        let open = item.consents().into_iter();
+        let open: BTreeSet<Consent> = open.filter(|need| !request.accept.contains(need)).collect();
+        let needs = |consent| open.contains(&consent);
+        let explain = |what: &str| Err(refuse(NOT_TRUSTED, format!("{id}: {what}")));
+        if needs(Consent::Unverified) {
+            return explain("nobody signed this package; confirm that you trust it anyway");
         }
-        if item.foreign_data && !request.reuse_data {
-            return needs(
+        if needs(Consent::ReuseData) {
+            return explain(
                 "settings or state exist that another publisher may have left; confirm that it may \
                  use them, or delete them first",
             );
+        }
+        if needs(Consent::Downgrade) {
+            return Err(unconfirmed_downgrade(id, &item.version));
         }
         if !item.rejected_settings.is_empty() {
             return Err(refuse(

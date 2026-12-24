@@ -14,8 +14,9 @@ use serde_json::Value;
 
 use super::{
     failure::CallError,
+    install::Consent,
     plugin::{CallCounts, PluginState},
-    sources::is_official,
+    sources::Sources,
 };
 
 /// IDs with this prefix look official.
@@ -63,8 +64,26 @@ pub struct DependencyView {
 #[serde(rename_all = "kebab-case")]
 pub enum Change {
     Install,
-    Update { from: Version },
+    Update {
+        from: Version,
+    },
+    /// An older version than the one that is installed, or that was installed and
+    /// left its settings or state. It needs a consent of its own.
+    Downgrade {
+        from: Version,
+    },
     Reinstall,
+}
+
+/// An installed plugin that uses one that is about to be downgraded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AffectedPlugin {
+    pub id: PackageId,
+    pub requirement: String,
+    pub required: bool,
+    pub enabled: bool,
+    /// The older version has what it asks for.
+    pub fits: bool,
 }
 
 /// What a confirmation is about, for one package.
@@ -95,6 +114,28 @@ pub struct PlanItem {
     /// Settings or state exist that another publisher's plugin of this name may
     /// have left. An unsigned package only has a claim to its own.
     pub foreign_data: bool,
+    /// Other plugins that a downgrade touches. Empty for any other change.
+    pub affected: Vec<AffectedPlugin>,
+}
+
+impl PlanItem {
+    /// What the operator has to accept for this package in particular.
+    #[must_use]
+    pub fn consents(&self) -> BTreeSet<Consent> {
+        [
+            (self.publisher.is_none(), Consent::Unverified),
+            (self.foreign_data, Consent::ReuseData),
+            (self.is_downgrade(), Consent::Downgrade),
+        ]
+        .into_iter()
+        .filter_map(|(is_needed, consent)| is_needed.then_some(consent))
+        .collect()
+    }
+
+    #[must_use]
+    pub const fn is_downgrade(&self) -> bool {
+        matches!(self.change, Change::Downgrade { from: _ })
+    }
 }
 
 /// A checked and unpacked installation that waits for confirmation.
@@ -104,6 +145,13 @@ pub struct Plan {
     /// In the order of activation.
     pub items: Vec<PlanItem>,
     pub dependencies: Vec<DependencyView>,
+}
+
+impl Plan {
+    #[must_use]
+    pub fn consents(&self) -> BTreeSet<Consent> {
+        self.items.iter().flat_map(PlanItem::consents).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,14 +266,17 @@ pub struct PackageView {
 }
 
 /// Who is responsible for a package, in words.
-pub fn trust_label(id: &PackageId, publisher: Option<&PublisherKey>, revoked: bool) -> String {
+pub fn trust_label(id: &PackageId, publisher: Option<&PublisherKey>, sources: &Sources) -> String {
     let label = match publisher {
-        Some(_) if revoked => "signed by a revoked key",
-        Some(key) if is_official(key) => return "the RustHost project (verified)".to_owned(),
+        Some(key) if sources.is_revoked(key) => "signed by a revoked key",
+        Some(key) if sources.is_official(key) => {
+            return "the RustHost project (verified)".to_owned();
+        }
         Some(_) => "verified publisher",
         None => "unverified publisher",
     };
-    if id.as_str().starts_with(OFFICIAL_PREFIX) {
+    let was_official = publisher.is_some_and(|key| sources.was_official(key));
+    if id.as_str().starts_with(OFFICIAL_PREFIX) && !was_official {
         format!("{label}, not from the RustHost project")
     } else {
         label.to_owned()

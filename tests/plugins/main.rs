@@ -15,12 +15,15 @@ use std::{
 
 use rusthost_package::container::sums::sha256;
 
-use support::{Field as _, Instance, Package, Scratch, TestResult, catalogue_host, names, sign};
+use rusthost::management::Request;
+use support::{
+    Field as _, Instance, Key, Operator, Package, Scratch, TestResult, catalogue_host, names, sign,
+};
 
 const UNSIGNED: [&str; 2] = ["--yes", "--trust-unverified"];
 
 /// What a source answers whose catalogue was signed with another key.
-const WRONG_KEY: &str = "test: catalogue.json: the signature is not valid";
+const WRONG_KEY: &str = "test: the catalogue is signed with another key";
 
 /// The active version of `thing` works and still has the operator's setting.
 fn runs(scratch: &Scratch, version: &str) -> TestResult {
@@ -452,7 +455,7 @@ fn a_signed_catalogue_installs_and_updates() -> TestResult {
     runs(&scratch, "0.1.0")?;
 
     // Looking for updates installs nothing.
-    release("0.2.0", &["bops", "crash"], 2)?;
+    let second = release("0.2.0", &["bops", "crash"], 2)?;
     scratch.ok(&check)?;
     runs(&scratch, "0.1.0")?;
     scratch.ok(&update)?;
@@ -506,11 +509,22 @@ fn a_signed_catalogue_installs_and_updates() -> TestResult {
     scratch.ok(&["plugin", "install", "user", "--yes"])?;
     scratch.ok(&["plugin", "call", "user.relay"])?;
 
-    runs(&scratch, "0.2.0")
+    // Only older versions are left. An update never goes back to one.
+    std::fs::remove_file(second)?;
+    std::fs::remove_file(broken)?;
+    host.publish_again(6, &key)?;
+    scratch.ok(&check)?;
+    scratch.ok(&update)?;
+    let back = ["plugin", "install", "thing@0.1.0", "--yes"];
+    scratch.refused(&back, "add --downgrade")?;
+    runs(&scratch, "0.2.0")?;
+    scratch.ok(&[&back[..], &["--downgrade"]].concat())?;
+    runs(&scratch, "0.1.0")
 }
 
-/// Detects a new key of a publisher that counts before the operator says so,
-/// and a revoked key that still counts afterwards.
+/// Detects a new key of a publisher that counts before the operator says so, after
+/// a refusal or for another key than the one that was shown, and a revoked key that
+/// still counts, also for an installation that was prepared before.
 #[test]
 fn only_the_operator_changes_a_publishers_key() -> TestResult {
     let host = catalogue_host()?;
@@ -531,14 +545,34 @@ fn only_the_operator_changes_a_publishers_key() -> TestResult {
     let moved = scratch.build(&Package::new("thing", "0.5.0", &["bops"]))?;
     host.publish(&moved, 2, &successor)?;
     scratch.refused(&check, WRONG_KEY)?;
+    let change = ["source", "change-key", "test", "--key", &other];
+    let shown = scratch.refused(&change, "Add --yes to confirm.")?;
+    assert!(shown.contains(&key.public), "{shown}");
+    scratch.refused(&check, WRONG_KEY)?;
+    let stranger = scratch.key("stranger.key")?;
+    let outdated = Request::ChangeSourceKey {
+        name: "test".to_owned(),
+        old: stranger.public.parse()?,
+        key: other.parse()?,
+    };
+    let answer = Operator::new(&scratch)?.ask(outdated);
+    assert!(answer.is_err_and(|error| error.to_string().contains("changed in the meantime")));
+    scratch.refused(&check, WRONG_KEY)?;
     runs(&scratch, "0.1.0")?;
-    scratch.ok(&["source", "change-key", "test", "--key", &other, "--yes"])?;
+    scratch.ok(&[&change[..], &["--yes"]].concat())?;
     scratch.ok(&check)?;
     scratch.ok(&["plugin", "update", "thing", "--yes"])?;
     runs(&scratch, "0.5.0")?;
 
     // Nothing signed with a revoked key is accepted. What is installed stays.
-    scratch.ok(&["source", "revoke-key", &other, "--yes"])?;
+    let next = scratch.build(&Package::new("thing", "0.5.1", &["bops"]))?;
+    sign(&next, &successor)?;
+    let operator = Operator::new(&scratch)?;
+    let plan = operator.prepare(&next, &successor)?;
+    operator.ask(Request::RevokeKey(other.parse()?))?;
+    let answer = operator.commit(&plan);
+    assert!(answer.is_err_and(|error| error.to_string().contains("revoked")));
+    drop(operator);
     scratch.refused(&check, "test: the key of this source is revoked")?;
     let revoked = scratch.build(&Package::new("thing", "0.6.0", &["bops"]))?;
     sign(&revoked, &successor)?;
@@ -556,6 +590,164 @@ fn only_the_operator_changes_a_publishers_key() -> TestResult {
     let shown = scratch.ok(&["plugin", "show", "thing"])?;
     assert!(shown.contains("signed by a revoked key"), "{shown}");
     runs(&scratch, "0.5.0")
+}
+
+/// `thing` 0.1.5 with settings and state, and an older version of its publisher.
+struct Downgrade {
+    scratch: Scratch,
+    key: Key,
+    old: String,
+    new: String,
+}
+
+impl Downgrade {
+    fn new() -> TestResult<Self> {
+        let scratch = Scratch::new("")?;
+        let key = scratch.key("publisher.key")?;
+        let mut test = Self {
+            scratch,
+            key,
+            old: String::new(),
+            new: String::new(),
+        };
+        test.old = test.build(&Package::new("thing", "0.1.0", &["bops"]))?;
+        test.new = test.build(&Package::new("thing", "0.1.5", &["bops", "crash"]))?;
+        test.scratch.ok(&test.install(&test.new))?;
+        let set = ["plugin", "settings", "thing", "--set", "greeting=good day"];
+        test.scratch.ok(&set)?;
+        test.scratch
+            .write("data/plugins/thing/state/identity", "mine")?;
+        Ok(test)
+    }
+
+    fn build(&self, package: &Package) -> TestResult<String> {
+        let path = self.scratch.build(package)?;
+        sign(&path, &self.key)?;
+        Ok(path)
+    }
+
+    fn install<'a>(&'a self, file: &'a str) -> Vec<&'a str> {
+        let key = &self.key.public;
+        vec!["plugin", "install", file, "--yes", "--trust-key", key]
+    }
+
+    fn go_back<'a>(&'a self, file: &'a str) -> Vec<&'a str> {
+        [&self.install(file)[..], &["--downgrade"]].concat()
+    }
+
+    /// One complete version, with the settings and state of the operator.
+    fn keeps(&self, version: &str) -> TestResult {
+        runs(&self.scratch, version)?;
+        let mut found = names(&self.scratch.path("data/plugins/thing"))?;
+        found.retain(|name| name.starts_with("state"));
+        assert_eq!(found, ["state"]);
+        let state = self.scratch.read("data/plugins/thing/state/identity")?;
+        assert_eq!(state, "mine");
+        Ok(())
+    }
+}
+
+/// Detects an older version that replaces a newer one, or uses what it left,
+/// without an answer to exactly that, or although something cannot work with it.
+#[test]
+fn only_the_operator_goes_back_to_an_older_version() -> TestResult {
+    let test = Downgrade::new()?;
+    let (scratch, old) = (&test.scratch, &test.old);
+
+    // The general yes is no answer.
+    let shown = scratch.refused(&test.install(old), "add --downgrade")?;
+    assert!(shown.contains("DOWNGRADE from 0.1.5"), "{shown}");
+    assert!(shown.contains("RustHost cannot check that"), "{shown}");
+    test.keeps("0.1.5")?;
+
+    // The answer does not cover another publisher, settings or dependencies.
+    let stranger = scratch.key("stranger.key")?;
+    let foreign = scratch.build(&Package::new("thing", "0.1.1", &["bops"]))?;
+    sign(&foreign, &stranger)?;
+    let mut words = test.go_back(&foreign);
+    words.extend(["--trust-key", &stranger.public]);
+    words.drain(4..6);
+    scratch.refused(
+        &words,
+        "thing is installed from another publisher and is not replaced",
+    )?;
+    let strict = Package::new("thing", "0.1.2", &["bops"]).longest_greeting(5);
+    scratch.refused(&test.go_back(&test.build(&strict)?), "[settings-invalid]")?;
+    let user = Package::new("user", "0.1.0", &["relay"]).needs("thing", &["crash"]);
+    scratch.ok(&test.install(&test.build(&user)?))?;
+    scratch.refused(
+        &test.go_back(old),
+        "user 0.1.0 needs thing ^0.1 with thing.crash, which 0.1.0 does not have",
+    )?;
+    // Not even together with a version that could: it might not start.
+    let easy = test.build(&Package::new("user", "0.0.9", &["bops"]))?;
+    let mut both = test.go_back(old);
+    both.insert(3, &easy);
+    scratch.refused(&both, "user 0.1.0 needs thing ^0.1 with thing.crash")?;
+    test.keeps("0.1.5")?;
+    scratch.ok(&["plugin", "remove", "user"])?;
+
+    // An answer to one plan does not count after another installation.
+    let operator = Operator::new(scratch)?;
+    let plan = operator.prepare(old, &test.key)?;
+    let other = test.build(&Package::new("thing", "0.1.6", &["bops"]))?;
+    let results = operator.commit(&operator.prepare(&other, &test.key)?)?;
+    assert!(results.iter().all(|result| result.error.is_none()));
+    let answer = operator.commit(&plan);
+    assert!(answer.is_err_and(|error| error.to_string().contains("changed in the meantime")));
+    // Nor if that one was removed again, and left its data.
+    operator.remove("thing")?;
+    let plan = operator.prepare(old, &test.key)?;
+    operator.commit(&operator.prepare(&test.new, &test.key)?)?;
+    operator.remove("thing")?;
+    let answer = operator.commit(&plan);
+    assert!(answer.is_err_and(|error| error.to_string().contains("changed in the meantime")));
+    drop(operator);
+
+    // What a removed version left counts as well, also for another publisher.
+    scratch.refused(&test.install(old), "add --downgrade")?;
+    let mut words = test.install(&foreign);
+    words.splice(4.., ["--trust-key", &stranger.public, "--reuse-data"]);
+    scratch.refused(&words, "add --downgrade")?;
+    scratch.ok(&test.go_back(old))?;
+    test.keeps("0.1.0")
+}
+
+/// Detects a downgrade that loses settings or state, that leaves parts of two
+/// versions behind if it fails or is interrupted, or that blocks later updates.
+#[test]
+fn a_downgrade_keeps_one_working_version() -> TestResult {
+    let test = Downgrade::new()?;
+    let scratch = &test.scratch;
+    let folder = |name: &str| scratch.path(&format!("data/plugins/thing/{name}"));
+
+    let broken = test.build(&Package::new("thing", "0.1.3", &["bops", "nonsense"]))?;
+    scratch.refused(
+        &test.go_back(&broken),
+        "the plugin ended before it was ready",
+    )?;
+    test.keeps("0.1.5")?;
+
+    // RustHost ended while the older version was tried on a copy of the state.
+    std::fs::rename(folder("package"), folder("package.previous"))?;
+    std::fs::rename(folder("state"), folder("state.before"))?;
+    scratch.write("data/plugins/thing/package/plugin.toml", "unfinished")?;
+    scratch.write("data/plugins/thing/state/identity", "damaged")?;
+    test.keeps("0.1.5")?;
+
+    scratch.ok(&test.go_back(&test.old))?;
+    test.keeps("0.1.0")?;
+    // Right after it worked: the copy is the state now.
+    scratch.write("data/plugins/thing/state.before/identity", "outdated")?;
+    test.keeps("0.1.0")?;
+    // Even if RustHost could not delete it at once.
+    let operator = Operator::new(scratch)?;
+    scratch.write("data/plugins/thing/state.before/identity", "outdated")?;
+    operator.remove("thing")?;
+    drop(operator);
+    // An update needs no such answer.
+    scratch.ok(&test.install(&test.new))?;
+    test.keeps("0.1.5")
 }
 
 /// Detects a download that is cut off because its visitor pauses, on the public

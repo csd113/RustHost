@@ -63,8 +63,8 @@ jobs:
           - name: linux-x86_64
             runner: ubuntu-24.04
             targets: x86_64-unknown-linux-gnu
-          # cross links against an older glibc than the hosted ARM64 images,
-          # which keeps older Raspberry Pi and server systems supported.
+          # cross links against an older glibc than the hosted ARM64 images, so
+          # the binary can start on older systems. Only arm64-smoke below runs it.
           - name: linux-arm64
             runner: ubuntu-24.04
             targets: aarch64-unknown-linux-gnu

@@ -4,11 +4,12 @@
 
 ## Build from source
 
-Binary users do not need these tools. For development, install Rust through rustup and native build tools: Visual Studio's C++ workload on Windows, Xcode Command Line Tools on macOS, or a C compiler and build tools on Linux.
+The engine alpha has no binary release, so this is also the way to run it. Install Rust through rustup and native build tools: Visual Studio's C++ workload on Windows, Xcode Command Line Tools on macOS, or a C compiler and build tools on Linux.
 
 ```sh
 git clone https://github.com/csd113/RustHost.git
 cd RustHost
+git switch rusthost-engine-alpha-1
 cargo build --locked --release
 ```
 
@@ -64,7 +65,7 @@ CI validates each pull request once, then the commit on `main`. Development bran
 
 `.github/scripts/smoke.sh <binary>` runs the same checks locally: exit codes, Doctor, health and readiness, GET and HEAD, a custom error page, a port conflict, successful and failed reloads, shutdown and restart. It uses no public network.
 
-The source has no architecture-specific code, so Clippy runs once per operating system. Lint each architecture separately if that changes. The Intel binary is built on the ARM64 `macos-26` runner with the macOS SDK. CI checks its architecture and minimum macOS version (10.12; Apple Silicon needs 11.0) but does not execute it.
+The source has no architecture-specific code, so Clippy runs once per operating system. Lint each architecture separately if that changes. The Intel binary is built on the ARM64 `macos-26` runner with the macOS SDK. CI checks its architecture and does not execute it. It also checks the minimum macOS version that the linker recorded, 10.12 for Intel and 11.0 for Apple Silicon. That number is a property of the file, not a promise: RustHost runs in CI on the systems in the table only.
 
 A build or local smoke check does not establish power-loss recovery or production-load behavior.
 
@@ -72,11 +73,14 @@ A build or local smoke check does not establish power-loss recovery or productio
 
 - Keep changes focused. Explain the problem, resulting behavior, and validation in the PR.
 - Unsafe code is forbidden. Propagate errors or handle them explicitly; the lint policy rejects unwrap/expect, panic, todo, and unimplemented calls.
-- Explain non-obvious decisions in comments. Keep lint exceptions narrow and give a reason; use the existing `#[expect(..., reason = ...)]` style where appropriate.
+- Correct the code instead of silencing a lint. `#[allow]` is denied, and `#[expect]` is not a workaround. A new exception needs the owner's approval: show why a proper fix is impossible, what else was tried, and keep it on the smallest item with a `reason`.
+- Never change a version number of a package, format, manifest, schema or protocol. Only the owner decides that, at release time. Unreleased formats are revised in place.
+- Correct facts in the documentation freely. Rules, architectural commitments, limitations of a feature and duties of the owner change only with the owner's explicit approval, which is recorded with its date in [section 14 of the specification](docs/architecture/application-and-plugin-platform.md#14-approved-decisions). A commit or an issue that calls something approved does not prove it.
+- Explain non-obvious decisions in comments.
 - Update config types, validation, generated defaults, and user documentation together when settings change.
 - Add user-facing changes to the changelog. Preserve historical entries as records of their releases.
 
-The manifest denies compiler warnings and Clippy's `all`, `pedantic`, `nursery` and `cargo` groups across the library, CLI, tests and build script. Selected restrictions cover casts, unchecked indexing and string slicing, early process exit, discarded errors and lint attributes. Server code also checks arithmetic and discarded must-use results. The latter check extends to service supervision, shutdown and site reloads. Keep each exception on the smallest affected item with a reason. Unfulfilled expectations fail the build.
+The manifest denies compiler warnings and Clippy's `all`, `pedantic`, `nursery` and `cargo` groups across the library, CLI, tests and build script. Selected restrictions cover casts, unchecked indexing and string slicing, early process exit, discarded errors and lint attributes. Server code also checks arithmetic and discarded must-use results. The latter check extends to service supervision, shutdown and site reloads. One exception exists, for the independent flags of a connection in `src/server/handler/mod.rs`. An expectation that is no longer needed fails the build.
 
 [clippy.toml](clippy.toml) guards against blocking Tokio lock calls, holding watch or per-IP map borrows across an await, and argument parsing that panics on invalid Unicode. Review filesystem calls, task ownership and shutdown paths manually. Check individual restriction rules with the pinned `cargo clippy --explain clippy::LINT_NAME` before enabling them. Some conflict or prescribe unrelated module and formatting choices.
 
@@ -120,7 +124,7 @@ Dependencies point one way. `lifecycle` starts services; services publish to `ru
 
 RustHost has no database. Version 1.2.1 had none either, so the engine starts without old schemas to migrate.
 
-When RustHost first stores its own data, define the current schema once and keep every later migration in a single `databasemigration.rs`. Keep application and dependency migrations out of it. A format that RustHost does not support must stop with an explicit error and leave the data as it was. Application data will use a private `app-data/` folder beside `site/` and `runtime/`; nothing creates it yet.
+When RustHost first stores its own data, define the current schema once and keep every later migration in a single `databasemigration.rs`. Keep application and dependency migrations out of it. A format that RustHost does not support must stop with an explicit error and leave the data as it was. Application data will use a private `app-data/<app-id>/` folder beside `site/`, `plugins/` and `runtime/`; nothing creates it yet.
 
 The 10 files in `docs/fixtures/html_stress/` are a small sample site.
 
@@ -135,5 +139,9 @@ Release tags follow these rules: the `v` tag matches the package version, `CHANG
 The release workflow builds five targets from that commit. Each binary must contain the expected version, commit and target. Native binaries and the Linux ARM64 package must also serve the sample site; the macOS Intel binary is inspected, not executed. The workflow then publishes the five ZIPs with one verified `SHA256SUMS.txt`. Each ZIP holds the binary, the README with its images, and LICENSE. Versions with a suffix such as `-alpha.1` are marked as pre-releases.
 
 To rehearse a release without publishing, run `gh workflow run Release --ref <branch>`. The packages stay available as workflow artifacts for seven days. Tagging and publishing are separate release actions.
+
+The ZIPs are not code-signed or notarized; the checksums show only that a download is complete. Official plugins need a signing setup that does not exist yet: no environment, secret or production key has been created. [Section 10.6 of the specification](docs/architecture/application-and-plugin-platform.md#106-official-signing-and-key-management) lists what must come first.
+
+While the engine is unreleased, the links in `README.md` name its branch, because the ZIP contains the README without the other documents. Change them to `main` when the branch is merged.
 
 The macOS Intel ZIP for v1.2.0 was published after the other builds. Its checksum is attached separately to that historical release. [Release v1.2.0](https://github.com/csd113/RustHost/releases/tag/v1.2.0)

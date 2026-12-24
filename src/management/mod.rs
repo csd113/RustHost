@@ -22,17 +22,18 @@ use tokio_util::sync::CancellationToken;
 pub use crate::plugins::{
     CallAnswer, ProgressSink,
     failure::CallError,
-    install::{CommitRequest, PrepareRequest, Wanted},
+    install::{CommitRequest, Consent, PrepareRequest, Wanted},
     jobs::{CallRequest, InputFile, JobState, JobView},
     manage::inspect,
     monitor::{Usage, show_cpu, show_memory},
     plugin::PluginState,
     settings::{SettingChange, SettingView},
-    sources::SourceView,
+    sources::{SourceView, show_key},
     tor::{TorState, TorView, install_request as tor_install_request},
     views::{
-        AvailablePlugin, Change, DependencyView, Dependent, FoundPackage, InstallResult, Overview,
-        PackageView, Plan, PluginDetails, PluginView, SourceCheck,
+        AffectedPlugin, AvailablePlugin, Change, DependencyView, Dependent, FoundPackage,
+        InstallResult, Overview, PackageView, Plan, PlanItem, PluginDetails, PluginView,
+        SourceCheck,
     },
 };
 use crate::{
@@ -97,8 +98,10 @@ pub enum Request {
         key: PublisherKey,
     },
     RemoveSource(String),
+    /// Accept `key` instead of `old`, which has to be the key in use.
     ChangeSourceKey {
         name: String,
+        old: PublisherKey,
         key: PublisherKey,
     },
     RevokeKey(PublisherKey),
@@ -265,9 +268,9 @@ async fn handle(
             key,
         } => manager.sources().add(name, location, key).map(done),
         Request::RemoveSource(name) => manager.sources().remove(&name).map(done),
-        Request::ChangeSourceKey { name, key } => manager
-            .change_source_key(&name, key)
-            .map(|_old| Response::Done),
+        Request::ChangeSourceKey { name, old, key } => {
+            manager.sources().change_key(&name, &old, key).map(done)
+        }
         Request::RevokeKey(key) => manager.sources().revoke(key).map(done),
         Request::CheckUpdates { source } => {
             unless_cancelled(&cancel, manager.check_sources(source.as_deref()))

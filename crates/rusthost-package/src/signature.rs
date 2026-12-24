@@ -57,7 +57,7 @@ pub fn claimed_key_id(signature: &str) -> Option<String> {
 /// Two algorithm bytes, then the ID in little-endian order.
 fn short_id(base64: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(12);
-    for group in base64.as_bytes().chunks(4).take(3) {
+    for group in base64.as_bytes().chunks(4).take(4) {
         let mut bits = 0_u32;
         for character in group {
             bits = (bits << 6) | sextet(*character)?;

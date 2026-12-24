@@ -135,7 +135,9 @@ fn a_signed_package_keeps_its_digest_and_names_its_publisher() -> TestResult {
     let package = open(&path)?;
     package.verify_signature(&key.public()?)?;
     assert!(package.verify_signature(&stranger.public()?).is_err());
-    assert_eq!(package.claimed_key_id(), key.public()?.short_id());
+    let id = key.public()?.short_id();
+    assert!(id.is_some(), "the key has no ID");
+    assert_eq!(package.claimed_key_id(), id);
 
     // An unpacked folder is judged like the archive it came from.
     let folder = scratch.0.join("unpacked");

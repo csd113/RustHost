@@ -2,7 +2,7 @@
 
 [Home](README.md) · [Operations reference](docs/operations.md) · [Development](CONTRIBUTING.md)
 
-[Build RustHost from source](CONTRIBUTING.md#build-from-source) first. The commands below assume you are in the folder containing the binary. On Windows, replace `./rusthost-engine` with `.\rusthost-engine.exe`.
+This guide is for the engine alpha, which has no release yet. [Build RustHost from source](CONTRIBUTING.md#build-from-source) first. The downloads of v1.2.1 are the legacy version, with [a guide of its own](https://github.com/csd113/RustHost/blob/v1.2.1/SETUP.md). The commands below assume you are in the folder containing the binary. On Windows, replace `./rusthost-engine` with `.\rusthost-engine.exe`.
 
 ## Keep your site and settings together
 
@@ -17,8 +17,12 @@ rusthost-data/
   settings.toml          your configuration
   site/                  your public files
     index.html
-  plugins/               optional plugins, their settings and private state
+  plugins/<id>/          an optional plugin: package, settings, secrets, private state
   runtime/
+    instance.lock        lets only one RustHost use this folder
+    control/             how commands reach a running RustHost
+    plugins/             sources and their keys, downloaded catalogues, unfinished installations
+    jobs/                files of running plugin jobs, emptied at startup
     logs/                rusthost.log, access.log and rotated copies
     tls/
       dev/               self-signed certificate and key
@@ -92,7 +96,7 @@ Both paths must stay within the data directory, and each file must be at most 1 
 
 To use the standard ports, set `port = 443` under `[tls]`. To send plain HTTP visitors to HTTPS, also set `redirect_http = true` and `http_port = 80`. The redirect then replaces the normal HTTP listener. It accepts only host names covered by the certificate, plus the bind address and loopback names. Ports below 1024 may need OS privileges or port forwarding.
 
-RustHost does not request or renew certificates. Use a separate ACME client or a TLS-terminating proxy, and restart RustHost after each renewal.
+RustHost does not request or renew certificates. Get one with a separate certificate client, or put a TLS-terminating proxy in front, and restart RustHost after each renewal.
 
 ## Publish the site over Tor
 
@@ -135,6 +139,8 @@ Doctor checks the configuration, paths, listeners, TLS, favicon, and logging wit
 
 ## Upgrade
 
-Stop RustHost, back up the data directory, and replace the executable with the new release binary. Start it with the same `--data-dir`. Keep your existing settings and runtime state, especially TLS keys. Read the [changelog](CHANGELOG.md) before upgrading.
+**From v1.2.1 or another legacy version:** start with a new data directory. The engine does not read, convert or import legacy settings, certificates, Tor identities or other data. Copy your site files into the new `site/` and enter your settings again. Removed settings are errors, not ignored: startup stops, names them, and leaves the file unchanged. The [changelog](CHANGELOG.md#unreleased) lists them. Keep the old directory until you no longer need it.
+
+**Between builds of the engine alpha:** stop RustHost, back up the data directory, replace the executable and start it with the same `--data-dir`. Formats may still change without a conversion before the first engine release. A file that no longer fits is reported and left as it is.
 
 If the settings file is missing, RustHost generates defaults without replacing an existing site or runtime data. Losing settings restores default behavior, so restore your saved configuration before restarting.

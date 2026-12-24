@@ -155,6 +155,37 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Copy a folder with everything in it to `to`, which must not exist, and flush
+/// the copy.
+///
+/// # Errors
+/// Refuses links and special files, which a copy cannot stand for.
+pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::create_dir(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (kind, target) = (entry.file_type()?, to.join(entry.file_name()));
+        if kind.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            let mut source = File::open(entry.path())?;
+            let mut copy = private_options().create_new(true).open(&target)?;
+            io::copy(&mut source, &mut copy)?;
+            copy.sync_all()?;
+            std::fs::set_permissions(&target, source.metadata()?.permissions())?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", entry.path().display()),
+            ));
+        }
+    }
+    std::fs::set_permissions(to, std::fs::metadata(from)?.permissions())?;
+    #[cfg(unix)]
+    sync_dir(to)?;
+    Ok(())
+}
+
 // std has no portable directory flush on Windows. File contents are synced;
 // power-loss durability of the rename needs platform-specific validation.
 #[cfg(unix)]

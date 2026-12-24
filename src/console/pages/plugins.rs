@@ -18,9 +18,9 @@ use crate::{
         viewport::Viewport,
     },
     management::{
-        AvailablePlugin, CallError, CommitRequest, FoundPackage, Management, Overview, Plan,
-        PluginDetails, PluginState, PluginView, PrepareRequest, ProgressSink, Request, Response,
-        SettingChange, SettingView, Usage, Wanted, text,
+        AvailablePlugin, CallError, CommitRequest, Consent, FoundPackage, Management, Overview,
+        Plan, PluginDetails, PluginState, PluginView, PrepareRequest, ProgressSink, Request,
+        Response, SettingChange, SettingView, SourceView, Usage, Wanted, text,
     },
 };
 
@@ -102,6 +102,8 @@ enum View {
 pub struct PluginsPage {
     overview: Overview,
     available: Vec<AvailablePlugin>,
+    /// Sources whose publisher has a newer key that this version knows.
+    new_keys: Vec<SourceView>,
     selected: Selection,
     view: View,
     entry: Option<Entry>,
@@ -198,29 +200,18 @@ impl PluginsPage {
             View::Details(_) => return self.handle_details_key(key),
             View::Plan(plan) => match key {
                 KeyEvent::Confirm => {
-                    let commit = CommitRequest {
+                    let needed = plan.consents();
+                    // Only what the question below names.
+                    let doubts: Vec<&str> = needed.iter().map(|need| doubt(*need)).collect();
+                    let request = Request::Commit(CommitRequest {
                         plan: plan.id.clone(),
                         enable: true,
                         without: std::collections::BTreeSet::new(),
-                        trust_unverified: true,
-                        // Only what the question below names.
-                        reuse_data: plan.items.iter().any(|item| item.foreign_data),
-                    };
-                    let request = Request::Commit(commit);
-                    // These need an answer of their own.
-                    let mut doubts = String::new();
-                    if plan.items.iter().any(|item| item.publisher.is_none()) {
-                        doubts.push_str("Nobody signed a package in this installation.\n");
-                    }
-                    if plan.items.iter().any(|item| item.foreign_data) {
-                        doubts.push_str(
-                            "A plugin would use settings and state that another \
-                             publisher's plugin may have left.\n",
-                        );
-                    }
+                        accept: needed.clone(),
+                    });
                     if !doubts.is_empty() {
-                        doubts.push_str("\nInstall it anyway?");
-                        self.show(View::Question(doubts, request));
+                        let question = format!("{}\n\nInstall it anyway?", doubts.join("\n"));
+                        self.show(View::Question(question, request));
                         return Some(Action::None);
                     }
                     self.start("Installing", request)
@@ -285,6 +276,17 @@ impl PluginsPage {
                     Request::CheckUpdates { source: None },
                 ));
             }
+            KeyEvent::Char('a') => {
+                let source = self.new_keys.first()?;
+                let (old, new) = (source.key.clone()?, source.replacement.clone()?);
+                let question = text::key_change(source, &old, &new);
+                let request = Request::ChangeSourceKey {
+                    name: source.name.clone(),
+                    old,
+                    key: new,
+                };
+                return Some(self.ask(question, request));
+            }
             KeyEvent::Char('p') => {
                 self.entry = Some(Entry {
                     purpose: Purpose::PackagePath,
@@ -298,6 +300,7 @@ impl PluginsPage {
                     Row::Found(found) => prepare(Wanted::File(found.path.clone())),
                     Row::Available(plugin) => prepare(Wanted::Plugin {
                         id: plugin.id.clone(),
+                        version: None,
                         source: Some(plugin.source.clone()),
                     }),
                 };
@@ -360,7 +363,7 @@ impl PluginsPage {
             ),
             KeyEvent::Char('e') => ("Enabling", Request::Enable(id)),
             KeyEvent::Char('s') => ("Restarting", Request::Restart(id)),
-            KeyEvent::Char('u') => ("Preparing", prepare(Wanted::Plugin { id, source: None })),
+            KeyEvent::Char('u') => ("Preparing", prepare(newest(id))),
             KeyEvent::Char('w') => (
                 "Saving",
                 Request::Monitor {
@@ -477,6 +480,29 @@ impl PluginsPage {
             Ok(_) => {}
             Err(error) => self.explain(&error),
         }
+    }
+}
+
+/// Why a plan needs a second answer.
+const fn doubt(consent: Consent) -> &'static str {
+    match consent {
+        Consent::Unverified => "Nobody signed a package in this installation.",
+        Consent::ReuseData => {
+            "A plugin would use settings and state that another publisher's plugin may\n\
+             have left."
+        }
+        Consent::Downgrade => {
+            "A plugin would go back to an older version. That may damage its state, such as\n\
+             keys and an identity, and RustHost cannot check it."
+        }
+    }
+}
+
+const fn newest(id: PackageId) -> Wanted {
+    Wanted::Plugin {
+        id,
+        version: None,
+        source: None,
     }
 }
 
@@ -608,6 +634,7 @@ async fn load(console: &ConsoleHandle, management: &Management, opened: Option<P
     super::tor::load(console, management).await;
     let overview = ask(management, Request::Plugins).await;
     let available = ask(management, Request::Available).await;
+    let sources = ask(management, Request::Sources).await;
     console.update(|state| {
         let page = &mut state.plugins;
         if let Some(Response::Overview(overview)) = overview {
@@ -615,6 +642,10 @@ async fn load(console: &ConsoleHandle, management: &Management, opened: Option<P
         }
         if let Some(Response::Available(available)) = available {
             page.available = available;
+        }
+        if let Some(Response::Sources(mut sources)) = sources {
+            sources.retain(|source| source.replacement.is_some());
+            page.new_keys = sources;
         }
         let count = page.rows().len();
         page.selected.clamp(count);
@@ -706,6 +737,13 @@ fn push_row(body: &mut String, line: &str, is_selected: bool, row: &mut Option<u
 }
 
 fn render_list(body: &mut String, page: &PluginsPage, selected: &mut Option<usize>) {
+    for source in &page.new_keys {
+        let notice = format!(
+            "The publisher of '{}' has a new signing key. Press A to compare it and decide.",
+            text::printable(&source.name)
+        );
+        let _ = writeln!(body, "{}\n", ui::yellow(&notice));
+    }
     let rows = page.rows();
     if rows.is_empty() {
         body.push_str(
@@ -767,3 +805,7 @@ fn render_list(body: &mut String, page: &PluginsPage, selected: &mut Option<usiz
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/console/plugins.rs"]
+mod tests;

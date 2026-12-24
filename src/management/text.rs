@@ -2,14 +2,15 @@
 
 use std::fmt::Write as _;
 
-use rusthost_package::units::format_size;
+use rusthost_package::{signature::PublisherKey, units::format_size};
 use rusthost_plugin::protocol::{ServiceState, Status};
 use serde_json::Value;
 
 use super::{
     AvailablePlugin, CallAnswer, Change, DependencyView, Dependent, InstallResult, JobView,
-    Overview, PackageView, Plan, PluginDetails, PluginState, PluginView, Response, SettingView,
-    SourceCheck, SourceView, TorState, TorView, Usage, show_cpu, show_memory,
+    Overview, PackageView, Plan, PlanItem, PluginDetails, PluginState, PluginView, Response,
+    SettingView, SourceCheck, SourceView, TorState, TorView, Usage, show_cpu, show_key,
+    show_memory,
 };
 
 /// Of what a plugin reports about itself, for text interfaces.
@@ -403,6 +404,7 @@ pub fn plan(plan: &Plan) -> String {
         let change = match &item.change {
             Change::Install => "Install".to_owned(),
             Change::Update { from } => format!("Update from {from}:"),
+            Change::Downgrade { from } => format!("DOWNGRADE from {from}:"),
             Change::Reinstall => "Install again:".to_owned(),
         };
         line!(out, "{change} {} {} ({})", item.name, item.version, item.id);
@@ -447,6 +449,9 @@ pub fn plan(plan: &Plan) -> String {
         for warning in &item.warnings {
             line!(out, "  Note: {warning}.");
         }
+        if item.is_downgrade() {
+            affected(&mut out, item);
+        }
         for setting in &item.rejected_settings {
             line!(out, "  Setting that must be changed first: {setting}");
         }
@@ -461,6 +466,66 @@ pub fn plan(plan: &Plan) -> String {
         line!(out);
     }
     printable(&out)
+}
+
+/// What was checked for a downgrade, and who else is concerned.
+fn affected(out: &mut String, item: &PlanItem) {
+    line!(
+        out,
+        "  Checked: {} {} runs on this computer and with this RustHost.",
+        item.id,
+        item.version
+    );
+    if item.affected.is_empty() {
+        line!(out, "  No other plugin uses it.");
+    }
+    for user in &item.affected {
+        let state = if user.enabled { "" } else { " (disabled)" };
+        let effect = if user.fits {
+            "still has what it needs"
+        } else {
+            "loses a feature, because this version is too old for it"
+        };
+        line!(
+            out,
+            "  Used by {}{state}, which asks for {}: {effect}",
+            user.id,
+            user.requirement
+        );
+    }
+    line!(
+        out,
+        "  If it does not start, RustHost puts back the version, settings and state you have now."
+    );
+}
+
+/// The question before a source gets another key.
+#[must_use]
+pub fn key_change(source: &SourceView, old: &PublisherKey, new: &PublisherKey) -> String {
+    let mut out = String::new();
+    line!(out, "Accept another signing key for {}?", source.name);
+    line!(out, "  Key until now: {}", show_key(old));
+    line!(out, "  New key:       {}", show_key(new));
+    line!(
+        out,
+        "From then on, catalogues and packages signed with the new key are accepted, also as \
+         updates\nof plugins that you installed under the old one from this source or from a file."
+    );
+    line!(
+        out,
+        "A revoked old key stays revoked. Nothing is installed now."
+    );
+    line!(
+        out,
+        "Compare the new key with one you got from the publisher directly."
+    );
+    if source.replacement.as_ref() == Some(new) {
+        line!(
+            out,
+            "This RustHost version knows it as a key of the RustHost project."
+        );
+    }
+    out
 }
 
 fn installed(results: &[InstallResult]) -> String {
@@ -547,6 +612,14 @@ fn sources(sources: &[SourceView]) -> String {
         line!(out, "    {}", source.url);
         if let Some(key) = &source.key {
             line!(out, "    key {key}");
+        }
+        if let Some(new) = &source.replacement {
+            line!(out, "    new key, not accepted yet: {}", show_key(new));
+            line!(
+                out,
+                "    To accept it: rusthost-engine source change-key {} --key {new}",
+                source.name
+            );
         }
         if let Some(serial) = source.serial {
             let age = source.checked.map_or_else(String::new, |checked| {

@@ -40,11 +40,23 @@ pub struct Candidate {
     pub size: u64,
 }
 
+impl Candidate {
+    /// The catalogue source it comes from, or `None` for a local file.
+    pub fn source(&self) -> Option<&str> {
+        match &self.origin {
+            Origin::File => None,
+            Origin::Catalogue(listing) => Some(&listing.source),
+        }
+    }
+}
+
 /// A plugin that is installed.
 #[derive(Debug, Clone)]
 pub struct Present {
     pub version: Version,
     pub publisher: Option<PublisherKey>,
+    /// The catalogue source it came from, or `None` for a local file.
+    pub source: Option<String>,
     pub needs: Vec<PluginDependency>,
 }
 
@@ -52,8 +64,9 @@ pub struct Situation<'a> {
     pub installed: BTreeMap<PackageId, Present>,
     /// Compatible packages from trusted catalogues.
     pub offers: Vec<Candidate>,
-    /// Whether the second key was accepted as the successor of the first.
-    pub is_successor: &'a dyn Fn(&PublisherKey, &PublisherKey) -> bool,
+    /// Whether the second key was accepted as the successor of the first, for
+    /// what came from a source.
+    pub is_successor: &'a dyn Fn(Option<&str>, &PublisherKey, &PublisherKey) -> bool,
     /// Names the platform in messages.
     pub target: &'a str,
 }
@@ -65,13 +78,20 @@ struct Need<'a> {
     /// `None` when neither the dependency nor its declarer has a publisher.
     /// Then only what the operator chose by hand can satisfy it.
     publisher: Option<PublisherKey>,
+    /// The source of the plugin that needs it.
+    source: Option<&'a str>,
 }
 
 impl Situation<'_> {
-    fn same_publisher(&self, wanted: &PublisherKey, actual: &PublisherKey) -> bool {
+    fn same_publisher(
+        &self,
+        source: Option<&str>,
+        wanted: &PublisherKey,
+        actual: &PublisherKey,
+    ) -> bool {
         wanted == actual
-            || (self.is_successor)(wanted, actual)
-            || (self.is_successor)(actual, wanted)
+            || (self.is_successor)(source, wanted, actual)
+            || (self.is_successor)(source, actual, wanted)
     }
 
     fn satisfied(
@@ -83,7 +103,7 @@ impl Situation<'_> {
         needs.iter().all(|need| {
             need.version.matches(version)
                 && need.publisher.as_ref().is_none_or(|wanted| {
-                    publisher.is_some_and(|actual| self.same_publisher(wanted, actual))
+                    publisher.is_some_and(|actual| self.same_publisher(need.source, wanted, actual))
                 })
         })
     }
@@ -103,7 +123,10 @@ impl Situation<'_> {
                 installed.is_none_or(|present| {
                     offer.version > present.version
                         && match (&present.publisher, &offer.publisher) {
-                            (Some(old), Some(new)) => old == new || (self.is_successor)(old, new),
+                            (Some(old), Some(new)) => {
+                                let source = present.source.as_deref();
+                                old == new || (self.is_successor)(source, old, new)
+                            }
                             (None, None) => true,
                             _ => false,
                         }
@@ -179,7 +202,10 @@ fn requirements<'a>(
     situation: &'a Situation<'_>,
 ) -> BTreeMap<PackageId, Vec<Need<'a>>> {
     let mut requirements: BTreeMap<PackageId, Vec<Need<'a>>> = BTreeMap::new();
-    let mut add = |by: &'a PackageId, key: Option<&PublisherKey>, needs: &'a PluginDependency| {
+    let mut add = |by: &'a PackageId,
+                   key: Option<&PublisherKey>,
+                   source: Option<&'a str>,
+                   needs: &'a PluginDependency| {
         let named = needs.publisher.as_ref().and_then(|key| key.parse().ok());
         requirements
             .entry(needs.id.clone())
@@ -188,12 +214,13 @@ fn requirements<'a>(
                 by,
                 version: &needs.version,
                 publisher: named.or_else(|| key.cloned()),
+                source,
             });
     };
     for (id, candidate) in chosen {
         for need in &candidate.needs {
             if need.required || with.contains(&need.id) {
-                add(id, candidate.publisher.as_ref(), need);
+                add(id, candidate.publisher.as_ref(), candidate.source(), need);
             }
         }
     }
@@ -202,7 +229,8 @@ fn requirements<'a>(
         if !chosen.contains_key(id) {
             for need in &present.needs {
                 if need.required && chosen.contains_key(&need.id) {
-                    add(id, present.publisher.as_ref(), need);
+                    let source = present.source.as_deref();
+                    add(id, present.publisher.as_ref(), source, need);
                 }
             }
         }

@@ -1,6 +1,7 @@
 //! Packages, folders and processes for the plugin tests.
 
 use std::{
+    collections::BTreeSet,
     error::Error,
     fmt::Write as _,
     fs,
@@ -8,11 +9,18 @@ use std::{
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
+use rusthost::management::{
+    CommitRequest, InstallResult, Plan, PrepareRequest, Request, Response, Wanted, client::Client,
+};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -27,8 +35,9 @@ const ANSWER: &str = r#"{"type":"object","additionalProperties":false,
 "properties":{"bops":{"type":"integer"},"greeting":{"type":"string"},"version":{"type":"string"}}}"#;
 const STATUS: &str = r#"{"type":"object","additionalProperties":false,
 "properties":{"page":{"type":"string"},"threads":{"type":"integer"}}}"#;
+/// `LIMIT` is replaced.
 const SETTINGS: &str = r#"{"type":"object","additionalProperties":false,
-"properties":{"greeting":{"type":"string","minLength":1,"default":"hello","title":"Greeting"},
+"properties":{"greeting":{"type":"string","minLength":1,"maxLength":LIMIT,"default":"hello","title":"Greeting"},
 "pace":{"type":"integer","default":1,"title":"Pace","x-apply":"restart"}}}"#;
 
 /// Reads fields of a JSON answer. A missing field reads as empty.
@@ -65,6 +74,7 @@ pub struct Package {
     manifest: String,
     process: String,
     protocol: u32,
+    longest_greeting: usize,
 }
 
 impl Package {
@@ -104,6 +114,7 @@ impl Package {
             id: id.to_owned(),
             process: "executable = \"bin/test-plugin\"\n".to_owned(),
             protocol: 1,
+            longest_greeting: 100,
             manifest: format!("version = \"{version}\"\n\u{0}{manifest}"),
         }
     }
@@ -128,6 +139,12 @@ impl Package {
         self.manifest.push_str(
             "[[host]]\ncapability = \"site-ingress\"\nrequired = true\nreason = \"Read the site\"\n",
         );
+        self
+    }
+
+    /// Accepts fewer values of its setting.
+    pub const fn longest_greeting(mut self, length: usize) -> Self {
+        self.longest_greeting = length;
         self
     }
 
@@ -249,11 +266,12 @@ impl Scratch {
 
     pub fn build(&self, package: &Package) -> TestResult<String> {
         let manifest = self.write("source/plugin.toml", &package.manifest())?;
+        let settings = SETTINGS.replace("LIMIT", &package.longest_greeting.to_string());
         for (name, content) in [
             ("amount.json", AMOUNT),
             ("answer.json", ANSWER),
             ("status.json", STATUS),
-            ("settings.json", SETTINGS),
+            ("settings.json", &settings),
         ] {
             self.write(&format!("source/schemas/{name}"), content)?;
         }
@@ -387,6 +405,84 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Answers management requests like the console does, in this process.
+pub struct Operator<'a> {
+    runtime: tokio::runtime::Runtime,
+    client: Option<Client>,
+    scratch: &'a Scratch,
+}
+
+impl<'a> Operator<'a> {
+    pub fn new(scratch: &'a Scratch) -> TestResult<Self> {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let data = scratch.folder.join("data");
+        let settings = data.join("settings.toml");
+        let client = Client::connect(&data, &settings);
+        let client = Some(runtime.block_on(client).map_err(|error| error.message)?);
+        Ok(Self {
+            runtime,
+            client,
+            scratch,
+        })
+    }
+
+    pub fn ask(&self, request: Request) -> TestResult<Response> {
+        let client = self.client.as_ref().ok_or("the client was closed")?;
+        let answer = client.request(request, Arc::new(|_, _| {}), CancellationToken::new());
+        Ok(self
+            .runtime
+            .block_on(answer)
+            .map_err(|error| error.message)?)
+    }
+
+    /// The plan for a file, which waits for its confirmation.
+    pub fn prepare(&self, file: &str, key: &Key) -> TestResult<Plan> {
+        let wanted = vec![Wanted::File(self.scratch.folder.join(file))];
+        let request = PrepareRequest {
+            wanted,
+            with: BTreeSet::new(),
+            refresh: false,
+            trust_key: Some(key.public.parse()?),
+        };
+        match self.ask(Request::Prepare(request))? {
+            Response::Plan(plan) => Ok(plan),
+            _ => Err("no plan was made".into()),
+        }
+    }
+
+    /// Accept everything that a plan asks for.
+    pub fn commit(&self, plan: &Plan) -> TestResult<Vec<InstallResult>> {
+        let request = CommitRequest {
+            plan: plan.id.clone(),
+            enable: true,
+            without: BTreeSet::new(),
+            accept: plan.consents(),
+        };
+        match self.ask(Request::Commit(request))? {
+            Response::Installed(results) => Ok(results),
+            _ => Err("nothing was installed".into()),
+        }
+    }
+
+    /// Remove a plugin and keep its data.
+    pub fn remove(&self, id: &str) -> TestResult {
+        let id = id.parse()?;
+        self.ask(Request::Remove {
+            id,
+            confirmed: true,
+        })?;
+        Ok(())
+    }
+}
+
+impl Drop for Operator<'_> {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            self.runtime.block_on(client.close());
+        }
     }
 }
 

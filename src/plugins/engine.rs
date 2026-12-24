@@ -126,6 +126,11 @@ impl Engine {
                 .recover(&record)
                 .and_then(|()| self.activate(&record))
         } else {
+            // An interrupted attempt to install an older version than the one
+            // that was removed.
+            if let Err(error) = self.store.restore_state(&record.id) {
+                log::error!("Plugin {}: {}", record.id, error.message);
+            }
             Err(not_installed(&record.id))
         };
         if let Err(error) = &plugin

@@ -5,6 +5,9 @@
 //! started. Until then the package that was in `package.previous/` before waits
 //! in `package.older/`, so a failed or interrupted update leaves both versions
 //! as they were.
+//!
+//! A downgrade starts an old version on state that a newer one wrote. It works on
+//! a copy, and the original waits in `state.before/` until that has succeeded.
 
 use std::{
     collections::BTreeSet,
@@ -38,6 +41,8 @@ const RECORD: &str = "install.toml";
 const SETTINGS: &str = "settings.toml";
 const SECRETS: &str = "secrets.toml";
 const STATE: &str = "state";
+const STATE_BEFORE: &str = "state.before";
+const STATE_COPY: &str = "state.copy";
 /// Far above any real file of ours.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SUMS_BYTES: u64 = 8 * 1024 * 1024;
@@ -328,10 +333,83 @@ impl Store {
         }
     }
 
+    /// Give an older version a copy of the state, and keep the original until
+    /// [`Self::settle_state`] or [`Self::swap_back`]. Only between
+    /// [`Self::swap_in`] and the new record, so that an interruption is undone.
+    ///
+    /// # Errors
+    /// Fails if the state cannot be copied completely. Then it is unchanged.
+    pub fn set_state_aside(&self, id: &PackageId) -> Result<()> {
+        let folder = self.folder(id);
+        let (state, copy) = (folder.join(STATE), folder.join(STATE_COPY));
+        let set_aside = || {
+            remove_dir(&copy)?;
+            files::copy_dir(&state, &copy)?;
+            restrict_to_owner(&copy)?;
+            fs::rename(&state, folder.join(STATE_BEFORE))?;
+            fs::rename(&copy, &state)
+        };
+        set_aside().map_err(|error| {
+            if let Err(error) = remove_dir(&copy) {
+                log::warn!("Plugin {id}: a copy of its state could not be deleted: {error}");
+            }
+            failed("The state could not be copied, so an older version was not tried")(error)
+        })
+    }
+
+    /// The older version works and is recorded: its copy is the state now.
+    fn drop_state_before(&self, id: &PackageId) -> Result<()> {
+        let folder = self.folder(id);
+        let (before, copy) = (folder.join(STATE_BEFORE), folder.join(STATE_COPY));
+        // Under its own name it could be restored later.
+        let drop = || {
+            if before.exists() {
+                remove_dir(&copy)?;
+                fs::rename(&before, &copy)?;
+            }
+            remove_dir(&copy)
+        };
+        drop().map_err(failed(
+            "The state from before a downgrade could not be deleted",
+        ))
+    }
+
+    /// End what an earlier downgrade left if it could not do so itself. Otherwise
+    /// its old state would later replace the one that is in use.
+    pub fn settle_state(&self, record: &Record) -> Result<()> {
+        if record.installed && self.is_recorded(record, PACKAGE) {
+            self.drop_state_before(&record.id)
+        } else {
+            self.restore_state(&record.id)
+        }
+    }
+
+    /// Whether a folder holds the package that the record names.
+    fn is_recorded(&self, record: &Record, name: &str) -> bool {
+        let sums = self.folder(&record.id).join(name).join(SUMS);
+        files::read_bounded(&sums, MAX_SUMS_BYTES).is_ok_and(|sums| sha256(&sums) == record.digest)
+    }
+
+    /// Put back the state as it was before a downgrade that did not succeed.
+    pub fn restore_state(&self, id: &PackageId) -> Result<()> {
+        let folder = self.folder(id);
+        let (state, before) = (folder.join(STATE), folder.join(STATE_BEFORE));
+        let restore = || {
+            if before.exists() {
+                remove_dir(&state)?;
+                fs::rename(&before, &state)?;
+            }
+            remove_dir(&folder.join(STATE_COPY))
+        };
+        restore().map_err(failed("The plugin's state could not be restored"))
+    }
+
     /// Undo a complete [`Self::swap_in`]. `replaced` says whether there was an
     /// active package, which is the previous one now.
     pub fn swap_back(&self, id: &PackageId, replaced: bool) -> Result<()> {
         let folder = self.folder(id);
+        // First: once the old package is back, nothing shows that this is needed.
+        self.restore_state(id)?;
         let restore = || {
             let package = folder.join(PACKAGE);
             remove_dir(&package)?;
@@ -374,17 +452,17 @@ impl Store {
     /// a replacement for damaged files.
     pub fn recover(&self, record: &Record) -> Result<()> {
         let folder = self.folder(&record.id);
-        let matches = |name: &str| {
-            files::read_bounded(&folder.join(name).join(SUMS), MAX_SUMS_BYTES)
-                .is_ok_and(|sums| sha256(&sums) == record.digest)
-        };
-        if matches(PACKAGE) {
+        if self.is_recorded(record, PACKAGE) {
             if folder.join(OLDER).exists() {
                 self.finish_swap(&record.id, |_digest| true);
             }
+            // Tried again before the next change.
+            if let Err(error) = self.settle_state(record) {
+                log::warn!("Plugin {}: {}", record.id, error.message);
+            }
             return Ok(());
         }
-        if matches(PREVIOUS) {
+        if self.is_recorded(record, PREVIOUS) {
             log::warn!(
                 "Plugin {}: an update did not finish; version {} is active again",
                 record.id,
@@ -392,6 +470,8 @@ impl Store {
             );
             return self.swap_back(&record.id, true);
         }
+        // The record is not that of a tried version, so its state counts.
+        self.restore_state(&record.id)?;
         Err(refuse(
             super::failure::PACKAGE_INVALID,
             "the installed files were changed or are missing; install the plugin again",

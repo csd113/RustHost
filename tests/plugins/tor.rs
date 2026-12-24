@@ -32,7 +32,7 @@ fn tor_hosting_comes_from_a_trusted_catalogue_or_not_at_all() -> TestResult {
     let later = scratch.build(&package("0.3.0", "watch").protocol(2))?;
     host.publish(&later, 1, &key)?;
     add("test", &host.url(), &stranger.public)?;
-    scratch.refused(&INSTALL, "test: catalogue.json: the signature is not valid")?;
+    scratch.refused(&INSTALL, crate::WRONG_KEY)?;
     scratch.ok(&["source", "remove", "test"])?;
     add("test", &host.url(), &key.public)?;
     scratch.refused(&INSTALL, "no stable version of rusthost-arti is offered")?;

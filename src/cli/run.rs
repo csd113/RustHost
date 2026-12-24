@@ -9,16 +9,16 @@ use std::{
 use rusthost::{
     lifecycle::{CliArgs, resolve_config_paths},
     management::{
-        CallError, CommitRequest, Plan, ProgressSink, Request, Response, Wanted, client::Client,
-        inspect, text,
+        CallError, CommitRequest, Consent, Plan, ProgressSink, Request, Response, Wanted,
+        client::Client, inspect, text,
     },
 };
-use rusthost_package::{container::ContainerLimits, id::PackageId};
+use rusthost_package::{container::ContainerLimits, id::PackageId, signature::PublisherKey};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    commands::{Command, Install, Parsed},
+    commands::{CONSENTS, Command, Install, Parsed},
     secret,
 };
 
@@ -177,6 +177,7 @@ impl Session {
                 }
                 Ok(())
             }
+            Command::ChangeKey(name, key) => self.change_key(name, key).await,
             Command::SetSecret(id, name) => {
                 let value = Some(secret::read(&name).map_err(|error| error.to_string())?);
                 let response = self
@@ -238,6 +239,21 @@ impl Session {
         self.show(&response)
     }
 
+    async fn change_key(&self, name: String, key: PublisherKey) -> Outcome {
+        let Response::Sources(sources) = self.ask_or_explain(Request::Sources).await? else {
+            return Err("RustHost gave an unexpected answer".to_owned());
+        };
+        let source = sources.iter().find(|source| source.name == name);
+        let source = source.ok_or_else(|| format!("there is no source named '{name}'"))?;
+        let Some(old) = source.key.clone() else {
+            return Err(source.problem.clone().unwrap_or_default());
+        };
+        self.confirm(&text::key_change(source, &old, &key))?;
+        let request = Request::ChangeSourceKey { name, old, key };
+        let response = self.ask_or_explain(request).await?;
+        self.show(&response)
+    }
+
     async fn list_updates(&self) -> Outcome {
         if let Response::Overview(overview) = self.ask_or_explain(Request::Plugins).await? {
             say(&text::updates(&overview));
@@ -261,7 +277,11 @@ impl Session {
         }
         choices.request.wanted = ids
             .into_iter()
-            .map(|id| Wanted::Plugin { id, source: None })
+            .map(|id| Wanted::Plugin {
+                id,
+                version: None,
+                source: None,
+            })
             .collect();
         self.install(choices).await
     }
@@ -290,32 +310,28 @@ impl Session {
             plan: plan.id.clone(),
             enable: !choices.no_enable,
             without: choices.without.clone(),
-            trust_unverified: choices.trust_unverified,
-            reuse_data: choices.reuse_data,
+            accept: choices.accept.clone(),
         };
-        // Neither is covered by --yes: they need an answer of their own.
+        // None is covered by --yes: they need an answer of their own.
         let asks = !self.yes && io::stdin().is_terminal();
-        let unsigned = plan.items.iter().any(|item| item.publisher.is_none());
-        let foreign = plan.items.iter().any(|item| item.foreign_data);
-        for (missing, option) in [
-            (!commit.trust_unverified && unsigned, "--trust-unverified"),
-            (!commit.reuse_data && foreign, "--reuse-data"),
-        ] {
-            if missing && !asks {
+        let needed = plan.consents();
+        for (option, consent) in CONSENTS {
+            if !needed.contains(&consent) || commit.accept.contains(&consent) {
+                continue;
+            }
+            if !asks {
                 return Err(format!(
                     "read the notes above, and add {option} if you accept them"
                 ));
             }
-        }
-        if asks && unsigned && !commit.trust_unverified {
-            self.confirm("Trust a package that nobody signed?")?;
-            commit.trust_unverified = true;
-        }
-        if asks && foreign && !commit.reuse_data {
-            self.confirm(
-                "Let it use settings and state that another publisher's plugin may have left?",
-            )?;
-            commit.reuse_data = true;
+            self.confirm(match consent {
+                Consent::Unverified => "Trust a package that nobody signed?",
+                Consent::ReuseData => {
+                    "Let it use settings and state that another publisher's plugin may have left?"
+                }
+                Consent::Downgrade => "Go back to an older version, at the risk described above?",
+            })?;
+            commit.accept.insert(consent);
         }
         self.confirm("Allow all of this and install?")?;
         Ok(commit)

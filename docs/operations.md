@@ -2,6 +2,8 @@
 
 [Home](../README.md) · [Setup](../SETUP.md) · [Development](../CONTRIBUTING.md)
 
+This page describes the engine alpha. The legacy v1.2.1 has [a reference of its own](https://github.com/csd113/RustHost/blob/v1.2.1/docs/operations.md).
+
 Use the setup guide for common tasks. This reference covers deployment behavior and limits that matter when running a persistent service.
 
 ## Command line
@@ -89,8 +91,11 @@ rusthost-engine plugin disable thing
 | Sources | `source add <owner/repo> --key <public key>` adds a publisher's signed catalogue. Compare the key with one from the publisher directly. RustHost contacts a source only for `plugin check-updates` and downloads |
 | Unsigned packages | Need `--trust-unverified`, or a separate yes when asked. `--yes` does not cover it. Without a signature, only the very same package counts as known: any other one with the same ID, an update included, also needs `--reuse-data` before it gets the settings, secrets and state that exist |
 | Publisher | Fixed by the first installation. A package from another publisher is refused, also under the same name |
+| A publisher's new key | Counts only after you accept it, once for each source: `source change-key <name> --key <public key>` shows the old and the new key and asks. That includes the official source: a key that a new RustHost version brings along is shown by `source list` and on the Plugins page (`A`), and is not used before you confirm. Until then nothing is installed or updated with it |
+| Revoked keys | `source revoke-key <public key>`. Nothing signed with it is installed or updated any more, and accepting a successor does not change that. What is installed keeps running and is marked "signed by a revoked key" |
 | Dependencies | Shown before anything is installed. Optional ones are added with `--with <id>`. They are never removed for you |
-| Updates | `plugin update` checks the new version by starting it. If that fails, the previous version, its settings and its state stay in use. If it works, the version it replaced stays in `plugins/<id>/package.previous/`, and any older one is deleted. There is no command to go back to an older version later |
+| Updates | `plugin update` checks the new version by starting it. If that fails, the previous version, its settings and its state stay in use. If it works, the version it replaced stays in `plugins/<id>/package.previous/`, and any older one is deleted. An update never installs an older version |
+| Going back | `plugin install <id>@<version> --downgrade`, or the same with a package file. The plan shows both versions, the publisher, who else uses the plugin and settings that the older version does not know. `--yes` does not cover it. Another publisher, a revoked key, a plugin that needs the newer version, or settings that the older one rejects are refused. **RustHost cannot check whether the older version understands the plugin's state.** Disable the plugin and copy `plugins/<id>/state/` first. The older version is tried on a copy: if it does not start, version, settings and state are as before. Once it runs, only your own copy brings the old state back |
 | Settings | In `plugins/<id>/settings.toml`, kept when a plugin is updated or removed. Limits have the prefix `limits.`. New values apply to the next job unless a restart is asked for. For a persistent plugin that includes `--set limits.worker_threads=<n>`. Nothing restarts by itself: run `plugin restart <id>` |
 | Status | `plugin show <id>` prints what a persistent plugin reports about itself, and, while it is not running, why it ended. RustHost does not check these reports: they do not prove that anybody outside can reach something |
 | Secrets | `plugin secret <id> <name>` reads the value from the terminal or a pipe and stores it in `secrets.toml`. It is never shown again |

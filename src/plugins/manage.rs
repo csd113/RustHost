@@ -5,9 +5,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
-use rusthost_package::{
-    Error as PackageError, Problems, id::PackageId, plugin::PluginPackage, signature::PublisherKey,
-};
+use rusthost_package::{Error as PackageError, Problems, id::PackageId, plugin::PluginPackage};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -178,6 +176,7 @@ impl Manager {
         if let Ok(plugin) = &entry.plugin {
             self.engine.stop(plugin).await;
         }
+        let installed = entry.record.clone();
         entry.record.installed = false;
         entry.record.enabled = false;
         entry.record.monitor = false;
@@ -185,6 +184,7 @@ impl Manager {
         self.engine.monitor.forget(id);
         let (engine, id) = (Arc::clone(&self.engine), id.clone());
         blocking(move || {
+            engine.store.settle_state(&installed)?;
             // The record first: a package without one is merely "found".
             engine.store.save_record(&entry.record)?;
             engine.load(entry.record);
@@ -365,7 +365,12 @@ impl Manager {
         let known = self.sources().names();
         let mut names = BTreeSet::new();
         for wanted in wanted {
-            let Wanted::Plugin { id, source } = wanted else {
+            let Wanted::Plugin {
+                id,
+                source,
+                version: _,
+            } = wanted
+            else {
                 continue;
             };
             let installed = self.engine.installed(id).ok();
@@ -412,15 +417,11 @@ impl Manager {
         Ok(TorView::new(plugin, status.as_ref()))
     }
 
-    /// Accept a new key for a source. Returns the old one.
-    pub fn change_source_key(&self, name: &str, key: PublisherKey) -> Result<PublisherKey> {
-        self.sources().change_key(name, key)
-    }
-
     /// Everything the downloaded catalogues offer.
     pub fn available(&self) -> Vec<AvailablePlugin> {
         let entries = self.engine.entries();
-        let offers = self.sources().offers();
+        let sources = self.sources().clone();
+        let offers = sources.offers();
         let all = candidates(&offers);
         let mut available = Vec::new();
         for offer in &offers {
@@ -444,7 +445,7 @@ impl Manager {
                     name: plain_text(&entry.name),
                     summary: plain_text(&entry.summary),
                     source: offer.source.clone(),
-                    trust: trust_label(&entry.id, Some(&offer.key), false),
+                    trust: trust_label(&entry.id, Some(&offer.key), &sources),
                     version: newest.map(|newest| newest.version.clone()),
                     size: newest.map(|newest| newest.size),
                     notes: notes.map_or_else(String::new, |release| plain_text(&release.notes)),
@@ -470,7 +471,7 @@ impl Manager {
             .filter(|entry| entry.record.installed)
             .map(|entry| {
                 let id = &entry.record.id;
-                let update = newest(id, None, present.get(id), &offers, &sources);
+                let update = newest(id, None, None, present.get(id), &offers, &sources);
                 let update = update.ok().flatten().map(|found| found.version.clone());
                 self.view(entry, &sources, update)
             })
@@ -504,10 +505,6 @@ impl Manager {
             let status = plugin.health().status?;
             status.message.map(|message| plain_text(&message))
         });
-        let revoked = record
-            .publisher
-            .as_ref()
-            .is_some_and(|key| sources.is_revoked(key));
         PluginView {
             id: record.id.clone(),
             name: entry.plugin.as_ref().map_or_else(
@@ -518,7 +515,7 @@ impl Manager {
             enabled: record.enabled,
             state,
             message: problem.or(reported),
-            trust: trust_label(&record.id, record.publisher.as_ref(), revoked),
+            trust: trust_label(&record.id, record.publisher.as_ref(), sources),
             publisher: record.publisher.clone(),
             source: record
                 .source
@@ -535,7 +532,7 @@ impl Manager {
         let present = installed(&entries);
         let sources = self.sources();
         let offers = candidates(&sources.offers());
-        let update = newest(id, None, present.get(id), &offers, &sources)?
+        let update = newest(id, None, None, present.get(id), &offers, &sources)?
             .map(|found| found.version.clone());
         let view = self.view(&entry, &sources, update);
         drop(sources);
