@@ -1,20 +1,8 @@
 //! # rusthost-cli
 //! Binary entry point. Parses CLI arguments then delegates all startup logic
-//! to [`rusthost::runtime::lifecycle::run`].
+//! to [`rusthost::lifecycle::run`].
 //!
-//! ## Flags
-//!
-//! ```text
-//! --config   <path>   Override the path to settings.toml
-//! --data-dir <path>   Override the data-directory root
-//! --serve    <dir>    Serve a directory directly, no first-run setup needed
-//! --port     <n>      Port to use with --serve (default: 8080)
-//! --no-tor            Disable Tor when using --serve
-//! --headless          Disable the interactive console (CI / scripted use)
-//! doctor              Run fast preflight checks without starting the server
-//! -V, --version       Print the crate version and exit
-//! -h, --help          Print usage and exit
-//! ```
+//! The `--help` text is the reference for every flag.
 
 mod cli;
 
@@ -23,6 +11,8 @@ use std::io::Write as _;
 use cli::{
     ParseOutcome, parse_args_from, print_help, relaunch_intent_for_parse_result, safe_cleanup,
 };
+
+const BLOCKING_TASK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
@@ -56,14 +46,8 @@ fn main() -> std::process::ExitCode {
     let args = match parsed_args {
         Ok(ParseOutcome::Args(args)) => args,
         Ok(ParseOutcome::Doctor(args)) => {
-            let (data_dir, settings_path) =
-                rusthost::runtime::lifecycle::resolve_config_paths(&args);
-            let mut report = rusthost::console::menu::run_fast_doctor(
-                &data_dir,
-                &settings_path,
-                rusthost::console::menu::DoctorContext::CommandLine,
-            );
-            rusthost::console::menu::doctor::write_doctor_log(&mut report);
+            let (data_dir, settings_path) = rusthost::lifecycle::resolve_config_paths(&args);
+            let report = rusthost::run_doctor(&data_dir, &settings_path);
             let _ = write!(std::io::stdout(), "{}", report.render_text());
             return if report.has_failures() {
                 std::process::ExitCode::from(1)
@@ -150,19 +134,11 @@ fn main() -> std::process::ExitCode {
 
     // Run the application. `block_on` drives the top-level future to
     // completion on this thread while worker threads handle spawned tasks.
-    let result = rt.block_on(rusthost::runtime::lifecycle::run(args));
+    let result = rt.block_on(rusthost::lifecycle::run(args));
 
-    // Drop the runtime *before* calling process::exit so that Tokio performs
-    // a graceful shutdown: in-flight tasks are cancelled, connection drains
-    // can complete, and file handles are flushed. Calling exit() inside
-    // block_on (as a prior version did) would abandon all live tasks
-    // mid-operation.
-    //
-    // NOTE: A teardown race is inherent here: if the process receives a signal
-    // between `block_on` returning and `safe_cleanup` finishing, the terminal
-    // may not be fully restored. Eliminating this race would require
-    // signal-handler integration beyond the scope of this binary.
-    drop(rt);
+    // Every service has already stopped. Bound the wait for a blocking task that
+    // cannot be cancelled, such as a site scan on an unresponsive network disk.
+    rt.shutdown_timeout(BLOCKING_TASK_GRACE);
 
     if let Err(err) = result {
         // `safe_cleanup` is idempotent — it is a no-op if the panic hook

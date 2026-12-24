@@ -148,6 +148,6 @@ cache_dir = "runtime/tls/acme"
 ///
 /// Returns [`crate::AppError::Io`] on any filesystem error.
 pub fn write_default_config(path: &Path) -> Result<()> {
-    crate::persistence::create_default(path, DEFAULT_SETTINGS.as_bytes())?;
+    crate::storage::files::create_default(path, DEFAULT_SETTINGS.as_bytes())?;
     Ok(())
 }

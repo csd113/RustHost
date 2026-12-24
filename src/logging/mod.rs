@@ -45,7 +45,7 @@ fn restrict_log_directory(directory: &Path) -> Result<()> {
 // ─── Structured access log ────────────────────────────────────────────────────
 
 /// A request summary with only server-controlled fields.
-pub(crate) struct AccessRecord {
+pub struct AccessRecord {
     pub status: u16,
     pub bytes_sent: Option<u64>,
 }
@@ -103,7 +103,7 @@ pub fn init_access_log(config: &LoggingConfig, data_dir: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let log_path = data_dir.join("runtime/logs/access.log");
+    let log_path = crate::storage::layout::access_log(data_dir);
 
     if let Some(existing) = ACCESS_LOG.get() {
         let guard = existing
@@ -180,7 +180,7 @@ pub fn init_access_log(config: &LoggingConfig, data_dir: &Path) -> Result<()> {
 ///
 /// No-op if [`init_access_log`] has not been called.  Thread-safe; acquires
 /// the file mutex for the duration of the write only.
-pub(crate) fn log_access(record: &AccessRecord) {
+pub fn log_access(record: &AccessRecord) {
     let Some(log) = ACCESS_LOG.get() else {
         return;
     };

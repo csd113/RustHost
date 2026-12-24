@@ -5,15 +5,13 @@ mod file_response;
 mod routes;
 mod site_paths;
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
+use std::{path::Path, sync::Arc};
+
+use crate::{
+    runtime::status::RuntimeState,
+    site::{CustomErrorPage, SiteSnapshot},
 };
-
-use crate::runtime::state::SharedState;
-
-use super::site_snapshot::CustomErrorPage;
-pub(crate) use connection::handle;
+pub use connection::handle;
 
 /// Independent site and transport settings for a connection.
 #[expect(
@@ -30,35 +28,28 @@ pub struct FeatureFlags {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RequestIngress {
+pub enum RequestIngress {
     Http,
     Https,
     Tor,
 }
 
 #[derive(Clone)]
-pub(crate) struct HandlerConfig {
-    pub(crate) peer_addr: std::net::SocketAddr,
-    pub(crate) site_watch: tokio::sync::watch::Receiver<Arc<super::SiteSnapshot>>,
-    pub(crate) index_file: Arc<str>,
-    pub(crate) flags: FeatureFlags,
-    pub(crate) state: SharedState,
-    pub(crate) readiness: ReadinessConfig,
-    pub(crate) csp: Arc<str>,
-    pub(crate) redirects: Arc<Vec<crate::config::RedirectRule>>,
-    pub(crate) trusted_proxies: Arc<Vec<std::net::IpAddr>>,
-    pub(crate) ingress: RequestIngress,
+pub struct HandlerConfig {
+    pub peer_addr: std::net::SocketAddr,
+    pub site_watch: tokio::sync::watch::Receiver<Arc<SiteSnapshot>>,
+    pub index_file: Arc<str>,
+    pub flags: FeatureFlags,
+    pub state: RuntimeState,
+    pub readiness: ReadinessConfig,
+    pub csp: Arc<str>,
+    pub redirects: Arc<Vec<crate::config::RedirectRule>>,
+    pub trusted_proxies: Arc<Vec<std::net::IpAddr>>,
+    pub ingress: RequestIngress,
 }
 
 #[derive(Clone)]
-pub(crate) struct ReadinessConfig {
-    pub(crate) data_dir: Arc<Path>,
-    pub(crate) log_dir: Option<Arc<Path>>,
-}
-
-#[derive(Clone)]
-pub(crate) struct FaviconConfig {
-    pub(crate) path: PathBuf,
-    pub(crate) site_root: Arc<Path>,
-    pub(crate) enable_png: bool,
+pub struct ReadinessConfig {
+    pub data_dir: Arc<Path>,
+    pub log_dir: Option<Arc<Path>>,
 }

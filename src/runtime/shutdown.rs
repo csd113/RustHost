@@ -46,10 +46,6 @@ impl Shutdown {
         started
     }
 
-    pub fn receiver(&self) -> watch::Receiver<bool> {
-        self.signal.clone()
-    }
-
     pub fn is_requested(&self) -> bool {
         *self.signal.borrow() || self.signal.has_changed().is_err()
     }

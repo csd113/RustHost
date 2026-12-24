@@ -1,29 +1,24 @@
-//! # Console Input
+//! Turns terminal events into console keys.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use tokio::sync::{Notify, mpsc::Sender, watch};
+use tokio::sync::{Notify, mpsc::Sender};
 
-use super::actions::KeyEvent;
+use super::keys::KeyEvent;
+use crate::runtime::shutdown::Shutdown;
 
-pub fn spawn(tx: Sender<KeyEvent>, shutdown: watch::Receiver<bool>, render_notify: Arc<Notify>) {
-    // Standalone callers own cancellation through the watch and key channels.
-    let mut tasks = tokio::task::JoinSet::new();
-    spawn_into(&mut tasks, tx, shutdown, render_notify);
-    tasks.detach_all();
-}
-
-pub(super) fn spawn_into(
+/// Read keys on a blocking thread, which notices shutdown within 50 ms.
+pub(super) fn spawn(
     tasks: &mut tokio::task::JoinSet<()>,
     tx: Sender<KeyEvent>,
-    shutdown: watch::Receiver<bool>,
+    shutdown: Shutdown,
     render_notify: Arc<Notify>,
 ) {
     tasks.spawn_blocking(move || {
         loop {
-            if *shutdown.borrow() || shutdown.has_changed().is_err() || tx.is_closed() {
+            if shutdown.is_requested() || tx.is_closed() {
                 break;
             }
 
@@ -45,7 +40,7 @@ pub(super) fn spawn_into(
                                     pending = event;
                                 }
                             }
-                            if *shutdown.borrow() || shutdown.has_changed().is_err() {
+                            if shutdown.is_requested() {
                                 return;
                             }
                             std::thread::sleep(Duration::from_millis(20));

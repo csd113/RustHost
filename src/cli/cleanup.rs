@@ -25,7 +25,7 @@ use std::sync::Once;
 ///
 /// # Note on `AssertUnwindSafe`
 ///
-/// `rusthost::console::cleanup()` is assumed to be unwind-safe: it must not
+/// `rusthost::restore_terminal()` is assumed to be unwind-safe: it must not
 /// leave shared state inconsistent if it panics. If that assumption ever
 /// changes this wrapper must be revisited. Any `Mutex` acquired inside
 /// `cleanup()` must not be held across the point where a panic could occur.
@@ -38,7 +38,7 @@ pub fn safe_cleanup() {
             .name("rusthost-cleanup".to_owned())
             .spawn(move || {
                 if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    rusthost::console::cleanup();
+                    rusthost::restore_terminal();
                 })) {
                     let msg = payload
                         .downcast_ref::<&str>()
@@ -76,7 +76,7 @@ pub fn safe_cleanup() {
                      running cleanup inline"
                 );
                 let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    rusthost::console::cleanup();
+                    rusthost::restore_terminal();
                 }));
             }
         }

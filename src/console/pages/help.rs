@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use crate::console::ui;
+use crate::console::{state::Selection, ui};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelpTopic {
@@ -59,18 +59,18 @@ impl HelpTopic {
                 "Deep Doctor checks stay bounded and avoid public internet probes.",
             ],
             Self::NetworkAndHttps => &[
-                "Network shows configured local listeners and safe local readiness checks.",
+                "Network shows what each listener is really bound to and a local connection check.",
                 "TLS disabled by settings is shown as disabled, not as a warning.",
                 "Redirect disabled by settings is shown as off.",
             ],
             Self::Tor => &[
                 "Tor status comes from RustHost-managed runtime state.",
                 "The TUI does not start, stop, or restart Tor.",
-                "Restart Tor is intentionally not supported yet.",
+                "If Tor failed, the Tor page says what to fix before restarting RustHost.",
             ],
             Self::SiteFiles => &[
-                "Site shows the configured served directory and primary files.",
-                "Missing optional files such as 404.html or robots.txt are shown as missing.",
+                "Site shows the active site and the files the next reload would use.",
+                "Configured error pages must exist, or a reload keeps the previous site.",
                 "Large directory scans are bounded to keep the console responsive.",
             ],
             Self::Logs => &[
@@ -87,46 +87,27 @@ impl HelpTopic {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HelpPageState {
-    selected_topic: usize,
-    open_topic: usize,
+#[derive(Default)]
+pub struct HelpPage {
+    selected: Selection,
+    open: Selection,
 }
 
-impl HelpPageState {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            selected_topic: 0,
-            open_topic: 0,
-        }
+impl HelpPage {
+    pub const fn up(&mut self) {
+        self.selected.up(HelpTopic::ALL.len());
     }
 
-    pub const fn move_up(&mut self) {
-        self.selected_topic = if self.selected_topic == 0 {
-            HelpTopic::ALL.len() - 1
-        } else {
-            self.selected_topic - 1
-        };
-    }
-
-    pub const fn move_down(&mut self) {
-        self.selected_topic = (self.selected_topic + 1) % HelpTopic::ALL.len();
+    pub const fn down(&mut self) {
+        self.selected.down(HelpTopic::ALL.len());
     }
 
     pub const fn open_selected(&mut self) {
-        self.open_topic = self.selected_topic;
+        self.open = self.selected;
     }
 }
 
-impl Default for HelpPageState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[must_use]
-pub fn render(page: &HelpPageState) -> String {
+pub fn render(page: &HelpPage) -> String {
     let mut out = String::with_capacity(1_536);
     ui::push_header(&mut out, "RustHost Menu / Help");
     out.push_str("\r\n");
@@ -134,7 +115,7 @@ pub fn render(page: &HelpPageState) -> String {
     out.push_str("\r\n");
 
     for (index, topic) in HelpTopic::ALL.iter().copied().enumerate() {
-        let marker = if index == page.selected_topic {
+        let marker = if index == page.selected.index() {
             ui::bold(">")
         } else {
             " ".to_owned()
@@ -143,7 +124,7 @@ pub fn render(page: &HelpPageState) -> String {
     }
 
     let topic = HelpTopic::ALL
-        .get(page.open_topic)
+        .get(page.open.index())
         .copied()
         .unwrap_or(HelpTopic::ConsoleControls);
     out.push_str("\r\n");

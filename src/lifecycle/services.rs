@@ -9,15 +9,15 @@ use tokio::{
 use crate::{
     AppError, Result,
     config::Config,
-    console, logging,
+    console::{self, ConsoleHandle},
+    logging,
     runtime::{
-        service_status::{AcmeStatus, ListenerRole, ListenerStatus, RuntimeState, TorPhase},
-        shutdown::{ServiceOutcome, ShutdownClass, deadline, drain_tasks},
-        state::ConsoleMode,
+        shutdown::{ServiceOutcome, Shutdown, ShutdownClass, deadline, drain_tasks},
+        status::{AcmeStatus, ListenerRole, ListenerStatus, RuntimeState, TorFailure, TorPhase},
     },
     server::{
-        self,
         listeners::{self, BindResult, ListenerContext},
+        redirect,
     },
     tls, tor,
 };
@@ -63,24 +63,22 @@ impl Services {
             self.start_listener(context, ListenerRole::Http, None)
                 .await?;
         }
-        if config.tls.enabled {
+        if let Some(source) = tls::CertificateSource::select(&config.tls) {
             let role = ListenerRole::Https;
-            context
-                .state
-                .set_listener(role, ListenerStatus::Starting)
-                .await;
-            let tls = tls::prepare(&config.tls, &context.data_dir).await;
-            match tls {
-                Ok(Some(tls)) => self.start_https(context, tls).await?,
-                Ok(None) => {}
+            context.state.set_listener(role, ListenerStatus::Starting);
+            match tls::prepare(source, &context.data_dir).await {
+                Ok(tls) => self.start_https(context, tls).await?,
                 Err(error) => {
-                    publish_failure(&context.state, Service::Listener(role), error.to_string())
-                        .await;
+                    context
+                        .state
+                        .set_listener(role, ListenerStatus::Failed(error.to_string()));
                     return Err(error);
                 }
             }
         }
         if config.tor.enabled {
+            // Publish now: the task may first run after startup is announced.
+            context.state.set_tor(TorPhase::Starting, None);
             let address = self
                 .start_listener(context, ListenerRole::TorIngress, None)
                 .await?;
@@ -90,7 +88,7 @@ impl Services {
                 tor::serve(
                     context.data_dir.clone(),
                     address,
-                    super::connection_limit(config)?,
+                    super::instance::connection_limit(config)?,
                     context.state.clone(),
                     context.shutdown.clone(),
                     Service::Tor.grace(config),
@@ -105,21 +103,22 @@ impl Services {
         context: &ListenerContext,
         tls: tls::PreparedTls,
     ) -> Result<()> {
-        context.state.app.write().await.tls_cert_status = tls.cert_status;
-        if let Some((events, guard)) = tls.acme {
-            context.state.set_acme(AcmeStatus::Starting).await;
-            self.acme_guard = Some(guard);
-            self.spawn(
-                Service::Acme,
-                context,
-                events.run(Some((context.state.clone(), context.shutdown.clone()))),
-            );
-        }
+        context.state.set_certificate(tls.cert_status);
         let https = self
             .start_listener(context, ListenerRole::Https, Some(tls.acceptor))
             .await?;
         if context.config.tls.redirect_http {
             self.start_redirect(context, https.port()).await?;
+        }
+        // Issuance validates over these listeners, so it waits for both to bind.
+        if let Some((events, guard)) = tls.acme {
+            context.state.set_acme(AcmeStatus::Starting);
+            self.acme_guard = Some(guard);
+            self.spawn(
+                Service::Acme,
+                context,
+                events.run(context.state.clone(), context.shutdown.clone()),
+            );
         }
         Ok(())
     }
@@ -140,24 +139,15 @@ impl Services {
     }
 
     async fn start_redirect(&mut self, context: &ListenerContext, tls_port: u16) -> Result<()> {
-        let config = &context.config;
         let role = ListenerRole::Redirect;
         let (tx, rx) = oneshot::channel();
         self.spawn(
             Service::Listener(role),
             context,
-            server::redirect::serve_redirect(
-                server::redirect::RedirectServerConfig {
-                    bind_addr: config.server.bind,
-                    plain_port: config.tls.http_port.get(),
-                    tls_port,
-                    allowed_hosts: redirect_allowed_hosts(config),
-                    max_per_ip: config.server.max_connections_per_ip,
-                    drain_timeout: Service::Listener(role).grace(config),
-                },
-                context.state.clone(),
-                context.shutdown.clone(),
-                context.budget.clone(),
+            redirect::serve(
+                context.clone(),
+                tls_port,
+                super::redirect_hosts::allowed(&context.config),
                 acknowledge_bind(tx, role),
             ),
         );
@@ -212,7 +202,7 @@ impl Services {
             ServiceOutcome::Drained => Some(format!("{label} stopped unexpectedly")),
             ServiceOutcome::Aborted if stopping => {
                 log::warn!("{label} aborted at its shutdown deadline");
-                publish_aborted(state, service).await;
+                publish_aborted(state, service);
                 None
             }
             ServiceOutcome::Aborted => Some(format!("{label} aborted unexpectedly")),
@@ -220,7 +210,7 @@ impl Services {
         };
         if let Some(message) = failure {
             log::error!("{label} failed: {message}");
-            publish_failure(state, service, message.clone()).await;
+            publish_failure(state, service, message.clone());
             if matches!(service, Service::Listener(_)) {
                 if stopping {
                     return Some(Err(std::io::Error::other(format!(
@@ -252,27 +242,27 @@ impl Services {
         result
     }
 
+    /// Stop everything that was started, however far startup got.
     pub(super) async fn shutdown(
         mut self,
-        context: &ListenerContext,
+        config: &Config,
+        runtime: &RuntimeState,
+        console: &ConsoleHandle,
+        shutdown: &Shutdown,
         trigger: &watch::Sender<bool>,
     ) -> Result<()> {
-        let config = &context.config;
-        let started = context.shutdown.begin(trigger);
-        {
-            let mut state = context.state.app.write().await;
-            state.runtime_ready = false;
-            state.console_mode = ConsoleMode::ShuttingDown;
-        }
+        let started = shutdown.begin(trigger);
+        runtime.set_ready(false);
         log::info!("Shutdown requested — stopping web server and background services...");
-        if config.tor.enabled {
+        let tor_running = config.tor.enabled && !self.tasks.is_empty();
+        if tor_running {
             log::info!(
                 "Tor cleanup may take up to {} s while active streams close.",
                 config.tor.shutdown_grace_secs
             );
         }
-        console::show_shutdown_message(config.tor.enabled);
-        let mut result = self.drain(&context.state).await;
+        console.show_shutdown(tor_running);
+        let mut result = self.drain(runtime).await;
         // The input and render tasks must release the terminal before cleanup.
         let console_deadline = deadline(started, ShutdownClass::Clearnet.grace(config));
         if let ServiceOutcome::Failed(message) =
@@ -320,82 +310,30 @@ async fn wait_for_bind(
     }
 }
 
-async fn publish_failure(state: &RuntimeState, service: Service, message: String) {
+fn publish_failure(state: &RuntimeState, service: Service, message: String) {
     match service {
-        Service::Listener(role) => {
-            state
-                .set_listener(role, ListenerStatus::Failed(message))
-                .await;
-        }
-        Service::Acme => state.set_acme(AcmeStatus::Failed(message)).await,
-        Service::Tor => state.set_tor(TorPhase::Failed(message), None).await,
-    }
-}
-
-async fn publish_aborted(state: &RuntimeState, service: Service) {
-    match service {
-        Service::Listener(role) => state.set_listener(role, ListenerStatus::Stopped).await,
-        Service::Acme => state.set_acme(AcmeStatus::Stopped).await,
-        Service::Tor => state.set_tor(TorPhase::Stopped, None).await,
-    }
-}
-
-pub(super) async fn maybe_open_browser(config: &Config, state: &RuntimeState) {
-    if config.server.open_browser_on_start {
-        super::super::open_local_site(state).await;
-    }
-}
-
-fn redirect_allowed_hosts(config: &Config) -> Vec<String> {
-    use std::collections::BTreeSet;
-
-    let mut hosts = BTreeSet::from([
-        "127.0.0.1".to_owned(),
-        "[::1]".to_owned(),
-        "localhost".to_owned(),
-    ]);
-
-    for host in &config.tls.acme.domains {
-        if let Some(normalized) = normalize_redirect_host(host) {
-            hosts.insert(normalized);
-        } else {
-            log::warn!("Ignoring invalid redirect host candidate from [tls.acme].domains: {host}");
+        Service::Listener(role) => state.set_listener(role, ListenerStatus::Failed(message)),
+        Service::Acme => state.set_acme(AcmeStatus::Failed(message)),
+        // The service publishes its own reason; only a lost task has none.
+        Service::Tor => {
+            if !matches!(state.read().tor, TorPhase::Failed(_)) {
+                state.set_tor(TorPhase::Failed(TorFailure::Internal), None);
+            }
         }
     }
-
-    hosts.into_iter().collect()
 }
 
-fn normalize_redirect_host(raw: &str) -> Option<String> {
-    let host = raw.trim().trim_end_matches('.');
-    if host.is_empty() || !host.is_ascii() {
-        return None;
-    }
-    if host.eq_ignore_ascii_case("localhost") {
-        return Some("localhost".to_owned());
-    }
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        return Some(ip.to_string());
-    }
-    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
-        return Some(format!("[{ip}]"));
-    }
-    if host
-        .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
-    {
-        Some(host.to_ascii_lowercase())
-    } else {
-        None
+fn publish_aborted(state: &RuntimeState, service: Service) {
+    match service {
+        Service::Listener(role) => state.set_listener(role, ListenerStatus::Stopped),
+        Service::Acme => state.set_acme(AcmeStatus::Stopped),
+        Service::Tor => state.set_tor(TorPhase::Stopped, None),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ListenerRole, ListenerStatus, RuntimeState, Service, ServiceOutcome, Services};
-    use crate::runtime::state::AppState;
-    use std::sync::Arc;
-    use tokio::sync::RwLock;
 
     fn add_listener(services: &mut Services, role: ListenerRole, outcome: ServiceOutcome) {
         let task = services.tasks.spawn(async move { outcome });
@@ -406,7 +344,7 @@ mod tests {
 
     #[tokio::test]
     async fn drain_preserves_failure_and_reaps_the_other_listeners() {
-        let state = RuntimeState::new(Arc::new(RwLock::new(AppState::new())));
+        let state = RuntimeState::new(None);
         let mut services = Services::default();
         add_listener(
             &mut services,
@@ -418,19 +356,16 @@ mod tests {
             matches!(services.drain(&state).await, Err(error) if error.to_string().contains("child task failed"))
         );
         assert!(services.tasks.is_empty() && services.task_roles.is_empty());
-        assert!(matches!(
-            state.status().await.public_http,
-            ListenerStatus::Failed(_)
-        ));
+        assert!(matches!(state.read().http, ListenerStatus::Failed(_)));
     }
 
     #[tokio::test]
     async fn deadline_abort_is_expected_only_during_shutdown() {
-        let state = RuntimeState::new(Arc::new(RwLock::new(AppState::new())));
+        let state = RuntimeState::new(None);
         let mut services = Services::default();
         add_listener(&mut services, ListenerRole::Http, ServiceOutcome::Aborted);
         assert!(services.drain(&state).await.is_ok());
-        assert_eq!(state.status().await.public_http, ListenerStatus::Stopped);
+        assert_eq!(state.read().http, ListenerStatus::Stopped);
         add_listener(&mut services, ListenerRole::Http, ServiceOutcome::Aborted);
         assert!(matches!(
             services.observe_exit(&state, false).await,

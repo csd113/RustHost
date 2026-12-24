@@ -3,8 +3,8 @@
 use bytes::Bytes;
 use hyper::{Response, StatusCode, header};
 
-use crate::runtime::state::SharedMetrics;
-use crate::server::site_snapshot::CustomErrorPage;
+use crate::runtime::metrics::SharedMetrics;
+use crate::site::CustomErrorPage;
 
 use super::headers::{cache_control_for, security_headers};
 use super::{BoxBody, empty_body, full_body};

@@ -1,9 +1,20 @@
-//! # Tor Filesystem Helpers
+//! Directories holding key material, readable only by the current account.
 
 use std::path::PathBuf;
 
 #[cfg(windows)]
 use crate::platform::windows_identity::current_windows_identity;
+
+/// A component of the requested path is a symlink.
+#[derive(Debug, thiserror::Error)]
+#[error("refusing to use a symlink in a private directory path")]
+struct SymlinkRefused;
+
+pub fn is_symlink_refusal(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<SymlinkRefused>)
+}
 
 /// Create a directory intended to be private to the current user and harden
 /// its permissions.
@@ -29,7 +40,7 @@ use crate::platform::windows_identity::current_windows_identity;
 /// **Future work (Windows)**: replace the `icacls` subprocess with a direct
 /// call to `SetNamedSecurityInfoW` via the `windows-sys` crate. That
 /// eliminates the subprocess entirely and removes all injection surface.
-pub(super) async fn ensure_private_dir(path: PathBuf) -> std::io::Result<PathBuf> {
+pub async fn ensure_private_dir(path: PathBuf) -> std::io::Result<PathBuf> {
     let path = tokio::task::spawn_blocking(move || ensure_directory_chain(path)).await??;
     // Recheck the leaf without yielding before chmod or launching icacls.
     let ft = std::fs::symlink_metadata(&path)?.file_type();
@@ -74,10 +85,7 @@ fn ensure_real_directory(path: &std::path::Path) -> std::io::Result<()> {
             if file_type.is_symlink() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing to use symlink in private directory path: {}",
-                        path.display()
-                    ),
+                    SymlinkRefused,
                 ));
             }
             if !file_type.is_dir() {

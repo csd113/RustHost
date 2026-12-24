@@ -1,967 +1,416 @@
+//! Preflight checks from the command line, and the same checks while running.
+//!
+//! Doctor creates nothing except `doctor.log`, and only inside a log directory
+//! that already exists.
+
 use std::{
-    collections::BTreeMap,
-    fmt::Write as _,
-    net::{IpAddr, SocketAddr, TcpListener},
-    path::{Component, Path, PathBuf},
+    collections::HashMap,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
-use time::format_description::well_known::Rfc3339;
-
+use super::{
+    network::{probe, push_certificate},
+    report::{DoctorReport, Section},
+};
 use crate::{
     AppError,
     config::{self, Config},
-    path_display::display_path,
-    platform::local_time,
+    runtime::status::{ListenerRole, ListenerStatus, RuntimeStatus, TorPhase},
+    server::plan::ListenerPlan,
+    site::{
+        FaviconConfig, configured_error_pages, error_page,
+        favicon::{FaviconKind, FaviconResolution},
+    },
+    storage::layout,
+    tls::CertificateSource,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DoctorStatus {
-    Pass,
-    Warn,
-    Fail,
-    NotRun,
-}
+const DEEP_CONNECT_TIMEOUT: Duration = Duration::from_millis(750);
+const LOGS: &str = "Logs";
 
-impl DoctorStatus {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Pass => "PASS",
-            Self::Warn => "WARN",
-            Self::Fail => "FAIL",
-            Self::NotRun => "NOT RUN",
-        }
-    }
-
-    #[must_use]
-    pub const fn is_failure(self) -> bool {
-        matches!(self, Self::Fail)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DoctorCheck {
-    status: DoctorStatus,
-    message: String,
-}
-
-impl DoctorCheck {
-    #[must_use]
-    pub fn new(status: DoctorStatus, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            message: message.into(),
-        }
-    }
-
-    #[must_use]
-    pub const fn status(&self) -> DoctorStatus {
-        self.status
-    }
-
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DoctorSection {
-    name: String,
-    checks: Vec<DoctorCheck>,
-}
-
-impl DoctorSection {
-    #[must_use]
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            checks: Vec::new(),
-        }
-    }
-
-    pub fn push(&mut self, status: DoctorStatus, message: impl Into<String>) {
-        self.checks.push(DoctorCheck::new(status, message));
-    }
-
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    #[must_use]
-    pub fn checks(&self) -> &[DoctorCheck] {
-        &self.checks
-    }
-
-    #[must_use]
-    pub fn summary_status(&self) -> DoctorStatus {
-        if self.checks.iter().any(|c| c.status == DoctorStatus::Fail) {
-            DoctorStatus::Fail
-        } else if self.checks.iter().any(|c| c.status == DoctorStatus::Warn) {
-            DoctorStatus::Warn
-        } else if self.checks.iter().all(|c| c.status == DoctorStatus::NotRun) {
-            DoctorStatus::NotRun
-        } else {
-            DoctorStatus::Pass
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DoctorReport {
-    data_dir: PathBuf,
-    settings_path: Option<PathBuf>,
-    doctor_log_path: Option<PathBuf>,
-    doctor_log_required: bool,
-    generated_at: Option<String>,
-    sections: Vec<DoctorSection>,
-}
-
-impl DoctorReport {
-    #[must_use]
-    pub const fn new(data_dir: PathBuf, settings_path: Option<PathBuf>) -> Self {
-        Self {
-            data_dir,
-            settings_path,
-            doctor_log_path: None,
-            doctor_log_required: false,
-            generated_at: None,
-            sections: Vec::new(),
-        }
-    }
-
-    #[must_use]
-    pub fn with_doctor_log_path(mut self, path: PathBuf, required: bool) -> Self {
-        self.doctor_log_path = Some(path);
-        self.doctor_log_required = required;
-        self
-    }
-
-    pub fn stamp_now(&mut self) {
-        self.generated_at = local_time::now().format(&Rfc3339).ok();
-    }
-
-    pub fn push_section(&mut self, section: DoctorSection) {
-        self.sections.push(section);
-    }
-
-    #[must_use]
-    pub fn sections(&self) -> &[DoctorSection] {
-        &self.sections
-    }
-
-    #[must_use]
-    pub fn has_failures(&self) -> bool {
-        self.sections
-            .iter()
-            .any(|section| section.summary_status().is_failure())
-    }
-
-    #[must_use]
-    pub fn overall_status(&self) -> DoctorStatus {
-        if self.has_failures() {
-            DoctorStatus::Fail
-        } else {
-            DoctorStatus::Pass
-        }
-    }
-
-    #[must_use]
-    pub fn render_text(&self) -> String {
-        let mut out = String::with_capacity(2_048);
-        let _ = writeln!(out, "RustHost Doctor");
-        let _ = writeln!(out);
-        let _ = writeln!(out, "Data directory: {}", display_path(&self.data_dir));
-        if let Some(settings_path) = &self.settings_path {
-            let _ = writeln!(out, "Settings: {}", display_path(settings_path));
-        }
-        if let Some(generated_at) = &self.generated_at {
-            let _ = writeln!(out, "Generated: {generated_at}");
-        }
-
-        for section in &self.sections {
-            let _ = writeln!(out);
-            let _ = writeln!(out, "{}", section.name);
-            for check in &section.checks {
-                let _ = writeln!(out, "{} {}", check.status.label(), check.message);
-            }
-        }
-
-        let _ = writeln!(out);
-        let _ = writeln!(out, "Result");
-        if self.has_failures() {
-            let _ = writeln!(out, "FAIL RustHost is not ready to start.");
-        } else {
-            let _ = writeln!(out, "PASS RustHost appears ready to start.");
-        }
-        out
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DoctorContext {
-    CommandLine,
-    TuiLive(DoctorLiveState),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DoctorLiveState {
-    pub server_running: bool,
-    pub actual_port: u16,
-    pub tls_running: bool,
-    pub tls_port: Option<u16>,
-}
-
+/// Check a settings file and data directory without starting anything.
 #[must_use]
-pub fn run_fast_doctor(
-    data_dir: &Path,
-    settings_path: &Path,
-    context: DoctorContext,
-) -> DoctorReport {
-    let mut report = DoctorReport::new(data_dir.to_path_buf(), Some(settings_path.to_path_buf()));
-    report.stamp_now();
-
-    let (config, config_section) = check_config(settings_path);
-    report.push_section(config_section);
-
-    if let Some(config) = config {
-        report =
-            report.with_doctor_log_path(doctor_log_path(data_dir, &config), config.logging.enabled);
-        report.push_section(check_paths(data_dir, &config));
-        report.push_section(check_network(&config, context));
-        report.push_section(check_tls(data_dir, &config, context));
-        report.push_section(check_tor(data_dir, &config, context));
-        report.push_section(check_favicon(data_dir, &config));
-        report.push_section(check_logs(data_dir, &config));
-    } else {
-        report.push_section(not_run_section(
-            "Paths",
-            "settings.toml must load before path checks run",
-        ));
-        report.push_section(not_run_section(
-            "Network",
-            "settings.toml must load before bind checks run",
-        ));
-        report.push_section(not_run_section(
-            "TLS",
-            "settings.toml must load before TLS checks run",
-        ));
-        report.push_section(not_run_section(
-            "Tor",
-            "settings.toml must load before Tor checks run",
-        ));
-        report.push_section(not_run_section(
-            "Favicon",
-            "settings.toml must load before favicon checks run",
-        ));
-        report.push_section(not_run_section(
-            "Logs",
-            "settings.toml must load before log checks run",
-        ));
-    }
-
-    report
+pub fn run_offline(data_dir: &Path, settings_path: &Path) -> DoctorReport {
+    let mut section = Section::new("Config");
+    let config = check_config(&mut section, settings_path);
+    let mut sections = vec![section];
+    let Some(config) = config else {
+        for name in ["Paths", "Network", "TLS", "Tor", "Favicon", LOGS] {
+            let mut section = Section::new(name);
+            section.not_run("settings.toml must load before these checks run");
+            sections.push(section);
+        }
+        return DoctorReport::new(data_dir, Some(settings_path), sections);
+    };
+    sections.extend(common_sections(&config, None, data_dir));
+    finish(&config, data_dir, Some(settings_path), sections)
 }
 
-#[must_use]
-pub fn run_fast_doctor_for_loaded_config(
+/// Check the running configuration. `deep` adds local connection attempts.
+pub fn run_live(
+    config: &Config,
+    status: &RuntimeStatus,
     data_dir: &Path,
     settings_path: Option<&Path>,
-    config: &Config,
-    context: DoctorContext,
+    deep: bool,
 ) -> DoctorReport {
-    let mut report =
-        DoctorReport::new(data_dir.to_path_buf(), settings_path.map(Path::to_path_buf))
-            .with_doctor_log_path(doctor_log_path(data_dir, config), config.logging.enabled);
-    report.stamp_now();
-    let mut config_section = DoctorSection::new("Config");
-    if let Some(settings_path) = settings_path {
-        config_section.push(
-            DoctorStatus::Pass,
-            format!("settings.toml loaded from {}", settings_path.display()),
-        );
+    let mut section = Section::new("Config");
+    section.pass(settings_path.map_or_else(
+        || "in-memory one-shot configuration is active".to_owned(),
+        |path| format!("settings.toml was loaded from {}", path.display()),
+    ));
+    let mut sections = vec![section];
+    sections.extend(common_sections(config, Some(status), data_dir));
+    sections.push(if deep {
+        deep_checks(config, status)
     } else {
-        config_section.push(
-            DoctorStatus::Pass,
-            "in-memory one-shot configuration is active",
-        );
+        let mut section = Section::new("Deep Checks");
+        section.not_run("press D to run bounded interactive checks");
+        section
+    });
+    finish(config, data_dir, settings_path, sections)
+}
+
+fn finish(
+    config: &Config,
+    data_dir: &Path,
+    settings_path: Option<&Path>,
+    sections: Vec<Section>,
+) -> DoctorReport {
+    let mut report = DoctorReport::new(data_dir, settings_path, sections);
+    let logs = layout::log_dir(data_dir, config);
+    if logs.is_dir() {
+        report.save(&logs.join("doctor.log"), config.logging.enabled, LOGS);
     }
-    config_section.push(DoctorStatus::Pass, "required values were valid at startup");
-    report.push_section(config_section);
-    report.push_section(check_paths(data_dir, config));
-    report.push_section(check_network(config, context));
-    report.push_section(check_tls(data_dir, config, context));
-    report.push_section(check_tor(data_dir, config, context));
-    report.push_section(check_favicon(data_dir, config));
-    report.push_section(check_logs(data_dir, config));
     report
 }
 
-#[must_use]
-pub fn run_deep_checks(config: &Config, data_dir: &Path, live: DoctorLiveState) -> DoctorSection {
-    let mut section = DoctorSection::new("Deep Checks");
-
-    if live.server_running && live.actual_port != 0 {
-        let addr = loopback_addr(config.server.bind, live.actual_port);
-        match connect_with_timeout(addr, Duration::from_millis(750)) {
-            Ok(()) => section.push(
-                DoctorStatus::Pass,
-                format!("local HTTP listener accepted a connection on {addr}"),
-            ),
-            Err(err) => section.push(
-                DoctorStatus::Warn,
-                format!("local HTTP listener was not confirmed on {addr}: {err}"),
-            ),
-        }
-    } else {
-        section.push(
-            DoctorStatus::NotRun,
-            "local request check skipped because HTTP listener is not running",
-        );
-    }
-
-    if config.tls.enabled {
-        if live.tls_running {
-            if let Some(port) = live.tls_port {
-                let addr = loopback_addr(config.server.bind, port);
-                match connect_with_timeout(addr, Duration::from_millis(750)) {
-                    Ok(()) => section.push(
-                        DoctorStatus::Pass,
-                        format!("local TLS listener accepted a TCP connection on {addr}"),
-                    ),
-                    Err(err) => section.push(
-                        DoctorStatus::Warn,
-                        format!("local TLS listener was not confirmed on {addr}: {err}"),
-                    ),
-                }
-            }
-        } else {
-            section.push(
-                DoctorStatus::Warn,
-                "TLS handshake not attempted because the HTTPS listener is not running",
-            );
-        }
-    } else {
-        section.push(
-            DoctorStatus::NotRun,
-            "TLS is disabled in settings; certificate/key checks were skipped.",
-        );
-    }
-
-    if config.tor.enabled {
-        let state = data_dir.join("runtime/tor/arti_state");
-        let cache = data_dir.join("runtime/tor/arti_cache");
-        if state.is_dir() && cache.is_dir() {
-            section.push(DoctorStatus::Pass, "Tor state/cache directories exist");
-        } else {
-            section.push(
-                DoctorStatus::NotRun,
-                "Tor bootstrap state was not checked because Doctor does not wait for bootstrap.",
-            );
-        }
-    } else {
-        section.push(DoctorStatus::NotRun, "Tor support is disabled in settings.");
-    }
-
-    section.push(
-        DoctorStatus::NotRun,
-        "Doctor avoids external public reachability checks by default to prevent flaky network-dependent results. Use a separate browser/curl test against your public URL if needed.",
-    );
-    section.push(
-        DoctorStatus::NotRun,
-        "Doctor does not perform load testing; use the static stress test or external tooling for capacity testing.",
-    );
-    section
+fn common_sections(config: &Config, live: Option<&RuntimeStatus>, data_dir: &Path) -> [Section; 6] {
+    [
+        check_paths(config, data_dir),
+        check_network(config, live),
+        check_tls(config, data_dir),
+        check_tor(config, live, data_dir),
+        check_favicon(config, data_dir),
+        check_logs(config, data_dir),
+    ]
 }
 
-pub fn append_deep_checks(report: &mut DoctorReport, section: DoctorSection) {
-    if let Some(existing) = report
-        .sections
-        .iter_mut()
-        .find(|candidate| candidate.name == "Deep Checks")
-    {
-        *existing = section;
-    } else {
-        report.push_section(section);
-    }
-}
-
-#[must_use]
-pub fn deep_checks_not_run_section() -> DoctorSection {
-    let mut section = DoctorSection::new("Deep Checks");
-    section.push(
-        DoctorStatus::NotRun,
-        "press D to run bounded interactive checks",
-    );
-    section
-}
-
-pub fn write_doctor_log(report: &mut DoctorReport) {
-    let Some(log_path) = report.doctor_log_path.clone() else {
-        return;
-    };
-    set_log_write_status(
-        report,
-        DoctorStatus::Pass,
-        format!(
-            "doctor.log is intentionally written at {}",
-            log_path.display()
-        ),
-    );
-    let text = report.render_text();
-    match write_log_file(&log_path, &text) {
-        Ok(()) => {}
-        Err(err) => {
-            let status = if report.doctor_log_required {
-                DoctorStatus::Fail
-            } else {
-                DoctorStatus::Warn
-            };
-            set_log_write_status(
-                report,
-                status,
-                format!("doctor.log could not be written: {err}"),
-            );
-        }
-    }
-}
-
-fn check_config(settings_path: &Path) -> (Option<Config>, DoctorSection) {
-    let mut section = DoctorSection::new("Config");
+fn check_config(section: &mut Section, settings_path: &Path) -> Option<Config> {
     if !settings_path.exists() {
-        section.push(
-            DoctorStatus::Fail,
-            format!("settings.toml not found at {}", settings_path.display()),
-        );
-        return (None, section);
+        section.fail(format!(
+            "settings.toml not found at {}",
+            settings_path.display()
+        ));
+        return None;
     }
-    section.push(DoctorStatus::Pass, "settings.toml found");
-
+    section.pass("settings.toml found");
     match config::loader::load(settings_path) {
         Ok(config) => {
-            section.push(DoctorStatus::Pass, "settings.toml parsed successfully");
-            section.push(DoctorStatus::Pass, "required values are valid");
-            (Some(config), section)
+            section.pass("settings.toml parsed and its values are valid");
+            Some(config)
         }
         Err(AppError::ConfigValidation(errors)) => {
-            section.push(
-                DoctorStatus::Fail,
-                format!(
-                    "settings.toml parsed with {} validation error(s)",
-                    errors.len()
-                ),
-            );
             for error in errors {
-                section.push(DoctorStatus::Fail, error);
+                section.fail(error);
             }
-            (None, section)
+            None
         }
-        Err(AppError::ConfigLoad(message)) => {
-            section.push(DoctorStatus::Fail, message);
-            (None, section)
-        }
-        Err(err) => {
-            section.push(DoctorStatus::Fail, err.to_string());
-            (None, section)
+        Err(error) => {
+            section.fail(error.to_string());
+            None
         }
     }
 }
 
-fn check_paths(data_dir: &Path, config: &Config) -> DoctorSection {
-    let mut section = DoctorSection::new("Paths");
-    check_directory_usable(&mut section, "data directory", data_dir, true);
-    check_directory_usable(
+/// Who is responsible for a directory existing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    Operator,
+    /// Startup creates it, so its absence before a first start is normal.
+    RustHost,
+}
+
+fn check_paths(config: &Config, data_dir: &Path) -> Section {
+    let mut section = Section::new("Paths");
+    check_directory(&mut section, "data directory", data_dir, Owner::Operator);
+    check_directory(
         &mut section,
         "runtime directory",
-        &runtime_dir(data_dir),
-        true,
+        &layout::runtime_root(data_dir),
+        Owner::RustHost,
     );
-
-    let site_root = data_dir.join(&config.site.directory);
-    match std::fs::metadata(&site_root) {
-        Ok(meta) if meta.is_dir() => section.push(DoctorStatus::Pass, "site directory exists"),
-        Ok(_) => section.push(
-            DoctorStatus::Fail,
-            format!("site directory is not a directory: {}", site_root.display()),
-        ),
-        Err(err) => section.push(
-            DoctorStatus::Fail,
-            format!(
-                "site directory is not usable at {}: {err}",
+    let site_root = layout::site_root(data_dir, config);
+    let canonical = match (site_root.canonicalize(), data_dir.canonicalize()) {
+        (Ok(site), Ok(_)) if !site.is_dir() => {
+            section.fail(format!(
+                "site directory is not a directory: {}",
                 site_root.display()
-            ),
-        ),
-    }
-    check_contained(&mut section, "site root", data_dir, &site_root);
-
-    let logs_dir = logs_dir(data_dir, config);
-    check_directory_usable(
-        &mut section,
-        "logs directory",
-        &logs_dir,
-        config.logging.enabled,
-    );
-    section
-}
-
-fn check_network(config: &Config, context: DoctorContext) -> DoctorSection {
-    let mut section = DoctorSection::new("Network");
-    let requested = requested_binds(config);
-    let mut by_addr: BTreeMap<SocketAddr, Vec<&'static str>> = BTreeMap::new();
-    for (label, addr) in requested {
-        by_addr.entry(addr).or_default().push(label);
-    }
-
-    for (addr, labels) in by_addr {
-        if labels.len() > 1 {
-            section.push(
-                DoctorStatus::Fail,
-                format!(
-                    "duplicate bind target {addr} is configured for {}",
-                    labels.join(", ")
-                ),
-            );
-            continue;
+            ));
+            return section;
         }
-
-        let label = labels.first().copied().unwrap_or("listener");
-        match context {
-            DoctorContext::TuiLive(live) if live_owns_bind(label, addr, live) => section.push(
-                DoctorStatus::Pass,
-                format!("{label} bind {addr} is active in this RustHost process"),
-            ),
-            _ => match TcpListener::bind(addr) {
-                Ok(listener) => {
-                    drop(listener);
-                    section.push(
-                        DoctorStatus::Pass,
-                        format!("{label} bind {addr} is available"),
-                    );
-                }
-                Err(err) => section.push(
-                    DoctorStatus::Fail,
-                    format!("{label} bind {addr} failed: {err}"),
-                ),
-            },
+        (Ok(site), Ok(data)) if site.starts_with(&data) => {
+            section.pass("site directory exists inside the data directory");
+            site
         }
-    }
-
-    if config.tls.redirect_http {
-        section.push(DoctorStatus::Pass, "HTTP->HTTPS redirect is enabled");
-    } else {
-        section.push(
-            DoctorStatus::NotRun,
-            "HTTP redirect is disabled in settings.",
-        );
-    }
-    let message = match context {
-        DoctorContext::CommandLine => {
-            "Doctor avoids external public reachability checks by default to prevent flaky network-dependent results. Use a separate browser/curl test against your public URL if needed."
+        (Ok(site), Ok(_)) => {
+            section.warn(format!(
+                "site directory is a link to {}, outside the data directory",
+                site.display()
+            ));
+            site
         }
-        DoctorContext::TuiLive(_) => {
-            "Public reachability is not probed by the fast Doctor pass; use Deep Checks or a separate browser/curl test against your public URL if needed."
+        (Err(error), _) | (_, Err(error)) => {
+            section.fail(format!(
+                "site directory is not usable at {}: {error}",
+                site_root.display()
+            ));
+            return section;
         }
     };
-    section.push(DoctorStatus::NotRun, message);
+    for (setting, page, status) in configured_error_pages(&config.site) {
+        let Some(page) = page else { continue };
+        match error_page::load(&canonical, page, status) {
+            Ok(_) => section.pass(format!("{setting} page {page} can be served")),
+            Err(problem) => section.fail(format!(
+                "{setting} page {page} cannot be used, so startup would stop: {problem}"
+            )),
+        }
+    }
     section
 }
 
-fn check_tls(data_dir: &Path, config: &Config, context: DoctorContext) -> DoctorSection {
-    let mut section = DoctorSection::new("TLS");
-    if !config.tls.enabled {
-        section.push(
-            DoctorStatus::NotRun,
-            "TLS is disabled in settings; certificate/key checks were skipped.",
-        );
-        return section;
+fn check_network(config: &Config, live: Option<&RuntimeStatus>) -> Section {
+    let mut section = Section::new("Network");
+    let plans = ListenerPlan::for_config(config);
+    let mut claimed = HashMap::new();
+    for plan in &plans {
+        let label = plan.role.label();
+        if plan.role != ListenerRole::TorIngress
+            && let Some(other) = claimed.insert(plan.requested, label)
+        {
+            section.fail(format!(
+                "{label} and {other} are both configured for {}",
+                plan.requested
+            ));
+        } else if let Some(status) = live {
+            report_listener(&mut section, plan, status.listener(plan.role));
+        } else {
+            probe_plan(&mut section, plan);
+        }
     }
+    if config.tls.enabled && config.tls.redirect_http {
+        section.pass("HTTP requests are redirected to HTTPS");
+    }
+    section
+        .not_run("Public reachability is not tested; check your public URL from another network.");
+    section
+}
 
-    section.push(DoctorStatus::Pass, "TLS enabled");
-    if config.tls.acme.enabled {
-        check_acme_config(&mut section, data_dir, config);
-    } else if let Some(manual) = &config.tls.manual_cert {
-        check_relative_file(
+fn report_listener(section: &mut Section, plan: &ListenerPlan, listener: &ListenerStatus) {
+    let label = plan.role.label();
+    match listener {
+        ListenerStatus::Listening(bound)
+            if plan.role == ListenerRole::TorIngress || *bound == plan.requested =>
+        {
+            section.pass(format!("{label} is listening on {bound}"));
+        }
+        ListenerStatus::Listening(bound) => section.warn(format!(
+            "{label} is listening on {bound} because {} was in use",
+            plan.requested
+        )),
+        ListenerStatus::Failed(reason) => section.fail(format!("{label} failed: {reason}")),
+        ListenerStatus::Inactive
+        | ListenerStatus::Starting
+        | ListenerStatus::Draining
+        | ListenerStatus::Stopped => section.warn(format!("{label} is not listening")),
+    }
+}
+
+/// Bind and release at once. Another program can still take the port before
+/// startup, so this reports availability now and claims nothing.
+fn probe_plan(section: &mut Section, plan: &ListenerPlan) {
+    let label = plan.role.label();
+    match plan.bind().and_then(|listener| Ok(listener.local_addr()?)) {
+        Ok(_) if plan.role == ListenerRole::TorIngress => {
+            section.pass(format!("{label} can use a private loopback port"));
+        }
+        Ok(address) if address == plan.requested => {
+            section.pass(format!("{label} address {address} is available"));
+        }
+        Ok(address) => section.warn(format!(
+            "{label} address {} is in use; startup would fall back to {address}",
+            plan.requested
+        )),
+        Err(error) => section.fail(error.to_string()),
+    }
+}
+
+fn check_tls(config: &Config, data_dir: &Path) -> Section {
+    let mut section = Section::new("TLS");
+    push_certificate(&mut section, config, data_dir);
+    match CertificateSource::select(&config.tls) {
+        Some(CertificateSource::SelfSigned) => check_directory(
             &mut section,
-            data_dir,
-            &manual.cert_path,
-            "certificate file",
-        );
-        check_relative_file(&mut section, data_dir, &manual.key_path, "private key file");
-    } else {
-        let dev_dir = data_dir.join("runtime/tls/dev");
-        check_directory_usable(&mut section, "self-signed TLS directory", &dev_dir, true);
-        section.push(
-            DoctorStatus::Warn,
-            "no manual_cert or ACME config set; startup will use a self-signed development certificate",
-        );
-    }
-    match context {
-        DoctorContext::CommandLine => section.push(
-            DoctorStatus::NotRun,
-            "Browser TLS handshakes are not run by command-line Doctor.",
+            "self-signed TLS directory",
+            &layout::dev_tls(data_dir),
+            Owner::RustHost,
         ),
-        DoctorContext::TuiLive(_) => section.push(
-            DoctorStatus::NotRun,
-            "TLS listener probing is reported by Deep Checks; the fast Doctor pass does not open a TLS client connection.",
+        Some(CertificateSource::Acme(acme)) => check_directory(
+            &mut section,
+            "ACME cache directory",
+            &data_dir.join(&acme.cache_dir),
+            Owner::RustHost,
         ),
+        Some(CertificateSource::Manual(_)) | None => {}
     }
     section
 }
 
-fn check_tor(data_dir: &Path, config: &Config, context: DoctorContext) -> DoctorSection {
-    let mut section = DoctorSection::new("Tor");
+fn check_tor(config: &Config, live: Option<&RuntimeStatus>, data_dir: &Path) -> Section {
+    let mut section = Section::new("Tor");
     if !config.tor.enabled {
-        section.push(DoctorStatus::NotRun, "Tor support is disabled in settings.");
+        section.not_run("Tor is disabled in settings");
         return section;
     }
-
-    section.push(DoctorStatus::Pass, "Tor enabled");
-    for label in ["runtime/tor/arti_state", "runtime/tor/arti_cache"] {
-        let path = data_dir.join(label);
-        check_directory_usable(&mut section, label, &path, true);
+    for (label, path) in [
+        ("Tor state directory", layout::tor_state(data_dir)),
+        ("Tor cache directory", layout::tor_cache(data_dir)),
+    ] {
+        check_directory(&mut section, label, &path, Owner::RustHost);
         check_no_symlink_chain(&mut section, label, &path);
     }
-    match context {
-        DoctorContext::CommandLine => section.push(
-            DoctorStatus::NotRun,
-            "Tor bootstrap is not checked by the fast command-line Doctor pass.",
-        ),
-        DoctorContext::TuiLive(_) => section.push(
-            DoctorStatus::NotRun,
-            "Tor bootstrap is reported by Deep Checks and the runtime dashboard; the fast Doctor pass does not wait for bootstrap.",
-        ),
+    match live.map(|status| status.tor) {
+        None => section.not_run("Tor bootstrap is not tested because it needs the network"),
+        Some(TorPhase::Failed(failure)) => {
+            section.warn(format!("Tor failed: {failure}. {}", failure.action()));
+        }
+        Some(phase @ TorPhase::Ready) => section.pass(format!("Tor is {phase}")),
+        Some(phase) => section.not_run(format!("Tor is {phase}")),
     }
     section
 }
 
-fn check_favicon(data_dir: &Path, config: &Config) -> DoctorSection {
-    let mut section = DoctorSection::new("Favicon");
-    let site_root = data_dir.join(&config.site.directory);
-    let favicon = site_root.join(&config.site.favicon);
-    check_contained(&mut section, "favicon path", &site_root, &favicon);
-    match std::fs::File::open(&favicon) {
-        Ok(_) => section.push(
-            DoctorStatus::Pass,
-            "/favicon.ico source exists and is readable",
-        ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => section.push(
-            DoctorStatus::Warn,
-            format!("favicon source does not exist at {}", favicon.display()),
-        ),
-        Err(err) => section.push(
-            DoctorStatus::Fail,
-            format!(
-                "favicon source is not readable at {}: {err}",
-                favicon.display()
-            ),
-        ),
+fn check_favicon(config: &Config, data_dir: &Path) -> Section {
+    let mut section = Section::new("Favicon");
+    let name = Path::new(&config.site.favicon);
+    let (Some(kind), Ok(site_root)) = (
+        FaviconKind::from_extension(name),
+        layout::site_root(data_dir, config).canonicalize(),
+    ) else {
+        section.not_run("the site directory must exist before the favicon is checked");
+        return section;
+    };
+    let favicon = FaviconConfig {
+        path: site_root.join(name),
+        site_root: site_root.into(),
+        enable_png: config.site.enable_png_favicon,
+    };
+    let (route, name) = (kind.route(), name.display());
+    match favicon.resolve(kind) {
+        FaviconResolution::File(path) => match std::fs::File::open(path) {
+            Ok(_) => section.pass(format!("{name} is readable and served at {route}")),
+            Err(error) => section.fail(format!("{name} cannot be read: {error}")),
+        },
+        FaviconResolution::NotFound => {
+            section.warn(format!("{name} does not exist, so {route} answers 404"));
+        }
+        FaviconResolution::Forbidden => section.fail(format!(
+            "{name} is not a readable icon file inside the site directory, so {route} answers 403"
+        )),
     }
     section
 }
 
-fn check_logs(data_dir: &Path, config: &Config) -> DoctorSection {
-    let mut section = DoctorSection::new("Logs");
-    let dir = logs_dir(data_dir, config);
-    check_directory_usable(&mut section, "logs directory", &dir, config.logging.enabled);
-    section.push(
-        DoctorStatus::NotRun,
-        "doctor.log is the only intentional Doctor write and is recorded after report rendering",
-    );
+fn check_logs(config: &Config, data_dir: &Path) -> Section {
+    let mut section = Section::new(LOGS);
+    let logs = layout::log_dir(data_dir, config);
+    if config.logging.enabled {
+        check_directory(&mut section, "log directory", &logs, Owner::RustHost);
+    } else {
+        section.not_run("logging is disabled in settings");
+    }
+    if !logs.is_dir() {
+        section.not_run("doctor.log is not written because the log directory does not exist yet");
+    }
     section
 }
 
-fn not_run_section(name: &str, message: &str) -> DoctorSection {
-    let mut section = DoctorSection::new(name);
-    section.push(DoctorStatus::NotRun, message);
+/// Attempt one local connection per web listener.
+fn deep_checks(config: &Config, status: &RuntimeStatus) -> Section {
+    let mut section = Section::new("Deep Checks");
+    for plan in ListenerPlan::for_config(config) {
+        let label = plan.role.label();
+        let Some(bound) = status.listener(plan.role).bound_addr() else {
+            section.warn(format!(
+                "{label} was not tested because it is not listening"
+            ));
+            continue;
+        };
+        match probe(bound, DEEP_CONNECT_TIMEOUT) {
+            Ok(()) => section.pass(format!("{label} accepted a TCP connection on {bound}")),
+            Err(error) => section.warn(format!(
+                "{label} did not accept a connection on {bound}: {error}"
+            )),
+        }
+    }
+    section.not_run("Certificates, public access and capacity need external tools");
     section
 }
 
-fn runtime_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("runtime")
-}
-
-fn logs_dir(data_dir: &Path, config: &Config) -> PathBuf {
-    data_dir
-        .join(&config.logging.file)
-        .parent()
-        .map_or_else(|| data_dir.to_path_buf(), Path::to_path_buf)
-}
-
-fn doctor_log_path(data_dir: &Path, config: &Config) -> PathBuf {
-    logs_dir(data_dir, config).join("doctor.log")
-}
-
-fn check_directory_usable(section: &mut DoctorSection, label: &str, path: &Path, required: bool) {
+fn check_directory(section: &mut Section, label: &str, path: &Path, owner: Owner) {
     match std::fs::metadata(path) {
-        Ok(metadata) if metadata.is_dir() => {
-            section.push(DoctorStatus::Pass, format!("{label} exists"));
-            if metadata.permissions().readonly() {
-                let status = if required {
-                    DoctorStatus::Fail
-                } else {
-                    DoctorStatus::Warn
-                };
-                section.push(
-                    status,
-                    format!("{label} is marked read-only at {}", path.display()),
-                );
-            } else {
-                section.push(
-                    DoctorStatus::Pass,
-                    format!("{label} is not marked read-only"),
-                );
-            }
+        Ok(metadata) if !metadata.is_dir() => {
+            section.fail(format!("{label} is not a directory: {}", path.display()));
         }
-        Ok(_) => section.push(
-            DoctorStatus::Fail,
-            format!("{label} path is not a directory: {}", path.display()),
-        ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let status = if required {
-                DoctorStatus::Fail
-            } else {
-                DoctorStatus::Warn
-            };
-            section.push(
-                status,
-                format!(
-                    "{label} does not exist at {}; Doctor will not create it",
-                    path.display()
-                ),
-            );
+        Ok(metadata) if metadata.permissions().readonly() => {
+            section.fail(format!("{label} is read-only: {}", path.display()));
         }
-        Err(err) => {
-            let status = if required {
-                DoctorStatus::Fail
-            } else {
-                DoctorStatus::Warn
-            };
-            section.push(
-                status,
-                format!("{label} cannot be inspected at {}: {err}", path.display()),
-            );
+        Ok(_) => section.pass(format!("{label} exists")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && owner == Owner::RustHost => {
+            check_creatable(section, label, path);
         }
+        Err(error) => section.fail(format!(
+            "{label} is not usable at {}: {error}",
+            path.display()
+        )),
     }
 }
 
-fn check_contained(section: &mut DoctorSection, label: &str, base: &Path, candidate: &Path) {
-    match (base.canonicalize(), candidate.canonicalize()) {
-        (Ok(base), Ok(candidate)) if candidate.starts_with(&base) => {
-            section.push(DoctorStatus::Pass, format!("{label} is contained safely"));
+/// A missing private directory is fine unless something visibly blocks it.
+fn check_creatable(section: &mut Section, label: &str, path: &Path) {
+    let parent = path
+        .ancestors()
+        .skip(1)
+        .find_map(|parent| parent.metadata().ok().map(|metadata| (parent, metadata)));
+    match parent {
+        Some((parent, metadata)) if !metadata.is_dir() || metadata.permissions().readonly() => {
+            section.fail(format!(
+                "{label} cannot be created because {} is not a writable directory",
+                parent.display()
+            ));
         }
-        (Ok(_), Ok(candidate)) => section.push(
-            DoctorStatus::Fail,
-            format!("{label} escapes required root: {}", candidate.display()),
-        ),
-        (_, Err(err)) if err.kind() == std::io::ErrorKind::NotFound => section.push(
-            DoctorStatus::Warn,
-            format!("{label} target does not exist yet: {}", candidate.display()),
-        ),
-        (_, Err(err)) => section.push(
-            DoctorStatus::Fail,
-            format!(
-                "{label} cannot be resolved at {}: {err}",
-                candidate.display()
-            ),
-        ),
-        (Err(err), _) => section.push(
-            DoctorStatus::Fail,
-            format!(
-                "{label} root cannot be resolved at {}: {err}",
-                base.display()
-            ),
-        ),
+        _ => section.not_run(format!(
+            "{label} does not exist yet; RustHost creates it when it starts"
+        )),
     }
 }
 
-fn check_no_symlink_chain(section: &mut DoctorSection, label: &str, path: &Path) {
+fn check_no_symlink_chain(section: &mut Section, label: &str, path: &Path) {
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
-        if current.as_os_str().is_empty() {
-            continue;
-        }
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                section.push(
-                    DoctorStatus::Fail,
-                    format!(
-                        "{label} path contains symlink component {}",
-                        current.display()
-                    ),
-                );
-                return;
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-            Err(err) => {
-                section.push(
-                    DoctorStatus::Fail,
-                    format!(
-                        "{label} path cannot be inspected at {}: {err}",
-                        current.display()
-                    ),
-                );
-                return;
-            }
-        }
-    }
-    section.push(
-        DoctorStatus::Pass,
-        format!("{label} path contains no symlink components"),
-    );
-}
-
-fn check_acme_config(section: &mut DoctorSection, data_dir: &Path, config: &Config) {
-    if config.tls.acme.domains.is_empty() {
-        section.push(
-            DoctorStatus::Fail,
-            "[tls.acme] requires at least one domain in domains",
-        );
-    } else {
-        section.push(DoctorStatus::Pass, "ACME domain list is configured");
-    }
-    if contains_unsafe_component(Path::new(&config.tls.acme.cache_dir)) {
-        section.push(
-            DoctorStatus::Fail,
-            "[tls.acme.cache_dir] must be relative and must not contain '..'",
-        );
-    } else {
-        let cache = data_dir.join(&config.tls.acme.cache_dir);
-        check_directory_usable(section, "ACME cache directory", &cache, true);
-    }
-    section.push(
-        DoctorStatus::NotRun,
-        "ACME issuance and public certificate validation are not run by Doctor.",
-    );
-}
-
-fn check_relative_file(section: &mut DoctorSection, data_dir: &Path, value: &str, label: &str) {
-    let rel = Path::new(value);
-    if contains_unsafe_component(rel) {
-        section.push(
-            DoctorStatus::Fail,
-            format!("{label} path must be relative and must not contain '..'"),
-        );
-        return;
-    }
-    let path = data_dir.join(rel);
-    check_contained(section, label, data_dir, &path);
-    match std::fs::File::open(&path) {
-        Ok(_) => section.push(
-            DoctorStatus::Pass,
-            format!("{label} exists and is readable"),
-        ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => section.push(
-            DoctorStatus::Fail,
-            format!("{label} does not exist at {}", path.display()),
-        ),
-        Err(err) => section.push(
-            DoctorStatus::Fail,
-            format!("{label} is not readable at {}: {err}", path.display()),
-        ),
-    }
-}
-
-fn contains_unsafe_component(path: &Path) -> bool {
-    path.components().any(|component| {
-        matches!(
-            component,
-            Component::Prefix(_) | Component::RootDir | Component::ParentDir
-        )
-    })
-}
-
-fn requested_binds(config: &Config) -> Vec<(&'static str, SocketAddr)> {
-    let mut binds = Vec::with_capacity(3);
-    if !(config.tls.enabled && config.tls.redirect_http) {
-        binds.push((
-            "HTTP",
-            SocketAddr::new(config.server.bind, config.server.port.get()),
-        ));
-    }
-    if config.tls.enabled {
-        binds.push((
-            "HTTPS",
-            SocketAddr::new(config.server.bind, config.tls.port.get()),
-        ));
-        if config.tls.redirect_http {
-            binds.push((
-                "HTTP redirect",
-                SocketAddr::new(config.server.bind, config.tls.http_port.get()),
-            ));
-        }
-    }
-    binds
-}
-
-fn live_owns_bind(label: &str, addr: SocketAddr, live: DoctorLiveState) -> bool {
-    match label {
-        "HTTP" | "HTTP redirect" => live.server_running && live.actual_port == addr.port(),
-        "HTTPS" => live.tls_running && live.tls_port == Some(addr.port()),
-        _ => false,
-    }
-}
-
-const fn loopback_addr(bind: IpAddr, port: u16) -> SocketAddr {
-    match bind {
-        IpAddr::V4(addr) if addr.is_unspecified() => {
-            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)
-        }
-        IpAddr::V6(addr) if addr.is_unspecified() => {
-            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), port)
-        }
-        addr => SocketAddr::new(addr, port),
-    }
-}
-
-fn connect_with_timeout(addr: SocketAddr, timeout: Duration) -> std::io::Result<()> {
-    std::net::TcpStream::connect_timeout(&addr, timeout).map(|_| ())
-}
-
-fn write_log_file(path: &Path, text: &str) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid report path")
-    })?;
-    crate::persistence::Directory::open(parent)?.write(name, text.as_bytes(), true)?;
-    Ok(())
-}
-
-fn set_log_write_status(
-    report: &mut DoctorReport,
-    status: DoctorStatus,
-    message: impl Into<String>,
-) {
-    let message = message.into();
-    if let Some(section) = report
-        .sections
-        .iter_mut()
-        .find(|candidate| candidate.name == "Logs")
-    {
-        if let Some(check) = section
-            .checks
-            .iter_mut()
-            .find(|check| check.message.contains("doctor.log"))
+        // An unreadable or missing component is reported by the directory check.
+        if current
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
         {
-            *check = DoctorCheck::new(status, message);
+            section.fail(format!(
+                "{label} path contains a symlink, which Tor storage refuses: {}",
+                current.display()
+            ));
             return;
         }
-        section.push(status, message);
-    }
-}
-
-#[must_use]
-pub const fn status_style_label(status: DoctorStatus) -> (&'static str, &'static str) {
-    match status {
-        DoctorStatus::Pass => ("PASS", "\x1b[32m"),
-        DoctorStatus::Warn => ("WARN", "\x1b[33m"),
-        DoctorStatus::Fail => ("FAIL", "\x1b[31m"),
-        DoctorStatus::NotRun => ("NOT RUN", "\x1b[2m"),
     }
 }

@@ -2,31 +2,33 @@
 
 use dashmap::DashMap;
 use std::{
-    net::{IpAddr, SocketAddr, TcpListener as StdTcpListener},
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, atomic::AtomicU32},
     time::Duration,
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, oneshot, watch},
+    sync::{Semaphore, watch},
     task::JoinSet,
     time::Instant,
 };
 
 use super::{
-    SiteSnapshot,
     admission::{AdmissionRejection, admit_connection},
     handler,
+    plan::ListenerPlan,
 };
 use crate::{
     AppError, Result,
     config::Config,
     runtime::{
-        service_status::{ListenerRole, ListenerStatus, RuntimeState},
+        metrics::SharedMetrics,
         shutdown::{ServiceOutcome, Shutdown, deadline, drain_tasks},
-        state::{SharedMetrics, SharedState},
+        status::{ListenerRole, ListenerStatus, RuntimeState},
     },
+    site::SiteSnapshot,
+    storage::layout,
     tls::Acceptor,
 };
 
@@ -49,16 +51,6 @@ pub struct ListenerContext {
 
 pub type BindResult = std::result::Result<SocketAddr, String>;
 
-pub(super) fn acknowledge_port(
-    tx: oneshot::Sender<std::result::Result<u16, String>>,
-) -> impl FnOnce(BindResult) {
-    move |result| {
-        if tx.send(result.map(|addr| addr.port())).is_err() {
-            log::debug!("Listener port acknowledgement receiver closed");
-        }
-    }
-}
-
 pub async fn serve(
     role: ListenerRole,
     acceptor: Option<Acceptor>,
@@ -66,28 +58,14 @@ pub async fn serve(
     ready: impl FnOnce(BindResult),
 ) -> ServiceOutcome {
     let grace = role.shutdown_class().grace(&context.config);
-    serve_with_grace(role, acceptor, context, grace, ready).await
-}
-
-async fn serve_with_grace(
-    role: ListenerRole,
-    acceptor: Option<Acceptor>,
-    context: ListenerContext,
-    grace: Duration,
-    ready: impl FnOnce(BindResult),
-) -> ServiceOutcome {
-    context
-        .state
-        .set_listener(role, ListenerStatus::Starting)
-        .await;
-    let (listener, address) = match bind(role, &context.config).await {
+    context.state.set_listener(role, ListenerStatus::Starting);
+    let (listener, address) = match bind(role, &context.config) {
         Ok(bound) => bound,
-        Err(error) => return bind_failed(role, &context.state, ready, error.to_string()).await,
+        Err(error) => return bind_failed(role, &context.state, ready, &error),
     };
     context
         .state
-        .set_listener(role, ListenerStatus::Listening(address))
-        .await;
+        .set_listener(role, ListenerStatus::Listening(address));
     ready(Ok(address));
     log::info!("{} listener ready", role.label());
 
@@ -121,8 +99,7 @@ async fn serve_with_grace(
             let message = format!("{} accept failed: {error}", role.label());
             context
                 .state
-                .set_listener(role, ListenerStatus::Failed(message.clone()))
-                .await;
+                .set_listener(role, ListenerStatus::Failed(message.clone()));
             return ServiceOutcome::Failed(message);
         }
     };
@@ -142,8 +119,6 @@ fn handler_settings(
     address: SocketAddr,
 ) -> handler::HandlerConfig {
     let config = &context.config;
-    let log_path = context.data_dir.join(&config.logging.file);
-    let log_dir = log_path.parent().unwrap_or(&context.data_dir);
     let ingress = match role {
         ListenerRole::Https => handler::RequestIngress::Https,
         ListenerRole::TorIngress => handler::RequestIngress::Tor,
@@ -160,10 +135,13 @@ fn handler_settings(
             spa_routing: config.site.spa_routing,
             keep_alive: role != ListenerRole::TorIngress,
         },
-        state: Arc::clone(&context.state.app),
+        state: context.state.clone(),
         readiness: handler::ReadinessConfig {
             data_dir: Arc::from(context.data_dir.as_path()),
-            log_dir: config.logging.enabled.then(|| Arc::from(log_dir)),
+            log_dir: config
+                .logging
+                .enabled
+                .then(|| Arc::from(layout::log_dir(&context.data_dir, config))),
         },
         csp: Arc::from(config.server.csp_level.as_header_value()),
         redirects: Arc::new(config.redirects.clone()),
@@ -229,52 +207,31 @@ fn spawn_connection(
     });
 }
 
-async fn bind(role: ListenerRole, config: &Config) -> Result<(TcpListener, SocketAddr)> {
-    let listener = if role == ListenerRole::Http {
-        let port = config.server.port.get();
-        let (listener, bound) = bind_with_fallback(
-            "HTTP listener",
-            config.server.bind,
-            port,
-            config.server.auto_port_fallback,
-        )?;
-        if bound != port {
-            log::warn!("Configured port {port} was in use; bound to {bound} instead.");
-        }
-        listener
-    } else {
-        let (label, socket) = if role == ListenerRole::TorIngress {
-            (
-                "Tor ingress listener",
-                SocketAddr::new(tor_loopback_addr(config.server.bind), 0),
-            )
-        } else {
-            (
-                "HTTPS listener",
-                SocketAddr::new(config.server.bind, config.tls.port.get()),
-            )
-        };
-        TcpListener::bind(socket)
-            .await
-            .map_err(|source| AppError::ServerBind {
-                listener: label,
-                addr: socket,
-                source,
-            })?
-    };
+pub(super) fn bind(role: ListenerRole, config: &Config) -> Result<(TcpListener, SocketAddr)> {
+    let plan = ListenerPlan::for_role(role, config);
+    // A bind is a few immediate system calls, so it needs no blocking thread.
+    let listener = plan.bind()?;
+    listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(listener)?;
     let address = listener.local_addr()?;
+    if plan.has_fallback() && address != plan.requested {
+        log::warn!(
+            "Configured port {} was in use; bound to {} instead.",
+            plan.requested.port(),
+            address.port()
+        );
+    }
     Ok((listener, address))
 }
 
-pub(super) async fn bind_failed(
+pub(super) fn bind_failed(
     role: ListenerRole,
     state: &RuntimeState,
     ready: impl FnOnce(BindResult),
-    message: String,
+    error: &AppError,
 ) -> ServiceOutcome {
-    state
-        .set_listener(role, ListenerStatus::Failed(message.clone()))
-        .await;
+    let message = error.to_string();
+    state.set_listener(role, ListenerStatus::Failed(message.clone()));
     ready(Err(message.clone()));
     ServiceOutcome::Failed(message)
 }
@@ -331,139 +288,15 @@ pub(super) async fn finish_listener(
     tasks: &mut JoinSet<()>,
     deadline: Instant,
 ) -> ServiceOutcome {
-    state.set_listener(role, ListenerStatus::Draining).await;
+    state.set_listener(role, ListenerStatus::Draining);
     log::info!("{} listener draining", role.label());
     let outcome = drain_tasks(tasks, deadline, role.label()).await;
     let status = match &outcome {
         ServiceOutcome::Drained | ServiceOutcome::Aborted => ListenerStatus::Stopped,
         ServiceOutcome::Failed(message) => ListenerStatus::Failed(message.clone()),
     };
-    state.set_listener(role, status).await;
+    state.set_listener(role, status);
     outcome
-}
-/// Serve the Http listener using the legacy port acknowledgement.
-///
-/// This entry point retains the library API for callers with their own
-/// listener wiring. The application runtime uses socket-address acknowledgements.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep the public HTTP API for callers supplying their own budget and port channel."
-)]
-pub async fn run(
-    config: Arc<Config>,
-    state: SharedState,
-    metrics: SharedMetrics,
-    data_dir: PathBuf,
-    shutdown: watch::Receiver<bool>,
-    port_tx: oneshot::Sender<std::result::Result<u16, String>>,
-    root_watch: watch::Receiver<Arc<SiteSnapshot>>,
-    shared_semaphore: Arc<Semaphore>,
-    shared_per_ip_map: Arc<DashMap<IpAddr, Arc<AtomicU32>>>,
-) {
-    let context = ListenerContext {
-        config,
-        state: RuntimeState::new(state),
-        metrics,
-        data_dir,
-        shutdown: Shutdown::from_receiver(shutdown),
-        site_watch: root_watch,
-        budget: ConnectionBudget {
-            semaphore: shared_semaphore,
-            per_ip_map: shared_per_ip_map,
-        },
-    };
-    let outcome = serve(ListenerRole::Http, None, context, acknowledge_port(port_tx)).await;
-    if let ServiceOutcome::Failed(message) = outcome {
-        log::error!("{message}");
-    }
-}
-
-/// Serve the Https listener using the legacy port acknowledgement.
-///
-/// This entry point retains the library API for callers with their own
-/// listener wiring. The application runtime uses socket-address acknowledgements.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep the public HTTPS API with a caller-supplied TLS acceptor and listener budget."
-)]
-pub async fn run_https(
-    config: Arc<Config>,
-    state: SharedState,
-    metrics: SharedMetrics,
-    data_dir: PathBuf,
-    shutdown: watch::Receiver<bool>,
-    tls_acceptor: Acceptor,
-    port_tx: oneshot::Sender<std::result::Result<u16, String>>,
-    shared_semaphore: Arc<Semaphore>,
-    shared_per_ip_map: Arc<DashMap<IpAddr, Arc<AtomicU32>>>,
-    root_watch: watch::Receiver<Arc<SiteSnapshot>>,
-) {
-    let context = ListenerContext {
-        config,
-        state: RuntimeState::new(state),
-        metrics,
-        data_dir,
-        shutdown: Shutdown::from_receiver(shutdown),
-        site_watch: root_watch,
-        budget: ConnectionBudget {
-            semaphore: shared_semaphore,
-            per_ip_map: shared_per_ip_map,
-        },
-    };
-    let outcome = serve(
-        ListenerRole::Https,
-        Some(tls_acceptor),
-        context,
-        acknowledge_port(port_tx),
-    )
-    .await;
-    if let ServiceOutcome::Failed(message) = outcome {
-        log::error!("{message}");
-    }
-}
-
-/// Serve the Tor ingress listener using the legacy port acknowledgement.
-///
-/// This entry point retains the library API for callers with their own
-/// listener wiring and uses the grace period from `[server]`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep the public Tor ingress API with its own semaphore and port channel."
-)]
-pub async fn run_tor_ingress(
-    config: Arc<Config>,
-    state: SharedState,
-    metrics: SharedMetrics,
-    data_dir: PathBuf,
-    shutdown: watch::Receiver<bool>,
-    port_tx: oneshot::Sender<std::result::Result<u16, String>>,
-    shared_semaphore: Arc<Semaphore>,
-    root_watch: watch::Receiver<Arc<SiteSnapshot>>,
-) {
-    let grace = Duration::from_secs(config.server.shutdown_grace_secs);
-    let context = ListenerContext {
-        config,
-        state: RuntimeState::new(state),
-        metrics,
-        data_dir,
-        shutdown: Shutdown::from_receiver(shutdown),
-        site_watch: root_watch,
-        budget: ConnectionBudget {
-            semaphore: shared_semaphore,
-            per_ip_map: Arc::new(DashMap::new()),
-        },
-    };
-    let outcome = serve_with_grace(
-        ListenerRole::TorIngress,
-        None,
-        context,
-        grace,
-        acknowledge_port(port_tx),
-    )
-    .await;
-    if let ServiceOutcome::Failed(message) = outcome {
-        log::error!("{message}");
-    }
 }
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -514,65 +347,6 @@ async fn accept_tls_stream(
     Some(stream)
 }
 
-/// Try to bind to `addr:port`. When `fallback` is true, increments the port
-/// up to 10 times before giving up.
-fn bind_with_fallback(
-    listener: &'static str,
-    addr: IpAddr,
-    port: u16,
-    fallback: bool,
-) -> Result<(TcpListener, u16)> {
-    let max_attempts: u16 = if fallback { 10 } else { 1 };
-    for attempt in 0..max_attempts {
-        let try_port = port.saturating_add(attempt);
-        let socket_addr = std::net::SocketAddr::new(addr, try_port);
-        match StdTcpListener::bind(socket_addr) {
-            Ok(std_listener) => {
-                std_listener.set_nonblocking(true)?;
-                let listener = TcpListener::from_std(std_listener)?;
-                return Ok((listener, try_port));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && fallback => {
-                // Try the next port.
-            }
-            Err(source) => {
-                let source = if source.kind() == std::io::ErrorKind::AddrInUse {
-                    std::io::Error::new(
-                        std::io::ErrorKind::AddrInUse,
-                        format!("address already in use: {source}"),
-                    )
-                } else {
-                    source
-                };
-                return Err(AppError::ServerBind {
-                    listener,
-                    addr: socket_addr,
-                    source,
-                });
-            }
-        }
-    }
-    Err(AppError::ServerBind {
-        listener,
-        addr: std::net::SocketAddr::new(addr, port),
-        source: std::io::Error::new(
-            std::io::ErrorKind::AddrInUse,
-            format!(
-                "Could not find a free port after {max_attempts} attempts \
-                 starting from {port}. Change [server].port in settings.toml \
-                 or set auto_port_fallback = true."
-            ),
-        ),
-    })
-}
-
-#[must_use]
-pub const fn tor_loopback_addr(addr: IpAddr) -> IpAddr {
-    match addr {
-        IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-    }
-}
 /// Return `true` when `e` represents file-descriptor exhaustion.
 ///
 /// On Unix this matches `EMFILE` (24, per-process FD limit) and `ENFILE`

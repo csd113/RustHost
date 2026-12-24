@@ -98,10 +98,16 @@ where
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut stream_a =
-        crate::io_timeout::ProgressStream::new(stream_a, Arc::clone(&progress), idle_timeout);
-    let mut stream_b =
-        crate::io_timeout::ProgressStream::new(stream_b, Arc::clone(&progress), idle_timeout);
+    let mut stream_a = crate::runtime::transfer::ProgressStream::new(
+        stream_a,
+        Arc::clone(&progress),
+        idle_timeout,
+    );
+    let mut stream_b = crate::runtime::transfer::ProgressStream::new(
+        stream_b,
+        Arc::clone(&progress),
+        idle_timeout,
+    );
     let transfer = tokio::io::copy_bidirectional_with_sizes(
         &mut stream_a,
         &mut stream_b,
@@ -109,8 +115,8 @@ where
         TOR_RELAY_BUFFER_BYTES,
     );
     tokio::time::timeout(
-        crate::io_timeout::MAX_CONNECTION_AGE,
-        crate::io_timeout::with_idle_timeout(transfer, progress, idle_timeout),
+        crate::runtime::transfer::MAX_CONNECTION_AGE,
+        crate::runtime::transfer::with_idle_timeout(transfer, progress, idle_timeout),
     )
     .await
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))???;

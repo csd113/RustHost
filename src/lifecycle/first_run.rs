@@ -7,11 +7,13 @@ use std::{
 };
 
 use super::CliArgs;
-use crate::{Result, config, path_display::display_path, runtime::runtime_root};
+use crate::{
+    Result, config,
+    storage::{display::display_path, files, layout::runtime_root},
+};
 
 /// Resolve the data directory and settings path using the same precedence as
 /// production startup.
-#[must_use]
 pub fn resolve_config_paths(args: &CliArgs) -> (PathBuf, PathBuf) {
     let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
     let settings_path = args
@@ -46,12 +48,12 @@ fn default_data_dir() -> PathBuf {
 // ─── First Run ───────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum InstallKind {
+enum InstallKind {
     Fresh,
     RegeneratedSettings,
 }
 
-pub(super) fn detect_install_kind(data_dir: &Path) -> InstallKind {
+fn detect_install_kind(data_dir: &Path) -> InstallKind {
     if data_dir.join("site").exists() || runtime_root(data_dir).exists() {
         InstallKind::RegeneratedSettings
     } else {
@@ -59,31 +61,24 @@ pub(super) fn detect_install_kind(data_dir: &Path) -> InstallKind {
     }
 }
 
-pub(super) fn first_run_setup(
-    data_dir: &Path,
-    settings_path: &Path,
-    install_kind: InstallKind,
-    headless: bool,
-) -> Result<()> {
-    crate::persistence::create_dir_all(&data_dir.join("site"))?;
-    crate::persistence::create_dir_all(&runtime_root(data_dir))?;
+/// Create the site folder, placeholder page and default settings. Existing files
+/// are never replaced.
+pub(super) fn set_up(data_dir: &Path, settings_path: &Path, headless: bool) -> Result<()> {
+    let install_kind = detect_install_kind(data_dir);
+    files::create_dir_all(&data_dir.join("site"))?;
+    files::create_dir_all(&runtime_root(data_dir))?;
 
     let placeholder = data_dir.join("site/index.html");
-    crate::persistence::create_default(&placeholder, PLACEHOLDER_HTML.as_bytes())?;
+    files::create_default(&placeholder, PLACEHOLDER_HTML.as_bytes())?;
     // Publish settings last: interrupted first-run setup is safe to retry.
     config::defaults::write_default_config(settings_path)?;
 
-    if headless {
-        let mut stdout = std::io::stdout();
-        stdout.write_all(
-            first_run_headless_message(data_dir, settings_path, install_kind).as_bytes(),
-        )?;
-        return Ok(());
-    }
-
-    let mut stdout = std::io::stdout();
-    stdout.write_all(first_run_interactive_message(data_dir, install_kind).as_bytes())?;
-
+    let message = if headless {
+        first_run_headless_message(data_dir, settings_path, install_kind)
+    } else {
+        first_run_interactive_message(data_dir, install_kind)
+    };
+    std::io::stdout().write_all(message.as_bytes())?;
     Ok(())
 }
 
@@ -155,11 +150,6 @@ fn first_run_interactive_message(data_dir: &Path, install_kind: InstallKind) -> 
     out.push('\n');
     out.push_str("  Starting server now…\n\n");
     out
-}
-
-pub(super) fn ensure_data_directories(data_dir: &Path) -> Result<()> {
-    crate::persistence::create_dir_all(&runtime_root(data_dir))?;
-    Ok(())
 }
 
 // ─── Placeholder HTML ────────────────────────────────────────────────────────

@@ -55,8 +55,8 @@ const BACKUP_NAME: &str = "self-signed.previous.pem";
 const MAX_PEM_BYTES: u64 = 1024 * 1024;
 
 fn generate_or_load_blocking(data_dir: &Path) -> Result<Arc<TlsAcceptor>> {
-    let path = data_dir.join("runtime/tls/dev");
-    let mut dir = crate::persistence::Directory::open(&path)?;
+    let path = crate::storage::layout::dev_tls(data_dir);
+    let mut dir = crate::storage::files::Directory::open(&path)?;
     let current = load_bundle(&path.join(BUNDLE_NAME));
     let existing = match current {
         Ok(Some(bundle)) => Some(bundle),
@@ -80,7 +80,7 @@ fn generate_or_load_blocking(data_dir: &Path) -> Result<Arc<TlsAcceptor>> {
     if let Some(bundle) = existing {
         if remaining_validity_days(&bundle).is_some_and(|days| days >= REGENERATE_BEFORE_DAYS) {
             // Also completes a legacy import or recovery without changing identity.
-            if crate::persistence::read_bounded(&path.join(BUNDLE_NAME), MAX_PEM_BYTES)
+            if crate::storage::files::read_bounded(&path.join(BUNDLE_NAME), MAX_PEM_BYTES)
                 .ok()
                 .as_deref()
                 != Some(bundle.as_slice())
@@ -99,7 +99,7 @@ fn generate_or_load_blocking(data_dir: &Path) -> Result<Arc<TlsAcceptor>> {
 }
 
 fn load_bundle(path: &Path) -> Result<Option<Vec<u8>>> {
-    let bundle = match crate::persistence::read_bounded(path, MAX_PEM_BYTES) {
+    let bundle = match crate::storage::files::read_bounded(path, MAX_PEM_BYTES) {
         Ok(bundle) => bundle,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -114,8 +114,8 @@ fn load_legacy(path: &Path) -> Result<Option<Vec<u8>>> {
     if !cert.try_exists()? && !key.try_exists()? {
         return Ok(None);
     }
-    let mut bundle = crate::persistence::read_bounded(&cert, MAX_PEM_BYTES)?;
-    let key = crate::persistence::read_bounded(&key, MAX_PEM_BYTES)?;
+    let mut bundle = crate::storage::files::read_bounded(&cert, MAX_PEM_BYTES)?;
+    let key = crate::storage::files::read_bounded(&key, MAX_PEM_BYTES)?;
     super::pem_as_acceptor(&bundle, &key)?;
     bundle.push(b'\n');
     bundle.extend_from_slice(&key);

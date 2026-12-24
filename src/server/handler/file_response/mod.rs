@@ -9,8 +9,9 @@ use hyper::{Request, Response, StatusCode, body::Incoming, header};
 use tokio::{io::AsyncReadExt as _, sync::SemaphorePermit};
 use tokio_util::io::ReaderStream;
 
-use super::super::{mime, site_snapshot::CustomErrorPage};
-use crate::runtime::state::SharedMetrics;
+use super::super::mime;
+use crate::runtime::metrics::SharedMetrics;
+use crate::site::CustomErrorPage;
 
 use self::compression::{acquire_live_compression_permit, encoding_header, stream_body};
 use self::encoding::{Encoding, best_encoding, should_compress};

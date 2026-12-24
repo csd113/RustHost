@@ -1,26 +1,21 @@
 //! Arti bootstrap, onion identity, and session supervision.
 
-use std::{
-    net::{IpAddr, SocketAddr},
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
-use anyhow::Context as _;
 use arti_client::{TorClient, config::TorClientConfigBuilder};
-use tokio::{sync::watch, task::JoinHandle};
-use tor_hsservice::{HsId, StreamRequest, config::OnionServiceConfigBuilder, handle_rend_requests};
+use tor_hsservice::{StreamRequest, config::OnionServiceConfigBuilder, handle_rend_requests};
 use tor_rtcompat::PreferredRuntime;
 
-use super::{
-    relay::{Relay, RelayEnd},
-    state_dirs::ensure_private_dir,
-};
-use crate::runtime::{
-    service_status::{RuntimeState, TorPhase},
-    shutdown::{ServiceOutcome, Shutdown, deadline},
-    state::SharedState,
+use super::relay::{Relay, RelayEnd};
+use crate::{
+    runtime::{
+        shutdown::{ServiceOutcome, Shutdown, deadline},
+        status::{RuntimeState, TorFailure, TorPhase},
+    },
+    storage::{
+        layout,
+        private_dir::{ensure_private_dir, is_symlink_refusal},
+    },
 };
 
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -31,58 +26,10 @@ const RECONNECT_DRAIN: Duration = Duration::from_secs(10);
 
 type SharedTorClient = Arc<TorClient<PreferredRuntime>>;
 
-fn format_startup_failure(err: &anyhow::Error) -> &'static str {
-    if err.chain().any(|cause| {
-        cause
-            .to_string()
-            .contains("refusing to use symlink in private directory path")
-    }) {
-        return "Tor onion service did not start: secure state directory contains a symlink. Use a data directory without symlinks.";
-    }
-
-    match err.to_string().as_str() {
-        "cannot create secure Tor state directory" | "cannot create secure Tor cache directory" => {
-            "Tor onion service did not start: secure storage is unavailable."
-        }
-        "Tor bootstrap failed" => "Tor onion service did not start: bootstrap failed.",
-        detail if detail.starts_with("Tor bootstrap timed out") => {
-            "Tor onion service did not start: bootstrap timed out."
-        }
-        _ => "Tor onion service did not start: service initialization failed.",
-    }
-}
-
-// ─── Public entry point ───────────────────────────────────────────────────────
-
-pub fn init(
-    data_dir: PathBuf,
-    bind_port: u16,
-    bind_addr: IpAddr,
-    max_connections: usize,
-    state: SharedState,
-    shutdown: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let local_addr = SocketAddr::new(
-            if bind_addr.is_unspecified() {
-                crate::server::tor_loopback_addr(bind_addr)
-            } else {
-                bind_addr
-            },
-            bind_port,
-        );
-        let _ = serve(
-            data_dir,
-            local_addr,
-            max_connections,
-            RuntimeState::new(state),
-            Shutdown::from_receiver(shutdown),
-            Duration::from_secs(10),
-        )
-        .await;
-    })
-}
-
+/// Run the onion service until shutdown or a final failure.
+///
+/// Returned and published failures are [`TorFailure`] values: Arti error text can
+/// name relays, addresses or private paths, so it is never shown or logged.
 pub async fn serve(
     data_dir: PathBuf,
     local_addr: SocketAddr,
@@ -92,7 +39,7 @@ pub async fn serve(
     grace: Duration,
 ) -> ServiceOutcome {
     if max_connections == 0 {
-        return failed(&state, "Tor: max_connections must be >= 1".to_owned()).await;
+        return failed(&state, TorFailure::Internal);
     }
 
     let mut attempts = 0u32;
@@ -109,9 +56,11 @@ pub async fn serve(
         .await
         {
             SessionEnd::Stopped(outcome) => return outcome,
-            SessionEnd::Failed(error) => {
-                return failed(&state, format_startup_failure(&error).to_owned()).await;
-            }
+            // A service that already worked keeps its bounded retries while the
+            // network is away. A failure at startup is reported at once.
+            SessionEnd::Failed(TorFailure::BootstrapFailed | TorFailure::BootstrapTimedOut)
+                if attempts > 0 => {}
+            SessionEnd::Failed(failure) => return failed(&state, failure),
             SessionEnd::Reconnect => {}
         }
 
@@ -123,17 +72,25 @@ pub async fn serve(
         last_disruption = Some(now);
         attempts = attempts.saturating_add(1);
         if attempts > MAX_RETRIES {
-            return failed(&state, "Tor: too many reconnect attempts".to_owned()).await;
+            return failed(&state, TorFailure::RetriesExhausted);
         }
 
         let delay = backoff_delay(attempts, RETRY_BASE_SECS, RETRY_MAX_SECS);
+        state.set_tor(
+            TorPhase::RetryScheduled {
+                attempt: attempts,
+                limit: MAX_RETRIES,
+                delay,
+            },
+            None,
+        );
         log::warn!(
-            "Tor: stream ended; re-bootstrapping in {delay:?} (attempt {attempts}/{MAX_RETRIES})"
+            "Tor: connection lost; reconnecting in {delay:?} (attempt {attempts}/{MAX_RETRIES})"
         );
         tokio::select! {
             biased;
             _ = shutdown.wait() => {
-                state.set_tor(TorPhase::Stopped, None).await;
+                state.set_tor(TorPhase::Stopped, None);
                 return ServiceOutcome::Drained;
             }
             () = tokio::time::sleep(delay) => {}
@@ -141,10 +98,9 @@ pub async fn serve(
     }
 }
 
-async fn failed(state: &RuntimeState, message: String) -> ServiceOutcome {
-    log::warn!("{message}");
-    state.set_tor(TorPhase::Failed(message.clone()), None).await;
-    ServiceOutcome::Failed(message)
+fn failed(state: &RuntimeState, failure: TorFailure) -> ServiceOutcome {
+    state.set_tor(TorPhase::Failed(failure), None);
+    ServiceOutcome::Failed(failure.to_string())
 }
 
 struct TorSession {
@@ -158,32 +114,26 @@ struct TorSession {
 enum SessionEnd {
     Stopped(ServiceOutcome),
     Reconnect,
-    Failed(anyhow::Error),
+    Failed(TorFailure),
 }
 
 async fn bootstrap_and_launch(
     data_dir: &std::path::Path,
     mut shutdown: Shutdown,
-) -> anyhow::Result<Option<TorSession>> {
+) -> Result<Option<TorSession>, TorFailure> {
     if shutdown.is_requested() {
         return Ok(None);
     }
-    let state_dir = ensure_private_dir(data_dir.join("runtime/tor/arti_state"))
-        .await
-        .context("cannot create secure Tor state directory")?;
-    let cache_dir = ensure_private_dir(data_dir.join("runtime/tor/arti_cache"))
-        .await
-        .context("cannot create secure Tor cache directory")?;
-
+    let state_dir = private_storage(layout::tor_state(data_dir)).await?;
+    let cache_dir = private_storage(layout::tor_cache(data_dir)).await?;
     let config = TorClientConfigBuilder::from_directories(state_dir, cache_dir)
         .build()
-        .context("failed to build Tor client configuration")?;
+        .map_err(|_private| TorFailure::ServiceSetup)?;
 
     log::info!("Tor: bootstrapping — first run downloads ~2 MB of directory data (~30 s)");
 
-    let Some(tor_client) =
-        await_bootstrap(TorClient::create_bootstrapped(config), &mut shutdown).await?
-    else {
+    let bootstrap = TorClient::create_bootstrapped(config);
+    let Some(tor_client) = await_bootstrap(bootstrap, &mut shutdown).await? else {
         return Ok(None);
     };
     if shutdown.is_requested() {
@@ -191,26 +141,22 @@ async fn bootstrap_and_launch(
     }
     log::info!("Tor: connected to the Tor network");
 
+    // The nickname selects the stored identity, so it must never change.
+    let nickname = "rusthost"
+        .parse()
+        .map_err(|_private| TorFailure::ServiceSetup)?;
     let svc_config = OnionServiceConfigBuilder::default()
-        .nickname(
-            "rusthost"
-                .parse()
-                .context("invalid onion service nickname")?,
-        )
+        .nickname(nickname)
         .build()
-        .context("failed to build onion service configuration")?;
-
-    let launched = tor_client
+        .map_err(|_private| TorFailure::ServiceSetup)?;
+    let (onion_service_guard, rend_requests) = tor_client
         .launch_onion_service(svc_config)
-        .context("failed to launch onion service")?;
-    let Some((onion_service_guard, rend_requests)) = launched else {
-        anyhow::bail!("Tor: onion service is disabled in the Arti configuration");
-    };
-
-    let hsid = onion_service_guard.onion_address().ok_or_else(|| {
-        anyhow::anyhow!("Tor: onion address not yet available (key generation incomplete)")
-    })?;
-    let onion_name = hsid_to_onion_address(hsid);
+        .map_err(|_private| TorFailure::ServiceSetup)?
+        .ok_or(TorFailure::ServiceSetup)?;
+    let onion_name = onion_service_guard
+        .onion_address()
+        .map(|id| onion_address_from_pubkey(id.as_ref()))
+        .ok_or(TorFailure::ServiceSetup)?;
     let stream_requests = Box::pin(handle_rend_requests(rend_requests));
 
     Ok(Some(TorSession {
@@ -221,22 +167,30 @@ async fn bootstrap_and_launch(
     }))
 }
 
-async fn await_bootstrap<T>(
-    bootstrap: impl std::future::Future<Output = arti_client::Result<T>>,
+async fn private_storage(path: PathBuf) -> Result<PathBuf, TorFailure> {
+    ensure_private_dir(path).await.map_err(|error| {
+        if is_symlink_refusal(&error) {
+            TorFailure::StorageIsSymlink
+        } else {
+            TorFailure::StorageUnavailable
+        }
+    })
+}
+
+async fn await_bootstrap<T, E>(
+    bootstrap: impl Future<Output = Result<T, E>>,
     shutdown: &mut Shutdown,
-) -> anyhow::Result<Option<T>> {
+) -> Result<Option<T>, TorFailure> {
     tokio::select! {
         biased;
         _ = shutdown.wait() => {
             log::info!("Tor: shutdown received during bootstrap — exiting.");
             Ok(None)
         }
-        result = tokio::time::timeout(BOOTSTRAP_TIMEOUT, bootstrap) => {
-            let client = result.map_err(|_elapsed| anyhow::anyhow!(
-                "Tor bootstrap timed out after {}s — check network connectivity",
-                BOOTSTRAP_TIMEOUT.as_secs()
-            ))?.context("Tor bootstrap failed")?;
-            Ok(Some(client))
+        result = tokio::time::timeout(BOOTSTRAP_TIMEOUT, bootstrap) => match result {
+            Ok(Ok(client)) => Ok(Some(client)),
+            Ok(Err(_private)) => Err(TorFailure::BootstrapFailed),
+            Err(_elapsed) => Err(TorFailure::BootstrapTimedOut),
         }
     }
 }
@@ -249,7 +203,7 @@ async fn run_session(
     mut shutdown: Shutdown,
     grace: Duration,
 ) -> SessionEnd {
-    state.set_tor(TorPhase::Starting, None).await;
+    state.set_tor(TorPhase::Starting, None);
     // Declare the relay before the guards to preserve their teardown order.
     let mut relay;
     let TorSession {
@@ -260,13 +214,13 @@ async fn run_session(
     } = match bootstrap_and_launch(data_dir, shutdown.clone()).await {
         Ok(Some(session)) => session,
         Ok(None) => {
-            state.set_tor(TorPhase::Stopped, None).await;
+            state.set_tor(TorPhase::Stopped, None);
             return SessionEnd::Stopped(ServiceOutcome::Drained);
         }
         Err(error) => return SessionEnd::Failed(error),
     };
     log::info!("Tor onion service ready");
-    state.set_tor(TorPhase::Ready, Some(onion_name)).await;
+    state.set_tor(TorPhase::Ready, Some(onion_name));
 
     relay = Relay::new(max_connections);
     forward_session(
@@ -306,7 +260,7 @@ async fn finish_forwarding(
     let started = match end {
         RelayEnd::Shutdown(started) => started,
         RelayEnd::StreamEnded => {
-            state.set_tor(TorPhase::Reconnecting, None).await;
+            state.set_tor(TorPhase::Reconnecting, None);
             let reconnect_deadline = deadline(tokio::time::Instant::now(), RECONNECT_DRAIN);
             tokio::select! {
                 biased;
@@ -325,20 +279,15 @@ async fn stop_forwarding(
     state: &RuntimeState,
     deadline: tokio::time::Instant,
 ) -> SessionEnd {
-    state.set_tor(TorPhase::Draining, None).await;
+    state.set_tor(TorPhase::Draining, None);
     let outcome = relay.drain(deadline, "Tor service").await;
-    state.set_tor(TorPhase::Stopped, None).await;
+    state.set_tor(TorPhase::Stopped, None);
     SessionEnd::Stopped(outcome)
 }
 
 // ─── Onion address encoding ───────────────────────────────────────────────────
 
-fn hsid_to_onion_address(hsid: HsId) -> String {
-    onion_address_from_pubkey(hsid.as_ref())
-}
-
-#[must_use]
-pub fn onion_address_from_pubkey(pubkey: &[u8; 32]) -> String {
+fn onion_address_from_pubkey(pubkey: &[u8; 32]) -> String {
     use sha3::{Digest as _, Sha3_256};
 
     let version: u8 = 3;
@@ -349,18 +298,8 @@ pub fn onion_address_from_pubkey(pubkey: &[u8; 32]) -> String {
     hasher.update([version]);
     let hash = hasher.finalize();
 
-    // All indices are provably in-bounds at compile time:
-    //   address_bytes: [0u8; 35]  — indices 32, 33, 34 are valid.
-    //   hash: GenericArray<u8, U32> — indices 0, 1 are valid.
-    let checksum = hash
-        .get(..2)
-        .ok_or(())
-        .and_then(|bytes| <[u8; 2]>::try_from(bytes).map_err(|_invalid_len| ()))
-        .unwrap_or([0, 0]);
-    let mut address_bytes = [0u8; 35];
-    address_bytes[..32].copy_from_slice(pubkey);
-    address_bytes[32..34].copy_from_slice(&checksum);
-    address_bytes[34] = version;
+    let checksum: Vec<u8> = hash.iter().copied().take(2).collect();
+    let address_bytes = [pubkey.as_slice(), &checksum, &[version]].concat();
 
     let encoded = data_encoding::BASE32_NOPAD
         .encode(&address_bytes)
@@ -379,22 +318,4 @@ fn backoff_delay(attempt: u32, base_secs: u64, max_secs: u64) -> Duration {
     let multiplier = 1u64 << exp.min(63); // exp ≤ 63, shift is always valid
     let secs = base_secs.saturating_mul(multiplier);
     Duration::from_secs(secs.min(max_secs))
-}
-
-#[cfg(test)]
-mod privacy_tests {
-    use super::format_startup_failure;
-
-    #[test]
-    fn startup_diagnostics_never_echo_dependency_error_details() {
-        let marker = "198.51.100.42 tor-connection-id";
-        let bootstrap = anyhow::anyhow!("{marker}").context("Tor bootstrap failed");
-        let unexpected = anyhow::anyhow!("{marker}");
-        for error in [&bootstrap, &unexpected] {
-            let message = format_startup_failure(error);
-            assert!(!message.contains(marker));
-            assert!(!message.contains("198.51.100.42"));
-        }
-        assert!(format_startup_failure(&bootstrap).contains("bootstrap failed"));
-    }
 }

@@ -2,7 +2,7 @@
 
 use std::{io::Write as _, path::PathBuf};
 
-use rusthost::runtime::lifecycle::CliArgs;
+use rusthost::lifecycle::CliArgs;
 use rusthost::terminal::RelaunchIntent;
 
 // ─── Argument-parsing errors ──────────────────────────────────────────────────

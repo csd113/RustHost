@@ -2,8 +2,8 @@
 use crate::{
     Result,
     runtime::{
-        service_status::{AcmeStatus, RuntimeState},
         shutdown::{ServiceOutcome, Shutdown},
+        status::{AcmeStatus, RuntimeState},
     },
 };
 use crate::{config::AcmeConfig, error::AppError};
@@ -17,7 +17,6 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
-use tokio::{runtime::Handle, task::JoinHandle};
 
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt as _;
@@ -56,84 +55,22 @@ impl Drop for AcmeInitGuard {
 // account-key and certificate files, causing corruption and redundant issuance.
 static ACME_INITIALIZED: OnceLock<Mutex<bool>> = OnceLock::new();
 
-type AcmeBuildResult = Result<(
-    Arc<AcmeAcceptor>,
-    Arc<ServerConfig>,
-    JoinHandle<()>,
-    AcmeInitGuard,
-)>;
-
 // ---------------------------------------------------------------------------
 // Public entry point
 // ---------------------------------------------------------------------------
-/// Configure Let's Encrypt certificate provisioning via rustls-acme and
-/// return an [`AcmeAcceptor`], a [`ServerConfig`], and a [`JoinHandle`] for
-/// the background ACME event loop.
-///
-/// # Shutdown
-///
-/// The returned [`JoinHandle`] **must** be retained for the lifetime of the
-/// server process and awaited during graceful shutdown. Dropping it does not
-/// cancel the task, but removes the ability to detect panics or co-ordinate
-/// teardown.
-///
-/// The background task handles:
-/// - Initial certificate issuance via TLS-ALPN-01 (no port 80 required)
-/// - Automatic renewal before expiry
-///
-/// **Important:** always test with `staging = true` first. Let's Encrypt
-/// rate-limits production certificate issuance; a misconfigured setup will
-/// exhaust your quota. Set `staging = false` only once the full ACME flow
-/// has been verified end-to-end in staging.
-///
-/// # Errors
-///
-/// Returns [`AppError::Tls`] if:
-/// - `cfg.enabled` is `false`,
-/// - `build_acme_acceptor` has already been called in this process,
-/// - there is no active Tokio runtime,
-/// - the provided [`AcmeConfig`] fails validation, or
-/// - the ACME cache directory cannot be created or secured on disk.
-///
-/// # Panics
-///
-/// Panics if the process is shutting down while the returned background ACME
-/// task is still running and Tokio aborts the task during runtime teardown.
-#[must_use = "the AcmeAcceptor and ServerConfig must be used to serve TLS; \
-              the JoinHandle must be retained to monitor the ACME event loop"]
-pub fn build_acme_acceptor(cfg: &AcmeConfig, data_dir: &Path) -> AcmeBuildResult {
-    let runtime = Handle::try_current().map_err(|_missing_runtime| {
-        AppError::Tls(
-            "build_acme_acceptor must be called from within an active Tokio runtime".into(),
-        )
-    })?;
-    let PreparedAcme {
-        acceptor,
-        server_config,
-        guard,
-        events,
-    } = prepare(cfg, data_dir)?;
-    let task = runtime.spawn(async move {
-        if let ServiceOutcome::Failed(message) = events.run(None).await {
-            log::error!("{message}");
-        }
-    });
-    Ok((acceptor, server_config, task, guard))
-}
-
-pub(crate) struct AcmeEvents {
+pub struct AcmeEvents {
     state: rustls_acme::AcmeState<std::io::Error, std::io::Error>,
     environment: &'static str,
 }
 
-pub(crate) struct PreparedAcme {
-    pub(crate) acceptor: Arc<AcmeAcceptor>,
-    pub(crate) server_config: Arc<ServerConfig>,
-    pub(crate) guard: AcmeInitGuard,
-    pub(crate) events: AcmeEvents,
+pub struct PreparedAcme {
+    pub acceptor: Arc<AcmeAcceptor>,
+    pub server_config: Arc<ServerConfig>,
+    pub guard: AcmeInitGuard,
+    pub events: AcmeEvents,
 }
 
-pub(crate) fn prepare(cfg: &AcmeConfig, data_dir: &Path) -> Result<PreparedAcme> {
+pub fn prepare(cfg: &AcmeConfig, data_dir: &Path) -> Result<PreparedAcme> {
     if !cfg.enabled {
         return Err(AppError::Tls(
             "build_acme_acceptor called with cfg.enabled = false; \
@@ -286,16 +223,18 @@ fn acquire_acme_init_guard() -> Result<AcmeInitGuard> {
 // ACME event loop
 // ---------------------------------------------------------------------------
 impl AcmeEvents {
-    pub(crate) async fn run(mut self, runtime: Option<(RuntimeState, Shutdown)>) -> ServiceOutcome {
+    pub async fn run(
+        mut self,
+        status_state: RuntimeState,
+        mut shutdown: Shutdown,
+    ) -> ServiceOutcome {
         let env = self.environment;
         log::info!("TLS/ACME: event loop started ({env})");
-        let (status_state, mut shutdown) =
-            runtime.map_or((None, None), |(state, signal)| (Some(state), Some(signal)));
         let mut consecutive_errors = 0u32;
         let outcome = loop {
             let event = tokio::select! {
                 biased;
-                () = wait_for_shutdown(&mut shutdown) => break ServiceOutcome::Drained,
+                _ = shutdown.wait() => break ServiceOutcome::Drained,
                 event = self.state.next() => event,
             };
             match event {
@@ -307,7 +246,7 @@ impl AcmeEvents {
                         rustls_acme::EventOk::DeployedCachedCert
                             | rustls_acme::EventOk::DeployedNewCert
                     ) {
-                        publish(status_state.as_ref(), AcmeStatus::Available).await;
+                        status_state.set_acme(AcmeStatus::Available);
                     }
                 }
                 Some(Err(
@@ -325,10 +264,10 @@ impl AcmeEvents {
                     log::warn!(
                         "TLS/ACME [{env}] error ({consecutive_errors} consecutive): {err} — backing off for {backoff:?}"
                     );
-                    publish(status_state.as_ref(), AcmeStatus::Retrying(err.to_string())).await;
+                    status_state.set_acme(AcmeStatus::Retrying(err.to_string()));
                     tokio::select! {
                         biased;
-                        () = wait_for_shutdown(&mut shutdown) => break ServiceOutcome::Drained,
+                        _ = shutdown.wait() => break ServiceOutcome::Drained,
                         () = tokio::time::sleep(backoff) => {}
                     }
                 }
@@ -339,22 +278,8 @@ impl AcmeEvents {
             ServiceOutcome::Failed(message) => AcmeStatus::Failed(message.clone()),
             ServiceOutcome::Aborted | ServiceOutcome::Drained => AcmeStatus::Stopped,
         };
-        publish(status_state.as_ref(), status).await;
+        status_state.set_acme(status);
         outcome
-    }
-}
-
-async fn publish(state: Option<&RuntimeState>, status: AcmeStatus) {
-    if let Some(state) = state {
-        state.set_acme(status).await;
-    }
-}
-
-async fn wait_for_shutdown(shutdown: &mut Option<Shutdown>) {
-    if let Some(shutdown) = shutdown {
-        shutdown.wait().await;
-    } else {
-        std::future::pending::<()>().await;
     }
 }
 

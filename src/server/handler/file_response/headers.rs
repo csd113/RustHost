@@ -4,7 +4,7 @@ use std::{borrow::Cow, path::Path};
 
 use hyper::{Request, Response, body::Incoming, header};
 
-use crate::runtime::state::SharedState;
+use crate::runtime::status::RuntimeState;
 
 use super::BoxBody;
 
@@ -22,12 +22,12 @@ use super::BoxBody;
 ///
 /// This is the single place the transport-independent headers are inserted;
 /// [`security_headers`] only handles the content-type-dependent CSP header.
-pub(in crate::server::handler) async fn inject_security_headers(
+pub(in crate::server::handler) fn inject_security_headers(
     mut resp: Response<BoxBody>,
     req: &Request<Incoming>,
     is_https: bool,
     csp: &str,
-    state: &SharedState,
+    state: &RuntimeState,
 ) -> Response<BoxBody> {
     let is_html = is_html_response(&resp);
     let h = resp.headers_mut();
@@ -36,7 +36,7 @@ pub(in crate::server::handler) async fn inject_security_headers(
             header::STRICT_TRANSPORT_SECURITY,
             header::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         );
-        if let Some(value) = onion_location_header_value(req, state).await {
+        if let Some(value) = onion_location_header_value(req, state) {
             h.insert(header::HeaderName::from_static("onion-location"), value);
         }
     }
@@ -65,9 +65,9 @@ pub(in crate::server::handler) async fn inject_security_headers(
     resp
 }
 
-async fn onion_location_header_value(
+fn onion_location_header_value(
     req: &Request<Incoming>,
-    state: &SharedState,
+    state: &RuntimeState,
 ) -> Option<header::HeaderValue> {
     let host = req
         .headers()
@@ -88,7 +88,7 @@ async fn onion_location_header_value(
 
     // Clone the (short) onion address rather than holding the read guard across
     // header formatting.
-    let onion_address = state.read().await.onion_address.clone()?;
+    let onion_address = state.read().onion_address.clone()?;
     let path_and_query = req
         .uri()
         .path_and_query()

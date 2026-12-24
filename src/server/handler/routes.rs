@@ -6,14 +6,14 @@ use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use std::{
     fs::OpenOptions,
     io::Write as _,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use super::super::{SiteSnapshot, fallback};
+use super::super::fallback;
 use super::file_response::{
     BoxBody, FileRequest, external_redirect_response, html_response, inject_security_headers,
     method_not_allowed, method_not_allowed_with_allow, operational_text_response, options_response,
@@ -22,23 +22,17 @@ use super::file_response::{
 use super::site_paths::{
     ResolveOptions, Resolved, build_directory_listing, percent_decode, resolve_path,
 };
-use super::{FaviconConfig, FeatureFlags, HandlerConfig, ReadinessConfig, RequestIngress};
-use crate::runtime::state::{SharedMetrics, SharedState, VisitorIdentity};
+use super::{FeatureFlags, HandlerConfig, ReadinessConfig, RequestIngress};
+use crate::runtime::{
+    metrics::{SharedMetrics, VisitorIdentity},
+    status::RuntimeState,
+};
+use crate::site::{
+    SiteSnapshot,
+    favicon::{FaviconKind, FaviconResolution},
+};
 
 static READINESS_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-enum FaviconResolution {
-    File(PathBuf),
-    NotFound,
-    Forbidden,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FaviconKind {
-    Ico,
-    Png,
-    Svg,
-}
 
 /// Immutable routing policy with one site snapshot selected for this request.
 pub(super) struct RouteConfig {
@@ -46,7 +40,7 @@ pub(super) struct RouteConfig {
     index_file: Arc<str>,
     csp: Arc<str>,
     flags: FeatureFlags,
-    state: SharedState,
+    state: RuntimeState,
     readiness: ReadinessConfig,
     /// Operator redirect or rewrite rules checked before filesystem resolution.
     redirects: Arc<Vec<crate::config::RedirectRule>>,
@@ -67,7 +61,7 @@ impl RouteConfig {
             index_file: Arc::clone(&config.index_file),
             csp: Arc::clone(&config.csp),
             flags: config.flags,
-            state: Arc::clone(&config.state),
+            state: config.state.clone(),
             readiness: config.readiness.clone(),
             redirects: Arc::clone(&config.redirects),
             peer_addr: config.peer_addr,
@@ -89,7 +83,13 @@ pub(super) async fn route(
             bytes_sent: response_size(&response),
         });
     }
-    Ok(inject_security_headers(response, &req, cfg.flags.is_https, &cfg.csp, &cfg.state).await)
+    Ok(inject_security_headers(
+        response,
+        &req,
+        cfg.flags.is_https,
+        &cfg.csp,
+        &cfg.state,
+    ))
 }
 
 async fn route_request(
@@ -148,12 +148,12 @@ async fn route_favicon(
     metrics: &SharedMetrics,
     decoded: &str,
 ) -> std::io::Result<Option<Response<BoxBody>>> {
-    let Some(kind) = requested_favicon_kind(decoded) else {
+    let Some(kind) = FaviconKind::from_route(decoded) else {
         return Ok(None);
     };
     // Filesystem resolution only needs the blocking pool for favicon requests.
     let favicon = Arc::clone(&cfg.site.favicon);
-    let resolution = tokio::task::spawn_blocking(move || resolve_favicon_request(kind, &favicon))
+    let resolution = tokio::task::spawn_blocking(move || favicon.resolve(kind))
         .await
         .map_err(|error| {
             std::io::Error::other(format!("favicon resolution task failed: {error}"))
@@ -247,7 +247,7 @@ async fn route_operational_endpoint(
         OperationalEndpoint::Ready => {
             let readiness = cfg.readiness.clone();
             let canonical_root = Arc::clone(&cfg.site.canonical_root);
-            let runtime_ready = cfg.state.read().await.runtime_ready;
+            let runtime_ready = cfg.state.read().ready;
             let status = tokio::task::spawn_blocking(move || {
                 readiness_status(runtime_ready, canonical_root.as_ref(), &readiness)
             })
@@ -493,63 +493,6 @@ fn resolved_remote_addr<B>(
             .unwrap_or(remote)
     } else {
         remote
-    }
-}
-
-fn resolve_favicon_request(requested_kind: FaviconKind, cfg: &FaviconConfig) -> FaviconResolution {
-    if requested_kind == FaviconKind::Png && !cfg.enable_png {
-        return FaviconResolution::NotFound;
-    }
-
-    resolve_favicon_candidate(&cfg.path, requested_kind, cfg)
-}
-
-fn requested_favicon_kind(path: &str) -> Option<FaviconKind> {
-    match path {
-        "/favicon.ico" => Some(FaviconKind::Ico),
-        "/favicon.png" => Some(FaviconKind::Png),
-        "/favicon.svg" => Some(FaviconKind::Svg),
-        _ => None,
-    }
-}
-
-fn resolve_favicon_candidate(
-    candidate: &Path,
-    requested_kind: FaviconKind,
-    cfg: &FaviconConfig,
-) -> FaviconResolution {
-    let resolved = match candidate.canonicalize() {
-        Ok(path) => path,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return FaviconResolution::NotFound;
-        }
-        Err(_) => return FaviconResolution::Forbidden,
-    };
-
-    let extension_kind =
-        resolved
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .and_then(|ext| match ext.to_ascii_lowercase().as_str() {
-                "ico" => Some(FaviconKind::Ico),
-                "png" => Some(FaviconKind::Png),
-                "svg" => Some(FaviconKind::Svg),
-                _ => None,
-            });
-    let Some(extension_kind) = extension_kind else {
-        return FaviconResolution::Forbidden;
-    };
-
-    if requested_kind != extension_kind {
-        return FaviconResolution::NotFound;
-    }
-    if !resolved.starts_with(cfg.site_root.as_ref()) {
-        return FaviconResolution::Forbidden;
-    }
-
-    match std::fs::metadata(&resolved) {
-        Ok(metadata) if metadata.is_file() => FaviconResolution::File(resolved),
-        Ok(_) | Err(_) => FaviconResolution::Forbidden,
     }
 }
 

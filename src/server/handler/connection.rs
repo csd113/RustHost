@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     Result,
-    runtime::{shutdown::Shutdown, state::SharedMetrics},
+    runtime::{metrics::SharedMetrics, shutdown::Shutdown},
 };
 
 const MAX_REQUEST_BUFFER_BYTES: usize = 16 * 1024;
@@ -41,16 +41,16 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let idle_timeout = if config.ingress == RequestIngress::Tor {
-        crate::io_timeout::TRANSFER_IDLE
+        crate::runtime::transfer::TRANSFER_IDLE
     } else {
         Duration::from_secs(5)
     };
     let log_request_error = config.ingress != RequestIngress::Tor;
     let progress = Arc::new(AtomicU64::new(0));
-    let mut stream = crate::io_timeout::ProgressStream::new(
+    let mut stream = crate::runtime::transfer::ProgressStream::new(
         stream,
         Arc::clone(&progress),
-        crate::io_timeout::TRANSFER_IDLE,
+        crate::runtime::transfer::TRANSFER_IDLE,
     );
     let prefetched = tokio::select! {
         biased;
@@ -90,8 +90,8 @@ where
         }
     };
     let result = tokio::time::timeout(
-        crate::io_timeout::MAX_CONNECTION_AGE,
-        crate::io_timeout::with_idle_timeout(connection, progress, idle_timeout),
+        crate::runtime::transfer::MAX_CONNECTION_AGE,
+        crate::runtime::transfer::with_idle_timeout(connection, progress, idle_timeout),
     )
     .await
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))??;

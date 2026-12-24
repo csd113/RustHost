@@ -23,20 +23,24 @@ fn format_help(bin: &str, version: &str) -> String {
 {desc}
 
 USAGE:
-    {bin} [OPTIONS]
+    {bin} [OPTIONS]              Run the site configured in settings.toml
+    {bin} --serve <dir> [...]    Serve one directory without settings
+    {bin} doctor [OPTIONS]       Check the configured site and exit
 
-OPTIONS:
+CONFIGURED SITE AND DOCTOR:
     --config   <path>   Override the path to settings.toml
                         (default: <exe-dir>/rusthost-data/settings.toml)
     --data-dir <path>   Override the data-directory root
                         (default: <exe-dir>/rusthost-data/)
+
+ONE-SHOT SERVING (settings.toml, --config and --data-dir are not used):
     --serve    <dir>    Serve a directory directly — no first-run setup needed
                         Example: {bin} --serve ./docs --port 3000 --no-tor
     --port     <n>      Port for --serve mode (default: 8080)
     --no-tor            Disable Tor in --serve mode
-    --headless          Disable the interactive console (applies to all modes;
-                        useful for CI / scripted use)
-    doctor              Run fast Doctor preflight checks and exit
+
+ANY MODE:
+    --headless          Disable the interactive console (for CI and services)
     -V, --version       Print version and exit
     -h, --help          Print this message and exit
 

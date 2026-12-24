@@ -1,7 +1,7 @@
 //! # TLS Module
 pub mod acme;
 mod cache;
-pub mod self_signed;
+mod self_signed;
 
 use std::{path::Path, sync::Arc};
 
@@ -13,9 +13,9 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::Result;
 use crate::{
-    config::{ManualCertConfig, TlsConfig},
+    config::{AcmeConfig, ManualCertConfig, TlsConfig},
     error::AppError,
-    runtime::{shutdown::ServiceOutcome, state::CertStatus},
+    runtime::status::CertStatus,
 };
 
 fn is_rooted_path(path: &Path) -> bool {
@@ -35,99 +35,94 @@ pub enum Acceptor {
     Acme(Arc<rustls_acme::AcmeAcceptor>, Arc<ServerConfig>),
 }
 
-/// TLS startup result, including any background task that must be monitored
-/// during shutdown.
-pub struct TlsSetup {
+pub struct PreparedTls {
     pub acceptor: Acceptor,
-    pub acme_task: Option<tokio::task::JoinHandle<()>>,
-    pub acme_guard: Option<acme::AcmeInitGuard>,
+    pub cert_status: CertStatus,
+    pub acme: Option<(acme::AcmeEvents, acme::AcmeInitGuard)>,
 }
 
-/// Construct an [`Acceptor`] from the provided [`TlsConfig`], or return
-/// `None` if TLS is disabled.
+/// Where the HTTPS certificate comes from.
 ///
-/// Resolution order:
-///   1. `tls.enabled = false`  →  `None`  (HTTP-only)
-///   2. `[tls.manual_cert]`    →  load PEM files from disk
-///   3. `[tls.acme]`           →  Let's Encrypt via `rustls-acme`
-///   4. fallback               →  auto-generate a self-signed cert via `rcgen`
+/// Startup, Doctor and the Network page all select through this one function,
+/// so a manual certificate wins everywhere.
+#[derive(Debug, Clone, Copy)]
+pub enum CertificateSource<'a> {
+    Manual(&'a ManualCertConfig),
+    Acme(&'a AcmeConfig),
+    SelfSigned,
+}
+
+impl<'a> CertificateSource<'a> {
+    /// `None` when TLS is disabled.
+    pub fn select(config: &'a TlsConfig) -> Option<Self> {
+        config.enabled.then_some({
+            match &config.manual_cert {
+                Some(manual) => Self::Manual(manual),
+                None if config.acme.enabled => Self::Acme(&config.acme),
+                None => Self::SelfSigned,
+            }
+        })
+    }
+}
+
+/// Load or create the selected certificate. No background work starts here:
+/// the caller runs `acme` once the HTTPS listener is bound.
 ///
 /// # Errors
+/// Fails if the certificate or key cannot be read, parsed, matched or written.
+pub async fn prepare(source: CertificateSource<'_>, data_dir: &Path) -> Result<PreparedTls> {
+    match source {
+        CertificateSource::Manual(manual) => {
+            log::info!("TLS: loading manual certificate");
+            let manual = manual.clone();
+            let data_dir = data_dir.to_path_buf();
+            let acceptor =
+                tokio::task::spawn_blocking(move || load_manual_cert(&manual, &data_dir))
+                    .await
+                    .map_err(|error| {
+                        AppError::Tls(format!("certificate loading task failed: {error}"))
+                    })??;
+            Ok(PreparedTls {
+                acceptor: Acceptor::Static(acceptor),
+                cert_status: CertStatus::Manual,
+                acme: None,
+            })
+        }
+        CertificateSource::Acme(config) => {
+            log::info!(
+                "TLS: starting ACME / Let's Encrypt provisioning (cache: {})",
+                config.cache_dir
+            );
+            let acme = acme::prepare(config, data_dir)?;
+            Ok(PreparedTls {
+                acceptor: Acceptor::Acme(acme.acceptor, acme.server_config),
+                cert_status: CertStatus::Acme {
+                    domain: config.domains.first().cloned().unwrap_or_default(),
+                },
+                acme: Some((acme.events, acme.guard)),
+            })
+        }
+        CertificateSource::SelfSigned => {
+            log::info!("TLS: no certificate configured — using a self-signed development one");
+            let acceptor = self_signed::generate_or_load(data_dir).await?;
+            log::warn!(
+                "TLS: the self-signed localhost certificate is for development only; set [tls.manual_cert] for real use"
+            );
+            Ok(PreparedTls {
+                acceptor: Acceptor::Static(acceptor),
+                cert_status: CertStatus::SelfSigned,
+                acme: None,
+            })
+        }
+    }
+}
+
+/// Read-only check that startup could use this certificate and key.
 ///
-/// Returns [`AppError::Tls`] if:
-/// - A manual certificate path cannot be read or parsed.
-/// - The ACME config is invalid (empty domain list, IP address as domain, etc.).
-/// - The ACME cache directory cannot be created.
-/// - The self-signed certificate cannot be generated or written to disk.
-pub async fn build_acceptor(cfg: &TlsConfig, data_dir: &Path) -> Result<Option<TlsSetup>> {
-    let Some(tls) = prepare(cfg, data_dir).await? else {
-        return Ok(None);
-    };
-    let (acme_task, acme_guard) = if let Some((events, guard)) = tls.acme {
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_missing_runtime| {
-            AppError::Tls("build_acceptor requires an active Tokio runtime in ACME mode".into())
-        })?;
-        let task = runtime.spawn(async move {
-            if let ServiceOutcome::Failed(message) = events.run(None).await {
-                log::error!("{message}");
-            }
-        });
-        (Some(task), Some(guard))
-    } else {
-        (None, None)
-    };
-    Ok(Some(TlsSetup {
-        acceptor: tls.acceptor,
-        acme_task,
-        acme_guard,
-    }))
-}
-
-pub(crate) struct PreparedTls {
-    pub(crate) acceptor: Acceptor,
-    pub(crate) cert_status: CertStatus,
-    pub(crate) acme: Option<(acme::AcmeEvents, acme::AcmeInitGuard)>,
-}
-
-pub(crate) async fn prepare(cfg: &TlsConfig, data_dir: &Path) -> Result<Option<PreparedTls>> {
-    if !cfg.enabled {
-        return Ok(None);
-    }
-
-    if let Some(manual) = &cfg.manual_cert {
-        log::info!("TLS: loading manual certificate");
-        return Ok(Some(PreparedTls {
-            acceptor: Acceptor::Static(load_manual_cert(manual, data_dir)?),
-            cert_status: CertStatus::Manual,
-            acme: None,
-        }));
-    }
-
-    if cfg.acme.enabled {
-        log::info!(
-            "TLS: starting ACME / Let's Encrypt provisioning (cache: {})",
-            cfg.acme.cache_dir
-        );
-        let acme = acme::prepare(&cfg.acme, data_dir)?;
-        return Ok(Some(PreparedTls {
-            acceptor: Acceptor::Acme(acme.acceptor, acme.server_config),
-            cert_status: CertStatus::Acme {
-                domain: cfg.acme.domains.first().cloned().unwrap_or_default(),
-            },
-            acme: Some((acme.events, acme.guard)),
-        }));
-    }
-
-    log::info!("TLS: no cert configured — generating/loading self-signed dev certificate");
-    let acceptor = self_signed::generate_or_load(data_dir).await?;
-    log::warn!(
-        "TLS: using self-signed localhost dev cert (INSECURE FOR PROD — configure manual_cert or acme)"
-    );
-    Ok(Some(PreparedTls {
-        acceptor: Acceptor::Static(acceptor),
-        cert_status: CertStatus::SelfSigned,
-        acme: None,
-    }))
+/// # Errors
+/// Returns the same error startup would.
+pub fn check_manual(config: &ManualCertConfig, data_dir: &Path) -> Result<()> {
+    load_manual_cert(config, data_dir).map(drop)
 }
 
 // ---------------------------------------------------------------------------
@@ -221,13 +216,13 @@ fn load_manual_cert(cfg: &ManualCertConfig, data_dir: &Path) -> Result<Arc<TlsAc
 ///
 /// Returns [`AppError::Tls`] if the certificate or key file cannot be read,
 /// parsed, or if the resulting pair is invalid.
-pub(super) fn load_pem_as_acceptor(cert_path: &Path, key_path: &Path) -> Result<Arc<TlsAcceptor>> {
-    let cert_pem = crate::persistence::read_bounded(cert_path, 1024 * 1024)?;
-    let key_pem = crate::persistence::read_bounded(key_path, 1024 * 1024)?;
+pub fn load_pem_as_acceptor(cert_path: &Path, key_path: &Path) -> Result<Arc<TlsAcceptor>> {
+    let cert_pem = crate::storage::files::read_bounded(cert_path, 1024 * 1024)?;
+    let key_pem = crate::storage::files::read_bounded(key_path, 1024 * 1024)?;
     pem_as_acceptor(&cert_pem, &key_pem)
 }
 
-pub(super) fn pem_as_acceptor(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<TlsAcceptor>> {
+pub fn pem_as_acceptor(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<TlsAcceptor>> {
     let cert_chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| AppError::Tls(format!("parse certificate PEM: {e}")))?;
