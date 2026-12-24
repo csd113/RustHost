@@ -198,12 +198,5 @@ pub(in crate::server::handler) fn failure_response(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{StatusCode, method_not_allowed_with_allow};
-
-    #[test]
-    fn invalid_response_headers_cannot_turn_into_success() {
-        let response = method_not_allowed_with_allow("GET\r\ninvalid");
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-}
+#[path = "../../../../tests/unit/server/handler/file_response/replies.rs"]
+mod tests;

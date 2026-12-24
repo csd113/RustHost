@@ -41,3 +41,21 @@ pub fn log_dir(data_dir: &Path, config: &Config) -> PathBuf {
         .parent()
         .map_or_else(|| data_dir.to_path_buf(), Path::to_path_buf)
 }
+
+/// Why a configured path cannot be used inside the data directory, if so.
+/// Links are a separate question, answered when the path is resolved.
+pub fn relative_path_problem(path: &str) -> Option<&'static str> {
+    use std::path::Component;
+
+    let mut problem = None;
+    for component in Path::new(path).components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                return Some("must not be an absolute path");
+            }
+            Component::ParentDir => problem = Some("must not contain '..' components"),
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    problem
+}

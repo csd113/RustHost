@@ -1,17 +1,8 @@
 //! # Config Loader
 
 use super::Config;
-use crate::{AppError, Result};
+use crate::{AppError, Result, storage::layout::relative_path_problem};
 use std::path::Path;
-
-fn is_rooted_path(path: &Path) -> bool {
-    path.components().any(|component| {
-        matches!(
-            component,
-            std::path::Component::Prefix(_) | std::path::Component::RootDir
-        )
-    })
-}
 
 /// Load and validate the configuration from `path`.
 ///
@@ -32,17 +23,9 @@ pub fn load(path: &Path) -> Result<Config> {
     Ok(config)
 }
 
-fn reject_parent_dir(value: &str, label: &str, errors: &mut Vec<String>) {
-    let path = std::path::Path::new(value);
-    if is_rooted_path(path) {
-        errors.push(format!("[site] {label} must not be an absolute path"));
-        return;
-    }
-    if path
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
-        errors.push(format!("[site] {label} must not contain '..' components"));
+fn check_relative(setting: &str, path: &str, errors: &mut Vec<String>) {
+    if let Some(problem) = relative_path_problem(path) {
+        errors.push(format!("{setting} {problem}"));
     }
 }
 
@@ -123,16 +106,8 @@ fn validate_site(cfg: &Config, errors: &mut Vec<String>) {
     }
 
     {
-        let dir_path = std::path::Path::new(&cfg.site.directory);
-        if is_rooted_path(dir_path) {
-            errors.push("[site] directory must not be an absolute path".into());
-        }
-        if dir_path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-        {
-            errors.push("[site] directory must not contain '..' components".into());
-        }
+        let dir_path = Path::new(&cfg.site.directory);
+        check_relative("[site] directory", &cfg.site.directory, errors);
         // Allow at most one Normal component (simple directory name only).
         if dir_path
             .components()
@@ -145,15 +120,15 @@ fn validate_site(cfg: &Config, errors: &mut Vec<String>) {
     }
 
     if let Some(error_404) = &cfg.site.error_404 {
-        reject_parent_dir(error_404, "error_404", errors);
+        check_relative("[site] error_404", error_404, errors);
     }
     if let Some(error_503) = &cfg.site.error_503 {
-        reject_parent_dir(error_503, "error_503", errors);
+        check_relative("[site] error_503", error_503, errors);
     }
     if cfg.site.favicon.is_empty() {
         errors.push("[site] favicon must not be empty".into());
     } else {
-        reject_parent_dir(&cfg.site.favicon, "favicon", errors);
+        check_relative("[site] favicon", &cfg.site.favicon, errors);
         let ext = std::path::Path::new(&cfg.site.favicon)
             .extension()
             .and_then(|ext| ext.to_str())
@@ -177,18 +152,7 @@ fn validate(cfg: &Config) -> Result<()> {
         errors.push("[logging] file must not be empty".into());
     }
 
-    {
-        let log_path = std::path::Path::new(&cfg.logging.file);
-        if is_rooted_path(log_path) {
-            errors.push("[logging] file must not be an absolute path".into());
-        }
-        if log_path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-        {
-            errors.push("[logging] file must not contain '..' components".into());
-        }
-    }
+    check_relative("[logging] file", &cfg.logging.file, &mut errors);
 
     // [console]
     if cfg.console.refresh_rate_ms < 100 {
@@ -222,6 +186,17 @@ fn validate(cfg: &Config) -> Result<()> {
     if cfg.tls.redirect_http && !cfg.tls.enabled {
         errors.push("[tls] redirect_http requires [tls] enabled = true".into());
     }
+    // Falling back to a self-signed certificate here would look like a working
+    // site to the operator and like an attack to visitors.
+    if cfg.tls.enabled
+        && cfg.tls.manual_cert.is_none()
+        && cfg.tls.acme.as_ref().is_some_and(|acme| acme.enabled)
+    {
+        errors.push(
+            "[tls.acme] automatic certificates are no longer built in; set [tls.manual_cert], or set [tls.acme] enabled = false to use a self-signed certificate. Existing certificate files were not changed"
+                .into(),
+        );
+    }
 
     if errors.is_empty() {
         Ok(())
@@ -231,35 +206,5 @@ fn validate(cfg: &Config) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{AppError, Config, validate};
-
-    #[test]
-    fn index_must_be_a_single_filename() {
-        let mut config = Config::default();
-        assert!(validate(&config).is_ok());
-        for name in [".", "..", "/", "index.html/", "sub/index.html", "bad\0name"] {
-            name.clone_into(&mut config.site.index_file);
-            assert!(
-                matches!(validate(&config), Err(AppError::ConfigValidation(_))),
-                "{name:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn reports_invalid_sections_in_configuration_order() {
-        let mut config = Config::default();
-        config.server.shutdown_grace_secs = 0;
-        config.site.index_file.clear();
-        config.tls.redirect_http = true;
-        config.tls.enabled = false;
-        assert!(
-            matches!(validate(&config), Err(AppError::ConfigValidation(errors)) if errors == [
-                "[server] shutdown_grace_secs must be at least 1",
-                "[site] index_file must not be empty",
-                "[tls] redirect_http requires [tls] enabled = true",
-            ])
-        );
-    }
-}
+#[path = "../../tests/unit/config/loader.rs"]
+mod tests;

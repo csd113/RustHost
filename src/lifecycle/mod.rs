@@ -7,7 +7,6 @@
 mod first_run;
 mod headless;
 mod instance;
-mod redirect_hosts;
 mod reload;
 #[deny(clippy::let_underscore_must_use)]
 mod services;

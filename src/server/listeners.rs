@@ -13,6 +13,7 @@ use tokio::{
     task::JoinSet,
     time::Instant,
 };
+use tokio_rustls::TlsAcceptor;
 
 use super::{
     admission::{AdmissionRejection, admit_connection},
@@ -29,8 +30,9 @@ use crate::{
     },
     site::SiteSnapshot,
     storage::layout,
-    tls::Acceptor,
 };
+
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct ConnectionBudget {
@@ -53,7 +55,7 @@ pub type BindResult = std::result::Result<SocketAddr, String>;
 
 pub async fn serve(
     role: ListenerRole,
-    acceptor: Option<Acceptor>,
+    acceptor: Option<TlsAcceptor>,
     context: ListenerContext,
     ready: impl FnOnce(BindResult),
 ) -> ServiceOutcome {
@@ -153,7 +155,7 @@ fn handler_settings(
 fn spawn_connection(
     stream: TcpStream,
     settings: handler::HandlerConfig,
-    acceptor: Option<Acceptor>,
+    acceptor: Option<TlsAcceptor>,
     context: &ListenerContext,
     mut shutdown: Shutdown,
     connections: &mut JoinSet<()>,
@@ -183,14 +185,16 @@ fn spawn_connection(
     connections.spawn(async move {
         let _admission = admission;
         let result = if let Some(acceptor) = acceptor {
-            let handshake =
-                tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, accept_tls_stream(stream, acceptor));
+            let handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream));
             let stream = tokio::select! {
                 biased;
                 _ = shutdown.wait() => return,
                 result = handshake => match result {
-                    Ok(Some(stream)) => stream,
-                    Ok(None) => return,
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(_)) => {
+                        log::debug!("TLS handshake failed");
+                        return;
+                    }
                     Err(_) => {
                         log::debug!("TLS handshake timed out");
                         return;
@@ -298,55 +302,6 @@ pub(super) async fn finish_listener(
     state.set_listener(role, status);
     outcome
 }
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-trait TlsStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TlsStream for T {}
-
-/// Both ACME negotiation and the subsequent TLS handshake share one deadline.
-async fn accept_tls_stream(
-    tcp_stream: tokio::net::TcpStream,
-    acceptor: Acceptor,
-) -> Option<Box<dyn TlsStream>> {
-    use tokio_util::compat::{FuturesAsyncReadCompatExt as _, TokioAsyncReadCompatExt as _};
-    let stream: Box<dyn TlsStream> = match acceptor {
-        Acceptor::Static(a) => {
-            let Ok(stream) = a.accept(tcp_stream).await else {
-                log::debug!("TLS handshake failed");
-                return None;
-            };
-            Box::new(stream)
-        }
-        Acceptor::Acme(a, server_cfg) => {
-            // AcmeAcceptor::accept needs futures-io AsyncRead/AsyncWrite,
-            // so adapt the tokio TcpStream before passing it in.
-            let compat_stream = tcp_stream.compat();
-            match a.accept(compat_stream).await {
-                Ok(Some(handshake)) => {
-                    let Ok(stream) = handshake.into_stream(server_cfg).await else {
-                        log::debug!("ACME TLS handshake failed");
-                        return None;
-                    };
-                    // Convert the futures-io TLS stream back to Tokio traits.
-                    Box::new(stream.compat())
-                }
-                // None means rustls-acme consumed this connection
-                // internally to complete a TLS-ALPN-01 challenge.
-                // No application data to serve — return cleanly.
-                Ok(None) => {
-                    log::debug!("ACME challenge connection handled");
-                    return None;
-                }
-                Err(_) => {
-                    log::debug!("ACME accept error");
-                    return None;
-                }
-            }
-        }
-    };
-    Some(stream)
-}
-
 /// Return `true` when `e` represents file-descriptor exhaustion.
 ///
 /// On Unix this matches `EMFILE` (24, per-process FD limit) and `ENFILE`

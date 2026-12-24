@@ -106,3 +106,7 @@ const fn cell_width(ch: char) -> usize {
         _ => 1,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/console/viewport.rs"]
+mod tests;

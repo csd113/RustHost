@@ -46,25 +46,8 @@ impl Directory {
         }
     }
 
-    pub fn write(
-        &mut self,
-        name: impl AsRef<std::ffi::OsStr>,
-        contents: &[u8],
-        replace: bool,
-    ) -> io::Result<bool> {
-        self.stage(name.as_ref(), replace, |file| file.write_all(contents))
-    }
-
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "Exclusive access serializes use of the single staging filename within this process."
-    )]
-    fn stage(
-        &mut self,
-        name: &std::ffi::OsStr,
-        replace: bool,
-        write: impl FnOnce(&mut File) -> io::Result<()>,
-    ) -> io::Result<bool> {
+    pub fn write(&self, name: impl AsRef<std::ffi::OsStr>, contents: &[u8]) -> io::Result<()> {
+        let name = name.as_ref();
         if name == ".rusthost-persist.lock"
             || name == ".rusthost-persist.tmp"
             || Path::new(name).components().count() != 1
@@ -81,29 +64,18 @@ impl Directory {
         let target = self.path.join(name);
         let temporary = self.path.join(".rusthost-persist.tmp");
         let result = (|| {
-            if replace {
-                reject_special(&target)?;
-            }
+            reject_special(&target)?;
             let mut file = private_options().create_new(true).open(&temporary)?;
-            write(&mut file)?;
+            file.write_all(contents)?;
             file.sync_all()?;
             drop(file);
-            if replace {
-                std::fs::rename(&temporary, &target)?;
-            } else {
-                // hard_link is an atomic no-clobber publication of the synced inode.
-                match std::fs::hard_link(&temporary, &target) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-                    Err(e) => return Err(e),
-                }
-            }
+            std::fs::rename(&temporary, &target)?;
             #[cfg(unix)]
             sync_dir(&self.path)?;
-            Ok(true)
+            Ok(())
         })();
         let cleanup = self.clean_stage();
-        result.and_then(|published| cleanup.map(|()| published))
+        result.and(cleanup)
     }
 }
 
@@ -190,14 +162,36 @@ fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
-pub fn create_default(path: &Path, contents: &[u8]) -> io::Result<()> {
+/// Create `path` with complete contents, or leave an existing file alone.
+///
+/// This is for operator-visible directories, so it leaves no lock file behind:
+/// the staging name is unique to this process, and linking never replaces.
+pub fn publish_new(path: &Path, contents: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid default filename"))?;
-    Directory::open(parent)?.write(name, contents, false)?;
+    create_dir_all(parent)?;
+    let staged = parent.join(format!(".rusthost-new-{}.tmp", std::process::id()));
+    let published = (|| {
+        let mut file = private_options().create_new(true).open(&staged)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        match std::fs::hard_link(&staged, path) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+            _ => Ok(()),
+        }
+    })();
+    let removed = match std::fs::remove_file(&staged) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    published.and(removed)?;
+    #[cfg(unix)]
+    sync_dir(parent)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/storage/files.rs"]
+mod tests;

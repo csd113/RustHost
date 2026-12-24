@@ -40,6 +40,38 @@ enum HostHeader {
     Invalid,
 }
 
+/// Host names a redirect may send a visitor to.
+///
+/// A redirect copies the request's `Host` into `Location`, so any name that the
+/// HTTPS certificate does not cover is refused rather than reflected.
+pub struct AllowedHosts(Vec<String>);
+
+impl AllowedHosts {
+    /// Loopback, the bind address, and the names in the certificate.
+    pub fn new(bind: IpAddr, certificate_names: &[String]) -> Self {
+        let mut hosts = vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "[::1]".to_owned(),
+            redirect_host_for(bind),
+        ];
+        hosts.extend(certificate_names.iter().map(|name| {
+            name.parse()
+                .map_or_else(|_name| name.clone(), redirect_host_for)
+        }));
+        Self(hosts)
+    }
+
+    /// `*.example.com` covers exactly one more label, as in the certificate.
+    fn contains(&self, host: &str) -> bool {
+        let parent = host.split_once('.').map(|(_label, parent)| parent);
+        self.0.iter().any(|allowed| {
+            allowed == host
+                || parent.is_some_and(|parent| allowed.strip_prefix("*.") == Some(parent))
+        })
+    }
+}
+
 /// Redirect every plain-HTTP request to the HTTPS listener on `tls_port`.
 ///
 /// This reads one request head by hand: it never needs a body or keep-alive, so
@@ -47,7 +79,7 @@ enum HostHeader {
 pub async fn serve(
     context: ListenerContext,
     tls_port: u16,
-    allowed_hosts: Vec<String>,
+    allowed_hosts: AllowedHosts,
     ready: impl FnOnce(BindResult),
 ) -> ServiceOutcome {
     let role = ListenerRole::Redirect;
@@ -72,7 +104,7 @@ pub async fn serve(
     ready(Ok(address));
     log::info!("HTTP redirect listener listening on {address} → HTTPS port {tls_port}");
     let mut tasks = JoinSet::new();
-    let allowed_hosts: Arc<[String]> = allowed_hosts.into();
+    let allowed_hosts = Arc::new(allowed_hosts);
     let result = accept_connections(
         &listener,
         role,
@@ -127,7 +159,7 @@ async fn handle_redirect_connection(
     stream: &mut tokio::net::TcpStream,
     bind_addr: IpAddr,
     https_port: u16,
-    allowed_hosts: &[String],
+    allowed_hosts: &AllowedHosts,
 ) -> std::io::Result<()> {
     use tokio::io::BufReader;
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
@@ -301,14 +333,14 @@ fn parse_host_port(raw: &str) -> Result<u16, ()> {
 fn validated_redirect_host(
     host: HostHeader,
     bind_addr: IpAddr,
-    allowed_hosts: &[String],
+    allowed_hosts: &AllowedHosts,
 ) -> Result<String, ()> {
     let candidate = match host {
         HostHeader::Missing => redirect_host_for(bind_addr),
         HostHeader::Valid(host) => host,
         HostHeader::Invalid => return Err(()),
     };
-    if allowed_hosts.iter().any(|allowed| allowed == &candidate) {
+    if allowed_hosts.contains(&candidate) {
         Ok(candidate)
     } else {
         Err(())
@@ -340,16 +372,5 @@ async fn write_status_response(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::parse_host_header;
-
-    #[test]
-    fn accepts_only_complete_ipv6_hosts_with_valid_optional_ports() {
-        for raw in ["[::1]", "[::1]:8443"] {
-            assert_eq!(parse_host_header(raw).as_deref(), Ok("[::1]"));
-        }
-        for raw in ["[::1", "[::1]extra", "[]", "[::1]:0", "[::1]:65536", "[é]"] {
-            assert!(parse_host_header(raw).is_err(), "{raw}");
-        }
-    }
-}
+#[path = "../../tests/unit/server/redirect.rs"]
+mod tests;

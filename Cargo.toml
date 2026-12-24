@@ -61,12 +61,9 @@ time           = { version = "0.3.55", features = ["formatting", "local-offset",
 
 # TLS / HTTPS support.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
-tokio-util   = { version = "0.7.20",  features = ["compat", "io"] }  # futures-io ↔ tokio-io compatibility bridge
 # 0.23.48 deprecated ring's default provider. Arti uses the process provider
 # installed in main.rs. Revisit this pin with a verified provider migration.
 rustls       = { version = "=0.23.47", features = ["ring"] }
-rustls-acme  = { version = "0.15.4", default-features = false, features = ["tokio", "ring"] } # ACME / Let's Encrypt automation
-webpki-roots = "1.0.12"                                         # Mozilla root store for ACME client TLS
 rcgen        = "0.14.12"                                      # self-signed dev cert generation
 
 tokio = { version = "1.54.2", features = [
@@ -97,8 +94,7 @@ futures       = "0.3.34"
 # (stable since Rust 1.70; this project's MSRV is 1.100.1) — no additional crate
 # required. The previously used `atty` crate has been removed: it carried a
 # memory-safety vulnerability on Windows (RUSTSEC-2021-0145) and was
-# unmaintained. `anyhow` is retained for use in other modules.
-anyhow  = "1.0.105"
+# unmaintained.
 
 sha3          = "0.12.0"
 data-encoding = "2.11.1"
@@ -129,6 +125,8 @@ dashmap = "6.2.1"
 # The crate handles incomplete escape sequences and non-ASCII bytes correctly;
 # the wrapper adds only the null-byte guard specific to filesystem path use.
 percent-encoding = "2.3.2"
+
+tokio-util = { version = "0.7.20", features = ["io"] } # file bodies as streams
 
 # HTTP/1.1 keep-alive, ETag, Range, and compression support.
 # hyper provides a correct HTTP/1.1 connection loop with keep-alive; replacing

@@ -74,7 +74,7 @@ pub enum AppError {
     Console(String),
 
     /// TLS configuration or certificate error (self-signed generation, PEM
-    /// parsing, ACME provisioning, or `rustls` config construction).
+    /// parsing, or `rustls` config construction).
     #[error("TLS error: {0}")]
     Tls(String),
 

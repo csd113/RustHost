@@ -257,3 +257,7 @@ async fn next_key(keys: &mut Option<mpsc::Receiver<KeyEvent>>) -> Option<KeyEven
         None => std::future::pending().await,
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/lifecycle/instance.rs"]
+mod tests;

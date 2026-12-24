@@ -5,6 +5,7 @@ use tokio::{
     sync::{oneshot, watch},
     task::{Id, JoinSet},
 };
+use tokio_rustls::TlsAcceptor;
 
 use crate::{
     AppError, Result,
@@ -13,7 +14,7 @@ use crate::{
     logging,
     runtime::{
         shutdown::{ServiceOutcome, Shutdown, ShutdownClass, deadline, drain_tasks},
-        status::{AcmeStatus, ListenerRole, ListenerStatus, RuntimeState, TorFailure, TorPhase},
+        status::{ListenerRole, ListenerStatus, RuntimeState, TorFailure, TorPhase},
     },
     server::{
         listeners::{self, BindResult, ListenerContext},
@@ -25,7 +26,6 @@ use crate::{
 #[derive(Clone, Copy)]
 enum Service {
     Listener(ListenerRole),
-    Acme,
     Tor,
 }
 
@@ -33,7 +33,6 @@ impl Service {
     const fn label(self) -> &'static str {
         match self {
             Self::Listener(role) => role.label(),
-            Self::Acme => "TLS/ACME",
             Self::Tor => "Tor service",
         }
     }
@@ -41,7 +40,6 @@ impl Service {
     const fn grace(self, config: &Config) -> Duration {
         let class = match self {
             Self::Listener(role) => role.shutdown_class(),
-            Self::Acme => ShutdownClass::Acme,
             Self::Tor => ShutdownClass::Tor,
         };
         class.grace(config)
@@ -53,7 +51,6 @@ pub(super) struct Services {
     tasks: JoinSet<ServiceOutcome>,
     pub(super) console_tasks: JoinSet<()>,
     task_roles: HashMap<Id, Service>,
-    acme_guard: Option<tls::acme::AcmeInitGuard>,
 }
 
 impl Services {
@@ -108,17 +105,8 @@ impl Services {
             .start_listener(context, ListenerRole::Https, Some(tls.acceptor))
             .await?;
         if context.config.tls.redirect_http {
-            self.start_redirect(context, https.port()).await?;
-        }
-        // Issuance validates over these listeners, so it waits for both to bind.
-        if let Some((events, guard)) = tls.acme {
-            context.state.set_acme(AcmeStatus::Starting);
-            self.acme_guard = Some(guard);
-            self.spawn(
-                Service::Acme,
-                context,
-                events.run(context.state.clone(), context.shutdown.clone()),
-            );
+            self.start_redirect(context, https.port(), &tls.names)
+                .await?;
         }
         Ok(())
     }
@@ -127,7 +115,7 @@ impl Services {
         &mut self,
         context: &ListenerContext,
         role: ListenerRole,
-        acceptor: Option<tls::Acceptor>,
+        acceptor: Option<TlsAcceptor>,
     ) -> Result<std::net::SocketAddr> {
         let (tx, rx) = oneshot::channel();
         self.spawn(
@@ -138,7 +126,12 @@ impl Services {
         wait_for_bind(rx, role).await
     }
 
-    async fn start_redirect(&mut self, context: &ListenerContext, tls_port: u16) -> Result<()> {
+    async fn start_redirect(
+        &mut self,
+        context: &ListenerContext,
+        tls_port: u16,
+        certificate_names: &[String],
+    ) -> Result<()> {
         let role = ListenerRole::Redirect;
         let (tx, rx) = oneshot::channel();
         self.spawn(
@@ -147,7 +140,7 @@ impl Services {
             redirect::serve(
                 context.clone(),
                 tls_port,
-                super::redirect_hosts::allowed(&context.config),
+                redirect::AllowedHosts::new(context.config.server.bind, certificate_names),
                 acknowledge_bind(tx, role),
             ),
         );
@@ -270,7 +263,6 @@ impl Services {
         {
             result = result.and(Err(AppError::Console(message)));
         }
-        drop(self.acme_guard.take());
         let access_log = tokio::task::spawn_blocking(logging::shutdown_access_log)
             .await
             .map_err(|error| {
@@ -313,7 +305,6 @@ async fn wait_for_bind(
 fn publish_failure(state: &RuntimeState, service: Service, message: String) {
     match service {
         Service::Listener(role) => state.set_listener(role, ListenerStatus::Failed(message)),
-        Service::Acme => state.set_acme(AcmeStatus::Failed(message)),
         // The service publishes its own reason; only a lost task has none.
         Service::Tor => {
             if !matches!(state.read().tor, TorPhase::Failed(_)) {
@@ -326,50 +317,10 @@ fn publish_failure(state: &RuntimeState, service: Service, message: String) {
 fn publish_aborted(state: &RuntimeState, service: Service) {
     match service {
         Service::Listener(role) => state.set_listener(role, ListenerStatus::Stopped),
-        Service::Acme => state.set_acme(AcmeStatus::Stopped),
         Service::Tor => state.set_tor(TorPhase::Stopped, None),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{ListenerRole, ListenerStatus, RuntimeState, Service, ServiceOutcome, Services};
-
-    fn add_listener(services: &mut Services, role: ListenerRole, outcome: ServiceOutcome) {
-        let task = services.tasks.spawn(async move { outcome });
-        services
-            .task_roles
-            .insert(task.id(), Service::Listener(role));
-    }
-
-    #[tokio::test]
-    async fn drain_preserves_failure_and_reaps_the_other_listeners() {
-        let state = RuntimeState::new(None);
-        let mut services = Services::default();
-        add_listener(
-            &mut services,
-            ListenerRole::Http,
-            ServiceOutcome::Failed("child task failed".into()),
-        );
-        add_listener(&mut services, ListenerRole::Https, ServiceOutcome::Drained);
-        assert!(
-            matches!(services.drain(&state).await, Err(error) if error.to_string().contains("child task failed"))
-        );
-        assert!(services.tasks.is_empty() && services.task_roles.is_empty());
-        assert!(matches!(state.read().http, ListenerStatus::Failed(_)));
-    }
-
-    #[tokio::test]
-    async fn deadline_abort_is_expected_only_during_shutdown() {
-        let state = RuntimeState::new(None);
-        let mut services = Services::default();
-        add_listener(&mut services, ListenerRole::Http, ServiceOutcome::Aborted);
-        assert!(services.drain(&state).await.is_ok());
-        assert_eq!(state.read().http, ListenerStatus::Stopped);
-        add_listener(&mut services, ListenerRole::Http, ServiceOutcome::Aborted);
-        assert!(matches!(
-            services.observe_exit(&state, false).await,
-            Some(Err(_))
-        ));
-    }
-}
+#[path = "../../tests/unit/lifecycle/services.rs"]
+mod tests;

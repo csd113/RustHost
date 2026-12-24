@@ -13,7 +13,6 @@ use crate::config::Config;
 pub enum ShutdownClass {
     Clearnet,
     Tor,
-    Acme,
 }
 
 impl ShutdownClass {
@@ -21,7 +20,6 @@ impl ShutdownClass {
         Duration::from_secs(match self {
             Self::Clearnet => config.server.shutdown_grace_secs,
             Self::Tor => config.tor.shutdown_grace_secs,
-            Self::Acme => 5,
         })
     }
 }
@@ -98,23 +96,5 @@ pub async fn drain_tasks(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Duration, Shutdown, watch};
-
-    #[tokio::test]
-    async fn losing_the_sender_stops_all_receivers_on_one_clock()
-    -> Result<(), tokio::time::error::Elapsed> {
-        let (tx, rx) = watch::channel(false);
-        let mut first = Shutdown::from_receiver(rx);
-        let mut other = first.clone();
-        assert!(!first.is_requested());
-        drop(tx);
-        assert!(first.is_requested());
-        let started = tokio::time::timeout(Duration::from_secs(1), first.wait()).await?;
-        assert_eq!(
-            started,
-            tokio::time::timeout(Duration::from_secs(1), other.wait()).await?
-        );
-        Ok(())
-    }
-}
+#[path = "../../tests/unit/runtime/shutdown.rs"]
+mod tests;

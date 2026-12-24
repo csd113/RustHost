@@ -257,13 +257,10 @@ fn check_tls(config: &Config, data_dir: &Path) -> Section {
             &layout::dev_tls(data_dir),
             Owner::RustHost,
         ),
-        Some(CertificateSource::Acme(acme)) => check_directory(
-            &mut section,
-            "ACME cache directory",
-            &data_dir.join(&acme.cache_dir),
-            Owner::RustHost,
-        ),
         Some(CertificateSource::Manual(_)) | None => {}
+    }
+    if config.tls.acme.is_some() {
+        section.not_run("[tls.acme] in settings.toml is no longer used and can be removed");
     }
     section
 }

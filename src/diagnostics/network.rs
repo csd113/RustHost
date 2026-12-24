@@ -121,13 +121,6 @@ pub fn push_certificate(section: &mut Section, config: &Config, data_dir: &Path)
                 section.fail(format!("The manual certificate cannot be used: {error}"));
             }
         },
-        Some(CertificateSource::Acme(acme)) if acme.domains.is_empty() => {
-            section.fail("[tls.acme] requires at least one domain in domains");
-        }
-        Some(CertificateSource::Acme(acme)) => section.pass(format!(
-            "ACME is configured for {} domain(s); issuance is not tested here",
-            acme.domains.len()
-        )),
         Some(CertificateSource::SelfSigned) => {
             section.warn("HTTPS uses a self-signed development certificate");
         }

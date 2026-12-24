@@ -201,6 +201,6 @@ fn write_report(path: &Path, text: &str) -> io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid report path"))?;
-    Directory::open(parent)?.write(name, text.as_bytes(), true)?;
+    Directory::open(parent)?.write(name, text.as_bytes())?;
     Ok(())
 }

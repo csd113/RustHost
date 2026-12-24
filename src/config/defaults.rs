@@ -4,8 +4,8 @@ use crate::Result;
 use std::path::Path;
 
 const DEFAULT_SETTINGS: &str = r#"# ─── RustHost Configuration ──────────────────────────────────────────────────
-# Automatically generated on first run. Edit freely; pressing [R] in the
-# dashboard rescans site files and runtime state, but does not reload this file.
+# Automatically generated on first run. Edit freely, then restart RustHost:
+# pressing [R] in the dashboard reloads the site but not this file.
 # ─── [server] ─────────────────────────────────────────────────────────────────
 
 [server]
@@ -134,6 +134,7 @@ cache_dir = "runtime/tls/acme"
 # ── Manual certificate (uncomment to use your own cert) ───────────────────────
 
 # [tls.manual_cert]
+# Paths inside ./rusthost-data/.
 # cert_path = "runtime/tls/manual/fullchain.pem"
 # key_path = "runtime/tls/manual/privkey.pem"
 "#;
@@ -148,6 +149,6 @@ cache_dir = "runtime/tls/acme"
 ///
 /// Returns [`crate::AppError::Io`] on any filesystem error.
 pub fn write_default_config(path: &Path) -> Result<()> {
-    crate::storage::files::create_default(path, DEFAULT_SETTINGS.as_bytes())?;
+    crate::storage::files::publish_new(path, DEFAULT_SETTINGS.as_bytes())?;
     Ok(())
 }

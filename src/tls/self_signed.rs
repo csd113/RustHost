@@ -1,8 +1,17 @@
-//! # Self-Signed TLS Certificates
-use crate::Result;
-use crate::error::AppError;
-use std::{path::Path, sync::Arc, time::SystemTime};
-use tokio_rustls::TlsAcceptor;
+//! A generated certificate for local development.
+
+use std::path::Path;
+
+use super::{MAX_PEM_BYTES, PreparedTls, acceptor_from_pem, certificate};
+use crate::{
+    Result,
+    error::AppError,
+    runtime::status::CertStatus,
+    storage::{
+        files::{Directory, read_bounded},
+        layout,
+    },
+};
 
 /// Number of days before expiry at which the cert is considered stale and
 /// will be regenerated on the next startup.
@@ -14,49 +23,27 @@ const CERT_VALIDITY_DAYS: u32 = 365;
 /// Names embedded in the self-signed certificate.
 const CERT_SANS: &[&str] = &["localhost", "127.0.0.1", "::1"];
 
-// ---------------------------------------------------------------------------
-// Public entry point
-// ---------------------------------------------------------------------------
-/// Return a [`TlsAcceptor`] backed by a self-signed `localhost` certificate.
-///
-/// If a valid, non-expiring cert already exists in `<data_dir>/runtime/tls/dev/` it
-/// is reused. A single `self-signed.pem` bundle holds both certificate and key;
-/// renewal retains a validated `self-signed.previous.pem` for recovery. Valid
-/// legacy `.crt`/`.key` pairs are imported without altering the original files.
-/// Files use mode `0600` on Unix. Malformed state without a usable backup fails
-/// explicitly rather than silently changing the development identity.
-///
-/// **This is intended for local development only.** Never use a self-signed
-/// cert in production — configure `[tls.acme]` or `[tls.manual_cert]`
-/// instead.
-///
-/// # Errors
-///
-/// Returns [`AppError::Tls`] (wrapped in [`crate::Result`]) if directory
-/// creation fails, certificate/key generation fails, the private files cannot
-/// be written, or the PEM files cannot be loaded into a `TlsAcceptor`.
-///
-/// # Blocking behaviour
-///
-/// This function performs synchronous file I/O. It must be called via
-/// [`tokio::task::spawn_blocking`] (or equivalent) when invoked from inside
-/// an async Tokio context to avoid stalling the async runtime.
-pub async fn generate_or_load(data_dir: &Path) -> Result<Arc<TlsAcceptor>> {
-    // All filesystem calls in this function are blocking, so they are
-    // offloaded to a dedicated thread to avoid stalling the Tokio executor.
-    let data_dir = data_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || generate_or_load_blocking(&data_dir))
-        .await
-        .map_err(|e| AppError::Tls(format!("TLS setup task panicked: {e}")))?
-}
-
 const BUNDLE_NAME: &str = "self-signed.pem";
 const BACKUP_NAME: &str = "self-signed.previous.pem";
-const MAX_PEM_BYTES: u64 = 1024 * 1024;
 
-fn generate_or_load_blocking(data_dir: &Path) -> Result<Arc<TlsAcceptor>> {
-    let path = crate::storage::layout::dev_tls(data_dir);
-    let mut dir = crate::storage::files::Directory::open(&path)?;
+/// Reuse the certificate in `runtime/tls/dev/`, or create one for `localhost`.
+///
+/// One `self-signed.pem` bundle holds certificate and key. Renewal keeps the
+/// previous bundle for recovery, and a `.crt`/`.key` pair from an older version
+/// is imported without changing it. Damaged state without a usable backup is an
+/// error, never a silent change of identity.
+pub(super) fn load_or_generate(data_dir: &Path) -> Result<PreparedTls> {
+    let bundle = current_bundle(data_dir)?;
+    Ok(PreparedTls {
+        acceptor: acceptor_from_pem(&bundle, &bundle)?,
+        cert_status: CertStatus::SelfSigned,
+        names: certificate::names(&bundle),
+    })
+}
+
+fn current_bundle(data_dir: &Path) -> Result<Vec<u8>> {
+    let path = layout::dev_tls(data_dir);
+    let dir = Directory::open(&path)?;
     let current = load_bundle(&path.join(BUNDLE_NAME));
     let existing = match current {
         Ok(Some(bundle)) => Some(bundle),
@@ -78,33 +65,33 @@ fn generate_or_load_blocking(data_dir: &Path) -> Result<Arc<TlsAcceptor>> {
         }
     };
     if let Some(bundle) = existing {
-        if remaining_validity_days(&bundle).is_some_and(|days| days >= REGENERATE_BEFORE_DAYS) {
+        if certificate::remaining_days(&bundle).is_some_and(|days| days >= REGENERATE_BEFORE_DAYS) {
             // Also completes a legacy import or recovery without changing identity.
-            if crate::storage::files::read_bounded(&path.join(BUNDLE_NAME), MAX_PEM_BYTES)
+            if read_bounded(&path.join(BUNDLE_NAME), MAX_PEM_BYTES)
                 .ok()
                 .as_deref()
                 != Some(bundle.as_slice())
             {
-                dir.write(BUNDLE_NAME, &bundle, true)?;
+                dir.write(BUNDLE_NAME, &bundle)?;
             }
-            return super::pem_as_acceptor(&bundle, &bundle);
+            return Ok(bundle);
         }
         // Sync a complete, validated previous pair before replacing the current one.
-        dir.write(BACKUP_NAME, &bundle, true)?;
+        dir.write(BACKUP_NAME, &bundle)?;
     }
     let bundle = generate_bundle()?;
-    let acceptor = super::pem_as_acceptor(&bundle, &bundle)?;
-    dir.write(BUNDLE_NAME, &bundle, true)?;
-    Ok(acceptor)
+    acceptor_from_pem(&bundle, &bundle)?;
+    dir.write(BUNDLE_NAME, &bundle)?;
+    Ok(bundle)
 }
 
 fn load_bundle(path: &Path) -> Result<Option<Vec<u8>>> {
-    let bundle = match crate::storage::files::read_bounded(path, MAX_PEM_BYTES) {
+    let bundle = match read_bounded(path, MAX_PEM_BYTES) {
         Ok(bundle) => bundle,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    super::pem_as_acceptor(&bundle, &bundle)?;
+    acceptor_from_pem(&bundle, &bundle)?;
     Ok(Some(bundle))
 }
 
@@ -114,9 +101,9 @@ fn load_legacy(path: &Path) -> Result<Option<Vec<u8>>> {
     if !cert.try_exists()? && !key.try_exists()? {
         return Ok(None);
     }
-    let mut bundle = crate::storage::files::read_bounded(&cert, MAX_PEM_BYTES)?;
-    let key = crate::storage::files::read_bounded(&key, MAX_PEM_BYTES)?;
-    super::pem_as_acceptor(&bundle, &key)?;
+    let mut bundle = read_bounded(&cert, MAX_PEM_BYTES)?;
+    let key = read_bounded(&key, MAX_PEM_BYTES)?;
+    acceptor_from_pem(&bundle, &key)?;
     bundle.push(b'\n');
     bundle.extend_from_slice(&key);
     Ok(Some(bundle))
@@ -218,32 +205,4 @@ fn san_for(s: &str) -> Result<rcgen::SanType> {
             .map_err(|e| AppError::Tls(format!("invalid SAN DNS name {s:?}: {e}")))?;
         Ok(rcgen::SanType::DnsName(dns))
     }
-}
-
-// ---------------------------------------------------------------------------
-// Expiry check
-// ---------------------------------------------------------------------------
-/// Parse the first certificate in a validated bundle to check its expiry.
-fn remaining_validity_days(pem_bytes: &[u8]) -> Option<u64> {
-    use rustls::pki_types::{CertificateDer, pem::PemObject as _};
-    use x509_cert::der::Decode as _;
-    let pem = CertificateDer::from_pem_slice(pem_bytes).ok()?;
-
-    // Parse the DER-encoded certificate to reach the validity fields.
-    let cert = x509_cert::Certificate::from_der(&pem)
-        .map_err(|e| {
-            log::debug!("TLS: failed to parse development certificate DER: {e}");
-        })
-        .ok()?;
-
-    // `not_after` is stored as an ASN.1 Time; convert via Unix timestamp.
-    let not_after = cert.tbs_certificate().validity().not_after.to_system_time();
-    let remaining = not_after
-        .duration_since(SystemTime::now())
-        .map_err(|e| {
-            log::debug!("TLS: development certificate expired or clock skew detected: {e}");
-        })
-        .ok()?;
-
-    Some(remaining.as_secs() / 86_400)
 }

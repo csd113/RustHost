@@ -9,7 +9,7 @@ use crate::{
     runtime::{
         address,
         metrics::{MetricsSnapshot, format_bytes, format_uptime},
-        status::{AcmeStatus, CertStatus, ListenerStatus, RuntimeStatus, TorPhase},
+        status::{CertStatus, ListenerStatus, RuntimeStatus, TorPhase},
     },
     storage::{display::display_path, layout},
 };
@@ -105,11 +105,9 @@ fn render_listener_status(out: &mut String, status: &RuntimeStatus) {
         listener_status(&status.http)
     );
     let https = listener_status(&status.https);
-    let cert = match &status.certificate {
+    let cert = match status.certificate {
         CertStatus::Unknown => String::new(),
         CertStatus::SelfSigned => " · self-signed".into(),
-        CertStatus::Acme { domain } if domain.is_empty() => " · Let's Encrypt".into(),
-        CertStatus::Acme { domain } => format!(" · Let's Encrypt ({domain})"),
         CertStatus::Manual => " · manual cert".into(),
     };
     let _ = writeln!(out, " HTTPS : {https}{cert}\r");
@@ -120,15 +118,6 @@ fn render_listener_status(out: &mut String, status: &RuntimeStatus) {
             listener_status(&status.tor_ingress)
         );
     }
-    let acme = match &status.acme {
-        AcmeStatus::Inactive => return,
-        AcmeStatus::Starting => ui::yellow("STARTING"),
-        AcmeStatus::Available => ui::green("CERTIFICATE AVAILABLE"),
-        AcmeStatus::Retrying(reason) => ui::yellow(&format!("RETRYING ({reason})")),
-        AcmeStatus::Failed(reason) => ui::red(&format!("FAILED ({reason})")),
-        AcmeStatus::Stopped => ui::dim("STOPPED"),
-    };
-    let _ = writeln!(out, " ACME : {acme}\r");
 }
 
 fn listener_status(status: &ListenerStatus) -> String {

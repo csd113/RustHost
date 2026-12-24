@@ -69,7 +69,7 @@ pub(super) fn set_up(data_dir: &Path, settings_path: &Path, headless: bool) -> R
     files::create_dir_all(&runtime_root(data_dir))?;
 
     let placeholder = data_dir.join("site/index.html");
-    files::create_default(&placeholder, PLACEHOLDER_HTML.as_bytes())?;
+    files::publish_new(&placeholder, PLACEHOLDER_HTML.as_bytes())?;
     // Publish settings last: interrupted first-run setup is safe to retry.
     config::defaults::write_default_config(settings_path)?;
 

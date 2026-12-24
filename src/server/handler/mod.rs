@@ -55,5 +55,5 @@ pub struct ReadinessConfig {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/server/responses.rs"]
+#[path = "../../../tests/unit/server/handler/responses.rs"]
 mod response_tests;

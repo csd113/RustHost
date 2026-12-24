@@ -27,18 +27,10 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
 
-    // Install ring as the process-level rustls CryptoProvider.
-    //
-    // Must happen before *any* TLS initialisation (including the tokio runtime
-    // and any dependency init code that touches rustls). Without this call,
-    // rustls panics at the first TLS operation when more than one provider is
-    // compiled into the binary — which happens here because rustls-acme's
-    // transitive dependencies can pull in aws-lc-rs alongside our explicit
-    // ring dependency.
-    //
-    // `install_default` returns Err if a provider is already installed; that
-    // is harmless (another crate beat us to it with the same provider), so we
-    // ignore the result rather than unwrapping.
+    // Install ring as the process-wide rustls provider before anything uses TLS.
+    // Arti also compiles aws-lc-rs in, and with two providers rustls panics on
+    // first use unless one was chosen. `Err` means one is already installed,
+    // which is just as good.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Parse arguments before starting the async runtime so that --help and

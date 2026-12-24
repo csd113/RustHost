@@ -2,7 +2,7 @@
 pub mod defaults;
 pub mod loader;
 use log::LevelFilter;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 
@@ -11,7 +11,7 @@ use std::num::NonZeroU16;
 ///
 /// Invalid values (for example `level = "verbose"`) are rejected during TOML
 /// parsing with a clear serde error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     Trace,
@@ -41,11 +41,6 @@ fn deserialize_ip_addr<'de, D: Deserializer<'de>>(d: D) -> Result<IpAddr, D::Err
     s.parse().map_err(serde::de::Error::custom)
 }
 
-/// Serialise `IpAddr` back to a string for round-trip TOML serialisation.
-fn serialize_ip_addr<S: serde::Serializer>(addr: &IpAddr, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&addr.to_string())
-}
-
 // ─── Default value helpers (for serde + Config::default) ─────────────────────
 // Numeric / bool / enum helpers are `const fn` (compile-time evaluable).
 // String helpers are ordinary `fn` for maximum Rust version compatibility
@@ -62,9 +57,6 @@ const fn default_http_port() -> NonZeroU16 {
         Some(v) => v,
         None => NonZeroU16::MIN,
     }
-}
-fn default_acme_dir() -> String {
-    String::from("runtime/tls/acme")
 }
 const fn default_redirect_status() -> u16 {
     301
@@ -142,7 +134,7 @@ fn default_instance_name() -> String {
 ///
 /// **Tor note:** `Referrer-Policy: no-referrer` is always sent regardless of
 /// this setting, preventing the `.onion` address from leaking to third parties.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CspLevel {
     /// No `Content-Security-Policy` header is sent. The browser applies its
@@ -187,7 +179,7 @@ impl CspLevel {
 ///
 /// All fields default to off/safe values so existing configs with no `[tls]`
 /// section continue to work identically (`TlsConfig::default()` → HTTP-only).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TlsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -197,8 +189,9 @@ pub struct TlsConfig {
     pub redirect_http: bool,
     #[serde(default = "default_http_port")]
     pub http_port: NonZeroU16,
+    /// Accepted so that settings written by older versions still load.
     #[serde(default)]
-    pub acme: AcmeConfig,
+    pub acme: Option<RetiredAcme>,
     pub manual_cert: Option<ManualCertConfig>,
 }
 impl Default for TlsConfig {
@@ -208,35 +201,27 @@ impl Default for TlsConfig {
             port: default_https_port(),
             redirect_http: false,
             http_port: default_http_port(),
-            acme: AcmeConfig::default(),
+            acme: None,
             manual_cert: None,
         }
     }
 }
 
-/// Let's Encrypt / ACME configuration (`[tls.acme]` in `settings.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct AcmeConfig {
+/// The `[tls.acme]` section of versions that issued certificates themselves.
+///
+/// Only `enabled` still matters: it tells an operator who relied on automatic
+/// certificates apart from one who never changed the generated section.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RetiredAcme {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
-    pub domains: Vec<String>,
-    pub email: Option<String>,
-    /// When `true` (the default), use Let's Encrypt's staging environment.
-    /// Staging certs are not trusted by browsers but have much higher rate
-    /// limits — always test with `staging = true` before flipping to `false`.
-    #[serde(default = "default_true")]
-    pub staging: bool,
-    /// Directory for the ACME account and certificate cache, relative to the data directory.
-    #[serde(default = "default_acme_dir")]
-    pub cache_dir: String,
 }
 
 /// Paths to a manually-managed certificate chain and private key
 /// (`[tls.manual_cert]` in `settings.toml`).
 ///
 /// Both paths are resolved relative to the data directory at runtime.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ManualCertConfig {
     pub cert_path: String,
     pub key_path: String,
@@ -251,7 +236,7 @@ pub struct ManualCertConfig {
 /// to = "/new-page"
 /// status = 301
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedirectRule {
     /// Source URL path to match (exact match).
@@ -263,7 +248,7 @@ pub struct RedirectRule {
     pub status: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
@@ -282,7 +267,7 @@ pub struct Config {
     pub tls: TlsConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Non-zero port number. `NonZeroU16` prevents port 0 at the type level:
@@ -292,11 +277,7 @@ pub struct ServerConfig {
 
     /// Network interface to bind to. Parsed from TOML string at load time;
     /// an invalid IP address is rejected immediately.
-    #[serde(
-        default = "default_bind",
-        deserialize_with = "deserialize_ip_addr",
-        serialize_with = "serialize_ip_addr"
-    )]
+    #[serde(default = "default_bind", deserialize_with = "deserialize_ip_addr")]
     pub bind: IpAddr,
 
     #[serde(default)]
@@ -344,7 +325,7 @@ pub struct ServerConfig {
     pub trusted_proxies: Option<Vec<IpAddr>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -405,7 +386,7 @@ pub struct SiteConfig {
     pub error_503: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TorConfig {
     /// Master on/off switch. When `false`, Tor is never started and the
@@ -419,7 +400,7 @@ pub struct TorConfig {
     pub shutdown_grace_secs: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     #[serde(default = "default_true")]
@@ -439,7 +420,7 @@ pub struct LoggingConfig {
     pub filter_dependencies: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsoleConfig {
     #[serde(default = "default_true")]
@@ -452,7 +433,7 @@ pub struct ConsoleConfig {
     pub show_timestamps: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityConfig {
     #[serde(default = "default_instance_name")]

@@ -62,26 +62,12 @@ impl ListenerStatus {
 }
 
 /// The certificate served by the HTTPS listener.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CertStatus {
     /// TLS is disabled or not yet prepared.
     Unknown,
     SelfSigned,
     Manual,
-    Acme {
-        domain: String,
-    },
-}
-
-/// Issuance and renewal state, independent of the HTTPS listener.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AcmeStatus {
-    Inactive,
-    Starting,
-    Available,
-    Retrying(String),
-    Failed(String),
-    Stopped,
 }
 
 /// Lifecycle of the onion service. `Ready` means local forwarding has started,
@@ -195,7 +181,6 @@ pub struct RuntimeStatus {
     pub https: ListenerStatus,
     pub tor_ingress: ListenerStatus,
     pub certificate: CertStatus,
-    pub acme: AcmeStatus,
     pub tor: TorPhase,
     /// Present only while Tor is forwarding.
     pub onion_address: Option<String>,
@@ -211,7 +196,6 @@ impl RuntimeStatus {
             https: ListenerStatus::Inactive,
             tor_ingress: ListenerStatus::Inactive,
             certificate: CertStatus::Unknown,
-            acme: AcmeStatus::Inactive,
             tor: TorPhase::Disabled,
             onion_address: None,
             site: None,
@@ -297,10 +281,6 @@ impl RuntimeState {
         if changed && let Some(observer) = &self.tor_observer {
             observer(phase);
         }
-    }
-
-    pub fn set_acme(&self, acme: AcmeStatus) {
-        self.write().acme = acme;
     }
 
     pub fn set_certificate(&self, certificate: CertStatus) {
