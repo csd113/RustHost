@@ -62,6 +62,8 @@ The dashboard's Home, Logs, Doctor, Diagnostics, Tor, Network, Site, Settings, a
 
 `R` and SIGHUP prepare a new site snapshot, including favicon and custom error pages. Each request selects one complete generation, even on existing keep-alive connections. A failed scan keeps the previous generation. It cannot undo external file changes: retain old deployment directories until in-flight requests finish, and switch a stable symlink or equivalent when publishing a new tree. Editing files in place is not a filesystem snapshot.
 
+RustHost's HTTP/HTTPS access log preserves the conventional field order, but stores only timestamps, status codes and known response sizes; client and request fields use placeholders. The built-in onion service emits no access records. Generic Tor service status is available in the dashboard and logs; the onion address itself is displayed only in the interactive console. The legacy `logging.filter_dependencies` option is still accepted, but opaque dependency records are suppressed at every log level. Existing active and rotated files are not retroactively anonymized. Reverse proxies and external logging are outside RustHost's control.
+
 ## Exposure and HTTP behavior
 
 The default HTTP bind is loopback, but **Tor is enabled by default**. Disable Tor explicitly if the site should remain local. Use firewall rules for public HTTP/HTTPS and put an authentication service in front if needed. RustHost has no accounts or access-control layer.

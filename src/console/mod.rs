@@ -17,13 +17,14 @@
 //!    them over a bounded channel to the event dispatch loop in
 //!    [`crate::runtime::lifecycle`].
 
+pub mod actions;
 pub mod dashboard;
 pub mod input;
 pub mod menu;
 pub mod ui;
 
 use std::{
-    io::{stdout, Write as _},
+    io::{Write as _, stdout},
     path::PathBuf,
     sync::Arc,
 };
@@ -32,13 +33,15 @@ use crossterm::{cursor, execute, terminal};
 use tokio::sync::watch;
 
 use crate::{
+    AppError, Result,
     config::Config,
     runtime::{
-        events::KeyEvent,
+        service_status::RuntimeState,
         state::{ConsoleMode, SharedMetrics, SharedState},
     },
-    AppError, Result,
 };
+
+use self::actions::KeyEvent;
 
 // ─── Global raw-mode flag ────────────────────────────────────────────────────
 
@@ -63,8 +66,49 @@ pub fn start(
     config: Arc<Config>,
     state: SharedState,
     metrics: SharedMetrics,
+    shutdown: watch::Receiver<bool>,
+    data_dir: PathBuf,
+) -> Result<(
+    tokio::sync::mpsc::Receiver<KeyEvent>,
+    Arc<tokio::sync::Notify>,
+)> {
+    // The public entry point returns only channels. Its caller signals shutdown.
+    let mut tasks = tokio::task::JoinSet::new();
+    let session = start_with_runtime(config, state, None, metrics, shutdown, data_dir, &mut tasks)?;
+    tasks.detach_all();
+    Ok(session)
+}
+
+pub(crate) fn start_managed(
+    config: Arc<Config>,
+    runtime: RuntimeState,
+    metrics: SharedMetrics,
+    shutdown: watch::Receiver<bool>,
+    data_dir: PathBuf,
+    tasks: &mut tokio::task::JoinSet<()>,
+) -> Result<(
+    tokio::sync::mpsc::Receiver<KeyEvent>,
+    Arc<tokio::sync::Notify>,
+)> {
+    start_with_runtime(
+        config,
+        Arc::clone(&runtime.app),
+        Some(runtime),
+        metrics,
+        shutdown,
+        data_dir,
+        tasks,
+    )
+}
+
+fn start_with_runtime(
+    config: Arc<Config>,
+    state: SharedState,
+    runtime: Option<RuntimeState>,
+    metrics: SharedMetrics,
     mut shutdown: watch::Receiver<bool>,
     data_dir: PathBuf,
+    tasks: &mut tokio::task::JoinSet<()>,
 ) -> Result<(
     tokio::sync::mpsc::Receiver<KeyEvent>,
     Arc<tokio::sync::Notify>,
@@ -101,28 +145,27 @@ pub fn start(
     let render_notify = Arc::new(tokio::sync::Notify::new());
 
     // ── Input task (blocking thread) ──────────────────────────────────────────
-    input::spawn(key_tx, shutdown.clone(), Arc::clone(&render_notify));
+    input::spawn_into(tasks, key_tx, shutdown.clone(), Arc::clone(&render_notify));
 
     // ── Render task ───────────────────────────────────────────────────────────
     let rate = config.console.refresh_rate_ms;
     let task_notify = Arc::clone(&render_notify);
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(rate));
         let mut last_rendered = String::new();
         let mut last_size: Option<(u16, u16)> = None;
 
         loop {
             tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|&requested| requested) => break,
                 _ = interval.tick() => {}
                 () = task_notify.notified() => {}
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() { break; }
-                    continue;
-                }
             }
             if let Err(e) = render(
                 &config,
                 &state,
+                runtime.as_ref(),
                 &metrics,
                 &data_dir,
                 &mut last_rendered,
@@ -143,6 +186,7 @@ pub fn start(
 async fn render(
     config: &Config,
     state: &SharedState,
+    runtime: Option<&RuntimeState>,
     metrics: &SharedMetrics,
     data_dir: &std::path::Path,
     last_rendered: &mut String,
@@ -157,7 +201,14 @@ async fn render(
         match &snapshot.console_mode {
             ConsoleMode::Dashboard => {
                 let metrics = metrics.snapshot();
-                dashboard::render_dashboard(&snapshot, metrics, config, data_dir)
+                if let Some(runtime) = runtime {
+                    let status = runtime.status().await;
+                    dashboard::render_dashboard_with_status(
+                        &snapshot, &status, metrics, config, data_dir,
+                    )
+                } else {
+                    dashboard::render_dashboard(&snapshot, metrics, config, data_dir)
+                }
             }
             ConsoleMode::Menu => menu::render(&snapshot.menu, config, &snapshot, data_dir),
             ConsoleMode::LogView => dashboard::render_log_view(config.console.show_timestamps),

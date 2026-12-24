@@ -1,11 +1,16 @@
 name: CI
 
+# Validate each candidate once: on its pull request, then on main after merging.
+# Pushes to development branches do not start a second run for the same commit.
+# To check a development branch without an open pull request, run it manually:
+#   gh workflow run CI --ref <branch>
 on:
   pull_request:
-    branches: [main, master]
+    branches: [main, master, dev, rusthost-engine-alpha-1]
   push:
     branches: [main, master]
   merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rust: ["1.99.1", "stable"]
+        rust: ["1.100.1", "stable"]
         os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -48,9 +53,10 @@ jobs:
         with:
           shared-key: quality
 
-      - name: Check formatting
+      - name: Check formatting (Rust 2024 style)
         run: cargo fmt --all --check
 
+      # The package currently declares no feature switches.
       - name: Run Clippy
         run: >-
           cargo clippy --locked --workspace --all-targets --all-features --
@@ -64,13 +70,14 @@ jobs:
   quality-gate:
     name: Quality
     if: ${{ always() }}
-    needs: quality
+    needs: [quality, platform-smoke]
     runs-on: ubuntu-24.04
     steps:
       - name: Require all lint jobs to pass
         env:
           QUALITY_RESULT: ${{ needs.quality.result }}
-        run: test "$QUALITY_RESULT" = success
+          PLATFORM_RESULT: ${{ needs.platform-smoke.result }}
+        run: test "$QUALITY_RESULT" = success && test "$PLATFORM_RESULT" = success
 
   platform-smoke:
     name: Platform smoke (${{ matrix.name }})
@@ -87,7 +94,7 @@ jobs:
           - name: macos-apple-silicon
             os: macos-15
             target: aarch64-apple-darwin
-          # Rust 1.99.1 runs on ARM64; cross-compile Intel using the macOS SDK.
+          # Rust 1.100.1 runs on ARM64; cross-compile Intel using the macOS SDK.
           - name: macos-intel
             os: macos-15
             target: x86_64-apple-darwin
@@ -100,15 +107,25 @@ jobs:
         uses: actions/checkout@v6.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.99.1
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
+          components: clippy
 
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: platform-smoke
           key: ${{ matrix.target }}
+
+      # Quality covers Windows and Linux x86_64 on both compilers.
+      - name: Lint remaining release targets
+        if: matrix.target != 'x86_64-pc-windows-msvc'
+        run: >-
+          cargo clippy --locked --workspace --all-targets --all-features
+          --target ${{ matrix.target }} -- -D warnings
+          -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
 
       - name: Build
         run: cargo build --locked --all-features --target ${{ matrix.target }} --verbose
@@ -122,14 +139,22 @@ jobs:
           test "$(lipo -archs "$binary")" = x86_64
           otool -hv "$binary"
 
-  # Legacy protected-branch status name; validates production compilation only.
+  # Preserve the protected-branch status and the production check.
   msrv:
     name: Tests
     env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
+      RUSTUP_TOOLCHAIN: "1.100.1"
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6.0.1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.100.1"
       - name: Check minimum supported Rust
         run: cargo check --locked --workspace --all-features
+      - name: Run regression tests and doctests
+        run: cargo test --locked --workspace --all-features
+      - name: Check public and private documentation
+        run: |
+          cargo doc --locked --workspace --all-features --no-deps
+          cargo doc --locked --workspace --all-features --no-deps --document-private-items

@@ -1,6 +1,6 @@
 //! # Self-Signed TLS Certificates
-use crate::error::AppError;
 use crate::Result;
+use crate::error::AppError;
 use std::{path::Path, sync::Arc, time::SystemTime};
 use tokio_rustls::TlsAcceptor;
 
@@ -186,13 +186,13 @@ fn build_cert_params() -> Result<rcgen::CertificateParams> {
     Ok(params)
 }
 
-/// Decide the correct [`SanType`] for a raw string: IPv4/6 literals become
+/// Decide the correct [`rcgen::SanType`] for a raw string. IPv4/6 literals become
 /// `IpAddress`, everything else becomes `DnsName`.
 ///
 /// # Errors
 ///
 /// Returns [`AppError::Tls`] if `s` is not a valid IP address and rcgen
-/// rejects it as a [`DnsName`].
+/// rejects it as a [`rcgen::SanType::DnsName`].
 //
 // san_for is called in the production cert-generation path; a panic here
 // would crash the process at startup. Errors are now surfaced as AppError::Tls.
@@ -225,7 +225,7 @@ fn san_for(s: &str) -> Result<rcgen::SanType> {
 // ---------------------------------------------------------------------------
 /// Parse the first certificate in a validated bundle to check its expiry.
 fn remaining_validity_days(pem_bytes: &[u8]) -> Option<u64> {
-    use rustls::pki_types::{pem::PemObject as _, CertificateDer};
+    use rustls::pki_types::{CertificateDer, pem::PemObject as _};
     use x509_cert::der::Decode as _;
     let pem = CertificateDer::from_pem_slice(pem_bytes).ok()?;
 

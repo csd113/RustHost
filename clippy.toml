@@ -1,3 +1,17 @@
+# A suspended reader can stall snapshot publication or connection admission.
+await-holding-invalid-types = [
+    { path = "tokio::sync::watch::Ref", reason = "Clone the site snapshot before awaiting." },
+    { path = "dashmap::mapref::one::Ref", reason = "Release the per-IP shard before awaiting." },
+    { path = "dashmap::mapref::one::RefMut", reason = "Release the per-IP shard before awaiting." },
+]
+
+disallowed-methods = [
+    { path = "std::env::args", reason = "Use args_os and reject non-UTF-8 input without panicking." },
+    { path = "tokio::sync::Mutex::blocking_lock", reason = "Use lock().await on runtime workers." },
+    { path = "tokio::sync::RwLock::blocking_read", reason = "Use read().await on runtime workers." },
+    { path = "tokio::sync::RwLock::blocking_write", reason = "Use write().await on runtime workers." },
+]
+
 # Arti/Tor, ACME/TLS and their derive macros require incompatible semver lines.
 # This per-crate inventory keeps multiple_crate_versions enabled for unexpected
 # duplicates. Remove entries when upstream dependencies converge; see
@@ -15,12 +29,21 @@ allowed-duplicate-crates = [
     "darling_macro",
     "der",
     "digest",
+    # Arti uses dirs 7 through fs-mistrust and dirs 6 through shellexpand.
+    "dirs",
     "foldhash",
     "getrandom",
     "hashbrown",
     "hmac",
     "indexmap",
     "inout",
+    # serde_with 3.25.0 locks both optional Jiff lines; neither is active
+    # on the supported platforms, so cargo-deny does not skip these names.
+    "jiff",
+    "jiff-core",
+    "jiff-static",
+    "jiff-tzdb",
+    "jiff-tzdb-platform",
     "pem",
     "pem-rfc7468",
     "pkcs8",
@@ -42,6 +65,8 @@ allowed-duplicate-crates = [
     "toml",
     "toml_datetime",
     "toml_edit",
+    # dirs-sys selects current Windows bindings; other crates still use 0.61.
+    "windows-link",
     "windows-sys",
     "winnow",
     "yasna",

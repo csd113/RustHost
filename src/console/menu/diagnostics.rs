@@ -58,11 +58,7 @@ pub fn build_report(
 }
 
 const fn enabled_label(enabled: bool) -> &'static str {
-    if enabled {
-        "enabled"
-    } else {
-        "disabled"
-    }
+    if enabled { "enabled" } else { "disabled" }
 }
 
 const fn mode_label(config: &Config) -> &'static str {
@@ -107,7 +103,7 @@ fn tor_label(config: &Config, state: &AppState) -> String {
     match &state.tor_status {
         TorStatus::Disabled => "disabled".to_owned(),
         TorStatus::Starting => "starting".to_owned(),
-        TorStatus::Ready => "enabled".to_owned(),
+        TorStatus::Ready => "forwarding locally".to_owned(),
         TorStatus::Failed(reason) => format!("enabled (failed: {})", single_line(reason)),
     }
 }

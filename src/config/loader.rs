@@ -81,14 +81,7 @@ fn validate_redirects(cfg: &Config, errors: &mut Vec<String>) {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Centralizes config validation in one place."
-)]
-fn validate(cfg: &Config) -> Result<()> {
-    let mut errors: Vec<String> = Vec::new();
-
-    // [server]
+fn validate_server(cfg: &Config, errors: &mut Vec<String>) {
     // max_connections = 0 deadlocks the semaphore (never grants permits).
     // Values > 65_535 are impractical for most OS-level connection limits.
     if cfg.server.max_connections == 0 {
@@ -115,20 +108,16 @@ fn validate(cfg: &Config) -> Result<()> {
     if cfg.server.shutdown_grace_secs == 0 {
         errors.push("[server] shutdown_grace_secs must be at least 1".into());
     }
+}
 
-    // [site]
+fn validate_site(cfg: &Config, errors: &mut Vec<String>) {
     if cfg.site.directory.is_empty() {
         errors.push("[site] directory must not be empty".into());
     }
     if cfg.site.index_file.is_empty() {
         errors.push("[site] index_file must not be empty".into());
-    }
-
-    // index_file must be a bare filename (no path separators or directories).
-    if std::path::Path::new(&cfg.site.index_file)
-        .components()
-        .count()
-        > 1
+    } else if cfg.site.index_file.contains('\0')
+        || Path::new(&cfg.site.index_file).file_name() != Some(cfg.site.index_file.as_ref())
     {
         errors.push("[site] index_file must be a filename only, not a path".into());
     }
@@ -156,15 +145,15 @@ fn validate(cfg: &Config) -> Result<()> {
     }
 
     if let Some(error_404) = &cfg.site.error_404 {
-        reject_parent_dir(error_404, "error_404", &mut errors);
+        reject_parent_dir(error_404, "error_404", errors);
     }
     if let Some(error_503) = &cfg.site.error_503 {
-        reject_parent_dir(error_503, "error_503", &mut errors);
+        reject_parent_dir(error_503, "error_503", errors);
     }
     if cfg.site.favicon.is_empty() {
         errors.push("[site] favicon must not be empty".into());
     } else {
-        reject_parent_dir(&cfg.site.favicon, "favicon", &mut errors);
+        reject_parent_dir(&cfg.site.favicon, "favicon", errors);
         let ext = std::path::Path::new(&cfg.site.favicon)
             .extension()
             .and_then(|ext| ext.to_str())
@@ -176,6 +165,12 @@ fn validate(cfg: &Config) -> Result<()> {
             errors.push("[site] enable_png_favicon must be true when favicon ends in .png".into());
         }
     }
+}
+
+fn validate(cfg: &Config) -> Result<()> {
+    let mut errors = Vec::new();
+    validate_server(cfg, &mut errors);
+    validate_site(cfg, &mut errors);
 
     // [logging]
     if cfg.logging.file.is_empty() {
@@ -235,4 +230,36 @@ fn validate(cfg: &Config) -> Result<()> {
     }
 }
 
-// ─── Tests ────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod tests {
+    use super::{AppError, Config, validate};
+
+    #[test]
+    fn index_must_be_a_single_filename() {
+        let mut config = Config::default();
+        assert!(validate(&config).is_ok());
+        for name in [".", "..", "/", "index.html/", "sub/index.html", "bad\0name"] {
+            name.clone_into(&mut config.site.index_file);
+            assert!(
+                matches!(validate(&config), Err(AppError::ConfigValidation(_))),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reports_invalid_sections_in_configuration_order() {
+        let mut config = Config::default();
+        config.server.shutdown_grace_secs = 0;
+        config.site.index_file.clear();
+        config.tls.redirect_http = true;
+        config.tls.enabled = false;
+        assert!(
+            matches!(validate(&config), Err(AppError::ConfigValidation(errors)) if errors == [
+                "[server] shutdown_grace_secs must be at least 1",
+                "[site] index_file must not be empty",
+                "[tls] redirect_http requires [tls] enabled = true",
+            ])
+        );
+    }
+}

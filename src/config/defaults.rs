@@ -56,6 +56,9 @@ enable_png_favicon = false
 # Show directory listing instead of index_file.
 enable_directory_listing = false
 
+# Seconds between background site rescans. Zero disables scheduled rescans.
+rescan_interval_secs = 0
+
 # ─── [tor] ────────────────────────────────────────────────────────────────────
 
 [tor]
@@ -76,7 +79,7 @@ level = "info"
 # Log file relative to ./rusthost-data/
 file = "runtime/logs/rusthost.log"
 
-# Hide noisy third-party logs (Arti, Tokio, etc.) by default.
+# Legacy compatibility only: third-party records are always suppressed.
 filter_dependencies = true
 
 # ─── [console] ────────────────────────────────────────────────────────────────

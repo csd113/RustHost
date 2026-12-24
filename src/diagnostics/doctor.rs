@@ -6,12 +6,13 @@ use std::{
     time::Duration,
 };
 
-use chrono::Local;
+use time::format_description::well_known::Rfc3339;
 
 use crate::{
+    AppError,
     config::{self, Config},
     path_display::display_path,
-    AppError,
+    platform::local_time,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -139,7 +140,7 @@ impl DoctorReport {
     }
 
     pub fn stamp_now(&mut self) {
-        self.generated_at = Some(Local::now().to_rfc3339());
+        self.generated_at = local_time::now().format(&Rfc3339).ok();
     }
 
     pub fn push_section(&mut self, section: DoctorSection) {

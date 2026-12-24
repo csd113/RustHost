@@ -1,5 +1,5 @@
 pub mod diagnostics;
-pub mod doctor;
+pub use crate::diagnostics::doctor;
 pub mod help;
 pub mod network;
 mod pages;
@@ -9,7 +9,7 @@ pub mod site;
 mod state;
 pub mod tor;
 
-pub use doctor::{run_fast_doctor, DoctorContext, DoctorLiveState, DoctorReport};
+pub use doctor::{DoctorContext, DoctorLiveState, DoctorReport, run_fast_doctor};
 pub use pages::Page;
 pub use render::render;
 pub use state::{DiagnosticsPageState, MenuOpenTarget, MenuState};

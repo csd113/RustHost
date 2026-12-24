@@ -7,6 +7,35 @@ RustHost uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [v1.2.1] — 2026-12-23
+
+**Legacy RustHost:** This is the final release of the standalone static-site hosting appliance before RustHost is developed into a modular hosting engine.
+
+### Added
+
+- Optional automatic site rescans with a configurable interval; manual rescans remain available and serving continues during scans.
+
+### Changed
+
+- Update to Rust 1.100.1, Rust edition and Rustfmt style edition 2024, Arti 0.49.0 and bundled SQLite via rusqlite 0.42.0.
+- Reorganize CLI, diagnostics, platform, runtime and HTTP response modules; separate HTTP, Tor and console ownership.
+- Enforce strict Clippy and formatting across supported targets; expand CI platform checks and document upstream advisory constraints.
+- Simplify the homepage and consolidate release checksums.
+- Stop recording visitor IP addresses, forwarded addresses, request URLs, referrers, user agents and Tor identifying details; retain only non-identifying HTTP access-log fields, with onion access logging disabled and visitor counts kept in memory.
+- Refresh HTTP, TLS and runtime dependencies. Update Serde to 1.0.230 and serde_json to 1.0.157 to address three deserialization advisories.
+- Use `time` for application and access logs, Doctor reports, and site file dates. This removes RustHost's direct use of unmaintained `chrono`. ACME renewal still depends on it.
+
+### Fixed
+
+- Bound live compression and validate precompressed sidecars before serving them.
+- Keep detailed service status internal and preserve the standalone Tor ingress shutdown grace.
+- Check only active log directories for readiness. A one-shot server with logging disabled can now return `READY` without a logs directory.
+- Omit unrepresentable HTTP dates, report failed directory reads and response construction, and surface listener failures during graceful shutdown.
+- Reject invalid argument encoding and invalid index filenames before startup.
+- Keep local listeners responsive while Windows applies permissions to Tor state and cache directories. Reject linked Tor directories before applying permissions.
+- Report the bound HTTP, HTTPS, redirect and Tor ingress addresses and listener states. Report certificate issuance and renewal separately from HTTPS availability.
+- Close listeners at shutdown and let active HTTP responses finish within the configured grace period. Apply the configured Tor grace period to active onion streams and clear the onion address while reconnecting or stopping.
+
 ## [v1.2.0] — 2026-11-08
 
 ### Changed

@@ -152,7 +152,7 @@ fn tor_status_label(config: &Config, state: &AppState) -> String {
     match &state.tor_status {
         TorStatus::Disabled => ui::dim("Disabled"),
         TorStatus::Starting => ui::yellow("Starting"),
-        TorStatus::Ready => ui::green("Running"),
+        TorStatus::Ready => ui::green("Forwarding"),
         TorStatus::Failed(reason) => ui::red(&format!("Failed ({})", single_line(reason))),
     }
 }

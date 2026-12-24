@@ -150,7 +150,7 @@ pub fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     }
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
+    if u64::try_from(bytes.len()).map_err(io::Error::other)? > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "persistent file exceeds size limit",

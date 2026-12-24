@@ -143,11 +143,7 @@ const fn console_mode_label(config: &Config) -> &'static str {
 }
 
 const fn enabled_label(enabled: bool) -> &'static str {
-    if enabled {
-        "enabled"
-    } else {
-        "disabled"
-    }
+    if enabled { "enabled" } else { "disabled" }
 }
 
 fn http_bind_label(config: &Config, state: &AppState) -> String {

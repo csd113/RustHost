@@ -21,7 +21,7 @@ pub fn run_bounded(command: &mut Command, timeout: Duration) -> io::Result<ExitS
                 break Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "administrative helper timed out",
-                ))
+                ));
             }
             Err(error) => break Err(error),
         }

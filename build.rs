@@ -35,13 +35,13 @@ fn emit_git_rerun_hints() {
     let head_path = git_dir.join("HEAD");
     println!("cargo:rerun-if-changed={}", head_path.display());
 
-    if let Ok(head_contents) = fs::read_to_string(&head_path) {
-        if let Some(reference) = head_contents.strip_prefix("ref: ").map(str::trim) {
-            println!(
-                "cargo:rerun-if-changed={}",
-                git_dir.join(reference).display()
-            );
-        }
+    if let Ok(head_contents) = fs::read_to_string(&head_path)
+        && let Some(reference) = head_contents.strip_prefix("ref: ").map(str::trim)
+    {
+        println!(
+            "cargo:rerun-if-changed={}",
+            git_dir.join(reference).display()
+        );
     }
 
     let packed_refs = git_dir.join("packed-refs");

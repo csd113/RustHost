@@ -227,7 +227,7 @@ pub struct AcmeConfig {
     /// limits — always test with `staging = true` before flipping to `false`.
     #[serde(default = "default_true")]
     pub staging: bool,
-    /// Directory for the ACME [`DirCache`] (relative to the data dir).
+    /// Directory for the ACME account and certificate cache, relative to the data directory.
     #[serde(default = "default_acme_dir")]
     pub cache_dir: String,
 }
@@ -375,6 +375,10 @@ pub struct SiteConfig {
     #[serde(default)]
     pub enable_directory_listing: bool,
 
+    /// Seconds between automatic site rescans; zero disables them.
+    #[serde(default)]
+    pub rescan_interval_secs: u32,
+
     /// When `true`, directory listings and direct requests expose dot-files
     /// (e.g. `.git/`, `.env`). Defaults to `false` so hidden files are not
     /// accidentally served.
@@ -429,10 +433,8 @@ pub struct LoggingConfig {
     #[serde(default = "default_logging_file")]
     pub file: String,
 
-    /// When `true` (default), suppress `Info`-and-below records from
-    /// third-party crates (Arti, Tokio, TLS internals) so the log file stays
-    /// focused on application events. Warnings and errors from all crates are
-    /// always passed through. Set `false` for full dependency tracing.
+    /// Legacy setting accepted for compatibility. Dependency records are always
+    /// suppressed because they may contain visitor or network identifiers.
     #[serde(default = "default_true")]
     pub filter_dependencies: bool,
 }
@@ -478,6 +480,7 @@ impl Default for Config {
                 favicon: default_favicon_path(),
                 enable_png_favicon: false,
                 enable_directory_listing: false,
+                rescan_interval_secs: 0,
                 expose_dotfiles: false,
                 spa_routing: false,
                 error_404: None,

@@ -28,3 +28,5 @@ build-release.sh
 
 # Private instructions for local Codex sessions.
 rules.md
+AGENTS.md
+agents.md

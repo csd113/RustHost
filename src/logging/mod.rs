@@ -12,63 +12,57 @@
 //! to produce the `'static` reference required by `log::set_logger`.
 
 use std::{
-    borrow::Cow,
     collections::VecDeque,
     fs::{File, OpenOptions},
     io::Write as _,
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
         Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
     thread,
 };
 
-use chrono::Local;
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use time::macros::format_description;
 
 #[cfg(windows)]
-use crate::windows_identity::current_windows_identity;
-use crate::{config::LoggingConfig, AppError, Result};
+use crate::platform::windows_identity::current_windows_identity;
+use crate::{AppError, Result, config::LoggingConfig, platform::local_time};
+
+#[cfg(unix)]
+fn restrict_log_directory(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).map_err(|error| {
+        AppError::LogInit(format!(
+            "Cannot restrict log directory {}: {error}",
+            directory.display()
+        ))
+    })
+}
 
 // ─── Structured access log ────────────────────────────────────────────────────
 
-/// An HTTP access log record in Combined Log Format (CLF).
-///
-/// CLF format:
-/// `<host> - - [<time>] "<method> <path> <proto>" <status> <bytes> "<referer>" "<ua>"`
-///
-/// Write one record per request via [`log_access`].  The access log is
-/// separate from the application logger so CLF output has no level/timestamp
-/// prefixes and can be consumed by standard log-analysis tools (e.g. `GoAccess`, `AWStats`).
-pub struct AccessRecord<'a> {
-    pub remote_addr: std::net::IpAddr,
-    pub method: &'a str,
-    pub path: &'a str,
-    pub protocol: &'a str,
+/// A request summary with only server-controlled fields.
+pub(crate) struct AccessRecord {
     pub status: u16,
     pub bytes_sent: Option<u64>,
-    pub user_agent: Option<&'a str>,
-    pub referer: Option<&'a str>,
 }
 
-impl std::fmt::Display for AccessRecord<'_> {
+impl std::fmt::Display for AccessRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let now = chrono::Local::now().format("%d/%b/%Y:%H:%M:%S %z");
-        let method = escape_clf_field(self.method);
-        let path = escape_clf_field(self.path);
-        let protocol = escape_clf_field(self.protocol);
-        let ua = self.user_agent.map_or(Cow::Borrowed("-"), escape_clf_field);
-        let referer = self.referer.map_or(Cow::Borrowed("-"), escape_clf_field);
-        let bytes_sent = self
-            .bytes_sent
-            .map_or_else(|| Cow::Borrowed("-"), |n| Cow::Owned(n.to_string()));
-        write!(
-            f,
-            "{} - - [{now}] \"{} {} {}\" {} {} \"{}\" \"{}\"",
-            self.remote_addr, method, path, protocol, self.status, bytes_sent, referer, ua,
-        )
+        let now = local_time::now()
+            .format(format_description!(
+                "[day]/[month repr:short]/[year]:[hour]:[minute]:[second] [offset_hour sign:mandatory][offset_minute]"
+            ))
+            .unwrap_or_else(|_| "-".to_owned());
+        write!(f, "- - - [{now}] \"-\" {} ", self.status)?;
+        match self.bytes_sent {
+            Some(bytes) => write!(f, "{bytes}"),
+            None => f.write_str("-"),
+        }?;
+        f.write_str(" \"-\" \"-\"")
     }
 }
 
@@ -126,10 +120,7 @@ pub fn init_access_log(config: &LoggingConfig, data_dir: &Path) -> Result<()> {
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
+        restrict_log_directory(parent)?;
     }
 
     #[cfg(unix)]
@@ -189,7 +180,7 @@ pub fn init_access_log(config: &LoggingConfig, data_dir: &Path) -> Result<()> {
 ///
 /// No-op if [`init_access_log`] has not been called.  Thread-safe; acquires
 /// the file mutex for the duration of the write only.
-pub fn log_access(record: &AccessRecord<'_>) {
+pub(crate) fn log_access(record: &AccessRecord) {
     let Some(log) = ACCESS_LOG.get() else {
         return;
     };
@@ -215,13 +206,12 @@ pub fn log_access(record: &AccessRecord<'_>) {
 /// This lets long-running test processes or embedded runtimes reinitialize the
 /// access log against a new data directory after shutdown.
 pub fn shutdown_access_log() {
-    if let Some(log) = ACCESS_LOG.get() {
-        if let Ok(mut guard) = log.lock() {
-            if let Some(state) = guard.take() {
-                drop(guard);
-                stop_access_log_worker(state);
-            }
-        }
+    if let Some(log) = ACCESS_LOG.get()
+        && let Ok(mut guard) = log.lock()
+        && let Some(state) = guard.take()
+    {
+        drop(guard);
+        stop_access_log_worker(state);
     }
 }
 
@@ -235,11 +225,11 @@ static LOG_BUFFER: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 ///
 /// Called by the console log view on each render tick.
 pub fn recent_lines(limit: usize) -> Vec<String> {
-    if let Some(buf) = LOG_BUFFER.get() {
-        if let Ok(guard) = buf.lock() {
-            let start = guard.len().saturating_sub(limit);
-            return guard.range(start..).cloned().collect();
-        }
+    if let Some(buf) = LOG_BUFFER.get()
+        && let Ok(guard) = buf.lock()
+    {
+        let start = guard.len().saturating_sub(limit);
+        return guard.range(start..).cloned().collect();
     }
     Vec::new()
 }
@@ -325,14 +315,14 @@ impl LogFile {
 
         // Delete the oldest backup to make room.
         let oldest = self.path.with_extension(format!("log.{MAX_LOG_BACKUPS}"));
-        if let Err(e) = std::fs::remove_file(&oldest) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "Could not remove old log backup {}: {e}",
-                    oldest.display()
-                );
-            }
+        if let Err(e) = std::fs::remove_file(&oldest)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Could not remove old log backup {}: {e}",
+                oldest.display()
+            );
         }
 
         // Shift .log.N → .log.(N+1) from highest to lowest to avoid overwriting.
@@ -341,15 +331,15 @@ impl LogFile {
             let to = self
                 .path
                 .with_extension(format!("log.{}", n.saturating_add(1)));
-            if from.exists() {
-                if let Err(e) = std::fs::rename(&from, &to) {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "Could not rotate log backup {} -> {}: {e}",
-                        from.display(),
-                        to.display()
-                    );
-                }
+            if from.exists()
+                && let Err(e) = std::fs::rename(&from, &to)
+            {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Could not rotate log backup {} -> {}: {e}",
+                    from.display(),
+                    to.display()
+                );
             }
         }
 
@@ -449,7 +439,6 @@ fn report_dropped_access_logs() {
 
 struct RustHostLogger {
     max_level: LevelFilter,
-    filter_dependencies: bool,
     /// Optional file handle. `None` when `logging.enabled = false`.
     file: Option<Mutex<LogFile>>,
 }
@@ -459,19 +448,10 @@ impl Log for RustHostLogger {
         if metadata.level() > self.max_level {
             return false;
         }
-        // When `filter_dependencies` is true, only pass through records that:
-        //   a) come from the `rusthost` crate (target starts with "rusthost"), OR
-        //   b) are at Warn level or above (always surfaced regardless of origin).
-        //
-        // This suppresses Info/Debug/Trace noise from Arti, Tokio, TLS internals
-        // and keeps the log file focused on application events.
-        if self.filter_dependencies {
-            let target = metadata.target();
-            let is_app = target.starts_with("rusthost");
-            let is_important = metadata.level() <= Level::Warn;
-            return is_app || is_important;
-        }
-        true
+        // Dependency records can carry raw request headers, peer addresses or Tor identifiers.
+        // This privacy boundary is unconditional, including at trace level.
+        let target = metadata.target();
+        target == "rusthost" || target.starts_with("rusthost::")
     }
 
     fn log(&self, record: &Record) {
@@ -479,9 +459,12 @@ impl Log for RustHostLogger {
             return;
         }
 
-        let timestamp = Local::now().format("%H:%M:%S").to_string();
+        let (hour, minute, second) = local_time::now().to_hms();
         let level = level_label(record.level());
-        let line = format!("[{level}] [{timestamp}] {}", record.args());
+        let line = format!(
+            "[{level}] [{hour:02}:{minute:02}:{second:02}] {}",
+            record.args()
+        );
 
         // Push to ring buffer.
         // Clone before acquiring the lock so allocation stays outside the
@@ -497,24 +480,23 @@ impl Log for RustHostLogger {
         }
 
         // Write to file.
-        if let Some(file_mutex) = &self.file {
-            if let Ok(mut lf) = file_mutex.lock() {
-                lf.write_line(&line);
-            }
+        if let Some(file_mutex) = &self.file
+            && let Ok(mut lf) = file_mutex.lock()
+        {
+            lf.write_line(&line);
         }
     }
 
     fn flush(&self) {
-        if let Some(file_mutex) = &self.file {
-            if let Ok(mut lf) = file_mutex.lock() {
-                if let Err(e) = lf.file.flush() {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "warn: failed to flush log file {}: {e}",
-                        lf.path.display()
-                    );
-                }
-            }
+        if let Some(file_mutex) = &self.file
+            && let Ok(mut lf) = file_mutex.lock()
+            && let Err(e) = lf.file.flush()
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "warn: failed to flush log file {}: {e}",
+                lf.path.display()
+            );
         }
     }
 }
@@ -556,10 +538,7 @@ pub fn init(config: &LoggingConfig, data_dir: &Path) -> Result<()> {
         if let Some(parent) = log_path.parent() {
             std::fs::create_dir_all(parent)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
+            restrict_log_directory(parent)?;
             // Use env-var lookup rather than spawning `whoami`.
             //
             // Rationale: `whoami` depends on PATH availability (not guaranteed on
@@ -591,13 +570,11 @@ pub fn init(config: &LoggingConfig, data_dir: &Path) -> Result<()> {
                 // Format: "DOMAIN\user:(OI)(CI)F"
                 //   (OI) = object inherit, (CI) = container inherit, F = full control.
                 let grant_arg = format!("{userdomain}\\{username}:(OI)(CI)F");
-                let path_str = parent.to_string_lossy();
-                let status = crate::process::run_bounded(
-                    std::process::Command::new("icacls").args([
-                        path_str.as_ref(),
+                let status = crate::platform::process::run_bounded(
+                    std::process::Command::new("icacls").arg(parent).args([
                         "/inheritance:r",
                         "/grant:r",
-                        grant_arg.as_str(),
+                        &grant_arg,
                     ]),
                     std::time::Duration::from_secs(5),
                 )
@@ -653,11 +630,7 @@ pub fn init(config: &LoggingConfig, data_dir: &Path) -> Result<()> {
         None
     };
 
-    let logger = Box::new(RustHostLogger {
-        max_level,
-        filter_dependencies: config.filter_dependencies,
-        file,
-    });
+    let logger = Box::new(RustHostLogger { max_level, file });
 
     log::set_logger(Box::leak(logger))
         .map_err(|e| AppError::LogInit(format!("Failed to set global logger: {e}")))?;
@@ -678,23 +651,44 @@ const fn level_label(level: Level) -> &'static str {
     }
 }
 
-fn escape_clf_field(s: &str) -> Cow<'_, str> {
-    // Most requests carry clean, printable fields; skip the allocation unless
-    // an escape or control character actually needs rewriting.
-    if !s
-        .bytes()
-        .any(|b| b == b'"' || b == b'\\' || b.is_ascii_control())
-    {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if c.is_ascii_control() => {}
-            c => out.push(c),
+#[cfg(test)]
+mod tests {
+    use super::{AccessRecord, Level, LevelFilter, Log as _, Metadata, RustHostLogger};
+
+    #[test]
+    fn access_record_has_only_response_metadata_and_time() {
+        let entry = AccessRecord {
+            status: 404,
+            bytes_sent: Some(12),
         }
+        .to_string();
+        assert!(entry.starts_with("- - - ["));
+        assert!(entry.ends_with(r#"] "-" 404 12 "-" "-""#));
     }
-    Cow::Owned(out)
+
+    #[test]
+    fn dependency_messages_cannot_reach_log_sinks_even_at_trace_level() {
+        let logger = RustHostLogger {
+            max_level: LevelFilter::Trace,
+            file: None,
+        };
+        for target in [
+            "arti_client",
+            "tor_proto",
+            "hyper",
+            "rustls",
+            "rusthost_external",
+        ] {
+            let metadata = Metadata::builder()
+                .level(Level::Error)
+                .target(target)
+                .build();
+            assert!(!logger.enabled(&metadata), "{target}");
+        }
+        let metadata = Metadata::builder()
+            .level(Level::Trace)
+            .target("rusthost::test")
+            .build();
+        assert!(logger.enabled(&metadata));
+    }
 }

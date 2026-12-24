@@ -5,10 +5,9 @@ use std::{
     time::SystemTime,
 };
 
-use chrono::{DateTime, Local};
-
 use crate::{
-    config::Config, console::ui, path_display::display_path, runtime::state::format_bytes,
+    config::Config, console::ui, path_display::display_path, platform::local_time,
+    runtime::state::format_bytes,
 };
 
 const SCAN_LIMIT: usize = 5_000;
@@ -205,7 +204,7 @@ fn inspect_file(root_canon: Option<&Path>, path: &Path) -> FileState {
 
     FileState::Present {
         size: meta.len(),
-        modified: meta.modified().ok().map(modified_label),
+        modified: meta.modified().ok().and_then(modified_label),
     }
 }
 
@@ -285,15 +284,14 @@ fn file_state_label(state: &FileState) -> String {
     }
 }
 
-fn modified_label(modified: SystemTime) -> String {
-    let modified: DateTime<Local> = modified.into();
-    let now = Local::now().date_naive();
-    let modified_date = modified.date_naive();
-    if modified_date == now {
+fn modified_label(modified: SystemTime) -> Option<String> {
+    let modified_date = local_time::file_date(modified)?;
+    let today = local_time::now().date();
+    Some(if modified_date == today {
         "modified today".to_owned()
-    } else if modified_date.succ_opt() == Some(now) {
+    } else if modified_date.next_day() == Some(today) {
         "modified yesterday".to_owned()
     } else {
-        format!("modified {}", modified.format("%Y-%m-%d"))
-    }
+        format!("modified {modified_date}")
+    })
 }

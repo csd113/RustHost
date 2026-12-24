@@ -49,6 +49,8 @@ enabled = false
 
 For a single-page app, add `spa_routing = true` under `[site]`. Unknown routes then serve the index page. Optional `error_404` and `error_503` values name custom HTML files relative to the site folder.
 
+To automatically refresh the site snapshot when files change, set `rescan_interval_secs = 30` under `[site]` in `settings.toml` and restart RustHost. The interval is in seconds; omit it or set it to `0` to keep scheduled rescans off. Manual refresh remains available. RustHost waits for each rescan to finish before scheduling the next and keeps serving requests during the scan.
+
 Directory listings and dotfile access are off in managed mode. Their settings are `enable_directory_listing` and `expose_dotfiles` under `[site]`. Keep private files outside the site folder.
 
 For a PNG favicon, edit `[site]`:
@@ -122,7 +124,7 @@ Port 80 is needed for the HTTP redirect in this example, not for certificate val
 
 ## Use Tor
 
-Tor runs inside RustHost through Arti. No external daemon or `torrc` is needed. The dashboard shows bootstrap progress and the onion address; use Tor Browser to visit that address. First startup may take longer while directory data downloads.
+Tor runs inside RustHost through Arti. No external daemon or `torrc` is needed. The dashboard shows bootstrap progress and the onion address; use Tor Browser to visit that address. The address is not written to logs. For a headless deployment, obtain the address in an interactive run with the same data directory and identity before switching to headless mode; never run both instances against the directory at the same time. First startup may take longer while directory data downloads.
 
 Tor serves the same site through its own internal HTTP ingress. Keep `runtime/tor/arti_state/` to preserve the onion identity, and back up the whole data directory while stopped. Do not copy an active identity between simultaneously running instances. Tor state and cache live under `runtime/tor/`.
 
@@ -134,7 +136,7 @@ Release images are published to `ghcr.io/csd113/rusthost` for Linux AMD64 and AR
 docker run -d --name rusthost --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v rusthost-data:/data \
-  ghcr.io/csd113/rusthost:1.2.0
+  ghcr.io/csd113/rusthost:1.2.1
 ```
 
 Open `http://127.0.0.1:8080`. The named volume keeps settings, site files, TLS state, and the Tor identity across container replacements. Container defaults are headless, bind internally to `0.0.0.0:8080`, and enable Tor. The host port above accepts local HTTP connections only; onion access is still enabled.

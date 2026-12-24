@@ -1,6 +1,6 @@
 //! # Handler Encoding Helpers
 
-use hyper::{header, Request};
+use hyper::{Request, header};
 
 /// Encoding negotiated from `Accept-Encoding`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

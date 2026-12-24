@@ -7,8 +7,8 @@
 //! atomics so the server never acquires a lock per request.
 
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
     Arc,
+    atomic::{AtomicU64, Ordering},
 };
 use std::{
     collections::hash_map::RandomState,
@@ -45,7 +45,7 @@ pub enum TorStatus {
     Disabled,
     /// Tor bootstrapping; waiting to connect to the network.
     Starting,
-    /// `hostname` file read; `.onion` address available in `onion_address`.
+    /// Arti has provided a service address and the local relay is forwarding.
     Ready,
     /// Tor failed; the inner `String` is a brief human-readable reason
     /// (e.g. `"bootstrap failed"`, `"stream ended"`) shown in the dashboard.
@@ -277,25 +277,32 @@ impl StatusMessage {
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Human-readable byte formatting intentionally converts to f64 for decimal units."
-)]
 #[must_use]
 pub fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1_024;
     const MB: u64 = 1_024 * KB;
     const GB: u64 = 1_024 * MB;
 
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
+    let (unit, label) = if bytes >= GB {
+        (GB, "GB")
     } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
+        (MB, "MB")
     } else if bytes >= KB {
-        format!("{:.1} KB", bytes as f64 / KB as f64)
+        (KB, "KB")
     } else {
-        format!("{bytes} B")
+        return format!("{bytes} B");
+    };
+
+    // Widen before scaling so even u64::MAX fits. Round ties to even, as in
+    // Rust's one-decimal formatting, without losing low bits on large sites.
+    let scaled = u128::from(bytes) * 10;
+    let unit = u128::from(unit);
+    let mut tenths = scaled / unit;
+    let remainder = scaled % unit;
+    if remainder > unit / 2 || (remainder == unit / 2 && !tenths.is_multiple_of(2)) {
+        tenths += 1;
     }
+    format!("{}.{} {label}", tenths / 10, tenths % 10)
 }
 
 #[must_use]
@@ -318,5 +325,21 @@ pub fn format_uptime(duration: Duration) -> String {
         format!("{minutes}m {seconds:02}s")
     } else {
         format!("{seconds:02}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_bytes;
+
+    #[test]
+    fn byte_display_preserves_units_and_rounds_ties_to_even() {
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1280), "1.2 KB");
+        assert_eq!(format_bytes(1792), "1.8 KB");
+        assert_eq!(format_bytes(1 << 20), "1.0 MB");
+        assert_eq!(format_bytes(1 << 30), "1.0 GB");
+        assert_eq!(format_bytes(u64::MAX), "17179869184.0 GB");
     }
 }
