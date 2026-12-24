@@ -5,6 +5,8 @@
 
 mod support;
 
+use std::path::Path;
+
 use support::{Field as _, Instance, Package, Scratch, TestResult, catalogue_host, sign};
 
 const UNSIGNED: [&str; 2] = ["--yes", "--trust-unverified"];
@@ -288,5 +290,35 @@ fn a_signed_catalogue_installs_and_updates() -> TestResult {
     // An old catalogue is not accepted again.
     host.publish_again(2, &key)?;
     scratch.refused(&check, "older")?;
-    runs("0.2.0")
+    runs("0.2.0")?;
+
+    // The publisher moves to a new key, which counts once the operator says so.
+    // Packages under the old key leave the catalogue.
+    let site = Path::new(&broken).parent().ok_or("no folder")?;
+    for entry in std::fs::read_dir(site)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "rhp") {
+            std::fs::remove_file(path)?;
+        }
+    }
+    let moved = scratch.build(&Package::new("thing", "0.5.0", &["bops"]))?;
+    host.publish(&moved, 4, &stranger)?;
+    scratch.refused(&check, "test")?;
+    scratch.ok(&["source", "change-key", "test", "--key", &other, "--yes"])?;
+    scratch.ok(&check)?;
+    scratch.ok(&["plugin", "update", "--yes"])?;
+    runs("0.5.0")?;
+
+    // Nothing signed with a revoked key is accepted. What is installed stays.
+    scratch.ok(&["source", "revoke-key", &other, "--yes"])?;
+    scratch.refused(&check, "revoked")?;
+    let update = scratch.build(&Package::new("thing", "0.6.0", &["bops"]))?;
+    sign(&update, &stranger)?;
+    scratch.refused(
+        &["plugin", "install", &update, "--yes", "--trust-key", &other],
+        "revoked",
+    )?;
+    let shown = scratch.ok(&["plugin", "show", "thing"])?;
+    assert!(shown.contains("signed by a revoked key"), "{shown}");
+    runs("0.5.0")
 }

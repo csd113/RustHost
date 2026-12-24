@@ -49,6 +49,8 @@ rusthost-pack catalogue dist --serial 1 --key publisher.key
 
 Raise the serial with every publication; RustHost refuses an older one. For `source add you/your-plugins`, commit `catalogue.json` and `catalogue.json.minisig` to the folder `catalogue/` on the default branch. Any other `https://` address ending in `.json` works as well. Give operators the public key in a second place, so that they can compare it.
 
+Every package in a catalogue must be signed with the key of the catalogue. After a change of keys, sign the older packages again or leave them out. Operators accept the new key with `source change-key`.
+
 ## As a library
 
 Manifests, IDs, units and schemas are always available. The feature `container` adds reading and checking packages and catalogues; `pack` adds building and signing.
