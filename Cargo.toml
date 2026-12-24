@@ -136,6 +136,10 @@ httpdate       = "1.0.4"
 # Tor users who pay per-byte in latency.
 async-compression = { version = "0.4.54", features = ["tokio", "brotli", "gzip"] }
 
+[dev-dependencies]
+# A controllable clock, so rescan schedule tests do not wait.
+tokio = { version = "1.54.2", features = ["test-util"] }
+
 [profile.dev.package."*"]
 opt-level = 1  # dependency builds: faster compile, smaller debug symbols
 

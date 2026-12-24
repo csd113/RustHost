@@ -119,3 +119,7 @@ fn pulse_visible() -> bool {
     let epoch = *EPOCH.get_or_init(Instant::now);
     (epoch.elapsed().as_millis() / 700).is_multiple_of(2)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/console/pages.rs"]
+mod tests;

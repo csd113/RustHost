@@ -4,8 +4,12 @@ use std::{
     time::Duration,
 };
 
-use super::{Config, Launch, serve_until};
-use crate::test_support::TestSite;
+use super::{
+    Config, ConnectionBudget, ConsoleHandle, DashMap, EventLoop, KeyEvent, Launch, ListenerContext,
+    Metrics, ReportJobs, RuntimeState, Semaphore, Shutdown, SiteReloads, SiteSnapshot, mpsc,
+    serve_until, watch,
+};
+use crate::{console::state::Screen, test_support::TestSite};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -61,5 +65,77 @@ async fn a_stop_during_startup_ends_cleanly() -> TestResult {
     );
     tokio::time::timeout(Duration::from_secs(20), run).await??;
     TcpListener::bind((Ipv4Addr::LOCALHOST, http))?;
+    Ok(())
+}
+
+/// Detects input that waits for a site scan, and a scan that replaces the site
+/// after the operator quit.
+#[tokio::test]
+async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResult {
+    let dir = TestSite::new()?;
+    let Launch {
+        config,
+        data_dir,
+        settings_path: _,
+    } = launch(&dir, 1, None)?;
+    let active = SiteSnapshot::prepare(&config, &data_dir)?;
+    let replacement = SiteSnapshot::prepare(&config, &data_dir)?;
+    let (site, published) = watch::channel(Arc::clone(&active));
+    let (_trigger, signal) = watch::channel(false);
+    let runtime = RuntimeState::new(None);
+    let context = ListenerContext {
+        state: runtime.clone(),
+        metrics: Arc::new(Metrics::new()),
+        data_dir,
+        shutdown: Shutdown::from_receiver(signal),
+        site_watch: published.clone(),
+        budget: ConnectionBudget {
+            semaphore: Arc::new(Semaphore::new(1)),
+            per_ip_map: Arc::new(DashMap::new()),
+        },
+        config,
+    };
+    let (began, mut scanning) = mpsc::unbounded_channel();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let (finished, mut scanned) = mpsc::unbounded_channel();
+    let reloads = SiteReloads::new(0, move || {
+        let _ = began.send(());
+        let _ = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recv();
+        let _ = finished.send(());
+        Ok(Arc::clone(&replacement))
+    });
+    let console = ConsoleHandle::default();
+    let (keys, received) = mpsc::channel(8);
+    let events = EventLoop {
+        console: &console,
+        runtime: &runtime,
+        keys: Some(received),
+        reloads,
+        reports: ReportJobs::new(&context, None),
+        site,
+    };
+
+    let operator = async {
+        keys.send(KeyEvent::Reload).await?;
+        scanning.recv().await.ok_or("the scan did not start")?;
+        keys.send(KeyEvent::Menu).await?;
+        while console.update(|state| state.screen) != Screen::Menu {
+            tokio::task::yield_now().await;
+        }
+        assert!(Arc::ptr_eq(&published.borrow(), &active));
+        keys.send(KeyEvent::ForceQuit).await?;
+        TestResult::Ok(())
+    };
+    let session = async { tokio::join!(events.run(futures::stream::pending()), operator) };
+    let ((), operated) = tokio::time::timeout(Duration::from_secs(20), session).await?;
+    // Release the blocked scan before anything can fail the test.
+    release.send(())?;
+    operated?;
+    tokio::time::timeout(Duration::from_secs(20), scanned.recv()).await?;
+    assert!(Arc::ptr_eq(&published.borrow(), &active));
     Ok(())
 }

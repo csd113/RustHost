@@ -58,3 +58,7 @@ impl SiteReloads {
         prepared
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/lifecycle/reload.rs"]
+mod tests;

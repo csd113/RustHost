@@ -66,6 +66,8 @@ start() {
   "$binary" "$@" > "$work/server.log" 2>&1 &
   server=$!
   wait_until answers 200 "$work/ready" /ready || fail "the server did not become ready"
+  # The answer must come from this process, not from another one on the port.
+  kill -0 "$server" 2>/dev/null || fail "the server exited during startup"
 }
 
 printf 'OK\n' > "$work/health"
@@ -76,6 +78,14 @@ echo "Command line"
 expect_exit 0 --help
 expect_exit 2 --no-such-option
 expect_exit 2 --port 0 --serve "$site"
+
+# A server that exits early must fail the check, or later results prove nothing.
+# The output is not named *.log, because a failure prints those files.
+if (trap - EXIT; start --serve "$work/no-such-site" --port "$port" --no-tor --headless) > "$work/early" 2>&1; then
+  fail "a server that exited early was accepted"
+fi
+grep -q "did not become ready" "$work/early" || fail "an early exit was not reported"
+rm "$work/early"
 
 echo "One-shot site"
 start --serve "$site" --port "$port" --no-tor --headless --config unused.toml
