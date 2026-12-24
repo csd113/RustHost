@@ -251,7 +251,8 @@ impl Sources {
         if keys.is_empty() {
             return Err(refuse(
                 NOT_TRUSTED,
-                "this RustHost build has no official signing key yet",
+                "this RustHost build has no official signing key yet, so there are no official \
+                 plugins to install",
             ));
         }
         keys.retain(|key| !self.is_revoked(key));

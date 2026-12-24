@@ -9,6 +9,7 @@
 //! | [`calls`], [`scheduler`], [`tree`], [`job_files`] | Checking and running calls |
 //! | [`engine`] | All of the above for one data directory |
 //! | [`manage`], [`views`] | What an operator can do and see |
+//! | [`tor`] | Tor hosting, by the one plugin that core knows by name |
 
 mod calls;
 pub mod endpoint;
@@ -30,6 +31,7 @@ mod service;
 pub mod settings;
 pub mod sources;
 mod store;
+pub mod tor;
 mod tree;
 pub mod views;
 

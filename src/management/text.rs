@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::{
     AvailablePlugin, CallAnswer, Change, DependencyView, Dependent, InstallResult, JobView,
     Overview, PackageView, Plan, PluginDetails, PluginState, PluginView, Response, SettingView,
-    SourceCheck, SourceView, Usage, show_cpu, show_memory,
+    SourceCheck, SourceView, TorState, TorView, Usage, show_cpu, show_memory,
 };
 
 /// Of what a plugin reports about itself, for text interfaces.
@@ -55,6 +55,7 @@ pub fn response(response: &Response) -> String {
         Response::Checked(checks) => checked(checks),
         Response::Usage(usage) => self::usage(usage),
         Response::Report(report) => report.clone(),
+        Response::Tor(view) => tor_with_advice(view),
     };
     printable(&text)
 }
@@ -269,6 +270,80 @@ pub fn plugin(details: &PluginDetails) -> String {
     if !details.dependents.is_empty() {
         line!(out);
         out.push_str(&dependents(&details.dependents));
+    }
+    out
+}
+
+impl TorState {
+    /// A few words for the operator.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "not installed",
+            Self::Disabled => "stopped, the plugin is disabled",
+            Self::Stopped => "stopped, RustHost is not running it",
+            Self::Starting => "starting",
+            Self::Bootstrapping => "bootstrapping, connecting to Tor",
+            Self::Publishing => "publishing the site",
+            Self::Published => "published",
+            Self::Reconnecting => "reconnecting",
+            Self::Running => "running, without a known status",
+            Self::Stopping => "stopping",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// How Tor hosting is doing, as far as the plugin tells.
+#[must_use]
+pub fn tor(view: &TorView) -> String {
+    let mut out = String::new();
+    let percent = view
+        .percent
+        .filter(|_| view.state == TorState::Bootstrapping)
+        .map_or_else(String::new, |percent| format!(" ({percent}%)"));
+    line!(out, "Tor hosting: {}{percent}", view.state.label());
+    if let Some(address) = &view.onion_address {
+        let note = match view.state {
+            TorState::Published => "",
+            TorState::Reconnecting | TorState::Running => " (may not work at the moment)",
+            _ => " (does not work yet)",
+        };
+        line!(out, "Address:     http://{address}{note}");
+    }
+    if let Some(message) = &view.message {
+        line!(out, "Message:     {}", one_line(message));
+    }
+    if let Some(version) = &view.version {
+        let enabled = if view.enabled { "enabled" } else { "disabled" };
+        line!(out, "Plugin:      {} {version}, {enabled}", view.plugin);
+    }
+    if let Some(trust) = &view.trust {
+        line!(out, "Publisher:   {trust}");
+    }
+    if view.onion_address.is_some() {
+        line!(
+            out,
+            "\nThe plugin reports this. RustHost has not visited the address."
+        );
+    }
+    out
+}
+
+fn tor_with_advice(view: &TorView) -> String {
+    let mut out = tor(view);
+    line!(out);
+    if view.state == TorState::NotInstalled {
+        line!(
+            out,
+            "Your site needs no Tor. To add it: rusthost-engine tor install"
+        );
+    } else {
+        line!(
+            out,
+            "Settings, updates and more: rusthost-engine plugin show {}",
+            view.plugin
+        );
     }
     out
 }

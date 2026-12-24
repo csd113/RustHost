@@ -81,6 +81,7 @@ fn managed_launch(args: &CliArgs) -> Result<(Launch, InstanceLock)> {
             data_dir.display()
         ))
     })?;
+    let has_tor = crate::plugins::tor::is_known(&data_dir);
     if !exists {
         first_run::set_up(&data_dir, &settings_path, args.headless)?;
     }
@@ -90,6 +91,7 @@ fn managed_launch(args: &CliArgs) -> Result<(Launch, InstanceLock)> {
         config: Arc::new(config),
         data_dir,
         settings_path: Some(settings_path),
+        offer_tor: !exists && !has_tor,
     };
     Ok((launch, lock))
 }
@@ -110,6 +112,7 @@ fn one_shot_launch(dir: &Path, args: &CliArgs) -> Result<Launch> {
         config: Arc::new(config),
         data_dir,
         settings_path: None,
+        offer_tor: false,
     })
 }
 

@@ -112,6 +112,9 @@ fn first_run_headless_message(
         "Runtime directory: {}",
         display_path(&runtime_root(data_dir))
     );
+    out.push_str(
+        "Tor hosting is optional: rusthost-engine tor install adds it, --help says more\n",
+    );
     out.push_str("Starting server now...\n");
     out
 }

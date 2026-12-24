@@ -34,6 +34,7 @@ fn launch(
         config: Arc::new(config),
         data_dir: site.data_dir().to_path_buf(),
         settings_path: None,
+        offer_tor: false,
     })
 }
 
@@ -76,6 +77,7 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
         config,
         data_dir,
         settings_path: _,
+        offer_tor: _,
     } = launch(&dir, 1, None)?;
     let active = SiteSnapshot::prepare(&config, &data_dir)?;
     let replacement = SiteSnapshot::prepare(&config, &data_dir)?;

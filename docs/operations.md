@@ -17,7 +17,7 @@ Use the setup guide for common tasks. This reference covers deployment behavior 
 | `-h`, `--help` | Print usage |
 | `-V`, `--version` | Print version, profile, commit, and target |
 
-The words `plugin`, `source`, `package` and `job` start management commands; see [Plugins](#plugins).
+The words `plugin`, `tor`, `source`, `package` and `job` start management commands; see [Plugins](#plugins) and [Tor hosting](#tor-hosting).
 
 One-shot mode ignores managed settings (it warns if `--config` or `--data-dir` is also given), binds to `127.0.0.1`, enables directory listings, and disables file logging. It uses the resolved site's parent as its data root, so `runtime/` may be created there even though no settings file is written.
 
@@ -59,7 +59,7 @@ curl -i http://127.0.0.1:8080/ready
 
 `/health` returns `OK`; `/ready` returns `READY` after startup and active-directory checks succeed. Use the HTTPS endpoint when HTTP redirects are enabled. Readiness does not prove that the site is reachable from outside or that the certificate is trusted.
 
-The dashboard's Home, Logs, Doctor, Network, Site, Settings, Plugins, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
+The dashboard's Home, Logs, Doctor, Network, Site, Settings, Tor, Plugins, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
 
 `R` and SIGHUP prepare a new site snapshot, including favicon and custom error pages. Each request selects one complete generation, even on existing keep-alive connections. A failed scan keeps the previous generation. It cannot undo external file changes: retain old deployment directories until in-flight requests finish, and switch a stable symlink or equivalent when publishing a new tree. Editing files in place is not a filesystem snapshot.
 
@@ -98,6 +98,23 @@ rusthost-engine plugin disable thing
 | Logs | Standard error of a plugin goes to `runtime/logs/plugins/<id>.log`. RustHost cannot check what a plugin writes there |
 
 Only one RustHost can use a data directory. A second one stops with an explanation.
+
+## Tor hosting
+
+RustHost has no Tor code. The optional Arti plugin, `rusthost-arti`, publishes the same public site at a `.onion` address. It is a separate program with its own version and updates. [Setup](../SETUP.md#publish-the-site-over-tor) describes the installation.
+
+**There is no official release yet**, and this RustHost knows no official signing key. Until then, `tor install` works only with a source you add yourself, and package files work as for any plugin.
+
+| Topic | Behavior |
+| --- | --- |
+| Installation | `tor install` and the console's Tor page download the catalogues of your sources, choose the newest stable version for this computer, check it, and ask before they install it. Every source with a usable key must answer; otherwise nothing is installed. `N` in the console or Ctrl+C ends a download |
+| Status | `tor status` tells whether the plugin is installed and enabled, its version, state and address. `published` is what the plugin reports. RustHost does not visit the address, so it is no proof that visitors reach the site |
+| States | `starting`, `bootstrapping`, `publishing`, `published`, `reconnecting`, `stopping`, `stopped`, `failed`. An address that is shown before `published` does not work yet |
+| Management | The plugin is `rusthost-arti` in every `plugin` command: `enable`, `disable`, `restart`, `settings`, `update`, `remove`. The Tor page has the same actions |
+| Identity | The private key is in `plugins/rusthost-arti/state/`. Restarts, disabling, updates and removal keep it, and with it the address. `plugin delete-data` deletes it for good |
+| What visitors reach | The public site only. The plugin gets a private connection that leads nowhere else |
+| Failures | HTTP, HTTPS and all commands go on working. `tor status` shows the reason, and `plugin restart rusthost-arti` tries again |
+| Compatibility | A package names its platform and plugin protocol versions; this RustHost uses protocol 1. Others are refused before anything changes |
 
 ## Exposure and HTTP behavior
 

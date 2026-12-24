@@ -29,6 +29,7 @@ pub use crate::plugins::{
     plugin::PluginState,
     settings::{SettingChange, SettingView},
     sources::SourceView,
+    tor::{TorState, TorView, install_request as tor_install_request},
     views::{
         AvailablePlugin, Change, DependencyView, Dependent, FoundPackage, InstallResult, Overview,
         PackageView, Plan, PluginDetails, PluginView, SourceCheck,
@@ -39,6 +40,7 @@ use crate::{
     plugins::{
         engine::{Engine, Environment, SiteIngress},
         failure::{Result, code, failed, refuse},
+        install::{blocking, unless_cancelled},
         manage::Manager,
         monitor,
     },
@@ -110,6 +112,8 @@ pub enum Request {
     },
     Usage(PackageId),
     Report(PackageId),
+    /// How Tor hosting is doing. The other actions apply to its plugin.
+    Tor,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +137,7 @@ pub enum Response {
     Checked(Vec<SourceCheck>),
     Usage(Usage),
     Report(String),
+    Tor(TorView),
 }
 
 /// What an instance sends back over its control socket.
@@ -170,7 +175,8 @@ impl Management {
     }
 
     /// Do what `request` asks. A change that has begun is finished even if the
-    /// caller stops waiting; only a call is cancelled by `cancel`.
+    /// caller stops waiting. `cancel` ends a call, a download and the preparation
+    /// of an installation, which change nothing that is installed.
     ///
     /// # Errors
     /// Returns a stable code and a sentence for the operator.
@@ -207,7 +213,10 @@ async fn handle(
             .details(&id)
             .map(|details| Response::Plugin(Box::new(details))),
         Request::Available => Ok(Response::Available(manager.available())),
-        Request::Prepare(request) => manager.prepare(request, progress).await.map(Response::Plan),
+        Request::Prepare(request) => manager
+            .prepare(request, progress, &cancel)
+            .await
+            .map(Response::Plan),
         Request::Commit(request) => manager
             .commit(request, progress)
             .await
@@ -260,13 +269,19 @@ async fn handle(
             .change_source_key(&name, key)
             .map(|_old| Response::Done),
         Request::RevokeKey(key) => manager.sources().revoke(key).map(done),
-        Request::CheckUpdates { source } => manager
-            .check_sources(source.as_deref())
-            .await
-            .map(Response::Checked),
+        Request::CheckUpdates { source } => {
+            unless_cancelled(&cancel, manager.check_sources(source.as_deref()))
+                .await
+                .map(Response::Checked)
+        }
         Request::Monitor { id, enabled } => manager.set_monitor(&id, enabled).await.map(done),
         Request::Usage(id) => manager.usage(&id).map(Response::Usage),
         Request::Report(id) => manager.report(&id).map(Response::Report),
+        // Asked every second, and it reads files.
+        Request::Tor => {
+            let manager = Arc::clone(manager);
+            blocking(move || manager.tor()).await.map(Response::Tor)
+        }
     }
 }
 

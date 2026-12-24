@@ -10,13 +10,14 @@
 ./rusthost-engine --data-dir ./rusthost-data
 ```
 
-The first run creates `settings.toml` and a starter page. You own those two; RustHost manages everything in `runtime/`, which is never served. Its subdirectories appear when a service first needs them:
+The first run creates `settings.toml` and a starter page. You own those two; RustHost manages everything in `plugins/` and `runtime/`, which are never served. Its subdirectories appear when a service first needs them:
 
 ```text
 rusthost-data/
   settings.toml          your configuration
   site/                  your public files
     index.html
+  plugins/               optional plugins, their settings and private state
   runtime/
     logs/                rusthost.log, access.log and rotated copies
     tls/
@@ -61,7 +62,7 @@ The path must stay inside the site folder. The file type decides the address: an
 ./rusthost-engine --data-dir ./rusthost-data --headless
 ```
 
-Use this with a service manager or remote shell. Stop with Ctrl+C or your service manager's normal stop signal. Use a writable data directory and keep one instance per directory.
+Use this with a service manager or remote shell. This way never asks anything and installs no plugin. Stop with Ctrl+C or your service manager's normal stop signal. Use a writable data directory and keep one instance per directory.
 
 ## Enable HTTPS
 
@@ -92,6 +93,29 @@ Both paths must stay within the data directory, and each file must be at most 1 
 To use the standard ports, set `port = 443` under `[tls]`. To send plain HTTP visitors to HTTPS, also set `redirect_http = true` and `http_port = 80`. The redirect then replaces the normal HTTP listener. It accepts only host names covered by the certificate, plus the bind address and loopback names. Ports below 1024 may need OS privileges or port forwarding.
 
 RustHost does not request or renew certificates. Use a separate ACME client or a TLS-terminating proxy, and restart RustHost after each renewal.
+
+## Publish the site over Tor
+
+This is optional and needs the Arti plugin, a separate program. The first start of the dashboard offers it: **Install Arti plugin to enable Tor hosting (recommended)**. Press `Y` to look for it or `N` to skip. Skipping contacts nobody, and the offer stays in the menu under Tor.
+
+There is no official release of the plugin yet, so `Y` currently ends with that explanation. With a signed catalogue from a publisher you trust, or a package file, you can install it already:
+
+```sh
+./rusthost-engine source add <owner/repo> --key <public key>
+./rusthost-engine tor install
+```
+
+```sh
+./rusthost-engine plugin install ./rusthost-arti-<version>-<target>.rhp
+```
+
+The second way needs no network. Both show what the plugin may do and ask before they install it, also while RustHost runs. Then watch the first connection, which usually takes a minute or two:
+
+```sh
+./rusthost-engine tor status
+```
+
+Your site needs no other change: the plugin publishes the files that RustHost serves over HTTP. If the site must stay anonymous, keep `bind` at `127.0.0.1` and check that your pages do not name you. More in the [operations reference](docs/operations.md#tor-hosting).
 
 ## Troubleshoot
 

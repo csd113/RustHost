@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use super::{
     pages::{
         Page, doctor::DoctorPage, help::HelpPage, plugins::PluginsPage, settings::SettingsPage,
-        site::SitePage,
+        site::SitePage, tor::TorPage,
     },
     reports::Report,
 };
@@ -66,6 +66,7 @@ pub struct ConsoleState {
     pub site: SitePage,
     pub settings: SettingsPage,
     pub plugins: PluginsPage,
+    pub tor: TorPage,
     pub help: HelpPage,
 }
 
@@ -75,6 +76,12 @@ impl ConsoleState {
             .get(self.menu.index())
             .copied()
             .unwrap_or(Page::Home)
+    }
+
+    /// Offer Tor hosting on the first start. It runs nothing by itself.
+    pub const fn offer_tor(&mut self) {
+        self.tor.is_setup = true;
+        self.screen = Screen::Page(Page::Tor);
     }
 
     pub fn visible_message(&self) -> Option<&str> {

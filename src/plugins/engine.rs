@@ -84,7 +84,12 @@ impl Engine {
     /// Read what is installed and undo interrupted updates. Starts nothing.
     ///
     /// Blocking: it checks every installed file.
-    pub fn open(environment: Environment) -> Result<Arc<Self>> {
+    pub fn open(mut environment: Environment) -> Result<Arc<Self>> {
+        // Plugins run in a folder of their own, where a relative path leads
+        // somewhere else.
+        environment.data_dir = std::path::absolute(&environment.data_dir).map_err(failed(
+            "The path of the data directory could not be resolved",
+        ))?;
         let data_dir = &environment.data_dir;
         let config = &environment.config;
         let cache = layout::plugin_cache(data_dir);

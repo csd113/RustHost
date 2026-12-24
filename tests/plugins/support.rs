@@ -64,6 +64,7 @@ pub struct Package {
     id: String,
     manifest: String,
     process: String,
+    protocol: u32,
 }
 
 impl Package {
@@ -102,6 +103,7 @@ impl Package {
         Self {
             id: id.to_owned(),
             process: "executable = \"bin/test-plugin\"\n".to_owned(),
+            protocol: 1,
             manifest: format!("version = \"{version}\"\n\u{0}{manifest}"),
         }
     }
@@ -129,13 +131,19 @@ impl Package {
         self
     }
 
+    /// Speaks another version of the plugin protocol only.
+    pub const fn protocol(mut self, protocol: u32) -> Self {
+        self.protocol = protocol;
+        self
+    }
+
     fn manifest(&self) -> String {
         let (version, rest) = self.manifest.split_once('\u{0}').unwrap_or_default();
         format!(
             "format = 1\nid = \"{0}\"\nname = \"{0}\"\n{version}description = \"A test plugin\"\n\
              license = \"MIT\"\nsettings = \"schemas/settings.json\"\n\
-             [compatibility]\nprotocol = [1]\n[process]\n{1}{rest}",
-            self.id, self.process
+             [compatibility]\nprotocol = [{2}]\n[process]\n{1}{rest}",
+            self.id, self.process, self.protocol
         )
     }
 }
@@ -283,10 +291,13 @@ impl Scratch {
 
     fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(PROGRAM);
-        // Management commands take the option after their own words.
+        // Management commands take the option after their own words. The path is
+        // relative because plugins, which run in another folder, must work then
+        // too.
         command
+            .current_dir(&self.folder)
             .args(arguments)
-            .args(["--data-dir", &self.path("data")])
+            .args(["--data-dir", "data"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

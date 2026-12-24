@@ -6,6 +6,7 @@ use super::ui;
 use crate::{
     config::Config,
     logging,
+    management::{TorState, TorView},
     runtime::{
         address,
         metrics::{MetricsSnapshot, format_bytes, format_uptime},
@@ -20,6 +21,7 @@ pub fn render_dashboard(
     metrics: MetricsSnapshot,
     config: &Config,
     data_dir: &Path,
+    tor: Option<&TorView>,
 ) -> String {
     let mut out = String::with_capacity(1_024);
     ui::push_header(&mut out, &config.identity.instance_name);
@@ -27,6 +29,9 @@ pub fn render_dashboard(
     // ── Status ───────────────────────────────────────────────────────────────
     let _ = writeln!(out, "{}\r", ui::bold("Status"));
     render_listener_status(&mut out, status);
+    if let Some(tor) = tor {
+        let _ = writeln!(out, " Tor : {}\r", tor_status(tor));
+    }
     if let Some(message) = message {
         let _ = writeln!(out, " Status : {}\r", ui::yellow(message));
     }
@@ -40,6 +45,12 @@ pub fn render_dashboard(
     if let Some(bound) = status.https.bound_addr() {
         let url = ui::green(&address::https_url(bound));
         let _ = writeln!(out, " HTTPS : {url}\r");
+    }
+    if let Some((tor, address)) = tor.and_then(|tor| Some((tor, tor.onion_address.as_ref()?)))
+        && tor.state == TorState::Published
+    {
+        let url = ui::green(&format!("http://{address}"));
+        let _ = writeln!(out, " Tor : {url}\r");
     }
     out.push_str("\r\n");
     // ── Site ─────────────────────────────────────────────────────────────────
@@ -97,6 +108,17 @@ fn listener_status(status: &ListenerStatus) -> String {
         ListenerStatus::Draining => ui::yellow("DRAINING"),
         ListenerStatus::Stopped => ui::dim("STOPPED"),
         ListenerStatus::Failed(reason) => ui::red(&format!("FAILED ({reason})")),
+    }
+}
+
+/// What the plugin says, so it is never shown as something `RustHost` checked.
+fn tor_status(tor: &TorView) -> String {
+    let label = tor.state.label();
+    match tor.state {
+        TorState::NotInstalled | TorState::Disabled | TorState::Stopped => ui::dim(label),
+        TorState::Published => ui::green(&format!("{label} (says the plugin)")),
+        TorState::Failed => ui::red(label),
+        _ => ui::yellow(label),
     }
 }
 

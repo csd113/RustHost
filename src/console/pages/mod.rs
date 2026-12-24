@@ -6,6 +6,7 @@ pub mod network;
 pub mod plugins;
 pub mod settings;
 pub mod site;
+pub mod tor;
 
 use std::{fmt::Write as _, sync::OnceLock, time::Instant};
 
@@ -19,18 +20,20 @@ pub enum Page {
     Network,
     Site,
     Settings,
+    Tor,
     Plugins,
     Help,
 }
 
 impl Page {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Home,
         Self::Logs,
         Self::Doctor,
         Self::Network,
         Self::Site,
         Self::Settings,
+        Self::Tor,
         Self::Plugins,
         Self::Help,
     ];
@@ -43,6 +46,7 @@ impl Page {
             Self::Network => "Network",
             Self::Site => "Site",
             Self::Settings => "Settings",
+            Self::Tor => "Tor",
             Self::Plugins => "Plugins",
             Self::Help => "Help",
         }
@@ -56,6 +60,7 @@ impl Page {
             Self::Network => "Inspect bind addresses, ports, HTTPS, and local reachability.",
             Self::Site => "Inspect the active site and the files a reload would pick up.",
             Self::Settings => "Review runtime settings and configuration choices.",
+            Self::Tor => "Publish the site as an onion service, with the optional Arti plugin.",
             Self::Plugins => "Install, update, configure and switch plugins.",
             Self::Help => "Find RustHost console help and command guidance.",
         }

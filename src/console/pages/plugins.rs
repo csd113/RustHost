@@ -107,9 +107,13 @@ pub struct PluginsPage {
     entry: Option<Entry>,
     /// Shown while something is running. Only one action runs at a time.
     busy: Option<String>,
+    /// Ends the running action, if that is possible without leaving half of it.
+    cancel: Option<CancellationToken>,
     message: Option<String>,
     viewport: Viewport,
 }
+
+const BUSY: &str = "Please wait until the current action has finished.";
 
 enum Row<'a> {
     Installed(&'a PluginView),
@@ -120,6 +124,21 @@ enum Row<'a> {
 impl PluginsPage {
     pub const fn is_typing(&self) -> bool {
         self.entry.is_some()
+    }
+
+    /// Whether a question waits for an answer, wherever it is shown.
+    pub const fn is_asking(&self) -> bool {
+        matches!(self.view, View::Plan(_) | View::Question(_, _))
+    }
+
+    /// End a download or another action that can be ended.
+    pub fn cancel(&mut self) -> bool {
+        let Some(cancel) = self.cancel.take() else {
+            return false;
+        };
+        cancel.cancel();
+        self.busy = Some("Cancelling".to_owned());
+        true
     }
 
     fn rows(&self) -> Vec<Row<'_>> {
@@ -143,11 +162,17 @@ impl PluginsPage {
         })
     }
 
-    fn start(&mut self, what: &str, request: Request) -> Action {
+    /// Begin an action, unless one is running.
+    pub fn start(&mut self, what: &str, request: Request) -> Action {
         if self.busy.is_some() {
-            self.message = Some("Please wait until the current action has finished.".to_owned());
+            self.message = Some(BUSY.to_owned());
             return Action::None;
         }
+        let can_end = matches!(
+            request,
+            Request::Prepare(_) | Request::CheckUpdates { source: _ }
+        );
+        self.cancel = can_end.then(CancellationToken::new);
         self.busy = Some(what.to_owned());
         self.message = None;
         Action::Manage(request)
@@ -165,6 +190,9 @@ impl PluginsPage {
 
     /// `None` means the page does not use this key.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if key == KeyEvent::Cancel && !self.is_asking() && self.cancel() {
+            return Some(Action::None);
+        }
         let action = match &self.view {
             View::List => return self.handle_list_key(key),
             View::Details(_) => return self.handle_details_key(key),
@@ -203,6 +231,8 @@ impl PluginsPage {
                     };
                     self.start("Cancelling", request)
                 }
+                // It must not reload the site behind the operator's back.
+                KeyEvent::Reload => return Some(Action::None),
                 key => return self.scroll(key),
             },
             View::Question(_, request) => match key {
@@ -216,6 +246,17 @@ impl PluginsPage {
         };
         self.show(View::List);
         Some(action)
+    }
+
+    /// Ask before an action. Not while another one runs: its outcome could take
+    /// the place of the question just before the operator answers.
+    fn ask(&mut self, question: String, request: Request) -> Action {
+        if self.busy.is_some() {
+            self.message = Some(BUSY.to_owned());
+        } else {
+            self.show(View::Question(question, request));
+        }
+        Action::None
     }
 
     fn show(&mut self, view: View) {
@@ -308,8 +349,7 @@ impl PluginsPage {
                     id,
                     confirmed: true,
                 };
-                self.show(View::Question(question, request));
-                return Some(Action::None);
+                return Some(self.ask(question, request));
             }
             KeyEvent::Char('e') if view.enabled => (
                 "Disabling",
@@ -337,8 +377,7 @@ impl PluginsPage {
                     id,
                     confirmed: true,
                 };
-                self.show(View::Question(question, request));
-                return Some(Action::None);
+                return Some(self.ask(question, request));
             }
             _ => return None,
         };
@@ -389,8 +428,42 @@ impl PluginsPage {
         }
     }
 
+    /// What is typed, running or to be read, above the keys of a page.
+    pub fn footer(&self, controls: &str) -> String {
+        let mut footer = String::new();
+        if let Some(entry) = &self.entry {
+            let hidden = matches!(entry.purpose, Purpose::Secret(_, _));
+            let shown = if hidden {
+                "•".repeat(entry.text.chars().count())
+            } else {
+                entry.text.clone()
+            };
+            let _ = writeln!(footer, "{}: {shown}▏", text::printable(&entry.prompt));
+            ui::push_controls_footer(&mut footer, "[Enter] Save  [Esc] Cancel");
+            return footer;
+        }
+        if let Some(busy) = &self.busy {
+            let end = if self.cancel.is_some() {
+                "  [N] Cancel"
+            } else {
+                ""
+            };
+            let _ = writeln!(footer, "{}{end}", ui::dim(&format!("{busy}…")));
+        } else if let Some(message) = &self.message {
+            let _ = writeln!(footer, "{}", ui::yellow(message.trim_end()));
+        }
+        ui::push_controls_footer(&mut footer, controls);
+        footer
+    }
+
+    /// Show why an action could not even begin.
+    pub fn explain(&mut self, error: &CallError) {
+        self.message = Some(text::printable(&error.message));
+    }
+
     fn finish(&mut self, outcome: Result<Response, CallError>) {
         self.busy = None;
+        self.cancel = None;
         match outcome {
             Ok(Response::Plan(plan)) => self.show(View::Plan(plan)),
             Ok(Response::Installed(_) | Response::Checked(_)) => {
@@ -402,7 +475,7 @@ impl PluginsPage {
                 self.message = Some("Restart the plugin to use the new value.".to_owned());
             }
             Ok(_) => {}
-            Err(error) => self.message = Some(text::printable(&error.message)),
+            Err(error) => self.explain(&error),
         }
     }
 }
@@ -462,11 +535,15 @@ pub fn run(console: &ConsoleHandle, management: Option<&Management>, request: Re
     let Some(management) = management.cloned() else {
         console.update(|state| {
             state.plugins.busy = None;
+            state.plugins.cancel = None;
             state.plugins.message = Some("Plugins are not available with --serve.".to_owned());
         });
         return;
     };
     let console = console.clone();
+    let cancel = console
+        .update(|state| state.plugins.cancel.clone())
+        .unwrap_or_default();
     let progress: ProgressSink = {
         let console = console.clone();
         Arc::new(move |stage, fraction| {
@@ -478,9 +555,19 @@ pub fn run(console: &ConsoleHandle, management: Option<&Management>, request: Re
         })
     };
     tokio::spawn(async move {
-        let outcome = management
-            .handle(request.clone(), progress, CancellationToken::new())
+        let mut outcome = management
+            .handle(request.clone(), Arc::clone(&progress), cancel.clone())
             .await;
+        // From here on it is too late to cancel. Until now it was not.
+        console.update(|state| state.plugins.cancel = None);
+        if let Ok(Response::Plan(plan)) = &outcome
+            && cancel.is_cancelled()
+        {
+            let discard = Request::Discard {
+                plan: plan.id.clone(),
+            };
+            outcome = management.handle(discard, progress, cancel).await;
+        }
         let opened = match request {
             Request::Plugin(id) => Some(id),
             _ => None,
@@ -518,6 +605,7 @@ async fn load(console: &ConsoleHandle, management: &Management, opened: Option<P
         Some(id) => load_details(management, id).await,
         None => None,
     };
+    super::tor::load(console, management).await;
     let overview = ask(management, Request::Plugins).await;
     let available = ask(management, Request::Available).await;
     console.update(|state| {
@@ -600,24 +688,7 @@ pub fn render(page: &mut PluginsPage, size: (u16, u16)) -> String {
         }
     };
 
-    let mut footer = String::new();
-    if let Some(entry) = &page.entry {
-        let hidden = matches!(entry.purpose, Purpose::Secret(_, _));
-        let shown = if hidden {
-            "•".repeat(entry.text.chars().count())
-        } else {
-            entry.text.clone()
-        };
-        let _ = writeln!(footer, "{}: {shown}▏", text::printable(&entry.prompt));
-        ui::push_controls_footer(&mut footer, "[Enter] Save  [Esc] Cancel");
-    } else {
-        if let Some(busy) = &page.busy {
-            let _ = writeln!(footer, "{}", ui::dim(&format!("{busy}…")));
-        } else if let Some(message) = &page.message {
-            let _ = writeln!(footer, "{}", ui::yellow(message.trim_end()));
-        }
-        ui::push_controls_footer(&mut footer, controls);
-    }
+    let footer = page.footer(controls);
     if let Some(row) = row {
         let space = usize::from(size.1).saturating_sub(footer.lines().count());
         page.viewport.reveal(row, space);

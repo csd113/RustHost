@@ -15,7 +15,7 @@ use crate::{
         keys::{Action, KeyEvent},
         pages,
         reports::ReportJobs,
-        state::StatusMessage,
+        state::{ConsoleState, StatusMessage},
     },
     logging,
     management::Management,
@@ -37,6 +37,8 @@ pub(super) struct Launch {
     pub(super) data_dir: PathBuf,
     /// Absent for `--serve`, which has no settings file.
     pub(super) settings_path: Option<PathBuf>,
+    /// Whether the console begins with the offer of Tor hosting.
+    pub(super) offer_tor: bool,
 }
 
 /// Run until `stop` resolves, the operator quits, or a required service fails.
@@ -96,6 +98,7 @@ async fn operate(
         config,
         data_dir,
         settings_path,
+        offer_tor,
     } = launch;
     let has_plugins = settings_path.is_some();
     let site = prepare_site(Arc::clone(&config), data_dir.clone()).await?;
@@ -119,11 +122,18 @@ async fn operate(
     services.start(&context).await?;
     let management = has_plugins.then(|| services.start_plugins(&context));
     let keys = if context.config.console.interactive {
-        Some(console::start(
-            console,
-            &context,
-            &mut services.console_tasks,
-        )?)
+        if offer_tor {
+            console.update(ConsoleState::offer_tor);
+        }
+        let keys = console::start(console, &context, &mut services.console_tasks)?;
+        if let Some(management) = &management {
+            services.console_tasks.spawn(pages::tor::follow(
+                console.clone(),
+                management.clone(),
+                context.shutdown.clone(),
+            ));
+        }
+        Some(keys)
     } else {
         None
     };

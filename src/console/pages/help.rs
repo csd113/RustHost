@@ -47,7 +47,8 @@ impl HelpTopic {
                 "rusthost-engine doctor",
                 "rusthost-engine doctor --data-dir ./rusthost-data",
                 "rusthost-engine plugin list",
-                "rusthost-engine --help lists every plugin command.",
+                "rusthost-engine tor status",
+                "rusthost-engine --help lists every command.",
             ],
             Self::NetworkAndHttps => &[
                 "Network shows what each listener is really bound to and a local connection check.",

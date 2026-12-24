@@ -21,15 +21,17 @@ use rusthost_package::{
     signature::PublisherKey,
     units::format_size,
 };
+use rusthost_plugin::protocol::PROTOCOL;
 use serde::{Deserialize, Serialize};
 use tokio::task::spawn_blocking;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     endpoint::random_name,
     engine::Entry,
     failure::{
-        CONFLICT, NOT_FOUND, NOT_TRUSTED, PACKAGE_INVALID, Result, SETTINGS_INVALID, code, failed,
-        invalid_package, refuse,
+        CONFLICT, CallError, NOT_FOUND, NOT_TRUSTED, PACKAGE_INVALID, Result, SETTINGS_INVALID,
+        code, failed, invalid_package, refuse,
     },
     manage::Manager,
     platform,
@@ -73,6 +75,9 @@ pub struct PrepareRequest {
     /// Optional dependencies to install as well.
     #[serde(default)]
     pub with: BTreeSet<PackageId>,
+    /// Download the catalogues first, instead of using what is known already.
+    #[serde(default)]
+    pub refresh: bool,
     /// A publisher the operator trusts from now on, to accept its files.
     #[serde(default)]
     pub trust_key: Option<PublisherKey>,
@@ -294,6 +299,35 @@ fn same_publisher(
     }
 }
 
+/// Why no catalogue has a version of `id` to install.
+fn not_offered(
+    id: &PackageId,
+    present: Option<&Present>,
+    offers: &[Offer],
+    refreshed: bool,
+) -> CallError {
+    let is_listed = offers
+        .iter()
+        .any(|offer| offer.catalogue.plugins.iter().any(|entry| entry.id == *id));
+    let reason = match present {
+        Some(present) => format!(
+            "{id} {} is the newest version known from its publisher",
+            present.version
+        ),
+        None if is_listed => format!(
+            "no stable version of {id} is offered for this computer ({}, plugin protocol {PROTOCOL})",
+            platform::main_target()
+        ),
+        None => format!("no trusted source offers {id}"),
+    };
+    let advice = if refreshed {
+        ""
+    } else {
+        "; check for updates first"
+    };
+    refuse(NOT_FOUND, format!("{reason}{advice}"))
+}
+
 /// Whether `candidate` may replace what is installed.
 fn check_replacement(candidate: &Candidate, entry: &Entry, sources: &Sources) -> Result<()> {
     let (id, record) = (&candidate.id, &entry.record);
@@ -323,6 +357,23 @@ fn check_replacement(candidate: &Candidate, entry: &Entry, sources: &Sources) ->
         ));
     }
     Ok(())
+}
+
+/// Wait for `download` until the operator cancels. Only for work that changes
+/// nothing and may be dropped at any time.
+pub async fn unless_cancelled<T>(
+    cancel: &CancellationToken,
+    download: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(cancelled()),
+        outcome = download => outcome,
+    }
+}
+
+fn cancelled() -> CallError {
+    refuse(code::CANCELLED, "cancelled; nothing was installed")
 }
 
 /// Run blocking file work on its own thread.
@@ -436,8 +487,17 @@ pub fn dependency_views<'a>(
 
 impl Manager {
     /// Check everything the operator wants to install, with its dependencies.
-    pub async fn prepare(self: &Arc<Self>, request: PrepareRequest, phase: Phase) -> Result<Plan> {
+    /// Cancelling deletes what was downloaded.
+    pub async fn prepare(
+        self: &Arc<Self>,
+        request: PrepareRequest,
+        phase: Phase,
+        cancel: &CancellationToken,
+    ) -> Result<Plan> {
         self.discard_old();
+        if request.refresh {
+            self.refresh(&request.wanted, &phase, cancel).await?;
+        }
         phase("Checking packages".to_owned(), None);
         let trust_key = request.trust_key.clone();
         let manager = Arc::clone(self);
@@ -457,7 +517,7 @@ impl Manager {
             let opened = files.remove(&candidate.id);
             let download = staging.0.join(format!("{}.{EXTENSION}", candidate.id));
             if opened.is_none() {
-                self.download(&candidate, &download, &phase).await?;
+                unless_cancelled(cancel, self.download(&candidate, &download, &phase)).await?;
             }
             phase(
                 format!("Checking {} {}", candidate.id, candidate.version),
@@ -479,6 +539,9 @@ impl Manager {
                 })
             });
             staged.push(checked.await?);
+        }
+        if cancel.is_cancelled() {
+            return Err(cancelled());
         }
         let entries = self.engine.entries();
         let planned: Vec<&Candidate> = staged.iter().map(|staged| &staged.candidate).collect();
@@ -545,13 +608,7 @@ impl Manager {
                     let current = present.get(id);
                     let found = newest(id, source.as_deref(), current, &offers, &sources)?;
                     found.cloned().ok_or_else(|| {
-                        let reason = current.map_or_else(
-                            || format!("no downloaded catalogue offers {id} for this computer"),
-                            |current| {
-                                format!("{id} {} is the newest version known", current.version)
-                            },
-                        );
-                        refuse(NOT_FOUND, format!("{reason}; check for updates first"))
+                        not_offered(id, current, &sources.offers(), request.refresh)
                     })?
                 }
             };

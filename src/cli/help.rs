@@ -64,6 +64,12 @@ PLUGINS:
     job list                         Running and recent jobs
     job cancel|retry <number>
 
+TOR HOSTING (needs the optional Arti plugin):
+    tor status                       Whether the site is published, and where
+    tor install                      Download the newest Arti plugin from your
+                                     sources, show what it may do, and install
+    The plugin is then managed with the plugin commands above.
+
 SOURCES AND PACKAGES:
     source list
     source add <owner/repo|url> --key <public key> [--name <name>]

@@ -1,4 +1,4 @@
-//! `plugin`, `source`, `package` and `job`: words to actions.
+//! `plugin`, `tor`, `source`, `package` and `job`: words to actions.
 //!
 //! Unknown words and options are refused, never ignored.
 
@@ -6,7 +6,9 @@ use std::{collections::BTreeSet, path::PathBuf, str::FromStr};
 
 use rusthost::{
     lifecycle::CliArgs,
-    management::{CallRequest, InputFile, PrepareRequest, Request, SettingChange, Wanted},
+    management::{
+        CallRequest, InputFile, PrepareRequest, Request, SettingChange, Wanted, tor_install_request,
+    },
 };
 use rusthost_package::{id::PackageId, manifest::HostCapability, plugin::EXTENSION};
 
@@ -48,7 +50,7 @@ pub struct Parsed {
 
 /// Words that start a management command.
 pub fn is_command(word: &str) -> bool {
-    matches!(word, "plugin" | "source" | "package" | "job")
+    matches!(word, "plugin" | "tor" | "source" | "package" | "job")
 }
 
 /// The words after a command, sorted by kind.
@@ -280,6 +282,8 @@ fn command(words: &mut Words) -> Result<Command, ArgError> {
         }
         "plugin usage" => Request::Usage(words.id()?),
         "plugin report" => Request::Report(words.id()?),
+        "tor status" => Request::Tor,
+        "tor install" => return install_tor(words).map(Command::Install),
         "source list" => Request::Sources,
         "source add" => {
             let location = words.next("owner/repo or the address of a catalogue")?;
@@ -374,6 +378,16 @@ fn install(words: &mut Words) -> Result<Install, ArgError> {
             None => return Ok(install),
         }
     }
+}
+
+fn install_tor(words: &mut Words) -> Result<Install, ArgError> {
+    let mut install = choices(words)?;
+    install.no_enable = words.flag("--no-enable");
+    let request =
+        tor_install_request().map_err(|error| ArgError::InvalidValue(error.to_string()))?;
+    install.request.wanted = request.wanted;
+    install.request.refresh = request.refresh;
+    Ok(install)
 }
 
 fn settings(words: &mut Words) -> Result<Request, ArgError> {

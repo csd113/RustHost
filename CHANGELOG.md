@@ -14,6 +14,8 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 ### Added
 
 - **Plugins.** Optional native programs, packaged as `.rhp` files, can be installed, updated, configured and called from the command line and the console's new Plugins page, offline or from signed catalogues. Failed updates are undone, and a failing plugin does not affect the site. No official plugin has been released yet. See [operations](docs/operations.md#plugins).
+- **Tor hosting with the optional Arti plugin.** The first start of the dashboard offers to install it, a new Tor page and `tor status` show how it is doing, and `tor install` downloads the newest version from your sources. Nothing is downloaded without a yes. There is no official release of the plugin yet. See [operations](docs/operations.md#tor-hosting).
+- Downloads of plugins and catalogues can be cancelled.
 - The crates `rusthost-package`, with the packaging tool `rusthost-pack`, and `rusthost-plugin`, the plugin protocol and Rust SDK.
 - `[plugins]` and `[packages]` limits in `settings.toml`.
 - `[server] response_idle_secs`: how long a visitor may take nothing of a response, 60 seconds by default.

@@ -1,24 +1,33 @@
 //! What an operator can do with plugins, independent of any interface.
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+};
 
 use rusthost_package::{
     Error as PackageError, Problems, id::PackageId, plugin::PluginPackage, signature::PublisherKey,
 };
+use tokio_util::sync::CancellationToken;
 
 use super::{
     engine::{Engine, Entry},
     failure::{
-        CONFLICT, NOT_FOUND, Result, SETTINGS_INVALID, code, failed, invalid_package, refuse,
+        CONFLICT, CallError, NOT_FOUND, Result, SETTINGS_INVALID, code, failed, invalid_package,
+        refuse,
     },
     fetch::Fetcher,
-    install::{Prepared, blocking, candidates, dependency_views, installed, newest},
+    install::{
+        Phase, Prepared, Wanted, blocking, candidates, dependency_views, installed, newest,
+        unless_cancelled,
+    },
     monitor::{self, Usage},
     platform,
     plugin::{Plugin, lock},
     settings::{SettingChange, SettingView, SettingsFile, is_secret},
     sources::{self, SourceView, Sources},
     store::Approvals,
+    tor::{self, TorView},
     views::{
         AvailablePlugin, Dependent, FoundPackage, OperationView, Overview, PackageView,
         PluginDetails, PluginView, SourceCheck, plain_text, trust_label,
@@ -342,6 +351,67 @@ impl Manager {
         self.sources().accept(name, &bytes, &signature)
     }
 
+    /// Download the catalogues that `wanted` may come from.
+    ///
+    /// One that cannot be read stops the installation: without it, another
+    /// publisher could look like the only one. A source without a usable key
+    /// offers nothing, so it is not contacted and only matters if it is the last.
+    pub async fn refresh(
+        &self,
+        wanted: &[Wanted],
+        phase: &Phase,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let known = self.sources().names();
+        let mut names = BTreeSet::new();
+        for wanted in wanted {
+            let Wanted::Plugin { id, source } = wanted else {
+                continue;
+            };
+            let installed = self.engine.installed(id).ok();
+            let current = installed
+                .and_then(|entry| entry.record.source)
+                .filter(|name| known.contains(name));
+            match source.clone().or(current) {
+                Some(name) => drop(names.insert(name)),
+                None => names.extend(known.iter().cloned()),
+            }
+        }
+        let explain = |source: &str, mut error: CallError| {
+            error.message = format!("{source}: {}", error.message);
+            error
+        };
+        let mut unusable = None;
+        let mut is_checked = false;
+        for name in names {
+            let address = self.sources().address(&name);
+            if let Err(error) = address {
+                unusable.get_or_insert_with(|| explain(&name, error));
+                continue;
+            }
+            phase(format!("Downloading the catalogue of {name}"), None);
+            unless_cancelled(cancel, self.check_source(&name))
+                .await
+                .map_err(|error| explain(&name, error))?;
+            is_checked = true;
+        }
+        match unusable {
+            Some(error) if !is_checked => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// How Tor hosting is doing.
+    pub fn tor(&self) -> Result<TorView> {
+        let id = tor::plugin_id()?;
+        let Ok(entry) = self.engine.installed(&id) else {
+            return Ok(TorView::not_installed(id));
+        };
+        let plugin = self.view(&entry, &self.sources(), None);
+        let status = entry.plugin.ok().and_then(|plugin| plugin.health().status);
+        Ok(TorView::new(plugin, status.as_ref()))
+    }
+
     /// Accept a new key for a source. Returns the old one.
     pub fn change_source_key(&self, name: &str, key: PublisherKey) -> Result<PublisherKey> {
         self.sources().change_key(name, key)
@@ -540,7 +610,7 @@ pub fn inspect(
         operations: manifest
             .operations
             .iter()
-            .map(|operation| OperationView::new(operation, &std::collections::BTreeSet::new()))
+            .map(|operation| OperationView::new(operation, &BTreeSet::new()))
             .collect(),
         host: manifest.host.clone(),
         dependencies: manifest

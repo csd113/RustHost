@@ -1,6 +1,6 @@
 # Application and plugin platform specification
 
-> **Status: approved design. Checkpoint 1 is implemented** ([#62](https://github.com/csd113/RustHost/issues/62)): packages, plugins and their management from the command line and the terminal console. Applications, the web console and every production plugin do not exist yet. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions are listed in [section 14](#14-approved-decisions).
+> **Status: approved design. Checkpoint 1 ([#62](https://github.com/csd113/RustHost/issues/62)) and the core part of checkpoint 2 ([#68](https://github.com/csd113/RustHost/issues/68)) are implemented**: packages, plugins and their management from the command line and the terminal console, and Tor hosting through the Arti plugin. Applications, the web console and official, signed plugin releases do not exist yet. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions are listed in [section 14](#14-approved-decisions).
 
 This document defines how RustHost packages and runs web applications (`.rha`), how it installs and supervises native plugins (`.rhp`), and the one contract that connects them. It covers [#58](https://github.com/csd113/RustHost/issues/58) (runtime), [#62](https://github.com/csd113/RustHost/issues/62) (plugins), [#64](https://github.com/csd113/RustHost/issues/64) (application packages), [#39](https://github.com/csd113/RustHost/issues/39) (administration) and [#68](https://github.com/csd113/RustHost/issues/68) (Arti).
 
@@ -1043,7 +1043,7 @@ A GitHub repository `owner/repo` maps to `catalogue/catalogue.json` and `catalog
 - `host` and `plugins` list the same entries, with the same keys, as `[[host]]` and `[[plugins]]` in the plugin manifest. If the downloaded manifest differs, the package is refused.
 - Unknown fields are ignored, so an older host can read a newer catalogue. An unknown `format` is refused.
 - An invalid entry is reported and skipped. An invalid signature rejects the whole file and keeps the last good copy.
-- RustHost contacts a source only when the operator presses **Check for Plugin Updates** or installs something. Requests carry no identifier. Results are cached per source and shown with their age.
+- RustHost contacts a source only when the operator presses **Check for Plugin Updates** or installs something. An installation can ask for the newest catalogues first, as the Tor setup does. If a source with a usable key then cannot be read, nothing is installed, because another publisher could look like the only one that offers the plugin. Requests carry no identifier. Results are cached per source and shown with their age.
 - Release notes are rendered as plain text or a safe Markdown subset, with no remote content.
 
 ### 10.3 Trust rules
@@ -1155,6 +1155,7 @@ Core gets one internal management service. The CLI, the TUI and the administrati
 | Packages | build, inspect, validate (both formats; build is `.rha` only) |
 | Application | status, install, approve, update, remove, delete data, settings (read, validate, save, reset) |
 | Plugins | list, install, enable, disable, update, remove, restart, call, settings (read, validate, save, reset), secrets, dependency impact |
+| Tor hosting | status, install; everything else as for any plugin |
 | Sources and keys | list, add, remove, check for updates, revoke a key locally |
 | Jobs | list, cancel, retry |
 | Monitoring | enable, read, create report |
@@ -1258,7 +1259,7 @@ Monitoring is off by default and local. When enabled for a plugin, core samples 
 - It answers only requests whose `Host` is a loopback name or a configured address, which stops DNS-rebinding pages from reaching it. State-changing requests, login included, also need an `Origin` on that list, port included, or a token. `SameSite` is not enough, because a page on the site's port is the same site as the console's port.
 - It works with every plugin disabled and the application `unavailable`.
 - `admin`/`admin` works on loopback only.
-- First-run setup offers **"Install Arti plugin to enable Tor hosting (recommended)"**. This prompt is the one place where core names a plugin. The ID is looked up in the official catalogue like any other, and skipping needs no network.
+- First-run setup offers **"Install Arti plugin to enable Tor hosting (recommended)"**. The terminal console does so on its Tor page, which later shows the state. Tor hosting is the one place where core names a plugin: its ID, and the fields `phase`, `onion_address` and `bootstrap_percent` of its status. The ID is looked up in the catalogues like any other, and skipping needs no network.
 
 ---
 
@@ -1384,6 +1385,6 @@ Approved by Connor on 2026-12-24. No design question is open. Measurements at th
 | Operation discovery | From the manifest only, so operations can be inspected and approved before anything runs | 8.3 |
 | Data deletion | Only after the application is removed | 7.5 |
 | `.rha` builder | Builds unsigned packages. `rusthost-pack` signs, away from servers | 11.2 |
-| First-run prompt | Core names `rusthost-arti` once, as #68 requires, and no other plugin | 11.5 |
+| Tor hosting | Core names `rusthost-arti` once, for the first-run prompt and the Tor status, as #68 requires, and no other plugin | 11.5 |
 
 **Left out of the first release on purpose:** several applications per instance, a marketplace, JavaScript or other runtimes, SDKs in other languages, shared memory, background update checks, automatic key rotation, WebSockets and server-sent events, outbound HTTP from applications, downgrades, and hard CPU or memory ceilings for plugins.

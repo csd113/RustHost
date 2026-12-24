@@ -1,6 +1,6 @@
 //! What each key means on each screen.
 
-use crate::management::Request;
+use crate::management::{Request, tor_install_request};
 
 use super::{
     pages::Page,
@@ -162,7 +162,7 @@ impl ConsoleState {
             Page::Network => self.network.is_none(),
             Page::Site => self.site.report.is_none(),
             Page::Settings => self.settings.favicon.is_none(),
-            Page::Home | Page::Logs | Page::Plugins | Page::Help => false,
+            Page::Home | Page::Logs | Page::Tor | Page::Plugins | Page::Help => false,
         };
         ReportRequest::for_page(page)
             .filter(|_| missing)
@@ -173,6 +173,9 @@ impl ConsoleState {
     fn handle_page_key(&mut self, page: Page, key: KeyEvent) -> Option<Action> {
         if page == Page::Plugins {
             return self.plugins.handle_key(key);
+        }
+        if page == Page::Tor {
+            return self.handle_tor_key(key);
         }
         if key == KeyEvent::Reload {
             // Pages without a report have nothing to refresh, and [R] there
@@ -193,5 +196,61 @@ impl ConsoleState {
             _ => return None,
         }
         Some(Action::None)
+    }
+
+    fn handle_tor_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if self.plugins.is_asking() {
+            return self.plugins.handle_key(key);
+        }
+        if key == KeyEvent::Cancel && self.plugins.cancel() {
+            return Some(Action::None);
+        }
+        let is_offering = self.tor.is_offering();
+        let installed = self.tor.installed();
+        let installed = installed.map(|view| (view.plugin.clone(), view.enabled));
+        match (key, installed) {
+            (KeyEvent::NavigateUp, _) => self.tor.viewport.up(),
+            (KeyEvent::NavigateDown, _) => self.tor.viewport.down(),
+            (KeyEvent::Cancel | KeyEvent::Back, _) if self.tor.is_setup => {
+                self.tor.is_setup = false;
+                self.screen = Screen::Dashboard;
+            }
+            (KeyEvent::Confirm, None) if is_offering => return Some(self.prepare_tor()),
+            (KeyEvent::Char('u'), Some(_)) => return Some(self.prepare_tor()),
+            (KeyEvent::Char('e'), Some((id, true))) => {
+                let confirmed = false;
+                let request = Request::Disable { id, confirmed };
+                return Some(self.plugins.start("Disabling", request));
+            }
+            (KeyEvent::Char('e'), Some((id, false))) => {
+                return Some(self.plugins.start("Enabling", Request::Enable(id)));
+            }
+            (KeyEvent::Char('s'), Some((id, _))) => {
+                return Some(self.plugins.start("Restarting", Request::Restart(id)));
+            }
+            (KeyEvent::OpenSelected, Some((id, _))) => {
+                self.screen = Screen::Page(Page::Plugins);
+                return Some(self.plugins.start("Loading", Request::Plugin(id)));
+            }
+            // It is current already, and must not reload the site.
+            (KeyEvent::Reload, _) => {}
+            _ => return None,
+        }
+        Some(Action::None)
+    }
+
+    /// The operator asked for it, so this may use the network. It ends with a
+    /// question, not with an installation.
+    fn prepare_tor(&mut self) -> Action {
+        self.tor.is_setup = false;
+        match tor_install_request() {
+            Ok(request) => self
+                .plugins
+                .start("Looking for the newest version", Request::Prepare(request)),
+            Err(error) => {
+                self.plugins.explain(&error);
+                Action::None
+            }
+        }
     }
 }

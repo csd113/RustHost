@@ -4,6 +4,7 @@
 //! Keys, packages, sites and folders are made for each test and removed again.
 
 mod support;
+mod tor;
 
 use std::{
     path::Path,
