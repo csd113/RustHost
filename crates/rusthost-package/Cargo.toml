@@ -19,7 +19,7 @@ workspace = true
 # Manifests, identifiers, units and schemas are always available.
 default = []
 # Reading, checking and unpacking package files and catalogues.
-container = ["dep:flate2", "dep:minisign-verify", "dep:sha2"]
+container = ["dep:flate2", "dep:minisign-verify", "dep:ring"]
 # Building and signing. The RustHost server never enables this.
 pack = ["container", "dep:minisign", "dep:time", "dep:zip"]
 
@@ -32,10 +32,10 @@ required-features = ["pack"]
 flate2          = { version = "1.1.11", optional = true }
 minisign        = { version = "0.11.0", optional = true }
 minisign-verify = { version = "0.3.2", optional = true }
+ring            = { version = "0.17.14", optional = true }
 semver          = { version = "1.0.28", features = ["serde"] }
 serde           = { version = "1.0.230", features = ["derive"] }
 serde_json      = "1.0.157"
-sha2            = { version = "0.11.3", optional = true }
 thiserror       = "2.0.21"
 time            = { version = "0.3.55", optional = true, features = ["formatting"] }
 toml            = "1.2.3"

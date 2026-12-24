@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fmt::Write as _, io};
 
-use sha2::{Digest as _, Sha256};
+use ring::digest::{Context, SHA256, digest};
 
 use crate::problem::Problems;
 
@@ -21,7 +21,7 @@ pub fn hex(bytes: &[u8]) -> String {
 /// SHA-256 of everything written, passed on to `W`.
 pub struct Hashing<W> {
     inner: W,
-    context: Sha256,
+    context: Context,
     count: u64,
 }
 
@@ -29,14 +29,14 @@ impl<W: io::Write> Hashing<W> {
     pub fn new(inner: W) -> Self {
         Self {
             inner,
-            context: Sha256::new(),
+            context: Context::new(&SHA256),
             count: 0,
         }
     }
 
     /// The destination, the digest in hexadecimal and the number of bytes.
     pub fn finish(self) -> (W, String, u64) {
-        (self.inner, hex(&self.context.finalize()), self.count)
+        (self.inner, hex(self.context.finish().as_ref()), self.count)
     }
 }
 
@@ -58,7 +58,7 @@ impl<W: io::Write> io::Write for Hashing<W> {
 /// SHA-256 of `bytes` in hexadecimal.
 #[must_use]
 pub fn sha256(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
+    hex(digest(&SHA256, bytes).as_ref())
 }
 
 #[must_use]

@@ -15,7 +15,7 @@ use rusthost_package::{
     catalogue::Catalogue,
     container::{
         ContainerLimits,
-        sums::{Sums, sha256},
+        sums::{Hashing, Sums, sha256},
     },
     pack::{PluginBuild, SigningKey, build_catalogue, build_plugin, sign_plugin},
     plugin::PluginPackage,
@@ -143,6 +143,24 @@ fn a_signed_package_keeps_its_digest_and_names_its_publisher() -> TestResult {
     assert_eq!(open(&folder)?.digest(), digest);
     fs::write(folder.join("README.md"), "changed")?;
     assert!(open(&folder).is_err());
+    Ok(())
+}
+
+/// Detects digests that other tools would not agree with, or that depend on how
+/// the content arrives. The value is the example in FIPS 180-2.
+#[test]
+fn digests_are_standard_sha256() -> TestResult {
+    let expected = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+    let content = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    assert_eq!(sha256(content), expected);
+    let mut hashing = Hashing::new(Vec::new());
+    for part in content.chunks(5) {
+        hashing.write_all(part)?;
+    }
+    assert_eq!(
+        hashing.finish(),
+        (content.to_vec(), expected.to_owned(), 56)
+    );
     Ok(())
 }
 
