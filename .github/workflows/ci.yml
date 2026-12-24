@@ -105,7 +105,7 @@ jobs:
       - name: Build
         run: &build cargo build --locked --workspace --all-features --bins --examples
       - name: Run the native binary
-        run: .github/scripts/smoke.sh target/debug/rusthost-cli
+        run: .github/scripts/smoke.sh target/debug/rusthost-engine
       # Processes, private sockets and file replacement differ by platform.
       - name: Run plugins end to end
         run: &plugins cargo test --locked --workspace --all-features --test packages --test plugins
@@ -136,11 +136,11 @@ jobs:
         run: *build
       - name: Run the native Apple Silicon binary
         run: |
-          .github/scripts/check-macho.sh target/debug/rusthost-cli arm64
-          .github/scripts/smoke.sh target/debug/rusthost-cli
+          .github/scripts/check-macho.sh target/debug/rusthost-engine arm64
+          .github/scripts/smoke.sh target/debug/rusthost-engine
       - name: Run plugins end to end
         run: *plugins
       - name: Cross-compile for Intel
         run: cargo build --locked --all-features --target x86_64-apple-darwin
       - name: Inspect the Intel binary (not executed)
-        run: .github/scripts/check-macho.sh target/x86_64-apple-darwin/debug/rusthost-cli x86_64
+        run: .github/scripts/check-macho.sh target/x86_64-apple-darwin/debug/rusthost-engine x86_64

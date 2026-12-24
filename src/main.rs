@@ -1,4 +1,4 @@
-//! # rusthost-cli
+//! # rusthost-engine
 //! Binary entry point. Parses CLI arguments then delegates all startup logic
 //! to [`rusthost::lifecycle::run`].
 //!

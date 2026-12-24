@@ -16,7 +16,7 @@ use serde_json::Value;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_rusthost-cli");
+const PROGRAM: &str = env!("CARGO_BIN_EXE_rusthost-engine");
 /// Generous, because hosted runners can be slow.
 const PATIENCE: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_millis(50);

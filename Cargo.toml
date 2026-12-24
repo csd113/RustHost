@@ -16,7 +16,7 @@ name = "rusthost"
 path = "src/lib.rs"
 
 [[bin]]
-name = "rusthost-cli"
+name = "rusthost-engine"
 path = "src/main.rs"
 
 [workspace]

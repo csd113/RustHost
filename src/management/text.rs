@@ -81,7 +81,7 @@ fn list(overview: &Overview) -> String {
                 line!(out, "Found, not installed: {id} {version}");
                 line!(
                     out,
-                    "    rusthost-cli plugin install {}",
+                    "    rusthost-engine plugin install {}",
                     found.path.display()
                 );
             }
@@ -105,7 +105,7 @@ pub fn updates(overview: &Overview) -> String {
     if out.is_empty() {
         line!(out, "No updates for the installed plugins.");
     } else {
-        line!(out, "Install them with: rusthost-cli plugin update");
+        line!(out, "Install them with: rusthost-engine plugin update");
     }
     out
 }
@@ -218,7 +218,7 @@ fn available(plugins: &[AvailablePlugin]) -> String {
     if plugins.is_empty() {
         line!(
             out,
-            "No catalogue has been downloaded. Run: rusthost-cli plugin check-updates"
+            "No catalogue has been downloaded. Run: rusthost-engine plugin check-updates"
         );
     }
     for plugin in plugins {
@@ -430,7 +430,7 @@ pub fn usage(usage: &Usage) -> String {
     if !usage.enabled {
         line!(
             out,
-            "Monitoring is off. Switch it on with: rusthost-cli plugin monitor ID on"
+            "Monitoring is off. Switch it on with: rusthost-engine plugin monitor ID on"
         );
         return out;
     }

@@ -100,8 +100,8 @@ Add a `README.md` and a `LICENSE`, then build, package and try it. [`rusthost-pa
 cargo build --release
 rusthost-pack plugin --manifest plugin.toml --binary target/release/thing \
     --target aarch64-apple-darwin --out dist
-rusthost-cli plugin install dist/thing-0.1.0-aarch64-apple-darwin.rhp
-rusthost-cli plugin call thing.bops --args '{"times":3}'
+rusthost-engine plugin install dist/thing-0.1.0-aarch64-apple-darwin.rhp
+rusthost-engine plugin call thing.bops --args '{"times":3}'
 ```
 
 RustHost checks arguments before the handler sees them and results before the caller does. A new operation never needs a change to RustHost.

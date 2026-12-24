@@ -2,12 +2,12 @@
 
 [Home](README.md) · [Operations reference](docs/operations.md) · [Development](CONTRIBUTING.md)
 
-Start with the [download instructions](README.md#download-and-run). The commands below assume you are in the extracted binary folder. On Windows, replace `./rusthost-cli` with `.\rusthost-cli.exe`.
+[Build RustHost from source](CONTRIBUTING.md#build-from-source) first. The commands below assume you are in the folder containing the binary. On Windows, replace `./rusthost-engine` with `.\rusthost-engine.exe`.
 
 ## Keep your site and settings together
 
 ```sh
-./rusthost-cli --data-dir ./rusthost-data
+./rusthost-engine --data-dir ./rusthost-data
 ```
 
 The first run creates `settings.toml` and a starter page. You own those two; RustHost manages everything in `runtime/`, which is never served. Its subdirectories appear when a service first needs them:
@@ -58,7 +58,7 @@ The path must stay inside the site folder. The file type decides the address: an
 ## Run without the dashboard
 
 ```sh
-./rusthost-cli --data-dir ./rusthost-data --headless
+./rusthost-engine --data-dir ./rusthost-data --headless
 ```
 
 Use this with a service manager or remote shell. Stop with Ctrl+C or your service manager's normal stop signal. Use a writable data directory and keep one instance per directory.
@@ -96,7 +96,7 @@ RustHost does not request or renew certificates. Use a separate ACME client or a
 ## Troubleshoot
 
 ```sh
-./rusthost-cli doctor --data-dir ./rusthost-data
+./rusthost-engine doctor --data-dir ./rusthost-data
 ```
 
 Doctor checks the configuration, paths, listeners, TLS, favicon, and logging without starting the server. Results use `PASS`, `WARN`, `FAIL`, and `NOT RUN`. The dashboard's Doctor page runs the same checks against the running server. Check `runtime/logs/rusthost.log` for runtime errors.

@@ -71,14 +71,14 @@ Plugins are optional programs that add operations to RustHost. A website needs n
 
 **A plugin is not sandboxed.** It can do anything the account that runs RustHost can do. The installation shows who signed a package, what it declares and what it asks for. Install only what you trust.
 
-Every command works while RustHost runs, which then does the work itself, and also while it is stopped. `rusthost-cli --help` lists all of them. The console's Plugins page covers installing, updating, settings, switching and removing; sources, jobs and optional dependencies are managed on the command line.
+Every command works while RustHost runs, which then does the work itself, and also while it is stopped. `rusthost-engine --help` lists all of them. The console's Plugins page covers installing, updating, settings, switching and removing; sources, jobs and optional dependencies are managed on the command line.
 
 ```sh
-rusthost-cli plugin install ./thing-0.1.0-aarch64-apple-darwin.rhp
-rusthost-cli plugin list
-rusthost-cli plugin settings thing --set limits.job_timeout="30 min"
-rusthost-cli plugin call thing.convert --input source=photo.png --out ./converted
-rusthost-cli plugin disable thing
+rusthost-engine plugin install ./thing-0.1.0-aarch64-apple-darwin.rhp
+rusthost-engine plugin list
+rusthost-engine plugin settings thing --set limits.job_timeout="30 min"
+rusthost-engine plugin call thing.convert --input source=photo.png --out ./converted
+rusthost-engine plugin disable thing
 ```
 
 | Topic | Behavior |

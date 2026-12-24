@@ -8,7 +8,7 @@ pub fn print_help() {
     let bin = std::env::args_os()
         .next()
         .and_then(|name| name.into_string().ok())
-        .unwrap_or_else(|| "rusthost-cli".to_owned());
+        .unwrap_or_else(|| "rusthost-engine".to_owned());
 
     let _ = write!(
         std::io::stdout(),

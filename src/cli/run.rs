@@ -172,7 +172,7 @@ impl Session {
                 if !self.json {
                     say(&format!(
                         "Settings, secrets and state are kept. To delete them too: \
-                         rusthost-cli plugin delete-data {id}\n"
+                         rusthost-engine plugin delete-data {id}\n"
                     ));
                 }
                 Ok(())

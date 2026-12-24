@@ -581,7 +581,7 @@ All three entry points call one installer:
 
 - **Folder drop.** At startup, if the site is `empty` apart from exactly one root-level `.rha`, RustHost installs it. Two or more candidates, an invalid package or other content produce a diagnostic and change nothing.
 - **Administration drop zone.** Shown in first-run setup only while the site is `empty`, with a file picker. It disappears afterwards.
-- **CLI or TUI.** `rusthost-cli app install <file>`.
+- **CLI or TUI.** `rusthost-engine app install <file>`.
 
 Steps: copy to staging, validate, check compatibility and dependencies, preview, approve, create or adopt `app-data/<app-id>/`, run migrations, activate.
 
@@ -1159,16 +1159,16 @@ Core gets one internal management service. The CLI, the TUI and the administrati
 | Monitoring | enable, read, create report |
 
 ```text
-rusthost-cli package build ./my-app          rusthost-cli plugin install image.rhp
-rusthost-cli package inspect app.rha         rusthost-cli plugin check-updates
-rusthost-cli app install app.rha             rusthost-cli plugin settings rusthost-image
-rusthost-cli app approve                     rusthost-cli source add owner/repo
+rusthost-engine package build ./my-app          rusthost-engine plugin install image.rhp
+rusthost-engine package inspect app.rha         rusthost-engine plugin check-updates
+rusthost-engine app install app.rha             rusthost-engine plugin settings rusthost-image
+rusthost-engine app approve                     rusthost-engine source add owner/repo
 ```
 
 `plugin call` runs an operation that lists `operator` in `callers`. It is also how checkpoint 1 is tested:
 
 ```text
-rusthost-cli plugin call rusthost-image.convert --args '{"lossless":false}' \
+rusthost-engine plugin call rusthost-image.convert --args '{"lossless":false}' \
     --input source=photo.png --out ./converted
 ```
 

@@ -1,6 +1,6 @@
 //! `RustHost`: a self-hosted static web server.
 //!
-//! This library exists for the `rusthost-cli` binary. Its public surface is
+//! This library exists for the `rusthost-engine` binary. Its public surface is
 //! only what that binary calls; it is not a stable API.
 
 mod config;

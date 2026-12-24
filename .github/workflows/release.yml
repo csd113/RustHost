@@ -101,7 +101,7 @@ jobs:
           done
       - uses: actions/upload-artifact@v6
         with:
-          name: rusthost-cli-${{ matrix.name }}
+          name: rusthost-engine-${{ matrix.name }}
           path: dist/*.zip
           if-no-files-found: error
           retention-days: 7
@@ -116,11 +116,11 @@ jobs:
       - uses: actions/checkout@v6.0.1
       - uses: actions/download-artifact@v5
         with:
-          name: rusthost-cli-linux-arm64
+          name: rusthost-engine-linux-arm64
           path: package
       - run: |
           unzip -q package/*.zip -d package
-          .github/scripts/smoke.sh package/*/rusthost-cli
+          .github/scripts/smoke.sh package/*/rusthost-engine
 
   checksums:
     name: Assemble and checksum
@@ -132,13 +132,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v5
         with:
-          pattern: rusthost-cli-*
+          pattern: rusthost-engine-*
           path: release-assets
           merge-multiple: true
       - name: Require exactly the five packages and write SHA256SUMS.txt
         working-directory: release-assets
         run: |
-          printf "rusthost-cli-${RELEASE_TAG}-%s.zip\n" \
+          printf "rusthost-engine-${RELEASE_TAG}-%s.zip\n" \
             apple-silicon linux-arm64 linux-x86_64 macos-intel windows-x86_64 > ../expected.txt
           LC_ALL=C ls -1 | diff ../expected.txt -
           xargs sha256sum --binary < ../expected.txt > SHA256SUMS.txt

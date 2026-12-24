@@ -141,7 +141,7 @@ fn validate_serve_flags(has_serve: bool, explicit_port: bool) -> Result<(), ArgE
     if explicit_port && !has_serve {
         return Err(ArgError::Inapplicable(
             "--port has no effect without --serve\n       \
-             Example: rusthost-cli --serve ./docs --port 3000"
+             Example: rusthost-engine --serve ./docs --port 3000"
                 .to_owned(),
         ));
     }

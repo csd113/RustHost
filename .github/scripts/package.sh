@@ -14,7 +14,7 @@ case $target in
   *) echo "Unknown release target '$target'" >&2; exit 1 ;;
 esac
 scripts=$(dirname "$0")
-binary="target/$target/release/rusthost-cli$exe"
+binary="target/$target/release/rusthost-engine$exe"
 
 # Cross-compiled binaries cannot run here, so look for the embedded build details.
 for value in "${RELEASE_TAG#v}" "$RUSTHOST_GIT_COMMIT" "$target"; do
@@ -33,7 +33,7 @@ else
   echo "$target is cross-compiled: inspected, not executed"
 fi
 
-name="rusthost-cli-$RELEASE_TAG-$suffix"
+name="rusthost-engine-$RELEASE_TAG-$suffix"
 root="dist/package/$name"
 mkdir -p "$root/docs"
 cp "$binary" README.md LICENSE "$root/"
@@ -42,7 +42,7 @@ if [ -n "$exe" ]; then
   ROOT="$root" ARCHIVE="dist/$name.zip" pwsh -NoLogo -NoProfile -Command \
     'Compress-Archive -Path (Join-Path $env:ROOT "*") -DestinationPath $env:ARCHIVE -CompressionLevel Optimal'
 else
-  chmod 0755 "$root/rusthost-cli"
+  chmod 0755 "$root/rusthost-engine"
   (cd dist/package && zip -qr -9 "../$name.zip" "$name")
 fi
 echo "Packaged dist/$name.zip"
