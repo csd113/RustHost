@@ -12,7 +12,7 @@ cd RustHost
 cargo build --locked --release
 ```
 
-The binary is `target/release/rusthost-cli` (`rusthost-cli.exe` on Windows). The checkout's `rust-toolchain.toml` selects Rust **1.100.1**, also the minimum compiler in `Cargo.toml`. CI checks both that pin and current stable. No global rustup default change is needed.
+The binary is `target/release/rusthost-cli` (`rusthost-cli.exe` on Windows). The checkout's `rust-toolchain.toml` selects Rust **1.100.1**, also the minimum compiler in `Cargo.toml`. CI uses only that pin. No global rustup default change is needed.
 
 For a local development run with the retained sample site:
 
@@ -45,11 +45,23 @@ cargo audit --deny unsound --file Cargo.lock
 
 Audit the lockfile, not `.cargo/audit.toml`: the latter is policy configuration. Confirm the audit reports a nonzero dependency count.
 
-[rustfmt.toml](rustfmt.toml) pins both parsing and formatting to 2024. To verify the style explicitly, run `cargo fmt --all -- --check --config style_edition=2024`. Check standalone Rust files outside the Cargo module trees with `rustfmt --check`. RustHost declares no package features, so CI runs the identical default and all-feature Clippy checks once per target and toolchain. Revisit the matrix when adding features.
+[rustfmt.toml](rustfmt.toml) pins both parsing and formatting to 2024. To verify the style explicitly, run `cargo fmt --all -- --check --config style_edition=2024`. Check standalone Rust files outside the Cargo module trees with `rustfmt --check`. RustHost declares no package features, so CI runs one all-feature Clippy check per operating system. Add a default-feature check when adding features.
 
 Add focused regression tests beside the behavior they exercise. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, persisted certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
 
-CI checks formatting and Clippy on Linux and Windows x86_64 with both compilers. Platform builds cover Linux ARM64, macOS Apple Silicon, macOS Intel and Windows, with Clippy on the additional targets. The Intel target cross-compiles on the ARM64 `macos-15` runner with Rust 1.100.1 and the macOS SDK. `file`, `lipo` and `otool` inspect the x86_64 Mach-O without executing it. `Quality` aggregates both matrices. `Tests` checks production compilation, regression tests, doctests and documentation on the pinned Linux toolchain. Docker CI separately builds both architectures and checks container readiness and persistent-volume setup. A build or local smoke check does not establish live Tor, ACME renewal, power-loss recovery, or production-load behavior.
+CI validates each pull request once, then the commit on `main`. Development branches run on request: `gh workflow run CI --ref <branch>`. Every job reads its compiler from `rust-toolchain.toml`.
+
+| Required check | What it verifies |
+| --- | --- |
+| `Quality` | Compiler pins agree, formatting, Clippy and documentation on Linux x86_64 |
+| `Tests` | Regression tests and doctests on Linux x86_64 |
+| `Platform smoke (linux-arm64)` | Native build that serves the sample site |
+| `Platform smoke (windows-x86_64)` | Clippy, then a native build that serves the sample site |
+| `Platform smoke (macos-apple-silicon)` | Clippy, then a native Apple Silicon build that serves the sample site; also cross-compiles the Intel binary |
+
+The source has no architecture-specific code, so Clippy runs once per operating system. Lint each architecture separately if that changes. The Intel binary is built on the ARM64 `macos-26` runner with the macOS SDK. CI checks its architecture and minimum macOS version (10.12; Apple Silicon needs 11.0) but does not execute it.
+
+Pull requests to `main` that change the image also build both containers and check readiness and persistent-volume setup. A build or local smoke check does not establish live Tor, ACME renewal, power-loss recovery, or production-load behavior.
 
 ## Code and dependency policy
 
@@ -69,7 +81,7 @@ The existing advisory exceptions cover RSA used by Arti for signature verificati
 
 ### Open upstream advisories
 
-As of 2026-12-19, `cargo deny` passes and `cargo audit` still fails. Neither finding has an exception.
+As of 2026-12-23, `cargo audit` fails on `crypto-bigint` alone and warns about four unmaintained crates: `chrono`, `humantime`, `bincode` and `paste`. The weekly Dependency Audit reports two results. `Active dependencies (cargo-deny)` covers what RustHost builds, so a failure there needs action. `Full lockfile (cargo-audit)` also covers optional crates that are never compiled, and stays red while the `crypto-bigint` finding is open. Read its output for new entries.
 
 **[`chrono` 0.4.46](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) — RUSTSEC-2026-0543.** All versions are unmaintained. RustHost now uses `time` for display. [Cargo-deny's default policy](https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html#unmaintained) fails on unmaintained direct dependencies. The full audit still warns because [`rustls-acme` 0.15.4 requires `chrono ^0.4.24`](https://github.com/FlorianUekermann/rustls-acme/blob/b74626e54e16019a3056a7421caf1ebb68553b2f/Cargo.toml#L27) for renewal, even when ACME is disabled at runtime. The lockfile also lists an inactive optional dependency from `serde_with` 3.25.0.
 
@@ -77,7 +89,9 @@ Watch for a `rustls-acme` release that removes `chrono`. Switching to `tokio-rus
 
 **[`crypto-bigint` 0.5.5](https://rustsec.org/advisories/RUSTSEC-2026-0387.html) — RUSTSEC-2026-0387.** The lockfile audit fails on this version. RustSec recommends 0.7.9 or newer. Arti 0.49.0 uses [`ssh-key-fork-arti` 0.6.7](https://docs.rs/crate/ssh-key-fork-arti/0.6.7), which selects the 0.13 series of the optional `p256`, `p384` and `p521` crates. These require `elliptic-curve` 0.13. Its locked version 0.13.8 requires `crypto-bigint ^0.5`, excluding the latest 0.7.12. Recheck when Arti's SSH dependency accepts the newer curve crates or drops these optional dependencies.
 
-RustHost enables none of those three curve features. [Cargo tracks weak feature references in the lockfile and metadata](https://github.com/rust-lang/cargo/issues/10801), including the SSH crate's `p256?/std`, `p384?/std` and `p521?/std`. After dependency or feature changes, compare the active trees below with the full audit above. The first tree currently leads to ACME. The second has no active path.
+**`humantime` 2.4.0 — RUSTSEC-2026-0542, and `bincode` 2.0.1 — RUSTSEC-2025-0141.** Both are unmaintained with no fixed release. Arti uses `humantime`. `bincode` is a lockfile entry with no active path.
+
+For `crypto-bigint`, RustHost enables none of those three curve features. [Cargo tracks weak feature references in the lockfile and metadata](https://github.com/rust-lang/cargo/issues/10801), including the SSH crate's `p256?/std`, `p384?/std` and `p521?/std`. After dependency or feature changes, compare the active trees below with the full audit above. The first tree currently leads to ACME. The second has no active path.
 
 ```sh
 cargo tree --locked --workspace --all-features --target all -i chrono
@@ -109,8 +123,12 @@ The 10 files in `docs/fixtures/html_stress/` are a small sample site. `docs/gene
 
 Open a focused pull request and let the required checks pass before merging. Do not bypass protected-branch requirements. Include reproduction steps for bugs; avoid putting secrets or private site data in issues or logs.
 
-For a compiler upgrade, update the toolchain, manifest minimum, CI, release, audit, and container pins together, then run the gates above. Keep the release compiler pinned even though CI also checks stable.
+For a compiler upgrade, update `rust-toolchain.toml`, `rust-version` in `Cargo.toml` and the `Dockerfile` together, then run the gates above. Workflows read `rust-toolchain.toml`, and `Quality` fails if the three disagree.
 
-The release workflow requires the `v` tag to match the package version and a matching `[vX.Y.Z]` changelog entry. It packages binaries, the README with its images, and LICENSE for five targets. It publishes one verified `SHA256SUMS.txt` covering every ZIP, including macOS Intel. Container automation publishes release version/minor tags and main-branch `edge` builds. Tagging and publishing are separate release actions.
+Release and container tags follow the same rules: the `v` tag matches the package version, `CHANGELOG.md` has a `[vX.Y.Z]` entry, and the commit is on `main`. A tag that breaks a rule publishes nothing.
+
+The release workflow builds five targets from that commit. Each binary must contain the expected version, commit and target. Native binaries and the Linux ARM64 package must also serve the sample site; the macOS Intel binary is inspected, not executed. The workflow then publishes the five ZIPs with one verified `SHA256SUMS.txt`. Each ZIP holds the binary, the README with its images, and LICENSE. Versions with a suffix such as `-alpha.1` are marked as pre-releases.
+
+To rehearse a release without publishing, run `gh workflow run Release --ref <branch>`. The packages stay available as workflow artifacts for seven days. Container automation publishes release version/minor tags and main-branch `edge` builds. Tagging and publishing are separate release actions.
 
 The macOS Intel ZIP for v1.2.0 was published after the other builds. Its checksum is attached separately to that historical release. [Release v1.2.0](https://github.com/csd113/RustHost/releases/tag/v1.2.0)

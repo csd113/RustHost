@@ -1,15 +1,23 @@
 name: Dependency Audit
 
+# Weekly on main, plus pull requests that change dependencies or audit policy.
 on:
   schedule:
     - cron: "23 6 * * 1"
+  pull_request:
+    branches: [main, rusthost-engine-alpha-1]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - deny.toml
+      - .github/workflows/audit.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: audit-${{ github.workflow }}
+  group: audit-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -17,27 +25,29 @@ env:
   CARGO_NET_RETRY: 10
 
 jobs:
-  audit:
-    name: cargo-audit
+  # Dependencies that RustHost actually builds. A failure here needs action.
+  deny:
+    name: Active dependencies (cargo-deny)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-
+    timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+      - uses: actions/checkout@v6.0.1
+      - run: rustup toolchain install
+      - uses: taiki-e/install-action@v2
         with:
-          toolchain: "1.100.1"
+          tool: cargo-deny
+      - run: cargo deny --locked check advisories bans licenses sources
 
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
+  # Every Cargo.lock entry, including optional crates that are never compiled.
+  # CONTRIBUTING.md explains the open upstream findings; none is hidden here.
+  audit:
+    name: Full lockfile (cargo-audit)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.0.1
+      - uses: taiki-e/install-action@v2
         with:
-          shared-key: audit
-
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
-
-      - name: Run cargo audit
-        run: cargo audit --deny unsound --file Cargo.lock
+          tool: cargo-audit
+      - run: cargo audit --deny unsound --file Cargo.lock

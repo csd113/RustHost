@@ -1,160 +1,138 @@
 name: CI
 
 # Validate each candidate once: on its pull request, then on main after merging.
-# Pushes to development branches do not start a second run for the same commit.
-# To check a development branch without an open pull request, run it manually:
-#   gh workflow run CI --ref <branch>
+# Development branches run only on request:
+#   gh workflow run CI --ref rusthost-engine-alpha-1
 on:
   pull_request:
-    branches: [main, master, dev, rusthost-engine-alpha-1]
+    branches: [main, rusthost-engine-alpha-1]
   push:
-    branches: [main, master]
-  merge_group:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# New pull request pushes replace the old run. Every main commit is kept.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   RUST_BACKTRACE: 1
 
+defaults:
+  run:
+    shell: bash
+
+# main requires these five check names: Quality, Tests, Platform smoke
+# (linux-arm64), Platform smoke (macos-apple-silicon) and Platform smoke
+# (windows-x86_64). Update branch protection before renaming one.
+#
+# `rustup toolchain install` reads the compiler and components from
+# rust-toolchain.toml. The source has no architecture-specific code, so Clippy
+# runs once per operating system: here, on macOS and on Windows.
 jobs:
   quality:
-    name: Quality (${{ matrix.os }}, ${{ matrix.rust }})
-    strategy:
-      fail-fast: false
-      matrix:
-        rust: ["1.100.1", "stable"]
-        os: [ubuntu-24.04, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: Quality
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
-
-    env:
-      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@v6.0.1
+      - name: Check that compiler pins agree
+        run: |
+          pin=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          echo "rust-toolchain.toml: $pin"
+          grep -Fx "rust-version = \"$pin\"" Cargo.toml
+          grep -F "rustup default $pin" Dockerfile
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
         with:
-          toolchain: ${{ matrix.rust }}
-          components: clippy, rustfmt
-
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: quality
-
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Check formatting (Rust 2024 style)
         run: cargo fmt --all --check
-
-      # The package currently declares no feature switches.
       - name: Run Clippy
-        run: >-
+        run: &clippy >-
           cargo clippy --locked --workspace --all-targets --all-features --
-          -D warnings
-          -D clippy::all
-          -D clippy::pedantic
-          -D clippy::nursery
-          -D clippy::cargo
+          -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
+      # Reuses the dependency metadata that Clippy just produced.
+      - name: Check public and private documentation
+        run: |
+          cargo doc --locked --workspace --all-features --no-deps
+          cargo doc --locked --workspace --all-features --no-deps --document-private-items
 
-  # Preserve the existing required status while gating every matrix entry.
-  quality-gate:
-    name: Quality
-    if: ${{ always() }}
-    needs: [quality, platform-smoke]
+  tests:
+    name: Tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
-      - name: Require all lint jobs to pass
-        env:
-          QUALITY_RESULT: ${{ needs.quality.result }}
-          PLATFORM_RESULT: ${{ needs.platform-smoke.result }}
-        run: test "$QUALITY_RESULT" = success && test "$PLATFORM_RESULT" = success
+      - uses: actions/checkout@v6.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Run regression tests and doctests
+        run: cargo test --locked --workspace --all-features
 
-  platform-smoke:
+  platform:
     name: Platform smoke (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
-
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: linux-arm64
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - name: macos-apple-silicon
-            os: macos-15
-            target: aarch64-apple-darwin
-          # Rust 1.100.1 runs on ARM64; cross-compile Intel using the macOS SDK.
-          - name: macos-intel
-            os: macos-15
-            target: x86_64-apple-darwin
+            runner: ubuntu-24.04-arm
           - name: windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
-        with:
-          toolchain: "1.100.1"
-          targets: ${{ matrix.target }}
-          components: clippy
-
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: platform-smoke
-          key: ${{ matrix.target }}
-
-      # Quality covers Windows and Linux x86_64 on both compilers.
-      - name: Lint remaining release targets
-        if: matrix.target != 'x86_64-pc-windows-msvc'
-        run: >-
-          cargo clippy --locked --workspace --all-targets --all-features
-          --target ${{ matrix.target }} -- -D warnings
-          -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
-
-      - name: Build
-        run: cargo build --locked --all-features --target ${{ matrix.target }} --verbose
-
-      - name: Verify Intel Mach-O architecture
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: |
-          set -euo pipefail
-          binary=target/x86_64-apple-darwin/debug/rusthost-cli
-          file "$binary"
-          test "$(lipo -archs "$binary")" = x86_64
-          otool -hv "$binary"
-
-  # Preserve the protected-branch status and the production check.
-  msrv:
-    name: Tests
-    env:
-      RUSTUP_TOOLCHAIN: "1.100.1"
-    runs-on: ubuntu-24.04
+            runner: windows-latest
     steps:
       - uses: actions/checkout@v6.0.1
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
         with:
-          toolchain: "1.100.1"
-      - name: Check minimum supported Rust
-        run: cargo check --locked --workspace --all-features
-      - name: Run regression tests and doctests
-        run: cargo test --locked --workspace --all-features
-      - name: Check public and private documentation
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Run Clippy
+        if: runner.os == 'Windows'
+        run: *clippy
+      - name: Build
+        run: cargo build --locked --all-features
+      - name: Run the native binary
+        run: .github/scripts/smoke.sh target/debug/rusthost-cli
+
+  # One hosted Mac covers both architectures. Apple Silicon is linted, built and
+  # run natively. Intel is cross-compiled and inspected, never executed.
+  macos:
+    name: Platform smoke (macos-apple-silicon)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6.0.1
+      - name: Confirm an Apple Silicon runner
         run: |
-          cargo doc --locked --workspace --all-features --no-deps
-          cargo doc --locked --workspace --all-features --no-deps --document-private-items
+          sw_vers
+          xcrun --show-sdk-version
+          test "$(uname -m)" = arm64
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Run Clippy
+        run: *clippy
+      - name: Build for Apple Silicon
+        run: cargo build --locked --all-features
+      - name: Run the native Apple Silicon binary
+        run: |
+          .github/scripts/check-macho.sh target/debug/rusthost-cli arm64
+          .github/scripts/smoke.sh target/debug/rusthost-cli
+      - name: Cross-compile for Intel
+        run: cargo build --locked --all-features --target x86_64-apple-darwin
+      - name: Inspect the Intel binary (not executed)
+        run: .github/scripts/check-macho.sh target/x86_64-apple-darwin/debug/rusthost-cli x86_64

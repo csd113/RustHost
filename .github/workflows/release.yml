@@ -1,9 +1,12 @@
 name: Release
 
+# A version tag on a main commit builds, verifies and publishes a release.
+# A manual run on a branch is a rehearsal: it builds and verifies the same
+# packages, then stops before publishing.
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,235 +21,160 @@ env:
   CARGO_NET_RETRY: 10
   RUST_BACKTRACE: 1
 
-jobs:
-  build:
-    name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+defaults:
+  run:
+    shell: bash
 
+jobs:
+  metadata:
+    name: Check release metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6.0.1
+        with:
+          fetch-depth: 0
+      - name: Check version, changelog and commit
+        id: check
+        run: .github/scripts/release-metadata.sh release-notes.md
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  # Release builds start clean: tag caches cannot be reused by later tags.
+  build:
+    name: Build (${{ matrix.name }})
+    needs: metadata
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-            binary_suffix: ""
-            asset_suffix: apple-silicon
-            use_cross: false
-          - target: x86_64-apple-darwin
-            runner: macos-15
-            binary_suffix: ""
-            asset_suffix: macos-intel
-            use_cross: false
-          - target: x86_64-unknown-linux-gnu
+          - name: macos
+            runner: macos-26
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - name: linux-x86_64
             runner: ubuntu-24.04
-            binary_suffix: ""
-            asset_suffix: linux-x86_64
-            use_cross: false
-          - target: aarch64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
+          # cross links against an older glibc than the hosted ARM64 images,
+          # which keeps older Raspberry Pi and server systems supported.
+          - name: linux-arm64
             runner: ubuntu-24.04
-            binary_suffix: ""
-            asset_suffix: linux-arm64
-            use_cross: true
-          - target: x86_64-pc-windows-msvc
+            targets: aarch64-unknown-linux-gnu
+            cross: true
+          - name: windows-x86_64
             runner: windows-latest
-            binary_suffix: ".exe"
-            asset_suffix: windows-x86_64
-            use_cross: false
-
+            targets: x86_64-pc-windows-msvc
+    env:
+      TARGETS: ${{ matrix.targets }}
+      RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
+      RUSTHOST_GIT_COMMIT: ${{ needs.metadata.outputs.commit }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6.0.1
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+      - uses: actions/checkout@v6.0.1
+      - name: Install Rust
+        run: |
+          rustup toolchain install
+          rustup target add $TARGETS
+      - uses: taiki-e/install-action@v2
+        if: matrix.cross
         with:
-          toolchain: "1.100.1"
-          targets: ${{ matrix.target }}
-
-      - name: Cache Rust artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release
-          key: ${{ matrix.target }}
-
-      - name: Install cross
-        if: matrix.use_cross
-        run: cargo install cross --locked
-
-      - name: Build release binary
-        shell: bash
+          tool: cross@0.2.5
+      - name: Build release binaries
         env:
-          RUSTHOST_TARGET: ${{ matrix.target }}
-          USE_CROSS: ${{ matrix.use_cross }}
+          BUILD_TOOL: ${{ matrix.cross && 'cross' || 'cargo' }}
+          CROSS_CONTAINER_OPTS: --env RUSTHOST_GIT_COMMIT
         run: |
-          set -euo pipefail
-
-          if [ "${USE_CROSS}" = "true" ]; then
-            cross build --locked --release --target "${RUSTHOST_TARGET}"
-          else
-            cargo build --locked --release --target "${RUSTHOST_TARGET}"
-          fi
-
-      - name: Verify Intel Mach-O architecture
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: |
-          set -euo pipefail
-          binary=target/x86_64-apple-darwin/release/rusthost-cli
-          file "$binary"
-          test "$(lipo -archs "$binary")" = x86_64
-          otool -hv "$binary"
-
-      - name: Prepare release archive
-        shell: bash
-        env:
-          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
-          BINARY_SUFFIX: ${{ matrix.binary_suffix }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          RUSTHOST_TARGET: ${{ matrix.target }}
-          RUNNER_OS: ${{ runner.os }}
-        run: |
-          set -euo pipefail
-
-          case "${RELEASE_TAG}" in
-            v | *[!0-9A-Za-z._-]*)
-              echo "Release tag '${RELEASE_TAG}' is not safe for archive names" >&2
-              exit 1
-              ;;
-            v*)
-              ;;
-          esac
-
-          case "${ASSET_SUFFIX}" in
-            "" | *[!0-9A-Za-z._-]*)
-              echo "Asset suffix '${ASSET_SUFFIX}' is not safe for archive names" >&2
-              exit 1
-              ;;
-            *)
-              ;;
-          esac
-
-          binary_path="target/${RUSTHOST_TARGET}/release/rusthost-cli${BINARY_SUFFIX}"
-          for required_path in "${binary_path}" README.md LICENSE; do
-            if [ ! -f "${required_path}" ]; then
-              echo "Required release file '${required_path}' is missing" >&2
-              exit 1
-            fi
+          for target in $TARGETS; do
+            "$BUILD_TOOL" build --locked --release --target "$target"
           done
-
-          rm -rf dist
-          mkdir -p dist/package
-          asset_basename="rusthost-cli-${RELEASE_TAG}-${ASSET_SUFFIX}"
-          package_root="dist/package/${asset_basename}"
-
-          mkdir -p "${package_root}/docs"
-          cp "${binary_path}" "${package_root}/rusthost-cli${BINARY_SUFFIX}"
-          cp README.md LICENSE "${package_root}/"
-          cp -R docs/images "${package_root}/docs/"
-
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            PACKAGE_ROOT="${package_root}" \
-            ARCHIVE_PATH="dist/${asset_basename}.zip" \
-              pwsh -NoLogo -NoProfile -Command \
-                'Compress-Archive -Path (Join-Path $env:PACKAGE_ROOT "*") -DestinationPath $env:ARCHIVE_PATH -CompressionLevel Optimal'
-          else
-            chmod 0755 "${package_root}/rusthost-cli${BINARY_SUFFIX}"
-            (
-              cd "dist/package"
-              zip -r -9 "../${asset_basename}.zip" "${asset_basename}"
-            )
-          fi
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v6
+      - name: Verify and package
+        run: |
+          for target in $TARGETS; do
+            .github/scripts/package.sh "$target"
+          done
+      - uses: actions/upload-artifact@v6
         with:
-          name: rusthost-cli-${{ matrix.asset_suffix }}
+          name: rusthost-cli-${{ matrix.name }}
           path: dist/*.zip
           if-no-files-found: error
           retention-days: 7
 
-  release:
-    name: Publish GitHub Release
-    runs-on: ubuntu-24.04
+  # The ARM64 package is cross-compiled, so run it once on real ARM64 Linux.
+  arm64-smoke:
+    name: Run the Linux ARM64 package
     needs: build
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
-    permissions:
-      contents: write
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6.0.1
+      - uses: actions/checkout@v6.0.1
+      - uses: actions/download-artifact@v5
+        with:
+          name: rusthost-cli-linux-arm64
+          path: package
+      - run: |
+          unzip -q package/*.zip -d package
+          .github/scripts/smoke.sh package/*/rusthost-cli
 
-      - name: Extract release notes
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          python3 - <<'PYTHON'
-          import os
-          from pathlib import Path
-          import tomllib
-
-          tag = os.environ["RELEASE_TAG"]
-          version = tomllib.loads(Path("Cargo.toml").read_text())["package"]["version"]
-          if tag != f"v{version}":
-              raise SystemExit("Release tag must match Cargo.toml version")
-          sections = Path("CHANGELOG.md").read_text().split("\n## ")
-          section = next((part for part in sections if part.startswith(f"[{tag}]")), None)
-          if section is None:
-              raise SystemExit("Release tag has no changelog entry")
-          notes = section.split("\n", 1)[1].strip().removesuffix("---").strip()
-          if not notes:
-              raise SystemExit("Release notes are empty")
-          Path("release-notes.md").write_text(notes + "\n")
-          PYTHON
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v5
+  checksums:
+    name: Assemble and checksum
+    needs: [metadata, build, arm64-smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v5
         with:
           pattern: rusthost-cli-*
           path: release-assets
           merge-multiple: true
-
-      - name: Generate checksum manifest
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
+      - name: Require exactly the five packages and write SHA256SUMS.txt
+        working-directory: release-assets
         run: |
-          set -euo pipefail
-          cd release-assets
-          shopt -s nullglob
-          archives=( *.zip )
-
-          if [ "${#archives[@]}" -eq 0 ]; then
-            echo "No release archives were downloaded" >&2
-            exit 1
-          fi
-          if [ ! -f "rusthost-cli-${RELEASE_TAG}-macos-intel.zip" ]; then
-            echo "The macOS Intel archive is missing from the release assets" >&2
-            exit 1
-          fi
-
-          LC_ALL=C printf '%s\n' "${archives[@]}" \
-            | sort \
-            | while IFS= read -r archive; do
-                sha256sum --binary "$archive"
-              done > SHA256SUMS.txt
-
-      - name: Verify checksum manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd release-assets
+          printf "rusthost-cli-${RELEASE_TAG}-%s.zip\n" \
+            apple-silicon linux-arm64 linux-x86_64 macos-intel windows-x86_64 > ../expected.txt
+          LC_ALL=C ls -1 | diff ../expected.txt -
+          xargs sha256sum --binary < ../expected.txt > SHA256SUMS.txt
           sha256sum --check --strict SHA256SUMS.txt
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-assets
+          path: release-assets
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2.5.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  publish:
+    name: Publish GitHub Release
+    if: github.ref_type == 'tag'
+    needs: checksums
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: release-assets
+          path: release-assets
+      - uses: actions/download-artifact@v5
+        with:
+          name: release-notes
+      - name: Verify checksums after transfer
+        working-directory: release-assets
+        run: sha256sum --check --strict SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2.5.0
         with:
           tag_name: ${{ github.ref_name }}
           name: Release ${{ github.ref_name }}
           body_path: release-notes.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             release-assets/*.zip
             release-assets/SHA256SUMS.txt
