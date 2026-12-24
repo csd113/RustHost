@@ -1,0 +1,133 @@
+//! The program inside every test package. What it does follows from the
+//! manifest it was packaged with, so one program serves as many plugins.
+
+use std::{error::Error, fs, path::Path, time::Duration};
+
+use rusthost_package::manifest::PluginManifest;
+use rusthost_plugin::{
+    Call, Plugin, Service,
+    protocol::{CallError, ServiceState, code},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+const TICK: Duration = Duration::from_millis(20);
+
+#[derive(Deserialize)]
+struct Settings {
+    greeting: String,
+}
+
+/// Arguments and results of every operation except `bops`.
+#[derive(Default, Serialize, Deserialize)]
+struct Amount {
+    #[serde(default)]
+    count: u64,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let program = std::env::current_exe()?;
+    let package = program.parent().and_then(Path::parent);
+    let package = package.ok_or("the program is not in a package")?;
+    let text = fs::read_to_string(package.join("plugin.toml"))?;
+    let manifest = PluginManifest::parse_source(&text)?;
+    let version = manifest.version.to_string();
+    // `convert` uses the first operation that is asked for, and `relay` the last.
+    let others: Vec<String> = manifest
+        .plugins
+        .iter()
+        .flat_map(|need| need.operations.iter().map(ToString::to_string))
+        .collect();
+    let first = others.first().cloned().unwrap_or_default();
+    let last = others.last().cloned().unwrap_or_default();
+
+    let mut plugin = Plugin::from_manifest(&text)?;
+    for operation in &manifest.operations {
+        let id = operation.id.as_str();
+        let (version, first, last) = (version.clone(), first.clone(), last.clone());
+        plugin = match id.rsplit_once('.').map(|(_, name)| name) {
+            Some("bops") => plugin.request(id, move |call, args| bops(call, &args, &version)),
+            Some("wrong") => plugin.request(id, |_: &Call, _: Amount| Ok(json!({"odd": true}))),
+            Some("crash") => plugin.request(id, |_: &Call, _: Amount| -> Result<Value, _> {
+                std::process::abort()
+            }),
+            Some("relay") => plugin.request(id, move |call, args: Amount| {
+                let reply = call.nested(&last).args(&args);
+                reply.send::<Value>().map(|reply| reply.result)
+            }),
+            Some("copy") => plugin.job(id, copy),
+            Some("convert") => plugin.job(id, move |call, args| convert(call, &args, &first)),
+            Some("watch") => plugin.service(id, watch),
+            _ => return Err(format!("{id} has no behaviour in this fixture").into()),
+        };
+    }
+    plugin.run()?;
+    Ok(())
+}
+
+fn failed(error: impl std::fmt::Display) -> CallError {
+    CallError::new(code::INTERNAL, error.to_string())
+}
+
+fn bops(call: &Call, args: &Amount, version: &str) -> Result<Value, CallError> {
+    let settings: Settings = call.settings()?;
+    Ok(json!({"bops": args.count, "greeting": settings.greeting, "version": version}))
+}
+
+/// Copy the input in capitals, after `count` ticks of measured progress.
+fn copy(call: &Call, args: Amount) -> Result<Amount, CallError> {
+    let input = call.input("source")?;
+    let output = call.output("copy", "copy.txt", "text/plain")?;
+    for tick in 0..args.count {
+        call.check_cancelled()?;
+        let done = u32::try_from(tick).unwrap_or(u32::MAX);
+        let all = u32::try_from(args.count).unwrap_or(u32::MAX);
+        call.progress("copying", Some(f64::from(done) / f64::from(all)));
+        std::thread::sleep(TICK);
+    }
+    let text = fs::read_to_string(input.path).map_err(failed)?;
+    fs::write(output, text.to_uppercase()).map_err(failed)?;
+    Ok(args)
+}
+
+/// Let another plugin do the work, and deliver its file.
+fn convert(call: &Call, args: &Amount, other: &str) -> Result<Amount, CallError> {
+    let input = call.input("source")?;
+    let name = input.path.strip_prefix(call.job_dir()?).map_err(failed)?;
+    let name = name.to_string_lossy().replace('\\', "/");
+    let nested = call.nested(other).args(args);
+    let reply = nested
+        .input("source", &name, &input.media)
+        .on_progress(|progress| call.progress(&progress.stage, progress.fraction))
+        .send::<Amount>()?;
+    let made = reply.output(call.job_dir()?, "copy");
+    let made = made.ok_or_else(|| failed("no file came back"))?;
+    fs::copy(made, call.output("copy", "copy.txt", "text/plain")?).map_err(failed)?;
+    Ok(reply.result)
+}
+
+/// Ask the public site for its start page again and again, through the host.
+fn watch(service: &Service) -> Result<(), CallError> {
+    let site = service.stream("site-ingress");
+    let site = site.ok_or_else(|| failed("no access to the site"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(failed)?;
+    while !service.wait_stopping(TICK) {
+        let page = runtime.block_on(async {
+            let mut stream = site.open().await?;
+            stream
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut page = String::new();
+            stream.read_to_string(&mut page).await?;
+            std::io::Result::Ok(page)
+        });
+        let page = page.map_err(failed)?;
+        let body = page.rsplit("\r\n\r\n").next().unwrap_or_default().trim();
+        service.status(ServiceState::Ready, None, Some(&json!({"page": body})));
+    }
+    Ok(())
+}

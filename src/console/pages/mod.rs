@@ -3,6 +3,7 @@
 pub mod doctor;
 pub mod help;
 pub mod network;
+pub mod plugins;
 pub mod settings;
 pub mod site;
 
@@ -18,17 +19,19 @@ pub enum Page {
     Network,
     Site,
     Settings,
+    Plugins,
     Help,
 }
 
 impl Page {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Home,
         Self::Logs,
         Self::Doctor,
         Self::Network,
         Self::Site,
         Self::Settings,
+        Self::Plugins,
         Self::Help,
     ];
 
@@ -40,6 +43,7 @@ impl Page {
             Self::Network => "Network",
             Self::Site => "Site",
             Self::Settings => "Settings",
+            Self::Plugins => "Plugins",
             Self::Help => "Help",
         }
     }
@@ -52,6 +56,7 @@ impl Page {
             Self::Network => "Inspect bind addresses, ports, HTTPS, and local reachability.",
             Self::Site => "Inspect the active site and the files a reload would pick up.",
             Self::Settings => "Review runtime settings and configuration choices.",
+            Self::Plugins => "Install, update, configure and switch plugins.",
             Self::Help => "Find RustHost console help and command guidance.",
         }
     }

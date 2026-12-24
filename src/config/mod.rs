@@ -2,6 +2,7 @@
 pub mod defaults;
 pub mod loader;
 use log::LevelFilter;
+use rusthost_package::{container::ContainerLimits, units::parse_size};
 use serde::{Deserialize, Deserializer};
 use std::net::IpAddr;
 use std::num::NonZeroU16;
@@ -39,6 +40,12 @@ impl From<LogLevel> for LevelFilter {
 fn deserialize_ip_addr<'de, D: Deserializer<'de>>(d: D) -> Result<IpAddr, D::Error> {
     let s = String::deserialize(d)?;
     s.parse().map_err(serde::de::Error::custom)
+}
+
+/// Deserialise a size written with a unit, such as `"512 MiB"`.
+fn deserialize_size<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let text = String::deserialize(d)?;
+    parse_size(&text).map_err(serde::de::Error::custom)
 }
 
 // ─── Default value helpers (for serde + Config::default) ─────────────────────
@@ -232,6 +239,85 @@ pub struct RedirectRule {
     pub status: u16,
 }
 
+/// Limits for all plugins together (`[plugins]` in `settings.toml`). The limits
+/// of one plugin are in that plugin's own settings.
+///
+/// The defaults are provisional until they have been measured.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PluginsConfig {
+    /// Jobs that run at the same time, calls between plugins not counted.
+    #[serde(rename = "max_active_jobs")]
+    pub active_jobs: u32,
+    /// Levels of plugins calling plugins below the first call.
+    #[serde(rename = "max_call_depth")]
+    pub call_depth: u32,
+    /// Calls between plugins open at once for one first call.
+    #[serde(rename = "max_nested_per_tree")]
+    pub nested_per_tree: u32,
+    /// Calls between plugins made in total for one first call.
+    #[serde(rename = "max_calls_per_tree")]
+    pub calls_per_tree: u32,
+    /// Calls between plugins open at once in the whole instance. Twice
+    /// `max_active_jobs` if not set.
+    #[serde(rename = "max_nested_calls")]
+    pub instance_nested_calls: Option<u32>,
+}
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+        Self {
+            active_jobs: u32::try_from(cores).unwrap_or(u32::MAX).max(2),
+            call_depth: 4,
+            nested_per_tree: 4,
+            calls_per_tree: 64,
+            instance_nested_calls: None,
+        }
+    }
+}
+impl PluginsConfig {
+    pub fn nested_calls(&self) -> u32 {
+        self.instance_nested_calls
+            .unwrap_or_else(|| self.active_jobs.saturating_mul(2))
+    }
+}
+
+/// Bounds for package files (`[packages]` in `settings.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PackagesConfig {
+    #[serde(rename = "max_plugin_size", deserialize_with = "deserialize_size")]
+    pub plugin_size: u64,
+    #[serde(rename = "max_unpacked_size", deserialize_with = "deserialize_size")]
+    pub unpacked_size: u64,
+    #[serde(rename = "max_files")]
+    pub files: u32,
+    /// Largest expansion factor of one compressed file.
+    #[serde(rename = "max_expansion")]
+    pub expansion: u32,
+}
+impl Default for PackagesConfig {
+    fn default() -> Self {
+        let limits = ContainerLimits::PLUGIN;
+        Self {
+            plugin_size: limits.compressed,
+            unpacked_size: limits.expanded,
+            files: u32::try_from(limits.files).unwrap_or(u32::MAX),
+            expansion: u32::try_from(limits.ratio).unwrap_or(u32::MAX),
+        }
+    }
+}
+impl PackagesConfig {
+    pub fn plugin_limits(&self) -> ContainerLimits {
+        ContainerLimits {
+            compressed: self.plugin_size,
+            expanded: self.unpacked_size,
+            files: u64::from(self.files),
+            ratio: u64::from(self.expansion),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -248,6 +334,10 @@ pub struct Config {
     /// configs without a `[tls]` section are unaffected.
     #[serde(default)]
     pub tls: TlsConfig,
+    #[serde(default)]
+    pub plugins: PluginsConfig,
+    #[serde(default)]
+    pub packages: PackagesConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -421,6 +511,8 @@ impl Default for Config {
             },
             redirects: Vec::new(),
             tls: TlsConfig::default(),
+            plugins: PluginsConfig::default(),
+            packages: PackagesConfig::default(),
         }
     }
 }

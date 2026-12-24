@@ -1,0 +1,43 @@
+//! Which packages run on this computer.
+
+use rusthost_plugin::protocol::PROTOCOL;
+
+/// Rust targets that run here, the best one first.
+///
+/// On Linux both C libraries are accepted: a static musl program runs
+/// everywhere, and a musl build of `RustHost` often runs on a glibc system. If
+/// the library is missing, the first start fails and nothing is activated.
+pub fn targets() -> Vec<String> {
+    let environments: &[&str] = match std::env::consts::OS {
+        "macos" => &["apple-darwin"],
+        "windows" => &["pc-windows-msvc", "pc-windows-gnu"],
+        "linux" if cfg!(target_env = "musl") => &["unknown-linux-musl", "unknown-linux-gnu"],
+        "linux" => &["unknown-linux-gnu", "unknown-linux-musl"],
+        _ => &[],
+    };
+    environments
+        .iter()
+        .map(|environment| format!("{}-{environment}", std::env::consts::ARCH))
+        .collect()
+}
+
+pub fn main_target() -> String {
+    targets()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS))
+}
+
+/// Why a package cannot run here, if so.
+pub fn problem(target: &str, protocols: &[u32]) -> Option<String> {
+    let here = targets();
+    if !here.iter().any(|known| known == target) {
+        return Some(format!(
+            "it is for {target}, and this computer needs {}",
+            main_target()
+        ));
+    }
+    (!protocols.contains(&PROTOCOL)).then(|| {
+        format!("it does not support plugin protocol {PROTOCOL}, which this RustHost uses")
+    })
+}

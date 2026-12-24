@@ -1,0 +1,494 @@
+//! Management answers as plain text, for every text interface.
+
+use std::fmt::Write as _;
+
+use rusthost_package::units::format_size;
+
+use super::{
+    AvailablePlugin, CallAnswer, Change, DependencyView, Dependent, InstallResult, JobView,
+    Overview, PackageView, Plan, PluginDetails, Response, SettingView, SourceCheck, SourceView,
+    Usage, show_cpu, show_memory,
+};
+
+/// Text from plugins and publishers must not control the terminal.
+#[must_use]
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
+}
+
+macro_rules! line {
+    ($out:expr) => { $out.push('\n') };
+    ($out:expr, $($format:tt)+) => {{
+        // Writing to a string cannot fail.
+        let _ = writeln!($out, $($format)+);
+    }};
+}
+
+#[must_use]
+pub fn response(response: &Response) -> String {
+    let text = match response {
+        Response::Done => "Done.\n".to_owned(),
+        Response::Overview(overview) => list(overview),
+        Response::Plugin(details) => plugin(details),
+        Response::Available(plugins) => available(plugins),
+        Response::Plan(plan) => self::plan(plan),
+        Response::Installed(results) => installed(results),
+        Response::Dependents(plugins) => dependents(plugins),
+        Response::Settings(settings) => self::settings(settings),
+        Response::Saved { restart_needed } => if *restart_needed {
+            "Saved. Restart the plugin to use the new value.\n"
+        } else {
+            "Done.\n"
+        }
+        .to_owned(),
+        Response::Answer(answer) => self::answer(answer),
+        Response::Jobs(jobs) => self::jobs(jobs),
+        Response::Sources(sources) => self::sources(sources),
+        Response::Checked(checks) => checked(checks),
+        Response::Usage(usage) => self::usage(usage),
+        Response::Report(report) => report.clone(),
+    };
+    printable(&text)
+}
+
+fn list(overview: &Overview) -> String {
+    let mut out = String::new();
+    if overview.plugins.is_empty() {
+        line!(out, "No plugins are installed.");
+    }
+    for plugin in &overview.plugins {
+        line!(
+            out,
+            "{:<28} {:<12} {:<12} {}",
+            plugin.id.as_str(),
+            plugin.version.to_string(),
+            plugin.state.label(),
+            plugin.trust
+        );
+        if let Some(message) = &plugin.message {
+            line!(out, "    {message}");
+        }
+        if let Some(update) = &plugin.update {
+            line!(out, "    version {update} is available");
+        }
+    }
+    for found in &overview.found {
+        line!(out);
+        match &found.package {
+            Ok((id, version)) => {
+                line!(out, "Found, not installed: {id} {version}");
+                line!(
+                    out,
+                    "    rusthost-cli plugin install {}",
+                    found.path.display()
+                );
+            }
+            Err(problem) => {
+                line!(out, "Found, but not valid: {}", found.path.display());
+                line!(out, "    {problem}");
+            }
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn updates(overview: &Overview) -> String {
+    let mut out = String::new();
+    for plugin in &overview.plugins {
+        if let Some(update) = &plugin.update {
+            line!(out, "{}: {} → {update}", plugin.id, plugin.version);
+        }
+    }
+    if out.is_empty() {
+        line!(out, "No updates for the installed plugins.");
+    } else {
+        line!(out, "Install them with: rusthost-cli plugin update");
+    }
+    out
+}
+
+fn dependencies(out: &mut String, dependencies: &[DependencyView]) {
+    for need in dependencies {
+        let kind = if need.required {
+            "required"
+        } else {
+            "optional"
+        };
+        let mut state = need.state.clone();
+        if let Some(version) = &need.version {
+            let _ = write!(state, ": {version}");
+        }
+        if let Some(source) = &need.source {
+            let _ = write!(state, " from {source}");
+        }
+        if let Some(size) = need.size {
+            let _ = write!(state, ", {}", size_text(size));
+        }
+        line!(
+            out,
+            "    {} {} for {} ({kind}): {state}",
+            need.id,
+            need.requirement,
+            need.by
+        );
+        line!(out, "        {}", need.reason);
+    }
+}
+
+#[must_use]
+pub fn plugin(details: &PluginDetails) -> String {
+    let view = &details.plugin;
+    let mut out = String::new();
+    line!(out, "{} {} ({})", view.name, view.version, view.id);
+    line!(out, "{}", details.description);
+    line!(out);
+    line!(out, "State:      {}", view.state.label());
+    if let Some(message) = &view.message {
+        line!(out, "            {message}");
+    }
+    line!(out, "Lifecycle:  {}", details.lifecycle);
+    line!(out, "Publisher:  {}", view.trust);
+    if let Some(key) = &view.publisher {
+        line!(out, "            {key}");
+    }
+    line!(out, "Source:     {}", view.source);
+    line!(out, "Licence:    {}", details.license);
+    line!(out, "Size:       {}", size_text(details.size));
+    if let Some(update) = &view.update {
+        line!(out, "Update:     {update} is available");
+    }
+    if let Some(homepage) = &details.homepage {
+        line!(out, "Homepage:   {homepage}");
+    }
+    if let Some(issues) = &details.issues {
+        line!(out, "Issues:     {issues}");
+    }
+    line!(
+        out,
+        "Calls:      {} succeeded, {} failed, {} cancelled; {} restarts",
+        details.counts.succeeded,
+        details.counts.failed,
+        details.counts.cancelled,
+        details.restarts
+    );
+    line!(out, "\nOperations:");
+    for operation in &details.operations {
+        line!(out, "    {} ({})", operation.id, operation.kind);
+        line!(out, "        {}", operation.summary);
+    }
+    for host in &details.host {
+        line!(out, "\nMay use the host service {host}");
+    }
+    if !details.dependencies.is_empty() {
+        line!(out, "\nUses:");
+        dependencies(&mut out, &details.dependencies);
+    }
+    if !details.dependents.is_empty() {
+        line!(out);
+        out.push_str(&dependents(&details.dependents));
+    }
+    out
+}
+
+#[must_use]
+pub fn dependents(plugins: &[Dependent]) -> String {
+    let mut out = String::new();
+    if plugins.is_empty() {
+        line!(out, "No other plugin uses it.");
+        return out;
+    }
+    line!(out, "Used by:");
+    for plugin in plugins {
+        let effect = if plugin.required {
+            "will not work without it"
+        } else {
+            "loses a feature without it"
+        };
+        let state = if plugin.enabled { "" } else { " (disabled)" };
+        line!(out, "    {}{state}: {effect}", plugin.id);
+    }
+    out
+}
+
+fn available(plugins: &[AvailablePlugin]) -> String {
+    let mut out = String::new();
+    if plugins.is_empty() {
+        line!(
+            out,
+            "No catalogue has been downloaded. Run: rusthost-cli plugin check-updates"
+        );
+    }
+    for plugin in plugins {
+        let version = plugin
+            .version
+            .as_ref()
+            .map_or_else(|| "not for this computer".to_owned(), ToString::to_string);
+        let installed = plugin
+            .installed
+            .as_ref()
+            .map_or_else(String::new, |version| format!(" (installed: {version})"));
+        line!(out, "{:<28} {version}{installed}", plugin.id.as_str());
+        line!(out, "    {}", plugin.summary);
+        line!(out, "    {}, from {}", plugin.trust, plugin.source);
+        for note in plugin.notes.lines() {
+            line!(out, "    | {note}");
+        }
+    }
+    out
+}
+
+/// What the operator is about to allow.
+#[must_use]
+pub fn plan(plan: &Plan) -> String {
+    let mut out = String::new();
+    for item in &plan.items {
+        let change = match &item.change {
+            Change::Install => "Install".to_owned(),
+            Change::Update { from } => format!("Update from {from}:"),
+            Change::Reinstall => "Install again:".to_owned(),
+        };
+        line!(out, "{change} {} {} ({})", item.name, item.version, item.id);
+        line!(out, "    {}", item.description);
+        line!(out, "  Publisher: {}", item.trust);
+        if let Some(key) = &item.publisher {
+            line!(out, "             {key}");
+        }
+        line!(
+            out,
+            "  From {}, for {}, {} installed, {}",
+            item.source,
+            item.target,
+            size_text(item.size),
+            item.lifecycle
+        );
+        line!(out, "  It can:");
+        for operation in &item.operations {
+            let new = if operation.new && item.change != Change::Install {
+                " (new)"
+            } else {
+                ""
+            };
+            line!(
+                out,
+                "    - {}{new}  [{}]",
+                operation.permission,
+                operation.id
+            );
+        }
+        for host in &item.host {
+            let kind = if host.required {
+                "required"
+            } else {
+                "optional, refuse with --without"
+            };
+            line!(out, "    - {} [{}, {kind}]", host.reason, host.capability);
+        }
+        for call in &item.calls {
+            line!(out, "    - call {call}");
+        }
+        for warning in &item.warnings {
+            line!(out, "  Note: {warning}.");
+        }
+        for setting in &item.rejected_settings {
+            line!(out, "  Setting that must be changed first: {setting}");
+        }
+        for note in item.notes.iter().flat_map(|notes| notes.lines()) {
+            line!(out, "  | {note}");
+        }
+        line!(out);
+    }
+    if !plan.dependencies.is_empty() {
+        line!(out, "Dependencies (add optional ones with --with ID):");
+        dependencies(&mut out, &plan.dependencies);
+        line!(out);
+    }
+    printable(&out)
+}
+
+fn installed(results: &[InstallResult]) -> String {
+    let mut out = String::new();
+    for result in results {
+        let (id, version) = (&result.id, &result.version);
+        match (&result.error, &result.note, result.enabled) {
+            (Some(error), _, _) => line!(out, "{id} {version} failed: {error}"),
+            (None, Some(note), _) => line!(out, "{id} {version} installed, but: {note}"),
+            (None, None, true) => line!(out, "{id} {version} installed and enabled"),
+            (None, None, false) => line!(out, "{id} {version} installed, not enabled"),
+        }
+    }
+    out
+}
+
+fn settings(settings: &[SettingView]) -> String {
+    let mut out = String::new();
+    for setting in settings {
+        let unit = setting
+            .unit
+            .as_ref()
+            .map_or_else(String::new, |unit| format!(" {unit}"));
+        let origin = if setting.changed { "" } else { " (default)" };
+        line!(out, "{} = {}{unit}{origin}", setting.key, setting.value);
+        let about = if setting.description.is_empty() {
+            &setting.title
+        } else {
+            &setting.description
+        };
+        line!(out, "    {about}");
+        if !setting.accepts.is_empty() {
+            line!(out, "    accepts: {}", setting.accepts);
+        }
+        if setting.needs_restart {
+            line!(out, "    takes effect after a restart");
+        }
+        if let Some(problem) = &setting.problem {
+            line!(out, "    PROBLEM: {problem}");
+        }
+    }
+    out
+}
+
+fn answer(answer: &CallAnswer) -> String {
+    let mut out = format!("{:#}\n", answer.result);
+    for file in &answer.files {
+        line!(out, "Saved {}", file.display());
+    }
+    out
+}
+
+fn jobs(jobs: &[JobView]) -> String {
+    let mut out = String::new();
+    if jobs.is_empty() {
+        line!(out, "No jobs since RustHost was started.");
+    }
+    for job in jobs {
+        let mut text = format!(
+            "{:>4}  {:<10} {:<36} {} s",
+            job.id,
+            job.state.label(),
+            job.operation.as_str(),
+            job.seconds
+        );
+        if let Some(stage) = &job.stage {
+            let _ = write!(text, "  {stage}");
+        }
+        if let Some(fraction) = job.fraction {
+            let _ = write!(text, " {:.0}%", fraction * 100.0);
+        }
+        line!(out, "{text}");
+        if let Some(error) = &job.error {
+            line!(out, "      {error}");
+        }
+    }
+    out
+}
+
+fn sources(sources: &[SourceView]) -> String {
+    let mut out = String::new();
+    for source in sources {
+        line!(out, "{}", source.name);
+        line!(out, "    {}", source.url);
+        if let Some(key) = &source.key {
+            line!(out, "    key {key}");
+        }
+        if let Some(serial) = source.serial {
+            let age = source.checked.map_or_else(String::new, |checked| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |now| now.as_secs());
+                format!(", checked {} hours ago", now.saturating_sub(checked) / 3600)
+            });
+            line!(
+                out,
+                "    catalogue {serial}{age}, {} plugins",
+                source.plugins
+            );
+        }
+        if let Some(problem) = &source.problem {
+            line!(out, "    {problem}");
+        }
+    }
+    out
+}
+
+fn checked(checks: &[SourceCheck]) -> String {
+    let mut out = String::new();
+    for check in checks {
+        match &check.error {
+            None => line!(out, "{}: up to date", check.source),
+            Some(error) => line!(out, "{}: {error}", check.source),
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn usage(usage: &Usage) -> String {
+    let mut out = String::new();
+    if !usage.enabled {
+        line!(
+            out,
+            "Monitoring is off. Switch it on with: rusthost-cli plugin monitor ID on"
+        );
+        return out;
+    }
+    line!(out, "Last {} seconds; 100% is one core", usage.seconds);
+    line!(
+        out,
+        "CPU:    {} now, {} peak",
+        show_cpu(usage.current.cpu),
+        show_cpu(usage.peak.cpu)
+    );
+    line!(
+        out,
+        "Memory: {} now, {} peak",
+        show_memory(usage.current.memory),
+        show_memory(usage.peak.memory)
+    );
+    out
+}
+
+#[must_use]
+pub fn package(package: &PackageView) -> String {
+    let mut out = String::new();
+    line!(out, "{} {} ({})", package.name, package.version, package.id);
+    line!(out, "{}", package.description);
+    line!(out, "Licence:    {}", package.license);
+    line!(out, "Target:     {}", package.target);
+    line!(out, "Size:       {}", size_text(package.size));
+    line!(out, "Digest:     {}", package.digest);
+    line!(out, "Signature:  {}", package.signature);
+    line!(out, "Lifecycle:  {}", package.lifecycle);
+    line!(out, "Operations:");
+    for operation in &package.operations {
+        line!(out, "    {} ({})", operation.id, operation.kind);
+        line!(out, "        {}", operation.permission);
+    }
+    for host in &package.host {
+        line!(out, "Host service {}: {}", host.capability, host.reason);
+    }
+    for dependency in &package.dependencies {
+        line!(out, "Uses {dependency}");
+    }
+    line!(
+        out,
+        "{}",
+        package.incompatible.as_ref().map_or_else(
+            || "Valid, and runs on this computer.".to_owned(),
+            |problem| format!("Valid, but it does not run here: {problem}.")
+        )
+    );
+    printable(&out)
+}
+
+/// Sizes in the manifest are exact; these are for reading.
+fn size_text(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    match bytes {
+        0..=1023 => format_size(bytes),
+        1024..MIB => format!("{} KiB", bytes / 1024),
+        _ => format!("{} MiB", bytes / MIB),
+    }
+}

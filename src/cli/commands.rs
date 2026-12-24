@@ -1,0 +1,435 @@
+//! `plugin`, `source`, `package` and `job`: words to actions.
+//!
+//! Unknown words and options are refused, never ignored.
+
+use std::{collections::BTreeSet, path::PathBuf, str::FromStr};
+
+use rusthost::{
+    lifecycle::CliArgs,
+    management::{CallRequest, InputFile, PrepareRequest, Request, SettingChange, Wanted},
+};
+use rusthost_package::{id::PackageId, manifest::HostCapability, plugin::EXTENSION};
+
+use super::args::ArgError;
+
+/// A management command with everything it needs.
+pub enum Command {
+    /// Needs no data directory.
+    Inspect(PathBuf),
+    /// Ask and show the answer.
+    Ask(Request),
+    /// Ask only after a confirmation.
+    Confirm(Request, String),
+    Install(Install),
+    /// Enabled plugins to look for newer versions of; all if empty.
+    Update(Vec<PackageId>, Install),
+    Disable(PackageId),
+    Remove(PackageId),
+    /// The value is read from standard input.
+    SetSecret(PackageId, String),
+}
+
+/// Choices for an installation or update.
+#[derive(Default)]
+pub struct Install {
+    pub request: PrepareRequest,
+    pub without: BTreeSet<HostCapability>,
+    pub trust_unverified: bool,
+    pub reuse_data: bool,
+    pub no_enable: bool,
+}
+
+pub struct Parsed {
+    pub command: Command,
+    /// Skip questions that a yes would answer.
+    pub yes: bool,
+    pub json: bool,
+}
+
+/// Words that start a management command.
+pub fn is_command(word: &str) -> bool {
+    matches!(word, "plugin" | "source" | "package" | "job")
+}
+
+/// The words after a command, sorted by kind.
+struct Words {
+    name: String,
+    positional: std::vec::IntoIter<String>,
+    options: Vec<(String, String)>,
+    flags: Vec<String>,
+}
+
+const VALUE_OPTIONS: &[&str] = &[
+    "--args",
+    "--config",
+    "--data-dir",
+    "--input",
+    "--key",
+    "--name",
+    "--out",
+    "--reset",
+    "--set",
+    "--source",
+    "--trust-key",
+    "--with",
+    "--without",
+];
+const FLAGS: &[&str] = &[
+    "--check",
+    "--clear",
+    "--json",
+    "--no-enable",
+    "--reset-all",
+    "--reuse-data",
+    "--trust-unverified",
+    "--yes",
+];
+
+fn unknown(what: &str) -> ArgError {
+    ArgError::Unrecognised(format!(
+        "{what}\n       Run with --help for usage information."
+    ))
+}
+
+fn parsed<T: FromStr>(what: &str, text: &str) -> Result<T, ArgError>
+where
+    T::Err: std::fmt::Display,
+{
+    text.parse()
+        .map_err(|error| ArgError::InvalidValue(format!("{what} '{text}': {error}")))
+}
+
+impl Words {
+    fn split(group: &str, mut args: impl Iterator<Item = String>) -> Result<Self, ArgError> {
+        let mut words = Self {
+            name: String::new(),
+            positional: Vec::new().into_iter(),
+            options: Vec::new(),
+            flags: Vec::new(),
+        };
+        let mut positional = Vec::new();
+        while let Some(word) = args.next() {
+            if word == "--" {
+                positional.extend(args);
+                break;
+            }
+            if !word.starts_with("--") {
+                positional.push(word);
+                continue;
+            }
+            let (option, inline) = match word.split_once('=') {
+                Some((option, value)) => (option.to_owned(), Some(value.to_owned())),
+                None => (word, None),
+            };
+            if VALUE_OPTIONS.contains(&option.as_str()) {
+                let value = inline.or_else(|| args.next()).ok_or_else(|| {
+                    ArgError::MissingValue(format!("{option} requires an argument"))
+                })?;
+                words.options.push((option, value));
+            } else if FLAGS.contains(&option.as_str()) && inline.is_none() {
+                words.flags.push(option);
+            } else {
+                return Err(unknown(&format!("unrecognised option '{option}'")));
+            }
+        }
+        let mut positional = positional.into_iter();
+        let action = positional
+            .next()
+            .ok_or_else(|| unknown(&format!("'{group}' needs an action")))?;
+        words.name = format!("{group} {action}");
+        words.positional = positional;
+        Ok(words)
+    }
+
+    fn next(&mut self, what: &str) -> Result<String, ArgError> {
+        self.positional
+            .next()
+            .ok_or_else(|| ArgError::MissingValue(format!("'{}' needs {what}", self.name)))
+    }
+
+    fn id(&mut self) -> Result<PackageId, ArgError> {
+        parsed("plugin ID", &self.next("a plugin ID")?)
+    }
+
+    fn number(&mut self) -> Result<u64, ArgError> {
+        parsed("job number", &self.next("a job number")?)
+    }
+
+    fn flag(&mut self, name: &str) -> bool {
+        let before = self.flags.len();
+        self.flags.retain(|flag| flag != name);
+        self.flags.len() < before
+    }
+
+    /// Every value of an option that may be repeated.
+    fn all(&mut self, name: &str) -> Vec<String> {
+        let mut values = Vec::new();
+        self.options.retain(|(option, value)| {
+            if option == name {
+                values.push(value.clone());
+            }
+            option != name
+        });
+        values
+    }
+
+    fn one(&mut self, name: &str) -> Result<Option<String>, ArgError> {
+        let mut values = self.all(name);
+        if values.len() > 1 {
+            return Err(ArgError::Duplicate(format!(
+                "{name} specified more than once"
+            )));
+        }
+        Ok(values.pop())
+    }
+
+    fn required(&mut self, name: &str) -> Result<String, ArgError> {
+        self.one(name)?
+            .ok_or_else(|| ArgError::MissingValue(format!("'{}' needs {name}", self.name)))
+    }
+
+    /// Whatever is left does not belong to this command.
+    fn finish(mut self) -> Result<(), ArgError> {
+        let extra = self
+            .positional
+            .next()
+            .or_else(|| self.flags.pop())
+            .or_else(|| self.options.pop().map(|(option, _)| option));
+        extra.map_or(Ok(()), |extra| {
+            Err(unknown(&format!(
+                "'{}' does not accept '{extra}'",
+                self.name
+            )))
+        })
+    }
+}
+
+/// Parse everything after the first word of a command.
+///
+/// # Errors
+/// Names the word that is missing or not understood.
+pub fn parse(
+    group: &str,
+    args: impl Iterator<Item = String>,
+    paths: &mut CliArgs,
+) -> Result<Parsed, ArgError> {
+    let mut words = Words::split(group, args)?;
+    if let Some(path) = words.one("--data-dir")? {
+        paths.data_dir = Some(path.into());
+    }
+    if let Some(path) = words.one("--config")? {
+        paths.config_path = Some(path.into());
+    }
+    let (yes, json) = (words.flag("--yes"), words.flag("--json"));
+    let command = command(&mut words)?;
+    words.finish()?;
+    Ok(Parsed { command, yes, json })
+}
+
+fn command(words: &mut Words) -> Result<Command, ArgError> {
+    let name = words.name.clone();
+    let request = match name.as_str() {
+        "package inspect" | "package validate" => {
+            return Ok(Command::Inspect(words.next("a package file")?.into()));
+        }
+        "plugin list" => Request::Plugins,
+        "plugin show" => Request::Plugin(words.id()?),
+        "plugin available" => Request::Available,
+        "plugin install" => return install(words).map(Command::Install),
+        "plugin update" => {
+            let mut ids = Vec::new();
+            for id in words.positional.by_ref() {
+                ids.push(parsed("plugin ID", &id)?);
+            }
+            return Ok(Command::Update(ids, choices(words)?));
+        }
+        "plugin check-updates" => Request::CheckUpdates {
+            source: words.one("--source")?,
+        },
+        "plugin enable" => Request::Enable(words.id()?),
+        "plugin disable" => return words.id().map(Command::Disable),
+        "plugin restart" => Request::Restart(words.id()?),
+        "plugin remove" => return words.id().map(Command::Remove),
+        "plugin delete-data" => {
+            let id = words.id()?;
+            let question =
+                format!("Delete the settings, secrets and state of {id}? This cannot be undone.");
+            return Ok(Command::Confirm(Request::DeleteData(id), question));
+        }
+        "plugin settings" => settings(words)?,
+        "plugin secret" => {
+            let (id, name) = (words.id()?, words.next("the name of a secret")?);
+            if !words.flag("--clear") {
+                return Ok(Command::SetSecret(id, name));
+            }
+            Request::SetSecret {
+                id,
+                name,
+                value: None,
+            }
+        }
+        "plugin call" => call(words)?,
+        "plugin monitor" => {
+            let id = words.id()?;
+            let enabled = match words.next("on or off")?.as_str() {
+                "on" => true,
+                "off" => false,
+                other => return Err(unknown(&format!("use on or off, not '{other}'"))),
+            };
+            Request::Monitor { id, enabled }
+        }
+        "plugin usage" => Request::Usage(words.id()?),
+        "plugin report" => Request::Report(words.id()?),
+        "source list" => Request::Sources,
+        "source add" => {
+            let location = words.next("owner/repo or the address of a catalogue")?;
+            let key: rusthost_package::signature::PublisherKey =
+                parsed("public key", &words.required("--key")?)?;
+            let question = format!(
+                "Trust plugins from {location} that are signed with this key?\n  {key}\n\
+                 Compare the key with one you got from the publisher directly."
+            );
+            let request = Request::AddSource {
+                name: words.one("--name")?,
+                location,
+                key,
+            };
+            return Ok(Command::Confirm(request, question));
+        }
+        "source remove" => Request::RemoveSource(words.next("the name of a source")?),
+        "source change-key" => {
+            let name = words.next("the name of a source")?;
+            let key: rusthost_package::signature::PublisherKey =
+                parsed("public key", &words.required("--key")?)?;
+            let question = format!(
+                "Accept this new key for {name}, also for updates of plugins installed under \
+                 the old one?\n  {key}"
+            );
+            return Ok(Command::Confirm(
+                Request::ChangeSourceKey { name, key },
+                question,
+            ));
+        }
+        "source revoke-key" => {
+            let key = parsed("public key", &words.next("a public key")?)?;
+            let question = format!(
+                "Never accept anything signed with this key again? Installed plugins keep \
+                 running.\n  {key}"
+            );
+            return Ok(Command::Confirm(Request::RevokeKey(key), question));
+        }
+        "job list" => Request::Jobs,
+        "job cancel" => Request::CancelJob(words.number()?),
+        "job retry" => Request::RetryJob(words.number()?),
+        _ => return Err(unknown(&format!("unrecognised command '{name}'"))),
+    };
+    Ok(Command::Ask(request))
+}
+
+/// A running instance has another working directory.
+fn absolute(path: &str) -> Result<PathBuf, ArgError> {
+    std::path::absolute(path)
+        .map_err(|error| ArgError::BadPath(format!("'{path}' is not a usable path: {error}")))
+}
+
+fn choices(words: &mut Words) -> Result<Install, ArgError> {
+    let mut choices = Install {
+        trust_unverified: words.flag("--trust-unverified"),
+        reuse_data: words.flag("--reuse-data"),
+        ..Install::default()
+    };
+    for id in words.all("--with") {
+        choices.request.with.insert(parsed("plugin ID", &id)?);
+    }
+    for capability in words.all("--without") {
+        choices.without.insert(parsed("host service", &capability)?);
+    }
+    choices.request.trust_key = words
+        .one("--trust-key")?
+        .map(|key| parsed("public key", &key))
+        .transpose()?;
+    Ok(choices)
+}
+
+fn install(words: &mut Words) -> Result<Install, ArgError> {
+    let mut install = choices(words)?;
+    install.no_enable = words.flag("--no-enable");
+    let source = words.one("--source")?;
+    let mut target = words.next("a package file or a plugin ID")?;
+    loop {
+        let is_file = target
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case(EXTENSION))
+            || target.contains(['/', '\\']);
+        install.request.wanted.push(if is_file {
+            Wanted::File(absolute(&target)?)
+        } else {
+            Wanted::Plugin {
+                id: parsed("plugin ID", &target)?,
+                source: source.clone(),
+            }
+        });
+        match words.positional.next() {
+            Some(next) => target = next,
+            None => return Ok(install),
+        }
+    }
+}
+
+fn settings(words: &mut Words) -> Result<Request, ArgError> {
+    let id = words.id()?;
+    let mut changes = Vec::new();
+    // First, so that it can be combined with new values.
+    if words.flag("--reset-all") {
+        changes.push(SettingChange::ResetAll);
+    }
+    for key in words.all("--reset") {
+        changes.push(SettingChange::Reset { key });
+    }
+    for change in words.all("--set") {
+        let (key, value) = change.split_once('=').ok_or_else(|| {
+            ArgError::InvalidValue(format!("write --set key=value, not '{change}'"))
+        })?;
+        changes.push(SettingChange::Set {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        });
+    }
+    let check_only = words.flag("--check");
+    if changes.is_empty() && !check_only {
+        return Ok(Request::Settings(id));
+    }
+    Ok(Request::ChangeSettings {
+        id,
+        changes,
+        check_only,
+    })
+}
+
+fn call(words: &mut Words) -> Result<Request, ArgError> {
+    let operation = parsed("operation", &words.next("an operation")?)?;
+    let args = words.one("--args")?.unwrap_or_else(|| "{}".to_owned());
+    let args = serde_json::from_str(&args)
+        .map_err(|error| ArgError::InvalidValue(format!("--args is not valid JSON: {error}")))?;
+    let mut inputs = Vec::new();
+    for input in words.all("--input") {
+        let (slot, path) = input.split_once('=').ok_or_else(|| {
+            ArgError::InvalidValue(format!("write --input slot=file, not '{input}'"))
+        })?;
+        inputs.push(InputFile {
+            slot: slot.to_owned(),
+            path: absolute(path)?,
+            media: None,
+        });
+    }
+    let out = words
+        .one("--out")?
+        .map(|path| absolute(&path))
+        .transpose()?;
+    Ok(Request::Call(CallRequest {
+        operation,
+        args,
+        inputs,
+        out,
+    }))
+}

@@ -24,6 +24,7 @@ use crate::{
     AppError, Result,
     config::{self, Config},
     logging,
+    storage::instance_lock::{self, InstanceLock},
 };
 
 pub use first_run::resolve_config_paths;
@@ -52,10 +53,13 @@ pub struct CliArgs {
 pub async fn run(args: CliArgs) -> Result<()> {
     // Register first: a signal during setup must reach the graceful path.
     let signals = Signals::register()?;
-    let launch = if let Some(dir) = &args.serve_dir {
-        one_shot_launch(dir, &args)?
+    // The lock is held until everything has stopped. `--serve` has no plugins
+    // or settings to protect.
+    let (launch, _lock) = if let Some(dir) = &args.serve_dir {
+        (one_shot_launch(dir, &args)?, None)
     } else {
-        managed_launch(&args)?
+        let (launch, lock) = managed_launch(&args)?;
+        (launch, Some(lock))
     };
     crate::storage::files::create_dir_all(&crate::storage::layout::runtime_root(&launch.data_dir))?;
     logging::init(&launch.config.logging, &launch.data_dir)?;
@@ -63,7 +67,7 @@ pub async fn run(args: CliArgs) -> Result<()> {
     instance::serve_until(launch, stop, reload).await
 }
 
-fn managed_launch(args: &CliArgs) -> Result<Launch> {
+fn managed_launch(args: &CliArgs) -> Result<(Launch, InstanceLock)> {
     let (data_dir, settings_path) = resolve_config_paths(args);
     let exists = settings_path.try_exists().map_err(|error| {
         AppError::ConfigLoad(format!(
@@ -71,16 +75,23 @@ fn managed_launch(args: &CliArgs) -> Result<Launch> {
             settings_path.display()
         ))
     })?;
+    let lock = instance_lock::acquire(&data_dir)?.ok_or_else(|| {
+        AppError::ConfigLoad(format!(
+            "RustHost is already running with the data directory {}",
+            data_dir.display()
+        ))
+    })?;
     if !exists {
         first_run::set_up(&data_dir, &settings_path, args.headless)?;
     }
     let mut config = config::loader::load(&settings_path)?;
     config.console.interactive &= !args.headless;
-    Ok(Launch {
+    let launch = Launch {
         config: Arc::new(config),
         data_dir,
         settings_path: Some(settings_path),
-    })
+    };
+    Ok((launch, lock))
 }
 
 /// Build the in-memory configuration for `--serve`. Everything not set here is

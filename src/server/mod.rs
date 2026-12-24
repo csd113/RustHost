@@ -8,6 +8,6 @@ mod admission;
 mod fallback;
 pub mod handler;
 pub mod listeners;
-mod mime;
+pub mod mime;
 pub mod plan;
 pub mod redirect;

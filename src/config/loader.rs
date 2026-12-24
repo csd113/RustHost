@@ -139,6 +139,21 @@ fn validate_site(cfg: &Config, errors: &mut Vec<String>) {
     }
 }
 
+fn validate_plugins(cfg: &Config, errors: &mut Vec<String>) {
+    let (plugins, packages) = (&cfg.plugins, &cfg.packages);
+    for (name, value) in [
+        ("[plugins] max_active_jobs", u64::from(plugins.active_jobs)),
+        ("[packages] max_plugin_size", packages.plugin_size),
+        ("[packages] max_unpacked_size", packages.unpacked_size),
+        ("[packages] max_files", u64::from(packages.files)),
+        ("[packages] max_expansion", u64::from(packages.expansion)),
+    ] {
+        if value == 0 {
+            errors.push(format!("{name} must be at least 1"));
+        }
+    }
+}
+
 fn validate(cfg: &Config) -> Result<()> {
     let mut errors = Vec::new();
     validate_server(cfg, &mut errors);
@@ -179,6 +194,7 @@ fn validate(cfg: &Config) -> Result<()> {
     if cfg.tls.redirect_http && !cfg.tls.enabled {
         errors.push("[tls] redirect_http requires [tls] enabled = true".into());
     }
+    validate_plugins(cfg, &mut errors);
     if errors.is_empty() {
         Ok(())
     } else {

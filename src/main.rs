@@ -8,9 +8,15 @@ mod cli;
 
 use std::io::Write as _;
 
-use cli::{ParseOutcome, parse_args_from, print_help, safe_cleanup};
+use cli::{ParseOutcome, parse_args_from, print_help, run_command, safe_cleanup};
 
 const BLOCKING_TASK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Work that needs the async runtime.
+enum Start {
+    Serve(rusthost::lifecycle::CliArgs),
+    Manage(rusthost::lifecycle::CliArgs, cli::Parsed),
+}
 
 // ─── Entry point ─────────────────────────────────────────────────────────────
 
@@ -19,8 +25,9 @@ fn main() -> std::process::ExitCode {
 
     // Parse arguments before starting the async runtime so that --help and
     // --version never pay the runtime-construction cost.
-    let args = match parsed_args {
-        Ok(ParseOutcome::Args(args)) => args,
+    let start = match parsed_args {
+        Ok(ParseOutcome::Args(args)) => Start::Serve(args),
+        Ok(ParseOutcome::Command(args, command)) => Start::Manage(args, command),
         Ok(ParseOutcome::Doctor(args)) => {
             let (data_dir, settings_path) = rusthost::lifecycle::resolve_config_paths(&args);
             let report = rusthost::run_doctor(&data_dir, &settings_path);
@@ -110,6 +117,14 @@ fn main() -> std::process::ExitCode {
 
     // Run the application. `block_on` drives the top-level future to
     // completion on this thread while worker threads handle spawned tasks.
+    let args = match start {
+        Start::Serve(args) => args,
+        Start::Manage(args, command) => {
+            let code = rt.block_on(run_command(args, command));
+            rt.shutdown_timeout(BLOCKING_TASK_GRACE);
+            return code;
+        }
+    };
     let result = rt.block_on(rusthost::lifecycle::run(args));
 
     // Every service has already stopped. Bound the wait for a blocking task that

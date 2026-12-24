@@ -1,0 +1,561 @@
+//! What an operator can do with plugins, independent of any interface.
+
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use rusthost_package::{
+    Error as PackageError, Problems, id::PackageId, plugin::PluginPackage, signature::PublisherKey,
+};
+
+use super::{
+    engine::{Engine, Entry},
+    failure::{
+        CONFLICT, NOT_FOUND, Result, SETTINGS_INVALID, code, failed, invalid_package, refuse,
+    },
+    fetch::Fetcher,
+    install::{Prepared, blocking, candidates, dependency_views, installed, newest},
+    monitor::{self, Usage},
+    platform,
+    plugin::{Plugin, lock},
+    settings::{SettingChange, SettingView, SettingsFile, is_secret},
+    sources::{self, SourceView, Sources},
+    store::Approvals,
+    views::{
+        AvailablePlugin, Dependent, FoundPackage, OperationView, Overview, PackageView,
+        PluginDetails, PluginView, SourceCheck, plain_text, trust_label,
+    },
+};
+
+pub struct Manager {
+    pub engine: Arc<Engine>,
+    /// Held by every action that changes what is installed or enabled.
+    pub changes: tokio::sync::Mutex<()>,
+    pub prepared: Mutex<Vec<Prepared>>,
+    fetcher: OnceLock<Fetcher>,
+}
+
+impl Manager {
+    pub fn new(engine: Arc<Engine>) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            changes: tokio::sync::Mutex::new(()),
+            prepared: Mutex::default(),
+            fetcher: OnceLock::new(),
+        })
+    }
+
+    pub fn sources(&self) -> MutexGuard<'_, Sources> {
+        lock(&self.engine.sources)
+    }
+
+    /// Created when something is downloaded for the first time.
+    pub fn fetcher(&self) -> Result<&Fetcher> {
+        if self.fetcher.get().is_none() {
+            // Another task may have been faster, which is just as good.
+            drop(self.fetcher.set(Fetcher::new()?));
+        }
+        self.fetcher
+            .get()
+            .ok_or_else(|| refuse(code::INTERNAL, "downloads are not possible"))
+    }
+
+    fn plugin(&self, id: &PackageId) -> Result<(Entry, Arc<Plugin>)> {
+        let entry = self.engine.installed(id)?;
+        let plugin = entry.plugin.clone()?;
+        Ok((entry, plugin))
+    }
+
+    /// Installed plugins that use `id`.
+    pub fn dependents(&self, id: &PackageId) -> Vec<Dependent> {
+        self.engine
+            .entries()
+            .into_values()
+            .filter(|entry| entry.record.installed)
+            .filter_map(|entry| {
+                let plugin = entry.plugin.ok()?;
+                let needs = &plugin.package.manifest.plugins;
+                let need = needs.iter().find(|need| need.id == *id)?;
+                Some(Dependent {
+                    id: entry.record.id,
+                    required: need.required,
+                    enabled: entry.record.enabled,
+                })
+            })
+            .collect()
+    }
+
+    /// # Errors
+    /// Fails if enabled plugins need `id` and the operator did not confirm.
+    fn check_dependents(&self, id: &PackageId, confirmed: bool) -> Result<()> {
+        let affected: Vec<String> = self
+            .dependents(id)
+            .into_iter()
+            .filter(|dependent| dependent.enabled)
+            .map(|dependent| {
+                if dependent.required {
+                    format!("{} will stop working", dependent.id)
+                } else {
+                    format!("{} will lose a feature", dependent.id)
+                }
+            })
+            .collect();
+        if affected.is_empty() || confirmed {
+            return Ok(());
+        }
+        Err(refuse(
+            super::failure::DEPENDENCY,
+            format!("other plugins use {id}: {}", affected.join(", ")),
+        ))
+    }
+
+    /// Replace the running activation with a fresh one.
+    async fn reload(&self, entry: Entry) -> Result<Entry> {
+        if let Ok(plugin) = &entry.plugin {
+            self.engine.stop(plugin).await;
+        }
+        let engine = Arc::clone(&self.engine);
+        let entry = blocking(move || Ok(engine.load(entry.record))).await?;
+        if entry.record.enabled
+            && let Ok(plugin) = &entry.plugin
+        {
+            self.engine.start(plugin);
+        }
+        Ok(entry)
+    }
+
+    pub async fn enable(&self, id: &PackageId) -> Result<()> {
+        let _changes = self.changes.lock().await;
+        let (mut entry, plugin) = self.plugin(id)?;
+        if entry.record.enabled {
+            return Ok(());
+        }
+        self.engine.check_ready(&plugin)?;
+        entry.record.enabled = true;
+        self.engine.store.save_record(&entry.record)?;
+        self.engine.set_entry(entry);
+        self.engine.start(&plugin);
+        self.engine.start_waiting(id);
+        Ok(())
+    }
+
+    pub async fn disable(&self, id: &PackageId, confirmed: bool) -> Result<()> {
+        let _changes = self.changes.lock().await;
+        let mut entry = self.engine.installed(id)?;
+        if !entry.record.enabled {
+            return Ok(());
+        }
+        self.check_dependents(id, confirmed)?;
+        entry.record.enabled = false;
+        self.engine.store.save_record(&entry.record)?;
+        self.engine.set_entry(entry.clone());
+        self.reload(entry).await?;
+        Ok(())
+    }
+
+    pub async fn restart(&self, id: &PackageId) -> Result<()> {
+        let _changes = self.changes.lock().await;
+        let entry = self.engine.installed(id)?;
+        if !entry.record.enabled {
+            return Err(refuse(code::DISABLED, format!("{id} is disabled")));
+        }
+        let entry = self.reload(entry).await?;
+        entry.plugin.map(|_| ())
+    }
+
+    /// Remove the package. Settings, secrets and state stay.
+    pub async fn remove(&self, id: &PackageId, confirmed: bool) -> Result<()> {
+        let _changes = self.changes.lock().await;
+        let mut entry = self.engine.installed(id)?;
+        self.check_dependents(id, confirmed)?;
+        if let Ok(plugin) = &entry.plugin {
+            self.engine.stop(plugin).await;
+        }
+        entry.record.installed = false;
+        entry.record.enabled = false;
+        entry.record.monitor = false;
+        entry.record.approved = Approvals::default();
+        self.engine.monitor.forget(id);
+        let (engine, id) = (Arc::clone(&self.engine), id.clone());
+        blocking(move || {
+            // The record first: a package without one is merely "found".
+            engine.store.save_record(&entry.record)?;
+            engine.load(entry.record);
+            engine.store.remove_package(&id)
+        })
+        .await
+    }
+
+    /// Delete the settings, secrets and state of a removed plugin.
+    pub async fn delete_data(&self, id: &PackageId) -> Result<()> {
+        let _changes = self.changes.lock().await;
+        match self.engine.entry(id) {
+            Some(entry) if entry.record.installed => {
+                return Err(refuse(CONFLICT, format!("remove {id} first")));
+            }
+            None if !self.engine.store.has_kept_data(id) => {
+                return Err(refuse(NOT_FOUND, format!("{id} has no data")));
+            }
+            _ => {}
+        }
+        let (engine, id) = (Arc::clone(&self.engine), id.clone());
+        blocking(move || {
+            engine.store.delete_data(&id)?;
+            engine.forget(&id);
+            Ok(())
+        })
+        .await
+    }
+
+    pub fn settings(&self, id: &PackageId) -> Result<Vec<SettingView>> {
+        let (_, plugin) = self.plugin(id)?;
+        let settings = self.engine.settings(&plugin)?;
+        let secrets = self.engine.store.secrets(id)?;
+        Ok(settings.views(&plugin.package, &secrets))
+    }
+
+    /// Apply changes to the settings, all or none. With `check_only`, nothing
+    /// is saved. Returns whether a restart is needed for some of them.
+    pub async fn change_settings(
+        &self,
+        id: &PackageId,
+        changes: &[SettingChange],
+        check_only: bool,
+    ) -> Result<bool> {
+        let _changes = self.changes.lock().await;
+        let (entry, plugin) = self.plugin(id)?;
+        // A damaged file can still be reset as a whole.
+        let resets = matches!(changes.first(), Some(SettingChange::ResetAll));
+        let old = match self.engine.settings(&plugin) {
+            Err(_) if resets => SettingsFile::default(),
+            settings => settings?,
+        };
+        let mut new = old.clone();
+        for change in changes {
+            new.apply(&plugin.package, change)
+                .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
+        }
+        let secrets = self.engine.store.secrets(id)?;
+        // A value that is still missing may be set with the next change.
+        let problems: Vec<String> = new
+            .problems(&plugin.package, &secrets)
+            .into_iter()
+            .filter(|problem| !problem.missing)
+            .map(|problem| format!("{} {}", problem.key, problem.message))
+            .collect();
+        if !problems.is_empty() {
+            return Err(refuse(SETTINGS_INVALID, problems.join("; ")));
+        }
+        if check_only {
+            return Ok(false);
+        }
+        self.engine.store.save_settings(&plugin.package, &new)?;
+        plugin.set_values(new.effective(&plugin.package, &secrets));
+        self.apply_values(&entry, &plugin);
+        Ok(plugin.current.borrow().is_some() && new.needs_restart(&old, &plugin.package))
+    }
+
+    /// Set a secret, or clear it with `None`.
+    pub async fn set_secret(
+        &self,
+        id: &PackageId,
+        name: &str,
+        value: Option<String>,
+    ) -> Result<bool> {
+        let _changes = self.changes.lock().await;
+        let (entry, plugin) = self.plugin(id)?;
+        if !is_secret(&plugin.package, name) {
+            return Err(refuse(
+                SETTINGS_INVALID,
+                format!("'{name}' is not a secret of {id}"),
+            ));
+        }
+        let mut secrets = self.engine.store.secrets(id)?;
+        match value {
+            Some(value) if value.is_empty() => {
+                return Err(refuse(SETTINGS_INVALID, "a secret cannot be empty"));
+            }
+            Some(value) => drop(secrets.insert(name.to_owned(), value)),
+            None => drop(secrets.remove(name)),
+        }
+        self.engine.store.save_secrets(id, &secrets)?;
+        let settings = self.engine.settings(&plugin)?;
+        plugin.set_values(settings.effective(&plugin.package, &secrets));
+        self.apply_values(&entry, &plugin);
+        Ok(plugin.current.borrow().is_some())
+    }
+
+    fn apply_values(&self, entry: &Entry, plugin: &Arc<Plugin>) {
+        if entry.record.enabled {
+            // Also starts a persistent plugin that waited for a value.
+            self.engine.start(plugin);
+        }
+    }
+
+    pub async fn set_monitor(&self, id: &PackageId, enabled: bool) -> Result<()> {
+        let _changes = self.changes.lock().await;
+        let mut entry = self.engine.installed(id)?;
+        entry.record.monitor = enabled;
+        self.engine.store.save_record(&entry.record)?;
+        self.engine.set_entry(entry);
+        if enabled {
+            self.engine.monitor.wanted.notify_one();
+        } else {
+            self.engine.monitor.forget(id);
+        }
+        Ok(())
+    }
+
+    pub fn usage(&self, id: &PackageId) -> Result<Usage> {
+        let entry = self.engine.installed(id)?;
+        Ok(self.engine.monitor.usage(id, entry.record.monitor))
+    }
+
+    pub fn report(&self, id: &PackageId) -> Result<String> {
+        let (_, plugin) = self.plugin(id)?;
+        Ok(monitor::report(&plugin, &self.usage(id)?))
+    }
+
+    pub fn source_views(&self) -> Vec<SourceView> {
+        self.sources().views()
+    }
+
+    /// Ask one source, or all of them, for their catalogue. This and
+    /// installing are the only times this host contacts anybody.
+    pub async fn check_sources(&self, name: Option<&str>) -> Result<Vec<SourceCheck>> {
+        let names = self.sources().names();
+        let mut checks = Vec::new();
+        for source in names
+            .into_iter()
+            .filter(|known| name.is_none_or(|name| name == known))
+        {
+            let error = self.check_source(&source).await.err();
+            checks.push(SourceCheck { source, error });
+        }
+        if checks.is_empty() {
+            return Err(refuse(NOT_FOUND, "there is no source with this name"));
+        }
+        Ok(checks)
+    }
+
+    async fn check_source(&self, name: &str) -> Result<()> {
+        let address = self.sources().address(name)?;
+        let (bytes, signature) = sources::download(self.fetcher()?, &address).await?;
+        self.sources().accept(name, &bytes, &signature)
+    }
+
+    /// Accept a new key for a source. Returns the old one.
+    pub fn change_source_key(&self, name: &str, key: PublisherKey) -> Result<PublisherKey> {
+        self.sources().change_key(name, key)
+    }
+
+    /// Everything the downloaded catalogues offer.
+    pub fn available(&self) -> Vec<AvailablePlugin> {
+        let entries = self.engine.entries();
+        let offers = self.sources().offers();
+        let all = candidates(&offers);
+        let mut available = Vec::new();
+        for offer in &offers {
+            for entry in &offer.catalogue.plugins {
+                let newest = all
+                    .iter()
+                    .filter(|candidate| {
+                        candidate.id == entry.id
+                            && candidate.publisher.as_ref() == Some(&offer.key)
+                            && candidate.version.pre.is_empty()
+                    })
+                    .max_by(|left, right| left.version.cmp(&right.version));
+                let notes = newest.and_then(|newest| {
+                    let releases = &entry.releases;
+                    releases
+                        .iter()
+                        .find(|release| release.version == newest.version)
+                });
+                available.push(AvailablePlugin {
+                    id: entry.id.clone(),
+                    name: plain_text(&entry.name),
+                    summary: plain_text(&entry.summary),
+                    source: offer.source.clone(),
+                    trust: trust_label(&entry.id, Some(&offer.key), false),
+                    version: newest.map(|newest| newest.version.clone()),
+                    size: newest.map(|newest| newest.size),
+                    notes: notes.map_or_else(String::new, |release| plain_text(&release.notes)),
+                    installed: entries
+                        .get(&entry.id)
+                        .filter(|entry| entry.record.installed)
+                        .map(|entry| entry.record.version.clone()),
+                });
+            }
+        }
+        available
+    }
+
+    /// Installed plugins and packages that wait in the plugins folder.
+    /// Blocking.
+    pub fn overview(&self) -> Result<Overview> {
+        let entries = self.engine.entries();
+        let present = installed(&entries);
+        let sources = self.sources();
+        let offers = candidates(&sources.offers());
+        let plugins = entries
+            .values()
+            .filter(|entry| entry.record.installed)
+            .map(|entry| {
+                let id = &entry.record.id;
+                let update = newest(id, None, present.get(id), &offers, &sources);
+                let update = update.ok().flatten().map(|found| found.version.clone());
+                self.view(entry, &sources, update)
+            })
+            .collect();
+        drop(sources);
+        let limits = self.engine.store.limits();
+        let found = self
+            .engine
+            .store
+            .found()?
+            .into_iter()
+            .map(|path| FoundPackage {
+                package: PluginPackage::open(&path, limits)
+                    .map(|package| (package.manifest.id, package.manifest.version))
+                    .map_err(|error| invalid_package(error).message),
+                path,
+            })
+            .collect();
+        Ok(Overview { plugins, found })
+    }
+
+    fn view(
+        &self,
+        entry: &Entry,
+        sources: &Sources,
+        update: Option<rusthost_package::Version>,
+    ) -> PluginView {
+        let record = &entry.record;
+        let (state, problem) = self.engine.state(entry);
+        let reported = entry.plugin.as_ref().ok().and_then(|plugin| {
+            let status = plugin.health().status?;
+            status.message.map(|message| plain_text(&message))
+        });
+        let revoked = record
+            .publisher
+            .as_ref()
+            .is_some_and(|key| sources.is_revoked(key));
+        PluginView {
+            id: record.id.clone(),
+            name: entry.plugin.as_ref().map_or_else(
+                |_| record.id.to_string(),
+                |plugin| plugin.package.manifest.name.clone(),
+            ),
+            version: record.version.clone(),
+            enabled: record.enabled,
+            state,
+            message: problem.or(reported),
+            trust: trust_label(&record.id, record.publisher.as_ref(), revoked),
+            publisher: record.publisher.clone(),
+            source: record
+                .source
+                .clone()
+                .unwrap_or_else(|| "local file".to_owned()),
+            monitored: record.monitor,
+            update,
+        }
+    }
+
+    pub fn details(&self, id: &PackageId) -> Result<PluginDetails> {
+        let (entry, plugin) = self.plugin(id)?;
+        let entries = self.engine.entries();
+        let present = installed(&entries);
+        let sources = self.sources();
+        let offers = candidates(&sources.offers());
+        let update = newest(id, None, present.get(id), &offers, &sources)?
+            .map(|found| found.version.clone());
+        let view = self.view(&entry, &sources, update);
+        drop(sources);
+        let manifest = &plugin.package.manifest;
+        let health = plugin.health();
+        Ok(PluginDetails {
+            plugin: view,
+            description: manifest.description.clone(),
+            license: manifest.license.clone(),
+            homepage: manifest.homepage.clone(),
+            issues: manifest.issues.clone(),
+            lifecycle: manifest.process.lifecycle,
+            operations: manifest
+                .operations
+                .iter()
+                .map(|operation| OperationView::new(operation, &plugin.approved.operations))
+                .collect(),
+            host: plugin.approved.host.iter().copied().collect(),
+            dependencies: dependency_views(
+                manifest.plugins.iter().map(|need| (id, need)),
+                &entries,
+                &[],
+                &offers,
+            ),
+            dependents: self.dependents(id),
+            status: health.status,
+            restarts: health.restarts,
+            counts: plugin.counts(),
+            size: plugin.package.size(),
+        })
+    }
+}
+
+/// Check a package file completely and describe it. Needs no instance.
+///
+/// # Errors
+/// Fails if the file cannot be read. A package that breaks the rules is not an
+/// error here: the inner result lists its problems.
+pub fn inspect(
+    path: &std::path::Path,
+    limits: &rusthost_package::container::ContainerLimits,
+) -> Result<Result<PackageView, Problems>> {
+    let package = match PluginPackage::open(path, limits) {
+        Ok(package) => package,
+        Err(PackageError::Invalid(problems)) => return Ok(Err(problems)),
+        Err(PackageError::Io(error)) => {
+            return Err(failed("The package could not be read")(error));
+        }
+    };
+    let manifest = &package.manifest;
+    let limits = rusthost_package::manifest::LimitKey::ALL
+        .into_iter()
+        .map(|key| {
+            let shown = key.display(manifest.limits.get(key).default);
+            (key.name().to_owned(), serde_json::Value::from(shown))
+        })
+        .collect();
+    Ok(Ok(PackageView {
+        id: manifest.id.clone(),
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        description: manifest.description.clone(),
+        license: manifest.license.clone(),
+        target: manifest.target.clone(),
+        digest: package.digest(),
+        size: package.size(),
+        signature: package.claimed_key_id().map_or_else(
+            || "none".to_owned(),
+            |key| format!("by key ID {key}; checked when you install it"),
+        ),
+        lifecycle: manifest.process.lifecycle,
+        operations: manifest
+            .operations
+            .iter()
+            .map(|operation| OperationView::new(operation, &std::collections::BTreeSet::new()))
+            .collect(),
+        host: manifest.host.clone(),
+        dependencies: manifest
+            .plugins
+            .iter()
+            .map(|need| {
+                let kind = if need.required {
+                    "required"
+                } else {
+                    "optional"
+                };
+                format!("{} {} ({kind}): {}", need.id, need.version, need.reason)
+            })
+            .collect(),
+        limits: serde_json::Value::Object(limits),
+        incompatible: platform::problem(&manifest.target, &manifest.protocol),
+    }))
+}

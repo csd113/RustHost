@@ -65,18 +65,13 @@ fn map_key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
     }
 
     match code {
-        KeyCode::Char('h' | 'H') => KeyEvent::Help,
-        KeyCode::Char('m' | 'M') => KeyEvent::Menu,
-        KeyCode::Char('r' | 'R') => KeyEvent::Reload,
-        KeyCode::Char('o' | 'O') => KeyEvent::Open,
-        KeyCode::Char('l' | 'L') => KeyEvent::ToggleLogs,
-        KeyCode::Up | KeyCode::Char('k' | 'K') => KeyEvent::NavigateUp,
-        KeyCode::Down | KeyCode::Char('j' | 'J') => KeyEvent::NavigateDown,
+        // What a letter means depends on the screen; see `KeyEvent::command`.
+        KeyCode::Char(c) => KeyEvent::Char(c),
+        KeyCode::Up => KeyEvent::NavigateUp,
+        KeyCode::Down => KeyEvent::NavigateDown,
         KeyCode::Enter => KeyEvent::OpenSelected,
         KeyCode::Esc => KeyEvent::Back,
-        KeyCode::Char('q' | 'Q') => KeyEvent::Quit,
-        KeyCode::Char('y' | 'Y') => KeyEvent::Confirm,
-        KeyCode::Char('n' | 'N') => KeyEvent::Cancel,
+        KeyCode::Backspace => KeyEvent::Erase,
         _ => KeyEvent::Other,
     }
 }

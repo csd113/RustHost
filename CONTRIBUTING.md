@@ -35,6 +35,7 @@ cargo fmt --all --check
 cargo check --locked --workspace --all-targets --all-features
 cargo clippy --locked --workspace --all-targets -- -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
+cargo check --locked -p rusthost-plugin -p rusthost-package
 cargo test --locked --workspace --all-features
 cargo doc --locked --workspace --all-features --no-deps
 cargo doc --locked --workspace --all-features --no-deps --document-private-items
@@ -45,9 +46,11 @@ cargo audit --deny unsound --file Cargo.lock
 
 Audit the lockfile. Confirm the audit reports a nonzero dependency count.
 
-[rustfmt.toml](rustfmt.toml) pins both parsing and formatting to 2024. To verify the style explicitly, run `cargo fmt --all -- --check --config style_edition=2024`. Check standalone Rust files outside the Cargo module trees with `rustfmt --check`. RustHost declares no package features, so CI runs one all-feature Clippy check per operating system. Add a default-feature check when adding features.
+[rustfmt.toml](rustfmt.toml) pins both parsing and formatting to 2024. To verify the style explicitly, run `cargo fmt --all -- --check --config style_edition=2024`. Check standalone Rust files outside the Cargo module trees with `rustfmt --check`. The `rusthost` package declares no features. Those of the two library crates are linted together, in one all-feature Clippy run per operating system, and compiled once with their defaults.
 
-Keep tests in `tests/unit/<subsystem>/`. A module that needs access to private items declares its test file with `#[cfg(test)]`, `#[path = "..."]` and `mod tests;`; do not make items public for a test. Add a test only for a regression, security boundary or contract that nothing else covers, and say which failure it detects. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
+`tests/plugins/` builds, signs, installs and runs packages of a small fixture program through the real binaries. It needs `rusthost-pack` and the fixture, which `cargo test --locked --workspace --all-features` builds first.
+
+Keep unit tests in `tests/unit/<subsystem>/`. A module that needs access to private items declares its test file with `#[cfg(test)]`, `#[path = "..."]` and `mod tests;`; do not make items public for a test. Add a test only for a regression, security boundary or contract that nothing else covers, and say which failure it detects. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
 
 CI validates each pull request once, then the commit on `main`. Development branches run on request: `gh workflow run CI --ref <branch>`. Every job reads its compiler from `rust-toolchain.toml`.
 
@@ -55,9 +58,9 @@ CI validates each pull request once, then the commit on `main`. Development bran
 | --- | --- |
 | `Quality` | Compiler pins agree, formatting, Clippy and documentation on Linux x86_64 |
 | `Tests` | Regression tests and doctests on Linux x86_64 |
-| `Platform smoke (linux-arm64)` | Native build checked with the smoke script |
-| `Platform smoke (windows-x86_64)` | Clippy, then a native build checked with the smoke script (without signals) |
-| `Platform smoke (macos-apple-silicon)` | Clippy, then a native Apple Silicon build checked with the smoke script; also cross-compiles the Intel binary |
+| `Platform smoke (linux-arm64)` | Native build checked with the smoke script and the plugin tests |
+| `Platform smoke (windows-x86_64)` | Clippy, then a native build checked with the smoke script (without signals) and the plugin tests |
+| `Platform smoke (macos-apple-silicon)` | Clippy, then a native Apple Silicon build checked with the smoke script and the plugin tests; also cross-compiles the Intel binary |
 
 `.github/scripts/smoke.sh <binary>` runs the same checks locally: exit codes, Doctor, health and readiness, GET and HEAD, a custom error page, a port conflict, successful and failed reloads, shutdown and restart. It uses no public network.
 
@@ -81,6 +84,8 @@ The manifest denies compiler warnings and Clippy's `all`, `pedantic`, `nursery` 
 
 There are no advisory exceptions. The weekly Dependency Audit reports two results: `Active dependencies (cargo-deny)` covers what RustHost builds, and `Full lockfile (cargo-audit)` also covers optional crates that are never compiled.
 
+`process-wrap` is pinned to 11.0.0 because 11.1.0 uses other Windows bindings than `sysinfo`, which would build both. The `zip` crate only writes archives, in `rusthost-pack`. The server reads them with its own strict reader, so that the bytes it checks are the bytes it unpacks.
+
 `rustls` is pinned to 0.23.47 because later releases deprecate the ring provider that `src/tls/` selects.
 
 ## Find the code
@@ -98,9 +103,16 @@ There are no advisory exceptions. The weekly Dependency Audit reports two result
 | `src/logging/` | Application and access logs, rotation and recovery |
 | `src/diagnostics/` | Doctor and the reports the console shows |
 | `src/console/` | Dashboard, pages, keys and scrolling |
+| `src/plugins/` | Installed packages, sources, dependencies, processes, and the broker for calls and jobs |
+| `src/management/` | The one service behind every interface, its control socket and client |
+| `crates/rusthost-package/` | Package container, manifests, schemas, signatures and `rusthost-pack` |
+| `crates/rusthost-plugin/` | Plugin protocol and SDK |
 | `src/platform/` | Browser launch, local time and Windows integration |
 | `tests/unit/` | Tests, in the same folders as the code they cover |
+| `tests/plugins/`, `tests/fixtures/` | Plugins end to end, and the program inside their packages |
 | `.github/` | Smoke check, quality, audit and release automation |
+
+Core never knows an operation of a plugin. Everything the broker checks comes from the manifest and schemas of the installed package. The [platform specification](docs/architecture/application-and-plugin-platform.md) is the contract for packages, the protocol and management.
 
 Dependencies point one way. `lifecycle` starts services; services publish to `runtime`; `diagnostics` and `console` read it. `storage::layout` names the paths RustHost manages itself, and `server::plan` is the only place that decides which addresses to try. The library exists for `rusthost-cli` and is not a stable API.
 

@@ -16,6 +16,16 @@ impl Viewport {
         self.offset = self.offset.saturating_add(1);
     }
 
+    /// Scroll as little as possible to show `row` in a window of `rows`.
+    pub const fn reveal(&mut self, row: usize, rows: usize) {
+        let first = row.saturating_add(1).saturating_sub(rows);
+        if self.offset > row {
+            self.offset = row;
+        } else if self.offset < first {
+            self.offset = first;
+        }
+    }
+
     /// Fit `body` above an always-visible `footer` in a `size` (columns, rows)
     /// window. The result never ends in a line break, which would scroll a
     /// full window.

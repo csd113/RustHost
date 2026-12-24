@@ -4,6 +4,8 @@ use std::{io::Write as _, path::PathBuf};
 
 use rusthost::lifecycle::CliArgs;
 
+use super::commands;
+
 // ─── Argument-parsing errors ──────────────────────────────────────────────────
 
 /// Structured errors produced during CLI argument parsing.
@@ -160,6 +162,27 @@ fn finish_parse(doctor: bool, args: CliArgs) -> Result<ParseOutcome, ArgError> {
     }
 }
 
+fn management_command(
+    group: &str,
+    args: impl Iterator<Item = String>,
+    config_path: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    alone: bool,
+) -> Result<ParseOutcome, ArgError> {
+    if !alone {
+        return Err(ArgError::Inapplicable(format!(
+            "'{group}' can only be combined with --config and --data-dir"
+        )));
+    }
+    let mut paths = CliArgs {
+        config_path,
+        data_dir,
+        ..CliArgs::default()
+    };
+    let parsed = commands::parse(group, args, &mut paths)?;
+    Ok(ParseOutcome::Command(paths, parsed))
+}
+
 fn warn_ignored_positionals(extras: &[String]) {
     if extras.is_empty() {
         return;
@@ -179,11 +202,12 @@ fn warn_ignored_positionals(extras: &[String]) {
 /// Separating the early-exit cases from the happy path means
 /// [`parse_args_from`] never calls [`std::process::exit`] directly, making it
 /// fully testable without killing the test-runner process.
-#[derive(Debug)]
 pub enum ParseOutcome {
     /// Fully parsed arguments; the caller should proceed with startup.
     Args(CliArgs),
     Doctor(CliArgs),
+    /// Manage plugins, with or without a running instance.
+    Command(CliArgs, commands::Parsed),
     Help,
     Version,
 }
@@ -238,6 +262,11 @@ fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutco
             Some((f, v)) => (f.to_owned(), Some(v.to_owned())),
             None => (raw_flag, None),
         };
+
+        if commands::is_command(&flag) && inline_value.is_none() {
+            let alone = serve_dir.is_none() && !explicit_port && !headless && !doctor;
+            return management_command(&flag, args, config_path, data_dir, alone);
+        }
 
         match flag.as_str() {
             "doctor" => {

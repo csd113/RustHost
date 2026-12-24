@@ -1,6 +1,6 @@
 # Application and plugin platform specification
 
-> **Status: approved design, not implemented.** Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). None of the features described here exist yet. The decisions are listed in [section 14](#14-approved-decisions).
+> **Status: approved design. Checkpoint 1 is implemented** ([#62](https://github.com/csd113/RustHost/issues/62)): packages, plugins and their management from the command line and the terminal console. Applications, the web console and every production plugin do not exist yet. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions are listed in [section 14](#14-approved-decisions).
 
 This document defines how RustHost packages and runs web applications (`.rha`), how it installs and supervises native plugins (`.rhp`), and the one contract that connects them. It covers [#58](https://github.com/csd113/RustHost/issues/58) (runtime), [#62](https://github.com/csd113/RustHost/issues/62) (plugins), [#64](https://github.com/csd113/RustHost/issues/64) (application packages), [#39](https://github.com/csd113/RustHost/issues/39) (administration) and [#68](https://github.com/csd113/RustHost/issues/68) (Arti).
 

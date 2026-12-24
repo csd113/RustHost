@@ -17,11 +17,13 @@ Use the setup guide for common tasks. This reference covers deployment behavior 
 | `-h`, `--help` | Print usage |
 | `-V`, `--version` | Print version, profile, commit, and target |
 
+The words `plugin`, `source`, `package` and `job` start management commands; see [Plugins](#plugins).
+
 One-shot mode ignores managed settings (it warns if `--config` or `--data-dir` is also given), binds to `127.0.0.1`, enables directory listings, and disables file logging. It uses the resolved site's parent as its data root, so `runtime/` may be created there even though no settings file is written.
 
 ## Configuration reference
 
-Start with the generated `settings.toml`. The required top-level sections are `[server]`, `[site]`, `[logging]`, `[console]`, and `[identity]`; individual fields have defaults. `[tls]` and `[[redirects]]` are optional. A file containing only server and site sections is incomplete.
+Start with the generated `settings.toml`. The required top-level sections are `[server]`, `[site]`, `[logging]`, `[console]`, and `[identity]`; individual fields have defaults. `[tls]`, `[plugins]`, `[packages]` and `[[redirects]]` are optional. A file containing only server and site sections is incomplete.
 
 | Section | Settings |
 | --- | --- |
@@ -32,6 +34,8 @@ Start with the generated `settings.toml`. The required top-level sections are `[
 | `identity` | `instance_name` |
 | `tls` | `enabled`, `port`, `redirect_http`, `http_port`, `manual_cert` |
 | `tls.manual_cert` | `cert_path`, `key_path` |
+| `plugins` | `max_active_jobs`, `max_call_depth`, `max_nested_per_tree`, `max_calls_per_tree`, `max_nested_calls` |
+| `packages` | `max_plugin_size`, `max_unpacked_size`, `max_files`, `max_expansion` |
 
 The [types and defaults](../src/config/mod.rs), [validation](../src/config/loader.rs), and [generated settings](../src/config/defaults.rs) define exact accepted values. Unknown fields are rejected. Restart for all settings changes.
 
@@ -55,11 +59,44 @@ curl -i http://127.0.0.1:8080/ready
 
 `/health` returns `OK`; `/ready` returns `READY` after startup and active-directory checks succeed. Use the HTTPS endpoint when HTTP redirects are enabled. Readiness does not prove that the site is reachable from outside or that the certificate is trusted.
 
-The dashboard's Home, Logs, Doctor, Network, Site, Settings, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
+The dashboard's Home, Logs, Doctor, Network, Site, Settings, Plugins, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
 
 `R` and SIGHUP prepare a new site snapshot, including favicon and custom error pages. Each request selects one complete generation, even on existing keep-alive connections. A failed scan keeps the previous generation. It cannot undo external file changes: retain old deployment directories until in-flight requests finish, and switch a stable symlink or equivalent when publishing a new tree. Editing files in place is not a filesystem snapshot.
 
 RustHost's HTTP/HTTPS access log preserves the conventional field order, but stores only timestamps, status codes and known response sizes; client and request fields use placeholders. Opaque dependency records are suppressed at every log level. Existing active and rotated files are not retroactively anonymized. Reverse proxies and external logging are outside RustHost's control.
+
+## Plugins
+
+Plugins are optional programs that add operations to RustHost. A website needs none, and none is installed or updated without your confirmation. No official plugin has been released yet. To write one, see the [plugin author guide](../crates/rusthost-plugin/README.md).
+
+**A plugin is not sandboxed.** It can do anything the account that runs RustHost can do. The installation shows who signed a package, what it declares and what it asks for. Install only what you trust.
+
+Every command works while RustHost runs, which then does the work itself, and also while it is stopped. `rusthost-cli --help` lists all of them. The console's Plugins page covers installing, updating, settings, switching and removing; sources, jobs and optional dependencies are managed on the command line.
+
+```sh
+rusthost-cli plugin install ./thing-0.1.0-aarch64-apple-darwin.rhp
+rusthost-cli plugin list
+rusthost-cli plugin settings thing --set limits.job_timeout="30 min"
+rusthost-cli plugin call thing.convert --input source=photo.png --out ./converted
+rusthost-cli plugin disable thing
+```
+
+| Topic | Behavior |
+| --- | --- |
+| Offline packages | `plugin install` takes one or more `.rhp` files, in any order. Files in `plugins/` are listed as found, never installed on their own |
+| Sources | `source add <owner/repo> --key <public key>` adds a publisher's signed catalogue. Compare the key with one from the publisher directly. RustHost contacts a source only for `plugin check-updates` and downloads |
+| Unsigned packages | Need `--trust-unverified`, or a separate yes when asked. `--yes` does not cover it |
+| Publisher | Fixed by the first installation. A package from another publisher is refused, also under the same name |
+| Dependencies | Shown before anything is installed. Optional ones are added with `--with <id>`. They are never removed for you |
+| Updates | `plugin update` checks the new version by starting it. If that fails, the previous version, its settings and its state stay in use. There is no command to go back to an older version later |
+| Settings | In `plugins/<id>/settings.toml`, kept when a plugin is updated or removed. Limits have the prefix `limits.`. New values apply to the next job unless a restart is asked for |
+| Secrets | `plugin secret <id> <name>` reads the value from the terminal or a pipe and stores it in `secrets.toml`. It is never shown again |
+| Removal | `plugin remove` keeps settings, secrets and state. `plugin delete-data` deletes them |
+| Crashes | A crash ends the calls of that process only. A persistent plugin restarts after growing delays, at most five times in ten minutes, and then waits for `plugin restart` |
+| Monitoring | Off by default. `plugin monitor <id> on` samples CPU and memory in RAM. `plugin report <id>` prints them without names, paths or addresses, for you to share or not |
+| Logs | Standard error of a plugin goes to `runtime/logs/plugins/<id>.log`. RustHost cannot check what a plugin writes there |
+
+Only one RustHost can use a data directory. A second one stops with an explanation.
 
 ## Exposure and HTTP behavior
 
@@ -88,10 +125,14 @@ HTTP supports GET, HEAD, and OPTIONS. Compression respects encoding negotiation;
 | Logs | Rotated at 100 MiB with five backups. If rotation or writing fails, lines are dropped, retried about once a second, and reported on standard error and in the console log view |
 | Access logs / display / key input | Bounded queues of 4,096 records / 1,000 messages / 64 keys |
 | Certificate and key files | At most 1 MiB each |
+| Plugin jobs | One per plugin and one per CPU core in total, at least two; others wait, and a full queue refuses. Ten minutes and 4 GiB of output per job |
+| Plugin requests | Two at a time per plugin, ten seconds each; never queued |
+| Calls between plugins | Four levels, four open at once and 64 in total for one first call |
+| Plugin messages | 1 MiB; larger data travels as files |
 
 ## Persistence and backup
 
-Stop the instance and back up the whole data directory. Treat everything in `runtime/tls/` as secret. Avoid sharing a data directory or log files between active instances.
+Stop the instance and back up the whole data directory. Treat everything in `runtime/tls/` as secret. `plugins/<id>/secrets.toml` and `plugins/<id>/state/` are secret as well.
 
 Development TLS stores the certificate and key together in `runtime/tls/dev/self-signed.pem`. Renewal retains `self-signed.previous.pem`. A missing or malformed certificate bundle without a valid recovery pair requires operator repair; it is not silently replaced.
 
@@ -105,7 +146,7 @@ Unix writes sync file contents and directory metadata. These guarantees depend o
 
 RustHost has no database, so there is no schema to migrate.
 
-`settings.toml` is the only format operators edit. Unknown or invalid settings stop startup with a message for each problem, and the file is left unchanged. A certificate or key that cannot be read is also reported, never replaced.
+`settings.toml`, and the file of the same name of each plugin, are the only formats operators edit. Unknown or invalid settings stop startup with a message for each problem, and the file is left unchanged. A certificate or key that cannot be read is also reported, never replaced.
 
 ## Known limitations
 

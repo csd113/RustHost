@@ -1,0 +1,33 @@
+[package]
+name = "rusthost-plugin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+description = "RustHost plugin protocol messages and the Rust SDK for writing plugins"
+license = "MIT"
+repository = "https://github.com/csd113/RustHost"
+readme = "README.md"
+keywords = ["rusthost", "plugin", "sdk", "ipc"]
+categories = ["development-tools"]
+# Used through a pinned Git revision; not published to crates.io.
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["sdk"]
+# The plugin side: handlers, settings, progress, cancellation and nested calls.
+sdk = ["dep:rusthost-package"]
+# Framing over asynchronous streams.
+async = ["dep:tokio"]
+# Connecting to private host streams.
+streams = ["async", "tokio/net", "tokio/time"]
+
+[dependencies]
+rusthost-package = { path = "../rusthost-package", optional = true }
+semver           = { version = "1.0.28", features = ["serde"] }
+serde            = { version = "1.0.230", features = ["derive"] }
+serde_json       = "1.0.157"
+thiserror        = "2.0.21"
+tokio            = { version = "1.54.2", optional = true, features = ["io-util"] }

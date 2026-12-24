@@ -3,7 +3,10 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    pages::{Page, doctor::DoctorPage, help::HelpPage, settings::SettingsPage, site::SitePage},
+    pages::{
+        Page, doctor::DoctorPage, help::HelpPage, plugins::PluginsPage, settings::SettingsPage,
+        site::SitePage,
+    },
     reports::Report,
 };
 use crate::diagnostics::network::NetworkReport;
@@ -62,6 +65,7 @@ pub struct ConsoleState {
     pub network: Option<NetworkReport>,
     pub site: SitePage,
     pub settings: SettingsPage,
+    pub plugins: PluginsPage,
     pub help: HelpPage,
 }
 

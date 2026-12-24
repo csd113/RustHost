@@ -1,5 +1,7 @@
 //! What each key means on each screen.
 
+use crate::management::Request;
+
 use super::{
     pages::Page,
     reports::ReportRequest,
@@ -25,17 +27,49 @@ pub enum KeyEvent {
     Cancel,
     /// Ctrl+C — quit without asking.
     ForceQuit,
+    /// Any other character, or every character while text is typed.
+    Char(char),
+    Erase,
     Other,
 }
 
+impl KeyEvent {
+    /// The command a letter stands for outside of text fields.
+    const fn command(self) -> Self {
+        let Self::Char(c) = self else {
+            return self;
+        };
+        match c.to_ascii_lowercase() {
+            'h' => Self::Help,
+            'm' => Self::Menu,
+            'r' => Self::Reload,
+            'o' => Self::Open,
+            'l' => Self::ToggleLogs,
+            'k' => Self::NavigateUp,
+            'j' => Self::NavigateDown,
+            'q' => Self::Quit,
+            'y' => Self::Confirm,
+            'n' => Self::Cancel,
+            c => Self::Char(c),
+        }
+    }
+
+    /// A key without a meaning of its own, which only closes a screen.
+    const fn is_other(self) -> bool {
+        matches!(self, Self::Other | Self::Char(_) | Self::Erase)
+    }
+}
+
 /// Work the event loop must do after a key changed the screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum Action {
     None,
     Quit,
     ReloadSite,
     OpenBrowser,
     Collect(ReportRequest),
+    /// Ask the management service. The page shows the answer.
+    Manage(Request),
 }
 
 impl ConsoleState {
@@ -44,6 +78,13 @@ impl ConsoleState {
         if self.screen == Screen::ShuttingDown {
             return Action::None;
         }
+        if key != KeyEvent::ForceQuit
+            && self.screen == Screen::Page(Page::Plugins)
+            && self.plugins.is_typing()
+        {
+            return self.plugins.type_key(key);
+        }
+        let key = key.command();
         match key {
             KeyEvent::ForceQuit => return Action::Quit,
             KeyEvent::Open => return Action::OpenBrowser,
@@ -78,10 +119,14 @@ impl ConsoleState {
                 return self.open(self.selected_page());
             }
             KeyEvent::Confirm if self.screen == Screen::ConfirmQuit => return Action::Quit,
-            KeyEvent::Cancel | KeyEvent::Other if self.screen == Screen::ConfirmQuit => {
+            key if self.screen == Screen::ConfirmQuit
+                && (key == KeyEvent::Cancel || key.is_other()) =>
+            {
                 self.screen = Screen::Dashboard;
             }
-            KeyEvent::Other if self.screen == Screen::Help => self.screen = Screen::Dashboard,
+            key if self.screen == Screen::Help && key.is_other() => {
+                self.screen = Screen::Dashboard;
+            }
             KeyEvent::Help => {
                 self.screen = if self.screen == Screen::Help {
                     Screen::Dashboard
@@ -109,12 +154,15 @@ impl ConsoleState {
             Page::Logs => Screen::Logs,
             page => Screen::Page(page),
         };
+        if page == Page::Plugins {
+            return self.plugins.refresh();
+        }
         let missing = match page {
             Page::Doctor => self.doctor.report.is_none(),
             Page::Network => self.network.is_none(),
             Page::Site => self.site.report.is_none(),
             Page::Settings => self.settings.favicon.is_none(),
-            Page::Home | Page::Logs | Page::Help => false,
+            Page::Home | Page::Logs | Page::Plugins | Page::Help => false,
         };
         ReportRequest::for_page(page)
             .filter(|_| missing)
@@ -123,6 +171,9 @@ impl ConsoleState {
 
     /// `None` means the page does not use this key.
     fn handle_page_key(&mut self, page: Page, key: KeyEvent) -> Option<Action> {
+        if page == Page::Plugins {
+            return self.plugins.handle_key(key);
+        }
         if key == KeyEvent::Reload {
             // Pages without a report have nothing to refresh, and [R] there
             // must not reload the site behind the operator's back.

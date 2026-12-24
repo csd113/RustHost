@@ -1,0 +1,238 @@
+//! Local CPU and memory use of plugins the operator chose to watch.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fmt::Write as _,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+
+use rusthost_package::{id::PackageId, manifest::LimitKey};
+use serde::{Deserialize, Serialize};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use tokio::{sync::Notify, task::spawn_blocking, time::sleep};
+
+use super::{
+    engine::Engine,
+    plugin::{Plugin, lock},
+};
+
+const INTERVAL: Duration = Duration::from_secs(2);
+/// Five minutes.
+const MAX_SAMPLES: usize = 150;
+
+/// Use of a plugin's whole process tree. `None` means the system did not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sample {
+    /// Percentage of one core, so 250 means two and a half cores.
+    pub cpu: Option<f64>,
+    /// Bytes.
+    pub memory: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub enabled: bool,
+    pub current: Sample,
+    pub peak: Sample,
+    /// Time covered by the samples.
+    pub seconds: u64,
+}
+
+#[derive(Default)]
+pub struct Monitor {
+    history: Mutex<BTreeMap<PackageId, VecDeque<Sample>>>,
+    /// Wakes the sampler when a plugin is switched on.
+    pub wanted: Notify,
+}
+
+impl Monitor {
+    pub fn forget(&self, id: &PackageId) {
+        lock(&self.history).remove(id);
+    }
+
+    fn add(&self, id: &PackageId, sample: Sample) {
+        let mut history = lock(&self.history);
+        let samples = history.entry(id.clone()).or_default();
+        if samples.len() >= MAX_SAMPLES {
+            samples.pop_front();
+        }
+        samples.push_back(sample);
+        drop(history);
+    }
+
+    pub fn usage(&self, id: &PackageId, enabled: bool) -> Usage {
+        let samples = lock(&self.history).get(id).cloned().unwrap_or_default();
+        let covered = u64::try_from(samples.len()).unwrap_or(0);
+        Usage {
+            enabled,
+            current: samples.back().copied().unwrap_or_default(),
+            peak: Sample {
+                cpu: samples
+                    .iter()
+                    .filter_map(|sample| sample.cpu)
+                    .max_by(f64::total_cmp),
+                memory: samples.iter().filter_map(|sample| sample.memory).max(),
+            },
+            seconds: covered.saturating_mul(INTERVAL.as_secs()),
+        }
+    }
+}
+
+/// Sample while at least one plugin is watched, until the engine is gone.
+pub async fn run(engine: Weak<Engine>) {
+    let mut system = match System::new() {
+        Ok(system) => system,
+        Err(error) => {
+            log::warn!("Plugin resource use cannot be measured on this system: {error}");
+            return;
+        }
+    };
+    let mut known = HashSet::new();
+    loop {
+        let Some(current) = engine.upgrade() else {
+            return;
+        };
+        let watched = watched(&current);
+        if watched.is_empty() {
+            let wanted = current.monitor.wanted.notified();
+            tokio::select! {
+                () = wanted => {}
+                // Look again now and then, so a dropped engine ends this task.
+                () = sleep(Duration::from_secs(30)) => {}
+            }
+            continue;
+        }
+        let measured = spawn_blocking(move || {
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing()
+                    .with_cpu()
+                    .with_memory()
+                    .without_tasks(),
+            );
+            let samples: Vec<(PackageId, Sample)> = watched
+                .into_iter()
+                .map(|(id, roots)| (id, measure(&system, &roots, &known)))
+                .collect();
+            let known = system.processes().keys().copied().collect();
+            (system, known, samples)
+        });
+        let Ok((returned, pids, samples)) = measured.await else {
+            log::error!("Resource monitoring stopped after an internal failure");
+            return;
+        };
+        (system, known) = (returned, pids);
+        for (id, sample) in samples {
+            current.monitor.add(&id, sample);
+        }
+        drop(current);
+        sleep(INTERVAL).await;
+    }
+}
+
+fn watched(engine: &Arc<Engine>) -> Vec<(PackageId, Vec<u32>)> {
+    engine
+        .entries()
+        .into_values()
+        .filter(|entry| entry.record.monitor && entry.record.enabled)
+        .filter_map(|entry| Some((entry.record.id, entry.plugin.ok()?.pids())))
+        .collect()
+}
+
+/// Add up the processes in `roots` and everything they started. CPU use needs
+/// two looks at a process, so one that is not `known` yet has none.
+fn measure(system: &System, roots: &[u32], known: &HashSet<Pid>) -> Sample {
+    let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
+    for (pid, process) in system.processes() {
+        if let Some(parent) = process.parent() {
+            children.entry(parent).or_default().push(*pid);
+        }
+    }
+    let mut waiting: Vec<Pid> = roots.iter().copied().map(Pid::from_u32).collect();
+    let mut seen = HashSet::new();
+    let (mut cpu, mut memory) = (None, None);
+    while let Some(pid) = waiting.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        waiting.extend(children.get(&pid).into_iter().flatten());
+        if let Some(process) = system.process(pid) {
+            memory = Some(process.memory().saturating_add(memory.unwrap_or(0)));
+            if known.contains(&pid) {
+                cpu = Some(f64::from(process.cpu_usage()) + cpu.unwrap_or(0.0));
+            }
+        }
+    }
+    if roots.is_empty() {
+        // Nothing runs, which is a measurement and not a gap.
+        return Sample {
+            cpu: Some(0.0),
+            memory: Some(0),
+        };
+    }
+    Sample { cpu, memory }
+}
+
+#[must_use]
+pub fn show_cpu(cpu: Option<f64>) -> String {
+    cpu.map_or_else(|| "unavailable".to_owned(), |cpu| format!("{cpu:.0}%"))
+}
+
+#[must_use]
+pub fn show_memory(memory: Option<u64>) -> String {
+    memory.map_or_else(
+        || "unavailable".to_owned(),
+        |bytes| format!("{} MiB", bytes / (1024 * 1024)),
+    )
+}
+
+/// A report the operator may pass on. It names no address, path, account or
+/// content, and nothing here sends it.
+pub fn report(plugin: &Plugin, usage: &Usage) -> String {
+    let manifest = &plugin.package.manifest;
+    let (counts, values) = (plugin.counts(), plugin.values());
+    let mut text = String::new();
+    let _ = writeln!(text, "RustHost plugin resource report");
+    let _ = writeln!(text, "Plugin: {} {}", manifest.id, manifest.version);
+    let _ = writeln!(text, "RustHost: {}", crate::version::package_version());
+    let _ = writeln!(
+        text,
+        "System: {} {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let _ = writeln!(text, "Sampled: {} s", usage.seconds);
+    let _ = writeln!(
+        text,
+        "CPU, 100% is one core: current {}, peak {}",
+        show_cpu(usage.current.cpu),
+        show_cpu(usage.peak.cpu)
+    );
+    let _ = writeln!(
+        text,
+        "Memory: current {}, peak {}",
+        show_memory(usage.current.memory),
+        show_memory(usage.peak.memory)
+    );
+    let _ = writeln!(text, "Limits:");
+    for key in LimitKey::ALL {
+        let value = key.display(values.limit(key));
+        let _ = writeln!(text, "  {}: {value}", key.name());
+    }
+    let _ = writeln!(
+        text,
+        "Calls since start: {} succeeded, {} failed, {} cancelled",
+        counts.succeeded, counts.failed, counts.cancelled
+    );
+    for operation in &manifest.operations {
+        let calls = counts
+            .by_operation
+            .get(operation.id.as_str())
+            .copied()
+            .unwrap_or(0);
+        let _ = writeln!(text, "  {}: {calls}", operation.id);
+    }
+    text
+}

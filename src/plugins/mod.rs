@@ -1,0 +1,38 @@
+//! Installed plugins: packages, processes, calls and their management.
+//!
+//! | Module | Responsibility |
+//! | --- | --- |
+//! | [`store`], [`settings`] | Files of each plugin |
+//! | [`sources`], [`fetch`] | Catalogues, publisher keys and downloads |
+//! | [`resolve`], [`install`] | What to install, and activating it safely |
+//! | [`process`], [`service`], [`plugin`] | Running processes |
+//! | [`calls`], [`scheduler`], [`tree`], [`job_files`] | Checking and running calls |
+//! | [`engine`] | All of the above for one data directory |
+//! | [`manage`], [`views`] | What an operator can do and see |
+
+mod calls;
+pub mod endpoint;
+pub mod engine;
+pub mod failure;
+mod fetch;
+pub mod install;
+mod job_files;
+pub mod jobs;
+pub mod manage;
+pub mod monitor;
+mod platform;
+pub mod plugin;
+mod process;
+mod resolve;
+mod restarts;
+mod scheduler;
+mod service;
+pub mod settings;
+pub mod sources;
+mod store;
+mod tree;
+pub mod views;
+
+pub use calls::CallAnswer;
+pub use process::ProgressSink;
+pub use store::remove_dir;

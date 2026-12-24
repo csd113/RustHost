@@ -2,5 +2,6 @@
 
 pub mod display;
 pub mod files;
+pub mod instance_lock;
 pub mod layout;
 pub mod private_dir;

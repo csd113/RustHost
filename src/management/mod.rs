@@ -1,0 +1,339 @@
+//! The one management service. The command line, the terminal console and later
+//! the browser console are its clients.
+//!
+//! [`Management`] answers a [`Request`] and reports real phases while it
+//! works. [`client::Client`] does the same for another process: it finds out
+//! whether an instance is running and either asks it or works directly.
+
+pub mod client;
+mod control;
+pub mod text;
+
+use std::{path::PathBuf, sync::Arc, time::Duration};
+
+use rusthost_package::{id::PackageId, signature::PublisherKey};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    sync::watch,
+    task::{JoinHandle, spawn_blocking},
+};
+use tokio_util::sync::CancellationToken;
+
+pub use crate::plugins::{
+    CallAnswer, ProgressSink,
+    failure::CallError,
+    install::{CommitRequest, PrepareRequest, Wanted},
+    jobs::{CallRequest, InputFile, JobState, JobView},
+    manage::inspect,
+    monitor::{Usage, show_cpu, show_memory},
+    plugin::PluginState,
+    settings::{SettingChange, SettingView},
+    sources::SourceView,
+    views::{
+        AvailablePlugin, Change, DependencyView, Dependent, FoundPackage, InstallResult, Overview,
+        PackageView, Plan, PluginDetails, PluginView, SourceCheck,
+    },
+};
+use crate::{
+    config::Config,
+    plugins::{
+        engine::{Engine, Environment, SiteIngress},
+        failure::{Result, code, failed, refuse},
+        manage::Manager,
+        monitor,
+    },
+};
+
+/// One action. It has no `Debug` form because it can carry a secret.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "kebab-case")]
+pub enum Request {
+    /// Installed plugins, and packages found in the plugins folder.
+    Plugins,
+    Plugin(PackageId),
+    /// Everything the downloaded catalogues offer.
+    Available,
+    Prepare(PrepareRequest),
+    Commit(CommitRequest),
+    Discard {
+        plan: String,
+    },
+    Enable(PackageId),
+    /// Fails with a list if other plugins need it, unless `confirmed`.
+    Disable {
+        id: PackageId,
+        confirmed: bool,
+    },
+    Restart(PackageId),
+    Remove {
+        id: PackageId,
+        confirmed: bool,
+    },
+    DeleteData(PackageId),
+    Dependents(PackageId),
+    Settings(PackageId),
+    ChangeSettings {
+        id: PackageId,
+        changes: Vec<SettingChange>,
+        /// Validate without saving.
+        check_only: bool,
+    },
+    SetSecret {
+        id: PackageId,
+        name: String,
+        /// `None` clears it.
+        value: Option<String>,
+    },
+    Call(CallRequest),
+    Jobs,
+    CancelJob(u64),
+    RetryJob(u64),
+    Sources,
+    AddSource {
+        name: Option<String>,
+        location: String,
+        key: PublisherKey,
+    },
+    RemoveSource(String),
+    ChangeSourceKey {
+        name: String,
+        key: PublisherKey,
+    },
+    RevokeKey(PublisherKey),
+    /// Contacts one source, or all of them.
+    CheckUpdates {
+        source: Option<String>,
+    },
+    Monitor {
+        id: PackageId,
+        enabled: bool,
+    },
+    Usage(PackageId),
+    Report(PackageId),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "kebab-case")]
+pub enum Response {
+    Done,
+    Overview(Overview),
+    Plugin(Box<PluginDetails>),
+    Available(Vec<AvailablePlugin>),
+    Plan(Plan),
+    Installed(Vec<InstallResult>),
+    Dependents(Vec<Dependent>),
+    Settings(Vec<SettingView>),
+    Saved {
+        /// Some value takes effect only after a restart.
+        restart_needed: bool,
+    },
+    Answer(CallAnswer),
+    Jobs(Vec<JobView>),
+    Sources(Vec<SourceView>),
+    Checked(Vec<SourceCheck>),
+    Usage(Usage),
+    Report(String),
+}
+
+/// What an instance sends back over its control socket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "kebab-case")]
+enum Event {
+    Phase(Phase),
+    Finished(Response),
+    Failed(CallError),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Phase {
+    text: String,
+    fraction: Option<f64>,
+}
+
+type Opened = Option<Result<Arc<Manager>>>;
+
+/// A handle to the service. Cheap to clone.
+#[derive(Clone)]
+pub struct Management {
+    manager: watch::Receiver<Opened>,
+}
+
+impl Management {
+    /// The manager, once the installed packages have been checked.
+    async fn manager(&self) -> Result<Arc<Manager>> {
+        let mut manager = self.manager.clone();
+        let opened = manager.wait_for(Option::is_some).await;
+        opened
+            .ok()
+            .and_then(|opened| opened.clone())
+            .unwrap_or_else(|| Err(refuse(code::UNAVAILABLE, "RustHost is stopping")))
+    }
+
+    /// Do what `request` asks. A change that has begun is finished even if the
+    /// caller stops waiting; only a call is cancelled by `cancel`.
+    ///
+    /// # Errors
+    /// Returns a stable code and a sentence for the operator.
+    pub async fn handle(
+        &self,
+        request: Request,
+        progress: ProgressSink,
+        cancel: CancellationToken,
+    ) -> Result<Response> {
+        let manager = self.manager().await?;
+        tokio::spawn(async move { handle(&manager, request, progress, cancel).await })
+            .await
+            .map_err(failed("The action stopped unexpectedly"))?
+    }
+}
+
+async fn handle(
+    manager: &Arc<Manager>,
+    request: Request,
+    progress: ProgressSink,
+    cancel: CancellationToken,
+) -> Result<Response> {
+    let done = |()| Response::Done;
+    let saved = |restart_needed| Response::Saved { restart_needed };
+    match request {
+        Request::Plugins => {
+            let manager = Arc::clone(manager);
+            spawn_blocking(move || manager.overview())
+                .await
+                .map_err(failed("The plugins could not be listed"))?
+                .map(Response::Overview)
+        }
+        Request::Plugin(id) => manager
+            .details(&id)
+            .map(|details| Response::Plugin(Box::new(details))),
+        Request::Available => Ok(Response::Available(manager.available())),
+        Request::Prepare(request) => manager.prepare(request, progress).await.map(Response::Plan),
+        Request::Commit(request) => manager
+            .commit(request, progress)
+            .await
+            .map(Response::Installed),
+        Request::Discard { plan } => {
+            manager.discard(&plan);
+            Ok(Response::Done)
+        }
+        Request::Enable(id) => manager.enable(&id).await.map(done),
+        Request::Disable { id, confirmed } => manager.disable(&id, confirmed).await.map(done),
+        Request::Restart(id) => manager.restart(&id).await.map(done),
+        Request::Remove { id, confirmed } => manager.remove(&id, confirmed).await.map(done),
+        Request::DeleteData(id) => manager.delete_data(&id).await.map(done),
+        Request::Dependents(id) => Ok(Response::Dependents(manager.dependents(&id))),
+        Request::Settings(id) => manager.settings(&id).map(Response::Settings),
+        Request::ChangeSettings {
+            id,
+            changes,
+            check_only,
+        } => manager
+            .change_settings(&id, &changes, check_only)
+            .await
+            .map(saved),
+        Request::SetSecret { id, name, value } => {
+            manager.set_secret(&id, &name, value).await.map(saved)
+        }
+        Request::Call(request) => manager
+            .engine
+            .call(request, progress, cancel)
+            .await
+            .map(Response::Answer),
+        Request::Jobs => Ok(Response::Jobs(manager.engine.jobs.views())),
+        Request::CancelJob(id) => manager.engine.jobs.cancel(id).map(done),
+        Request::RetryJob(id) => {
+            let request = manager.engine.jobs.request(id)?;
+            manager
+                .engine
+                .call(request, progress, cancel)
+                .await
+                .map(Response::Answer)
+        }
+        Request::Sources => Ok(Response::Sources(manager.source_views())),
+        Request::AddSource {
+            name,
+            location,
+            key,
+        } => manager.sources().add(name, location, key).map(done),
+        Request::RemoveSource(name) => manager.sources().remove(&name).map(done),
+        Request::ChangeSourceKey { name, key } => manager
+            .change_source_key(&name, key)
+            .map(|_old| Response::Done),
+        Request::RevokeKey(key) => manager.sources().revoke(key).map(done),
+        Request::CheckUpdates { source } => manager
+            .check_sources(source.as_deref())
+            .await
+            .map(Response::Checked),
+        Request::Monitor { id, enabled } => manager.set_monitor(&id, enabled).await.map(done),
+        Request::Usage(id) => manager.usage(&id).map(Response::Usage),
+        Request::Report(id) => manager.report(&id).map(Response::Report),
+    }
+}
+
+/// The service of a running instance, with its plugins and control socket.
+pub struct Running {
+    pub management: Management,
+    engine: watch::Receiver<Opened>,
+    control: JoinHandle<()>,
+    data_dir: PathBuf,
+    opening: JoinHandle<()>,
+}
+
+impl Running {
+    /// Load and start the plugins in the background, so that the public site
+    /// never waits for them. A failure disables plugins and nothing else.
+    pub fn start(data_dir: PathBuf, config: Arc<Config>, ingress: SiteIngress) -> Self {
+        let (opened, manager) = watch::channel(None);
+        let environment = Environment {
+            data_dir: data_dir.clone(),
+            config,
+            ingress: Some(ingress),
+            run_services: true,
+        };
+        let opening = tokio::spawn(async move {
+            let result = open(environment).await;
+            match &result {
+                Ok(manager) => {
+                    manager.engine.start_enabled();
+                    tokio::spawn(monitor::run(Arc::downgrade(&manager.engine)));
+                }
+                Err(error) => log::error!("Plugins are not available: {}", error.message),
+            }
+            opened.send_replace(Some(result));
+            // Kept until the instance stops, so that waiting requests see it.
+            opened.closed().await;
+        });
+        let management = Management {
+            manager: manager.clone(),
+        };
+        Self {
+            control: tokio::spawn(control::serve(data_dir.clone(), management.clone())),
+            data_dir,
+            management,
+            engine: manager,
+            opening,
+        }
+    }
+
+    /// Stop every plugin and its processes within about `grace`.
+    pub async fn stop(self, grace: Duration) {
+        self.control.abort();
+        // It is cancelled at once, and nobody can connect any more.
+        drop(self.control.await);
+        if let Err(error) = control::close(&self.data_dir) {
+            log::warn!("The control folder could not be removed: {error}");
+        }
+        let opened = self.engine.borrow().clone();
+        self.opening.abort();
+        if let Some(Ok(manager)) = opened {
+            manager.engine.shutdown(grace).await;
+        }
+    }
+}
+
+async fn open(environment: Environment) -> Result<Arc<Manager>> {
+    spawn_blocking(move || Engine::open(environment))
+        .await
+        .map_err(failed("Loading the plugins failed"))?
+        .map(Manager::new)
+}

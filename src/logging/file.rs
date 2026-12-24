@@ -49,8 +49,8 @@ impl RotatingFile {
         Self::with(name, path, MAX_BYTES, open_private)
     }
 
-    /// The limit and the opener are parameters so tests can use a small file
-    /// and a failing disk.
+    /// The limit is smaller for plugin logs. Tests also use a small file and a
+    /// failing disk.
     pub(super) fn with(
         name: &'static str,
         path: &Path,
@@ -186,7 +186,7 @@ impl RotatingFile {
 }
 
 /// Append only, and readable only by the owner.
-fn open_private(path: &Path) -> io::Result<File> {
+pub(super) fn open_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]

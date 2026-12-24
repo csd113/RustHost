@@ -46,6 +46,8 @@ impl HelpTopic {
                 "rusthost-cli --version",
                 "rusthost-cli doctor",
                 "rusthost-cli doctor --data-dir ./rusthost-data",
+                "rusthost-cli plugin list",
+                "rusthost-cli --help lists every plugin command.",
             ],
             Self::NetworkAndHttps => &[
                 "Network shows what each listener is really bound to and a local connection check.",

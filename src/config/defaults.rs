@@ -107,6 +107,31 @@ http_port = 8080
 # [tls.manual_cert]
 # cert_path = "runtime/tls/manual/fullchain.pem"
 # key_path = "runtime/tls/manual/privkey.pem"
+
+# ─── [plugins] ────────────────────────────────────────────────────────────────
+
+[plugins]
+# Limits for all plugins together. Limits of one plugin are in
+# ./rusthost-data/plugins/<plugin>/settings.toml.
+# Jobs that run at the same time. Default: the number of CPU cores, at least 2.
+# max_active_jobs = 4
+
+# Limits for plugins that call other plugins: levels, calls open at once and
+# calls in total for one job, and calls open at once in the whole instance
+# (default: twice max_active_jobs).
+# max_call_depth = 4
+# max_nested_per_tree = 4
+# max_calls_per_tree = 64
+# max_nested_calls = 8
+
+# ─── [packages] ───────────────────────────────────────────────────────────────
+
+[packages]
+# Largest package files that are accepted.
+# max_plugin_size = "1 GiB"
+# max_unpacked_size = "2 GiB"
+# max_files = 20000
+# max_expansion = 200
 "#;
 
 /// Write the default `settings.toml` **only if it does not already exist**.

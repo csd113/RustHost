@@ -9,7 +9,14 @@ RustHost uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-First step from the static-site appliance towards the RustHost engine. Static hosting, HTTPS and the built-in onion service work as before.
+First step from the static-site appliance towards the RustHost engine. Static hosting and HTTPS work as before.
+
+### Added
+
+- **Plugins.** Optional native programs, packaged as `.rhp` files, can be installed, updated, configured and called from the command line and the console's new Plugins page, offline or from signed catalogues. Failed updates are undone, and a failing plugin does not affect the site. No official plugin has been released yet. See [operations](docs/operations.md#plugins).
+- The crates `rusthost-package`, with the packaging tool `rusthost-pack`, and `rusthost-plugin`, the plugin protocol and Rust SDK.
+- `[plugins]` and `[packages]` limits in `settings.toml`.
+- Only one RustHost can use a data directory at a time. A second one stops with an explanation.
 
 ### Removed
 

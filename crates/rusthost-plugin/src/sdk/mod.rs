@@ -1,0 +1,292 @@
+//! The plugin side of the protocol: one reader, and a thread for each call.
+
+pub mod call;
+pub mod nested;
+pub mod service;
+mod session;
+
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+
+use rusthost_package::{
+    Problems,
+    manifest::{Lifecycle, OperationKind, PluginManifest},
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
+
+use crate::{
+    framing,
+    protocol::{
+        CallError, Hello, HostCall, HostMessage, Identity, PROTOCOL, PluginMessage, Ready, Reply,
+        code,
+    },
+};
+use call::Call;
+use service::Service;
+use session::Session;
+
+/// How long running calls may clean up after the host has gone away.
+const ORPHAN_GRACE: Duration = Duration::from_secs(3);
+
+/// Why a plugin could not run.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("the plugin manifest is not valid:\n{0}")]
+    Manifest(#[from] Problems),
+    #[error("{0}")]
+    Setup(String),
+    #[error("the connection to RustHost failed: {0}")]
+    Io(#[from] io::Error),
+    #[error("the service stopped: {0}")]
+    Service(CallError),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+type Outcome = std::result::Result<Value, CallError>;
+type Handler = Box<dyn Fn(&Call, Value) -> Outcome + Send + Sync>;
+type ServiceMain = Box<dyn FnOnce(&Service) -> std::result::Result<(), CallError> + Send>;
+
+/// A plugin: its manifest and a handler for every operation.
+///
+/// Standard output belongs to the protocol. Write diagnostics to standard
+/// error, which `RustHost` keeps as the plugin's log.
+pub struct Plugin {
+    manifest: PluginManifest,
+    handlers: BTreeMap<String, Handler>,
+    service: Option<(String, ServiceMain)>,
+}
+
+impl Plugin {
+    /// Start from the text of `plugin.toml`, usually
+    /// `include_str!("../plugin.toml")`.
+    ///
+    /// # Errors
+    /// Lists every problem in the manifest.
+    pub fn from_manifest(text: &str) -> Result<Self> {
+        Ok(Self {
+            manifest: PluginManifest::parse_source(text)?,
+            handlers: BTreeMap::new(),
+            service: None,
+        })
+    }
+
+    /// Answer an operation of kind `request`.
+    #[must_use]
+    pub fn request<A, R>(
+        self,
+        operation: &str,
+        handler: impl Fn(&Call, A) -> std::result::Result<R, CallError> + Send + Sync + 'static,
+    ) -> Self
+    where
+        A: DeserializeOwned,
+        R: Serialize,
+    {
+        self.handle(operation, handler)
+    }
+
+    /// Run an operation of kind `job`.
+    #[must_use]
+    pub fn job<A, R>(
+        self,
+        operation: &str,
+        handler: impl Fn(&Call, A) -> std::result::Result<R, CallError> + Send + Sync + 'static,
+    ) -> Self
+    where
+        A: DeserializeOwned,
+        R: Serialize,
+    {
+        self.handle(operation, handler)
+    }
+
+    fn handle<A, R>(
+        mut self,
+        operation: &str,
+        handler: impl Fn(&Call, A) -> std::result::Result<R, CallError> + Send + Sync + 'static,
+    ) -> Self
+    where
+        A: DeserializeOwned,
+        R: Serialize,
+    {
+        let handler = move |call: &Call, args: Value| {
+            let args = serde_json::from_value(args)
+                .map_err(|error| CallError::new(code::INVALID_ARGUMENTS, error.to_string()))?;
+            serde_json::to_value(handler(call, args)?)
+                .map_err(|error| CallError::new(code::INTERNAL, error.to_string()))
+        };
+        self.handlers
+            .insert(operation.to_owned(), Box::new(handler));
+        self
+    }
+
+    /// Run the continuous work of a persistent plugin. `main` runs in its own
+    /// thread and returns once [`Service::is_stopping`] is true.
+    #[must_use]
+    pub fn service(
+        mut self,
+        operation: &str,
+        main: impl FnOnce(&Service) -> std::result::Result<(), CallError> + Send + 'static,
+    ) -> Self {
+        self.service = Some((operation.to_owned(), Box::new(main)));
+        self
+    }
+
+    /// Serve the host until it says stop or closes the connection.
+    ///
+    /// # Errors
+    /// Fails if a handler is missing, the host is incompatible, or the
+    /// connection breaks.
+    pub fn run(self) -> Result<()> {
+        self.check_handlers()?;
+        let Some(HostMessage::Hello(hello)) = framing::read(&mut io::stdin().lock())? else {
+            return Err(Error::Setup(
+                "this program is a RustHost plugin and is started by RustHost".to_owned(),
+            ));
+        };
+        self.check_host(&hello)?;
+        let identity = hello.plugin.clone();
+        let session = Arc::new(Session::new(hello));
+        session.send(&PluginMessage::Ready(Ready {
+            protocol: PROTOCOL,
+            plugin: identity,
+        }))?;
+        // Both threads report here, and returning ends the process. A thread that
+        // waits for the host cannot be woken in any other way.
+        let (ended, ends) = mpsc::channel();
+        if let Some((_, main)) = self.service {
+            session.begin_service();
+            let (service, ended) = (Service::new(Arc::clone(&session)), ended.clone());
+            std::thread::spawn(move || {
+                if let Some(error) = service.run(main) {
+                    // Nobody listens once the plugin is stopping.
+                    let _ = ended.send(Err(Error::Service(error)));
+                }
+            });
+        }
+        let (reader, handlers) = (Arc::clone(&session), Arc::new(self.handlers));
+        std::thread::spawn(move || {
+            let _ = ended.send(read_messages(&reader, &handlers).map_err(Error::from));
+        });
+        let grace = ends
+            .recv()
+            .unwrap_or_else(|_closed| Err(io::Error::from(io::ErrorKind::BrokenPipe).into()))?;
+        session.stop(grace);
+        Ok(())
+    }
+
+    /// Every operation in the manifest needs a handler, and the other way round.
+    fn check_handlers(&self) -> Result<()> {
+        for operation in &self.manifest.operations {
+            let id = operation.id.as_str();
+            let handled = match operation.kind {
+                OperationKind::Request | OperationKind::Job => self.handlers.contains_key(id),
+                OperationKind::Service => self.service.as_ref().is_some_and(|(name, _)| name == id),
+            };
+            if !handled {
+                return Err(Error::Setup(format!(
+                    "{id} is in the manifest but has no handler"
+                )));
+            }
+        }
+        let service = self.service.as_ref().map(|(name, _)| name);
+        for id in self.handlers.keys().chain(service) {
+            if self.manifest.operation(id).is_none() {
+                return Err(Error::Setup(format!(
+                    "{id} has a handler but is not in the manifest"
+                )));
+            }
+        }
+        if self.service.is_some() && self.manifest.process.lifecycle != Lifecycle::Persistent {
+            return Err(Error::Setup(
+                "a service needs lifecycle = \"persistent\"".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Without a common protocol the plugin exits and sends nothing.
+    fn check_host(&self, hello: &Hello) -> Result<()> {
+        if !hello.protocols.contains(&PROTOCOL) || !self.manifest.protocol.contains(&PROTOCOL) {
+            return Err(Error::Setup(
+                "this RustHost speaks another plugin protocol".to_owned(),
+            ));
+        }
+        let own = Identity {
+            id: self.manifest.id.to_string(),
+            version: self.manifest.version.clone(),
+        };
+        if hello.plugin != own {
+            return Err(Error::Setup(format!(
+                "this program is {} {}, not {} {}",
+                own.id, own.version, hello.plugin.id, hello.plugin.version
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Read until the host says stop or goes away, and return how long running
+/// work may take to finish. Nothing else reads, so work never delays a cancel.
+fn read_messages(
+    session: &Arc<Session>,
+    handlers: &Arc<BTreeMap<String, Handler>>,
+) -> io::Result<Duration> {
+    let mut input = io::stdin().lock();
+    while let Some(message) = framing::read(&mut input)? {
+        match message {
+            HostMessage::Call(call) => start_call(session, handlers, call),
+            HostMessage::Shutdown(shutdown) => {
+                return Ok(Duration::from_millis(shutdown.timeout_ms));
+            }
+            message => session.receive(message)?,
+        }
+    }
+    Ok(ORPHAN_GRACE)
+}
+
+fn start_call(session: &Arc<Session>, handlers: &Arc<BTreeMap<String, Handler>>, call: HostCall) {
+    let id = call.id;
+    let (session, handlers) = (Arc::clone(session), Arc::clone(handlers));
+    // Registered before the next message is read, so a cancel always finds it.
+    let guard = session.begin_call(id);
+    std::thread::spawn(move || {
+        let outcome = match handlers.get(&call.operation) {
+            Some(handler) => run_handler(&session, handler, call, &guard),
+            None => Err(CallError::new(
+                code::UNKNOWN_OPERATION,
+                format!("{} is not known", call.operation),
+            )),
+        };
+        if session
+            .send(&PluginMessage::Reply(Reply::new(id, outcome)))
+            .is_err()
+        {
+            // The host is gone. The reader notices and ends the process.
+            let _ = io::Write::write_all(&mut io::stderr(), b"RustHost closed the connection\n");
+        }
+        drop(guard);
+    });
+}
+
+fn run_handler(
+    session: &Arc<Session>,
+    handler: &Handler,
+    mut request: HostCall,
+    guard: &session::ActiveCall,
+) -> std::result::Result<(Value, Vec<crate::protocol::FileRef>), CallError> {
+    let args = request.args.take();
+    let call = Call::new(Arc::clone(session), request, guard.cancelled());
+    let work = std::panic::AssertUnwindSafe(|| handler(&call, args));
+    let result = std::panic::catch_unwind(work).unwrap_or_else(|_panic| {
+        Err(CallError::new(
+            code::INTERNAL,
+            "the plugin failed unexpectedly",
+        ))
+    })?;
+    Ok((result, call.into_outputs()))
+}

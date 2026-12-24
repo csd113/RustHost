@@ -1,0 +1,52 @@
+[package]
+name = "rusthost-package"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+description = "RustHost package container, manifests, schemas and signatures, with the rusthost-pack tool"
+license = "MIT"
+repository = "https://github.com/csd113/RustHost"
+readme = "README.md"
+keywords = ["rusthost", "package", "plugin", "manifest"]
+categories = ["development-tools"]
+# Used through a pinned Git revision; not published to crates.io.
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# Manifests, identifiers, units and schemas are always available.
+default = []
+# Reading, checking and unpacking package files and catalogues.
+container = ["dep:flate2", "dep:minisign-verify", "dep:sha2"]
+# Building and signing. The RustHost server never enables this.
+pack = ["container", "dep:minisign", "dep:time", "dep:zip"]
+
+[[bin]]
+name = "rusthost-pack"
+path = "src/bin/rusthost-pack.rs"
+required-features = ["pack"]
+
+[dependencies]
+flate2          = { version = "1.1.11", optional = true }
+minisign        = { version = "0.11.0", optional = true }
+minisign-verify = { version = "0.3.2", optional = true }
+semver          = { version = "1.0.28", features = ["serde"] }
+serde           = { version = "1.0.230", features = ["derive"] }
+serde_json      = "1.0.157"
+sha2            = { version = "0.11.3", optional = true }
+thiserror       = "2.0.21"
+time            = { version = "0.3.55", optional = true, features = ["formatting"] }
+toml            = "1.2.3"
+# Writes archives. The server reads them with its own strict reader, so that the
+# bytes it checks are the bytes it unpacks.
+zip             = { version = "9.10.1", optional = true, default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+minisign = "0.11.0"
+zip      = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[[test]]
+name = "packages"
+required-features = ["pack"]

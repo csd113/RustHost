@@ -1,0 +1,156 @@
+//! Managing a data directory from another process, whether or not an instance
+//! is running.
+
+use std::{io, path::Path, sync::Arc, time::Duration};
+
+use rusthost_plugin::{framing, stream::StreamGrant};
+use tokio::{sync::watch, time::sleep};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    CallError, Event, Management, Phase, ProgressSink, Request, Response,
+    control::{self, KIND},
+    open,
+};
+use crate::{
+    config::{self, Config},
+    plugins::{
+        engine::Environment,
+        failure::{Result, code, failed, refuse},
+    },
+    storage::instance_lock::{self, InstanceLock},
+};
+
+/// How often to look for the control socket of an instance that just started.
+const ATTEMPTS: u32 = 20;
+const RETRY: Duration = Duration::from_millis(250);
+const STOP_GRACE: Duration = Duration::from_secs(10);
+
+enum Mode {
+    Direct(Management),
+    Remote(StreamGrant),
+}
+
+pub struct Client {
+    mode: Mode,
+    /// Held in direct mode: nothing else uses the data directory meanwhile.
+    _lock: Option<InstanceLock>,
+}
+
+fn load_config(settings_path: &Path) -> Result<Config> {
+    match settings_path.try_exists() {
+        Ok(true) => {
+            config::loader::load(settings_path).map_err(failed("settings.toml cannot be used"))
+        }
+        Ok(false) => Ok(Config::default()),
+        Err(error) => Err(failed("settings.toml could not be read")(error)),
+    }
+}
+
+impl Client {
+    /// Use the running instance of `data_dir`, or become its only user.
+    ///
+    /// # Errors
+    /// Fails if neither is possible.
+    pub async fn connect(data_dir: &Path, settings_path: &Path) -> Result<Self> {
+        let config = load_config(settings_path)?;
+        for _ in 0..ATTEMPTS {
+            let lock = instance_lock::acquire(data_dir)
+                .map_err(failed("The data directory cannot be used"))?;
+            if let Some(lock) = lock {
+                let environment = Environment {
+                    data_dir: data_dir.to_owned(),
+                    config: Arc::new(config),
+                    ingress: None,
+                    run_services: false,
+                };
+                let manager = open(environment).await?;
+                manager.engine.start_enabled();
+                let (_, manager) = watch::channel(Some(Ok(manager)));
+                return Ok(Self {
+                    mode: Mode::Direct(Management { manager }),
+                    _lock: Some(lock),
+                });
+            }
+            if let Ok(access) = control::read_access(data_dir) {
+                let grant = StreamGrant::new(access.address, KIND.to_owned(), access.token);
+                if grant.open().await.is_ok() {
+                    return Ok(Self {
+                        mode: Mode::Remote(grant),
+                        _lock: None,
+                    });
+                }
+            }
+            sleep(RETRY).await;
+        }
+        Err(refuse(
+            code::UNAVAILABLE,
+            "RustHost is running with this data directory but does not answer",
+        ))
+    }
+
+    /// Whether a running instance does the work.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        matches!(self.mode, Mode::Remote(_))
+    }
+
+    /// # Errors
+    /// Returns what the service answered, or that the connection failed.
+    pub async fn request(
+        &self,
+        request: Request,
+        progress: ProgressSink,
+        cancel: CancellationToken,
+    ) -> Result<Response> {
+        match &self.mode {
+            Mode::Direct(management) => management.handle(request, progress, cancel).await,
+            Mode::Remote(grant) => {
+                let ask = ask(grant, &request, &progress);
+                tokio::select! {
+                    answer = ask => answer,
+                    // Dropping the connection tells the instance.
+                    () = cancel.cancelled() => {
+                        Err(CallError::new(code::CANCELLED, "the call was cancelled"))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stop everything that was started for this client.
+    pub async fn close(self) {
+        if let Mode::Direct(management) = &self.mode
+            && let Ok(manager) = management.manager().await
+        {
+            manager.engine.shutdown(STOP_GRACE).await;
+        }
+    }
+}
+
+async fn ask(grant: &StreamGrant, request: &Request, progress: &ProgressSink) -> Result<Response> {
+    let lost = failed::<io::Error>;
+    let mut stream = grant
+        .open()
+        .await
+        .map_err(lost("RustHost stopped answering"))?;
+    framing::write_async(&mut stream, request)
+        .await
+        .map_err(lost("The request could not be sent"))?;
+    loop {
+        let event = framing::read_async(&mut stream)
+            .await
+            .map_err(lost("The answer could not be read"))?;
+        match event {
+            Some(Event::Phase(Phase { text, fraction })) => progress(text, fraction),
+            Some(Event::Finished(response)) => return Ok(response),
+            Some(Event::Failed(error)) => return Err(error),
+            None => {
+                return Err(refuse(
+                    code::UNAVAILABLE,
+                    "RustHost stopped before it answered",
+                ));
+            }
+        }
+    }
+}

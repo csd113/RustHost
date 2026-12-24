@@ -58,6 +58,10 @@ jobs:
         run: &clippy >-
           cargo clippy --locked --workspace --all-targets --all-features --
           -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
+      # Plugin authors use the crates like this. All features together can hide a
+      # part that one of them needs alone.
+      - name: Check the SDK with its default features
+        run: cargo check --locked -p rusthost-plugin -p rusthost-package
       # Reuses the dependency metadata that Clippy just produced.
       - name: Check public and private documentation
         run: |
@@ -99,9 +103,12 @@ jobs:
         if: runner.os == 'Windows'
         run: *clippy
       - name: Build
-        run: cargo build --locked --all-features
+        run: &build cargo build --locked --workspace --all-features --bins --examples
       - name: Run the native binary
         run: .github/scripts/smoke.sh target/debug/rusthost-cli
+      # Processes, private sockets and file replacement differ by platform.
+      - name: Run plugins end to end
+        run: &plugins cargo test --locked --workspace --all-features --test packages --test plugins
 
   # One hosted Mac covers both architectures. Apple Silicon is linted, built and
   # run natively. Intel is cross-compiled and inspected, never executed.
@@ -126,11 +133,13 @@ jobs:
       - name: Run Clippy
         run: *clippy
       - name: Build for Apple Silicon
-        run: cargo build --locked --all-features
+        run: *build
       - name: Run the native Apple Silicon binary
         run: |
           .github/scripts/check-macho.sh target/debug/rusthost-cli arm64
           .github/scripts/smoke.sh target/debug/rusthost-cli
+      - name: Run plugins end to end
+        run: *plugins
       - name: Cross-compile for Intel
         run: cargo build --locked --all-features --target x86_64-apple-darwin
       - name: Inspect the Intel binary (not executed)

@@ -116,6 +116,7 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
         reloads,
         reports: ReportJobs::new(&context, None),
         site,
+        management: None,
     };
 
     let operator = async {

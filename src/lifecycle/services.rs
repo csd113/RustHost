@@ -12,6 +12,7 @@ use crate::{
     config::Config,
     console::{self, ConsoleHandle},
     logging,
+    management::{self, Management},
     runtime::{
         shutdown::{ServiceOutcome, Shutdown, deadline, drain_tasks},
         status::{ListenerRole, ListenerStatus, RuntimeState},
@@ -28,6 +29,7 @@ pub(super) struct Services {
     tasks: JoinSet<ServiceOutcome>,
     pub(super) console_tasks: JoinSet<()>,
     task_roles: HashMap<Id, ListenerRole>,
+    plugins: Option<management::Running>,
 }
 
 impl Services {
@@ -51,6 +53,18 @@ impl Services {
             }
         }
         Ok(())
+    }
+
+    /// Called once the listeners are up: plugins never delay or stop them.
+    pub(super) fn start_plugins(&mut self, context: &ListenerContext) -> Management {
+        let running = management::Running::start(
+            context.data_dir.clone(),
+            std::sync::Arc::clone(&context.config),
+            listeners::site_ingress(context),
+        );
+        let management = running.management.clone();
+        self.plugins = Some(running);
+        management
     }
 
     async fn start_https(
@@ -204,7 +218,13 @@ impl Services {
         runtime.set_ready(false);
         log::info!("Shutdown requested — stopping web server and background services...");
         console.show_shutdown();
-        let mut result = self.drain(runtime).await;
+        let plugins = self.plugins.take();
+        let stop_plugins = async {
+            if let Some(plugins) = plugins {
+                plugins.stop(grace(config)).await;
+            }
+        };
+        let (mut result, ()) = tokio::join!(self.drain(runtime), stop_plugins);
         // The input and render tasks must release the terminal before cleanup.
         let console_deadline = deadline(started, grace(config));
         if let ServiceOutcome::Failed(message) =

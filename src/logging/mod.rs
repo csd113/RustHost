@@ -7,6 +7,7 @@
 
 mod access;
 mod file;
+mod plugin;
 
 use std::{
     collections::VecDeque,
@@ -22,6 +23,7 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 
 pub use access::{AccessRecord, init_access_log, log_access, shutdown_access_log};
 use file::RotatingFile;
+pub use plugin::PluginLog;
 
 use crate::{
     AppError, Result, config::LoggingConfig, platform::local_time,

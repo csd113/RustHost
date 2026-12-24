@@ -195,6 +195,7 @@ impl Renderer {
             Screen::Page(Page::Settings) => {
                 pages::settings::render(&mut state.settings, config, &status, data_dir, size)
             }
+            Screen::Page(Page::Plugins) => pages::plugins::render(&mut state.plugins, size),
             Screen::Page(Page::Help) => pages::help::render(&state.help),
         }
     }

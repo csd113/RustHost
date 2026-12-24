@@ -1,0 +1,240 @@
+//! Plain descriptions of plugins for every kind of interface.
+
+use std::{collections::BTreeSet, path::PathBuf};
+
+use rusthost_package::{
+    Version,
+    id::{OperationId, PackageId},
+    manifest::{HostCapability, HostRequest, Lifecycle, Operation, OperationKind},
+    signature::PublisherKey,
+};
+use rusthost_plugin::protocol::Status;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{
+    failure::CallError,
+    plugin::{CallCounts, PluginState},
+    sources::is_official,
+};
+
+/// IDs with this prefix look official.
+const OFFICIAL_PREFIX: &str = "rusthost-";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationView {
+    pub id: OperationId,
+    pub kind: OperationKind,
+    pub summary: String,
+    /// The sentence the operator approves.
+    pub permission: String,
+    /// Not approved for the installed version.
+    pub new: bool,
+}
+
+impl OperationView {
+    pub fn new(operation: &Operation, approved: &BTreeSet<OperationId>) -> Self {
+        Self {
+            id: operation.id.clone(),
+            kind: operation.kind,
+            summary: operation.summary.clone(),
+            permission: operation.permission.clone(),
+            new: !approved.contains(&operation.id),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyView {
+    pub id: PackageId,
+    /// The plugin that needs it.
+    pub by: PackageId,
+    pub requirement: String,
+    pub required: bool,
+    pub reason: String,
+    /// Such as `installed 1.2.0`, `will be installed` or `not available`.
+    pub state: String,
+    pub version: Option<Version>,
+    pub source: Option<String>,
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Change {
+    Install,
+    Update { from: Version },
+    Reinstall,
+}
+
+/// What a confirmation is about, for one package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanItem {
+    pub id: PackageId,
+    pub name: String,
+    pub version: Version,
+    pub description: String,
+    pub change: Change,
+    pub publisher: Option<PublisherKey>,
+    /// Who made it, in words.
+    pub trust: String,
+    pub source: String,
+    pub target: String,
+    /// Size on disk.
+    pub size: u64,
+    pub lifecycle: Lifecycle,
+    pub operations: Vec<OperationView>,
+    pub host: Vec<HostRequest>,
+    /// Operations of other plugins it may call.
+    pub calls: Vec<OperationId>,
+    pub notes: Option<String>,
+    /// Anything the operator should read before confirming.
+    pub warnings: Vec<String>,
+    /// Settings that this version rejects. They stop the update.
+    pub rejected_settings: Vec<String>,
+    /// Settings and state left by another publisher's plugin of this name.
+    pub foreign_data: bool,
+}
+
+/// A checked and unpacked installation that waits for confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plan {
+    pub id: String,
+    /// In the order of activation.
+    pub items: Vec<PlanItem>,
+    pub dependencies: Vec<DependencyView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallResult {
+    pub id: PackageId,
+    pub version: Version,
+    pub enabled: bool,
+    /// Why it is not enabled, if it was meant to be.
+    pub note: Option<String>,
+    /// The package was not installed or updated.
+    pub error: Option<CallError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginView {
+    pub id: PackageId,
+    pub name: String,
+    pub version: Version,
+    pub enabled: bool,
+    pub state: PluginState,
+    /// What is wrong, or what a persistent plugin reports.
+    pub message: Option<String>,
+    pub trust: String,
+    pub publisher: Option<PublisherKey>,
+    pub source: String,
+    pub monitored: bool,
+    /// A newer version in a catalogue that was downloaded before.
+    pub update: Option<Version>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginDetails {
+    pub plugin: PluginView,
+    pub description: String,
+    pub license: String,
+    pub homepage: Option<String>,
+    pub issues: Option<String>,
+    pub lifecycle: Lifecycle,
+    pub operations: Vec<OperationView>,
+    pub host: Vec<HostCapability>,
+    pub dependencies: Vec<DependencyView>,
+    pub dependents: Vec<Dependent>,
+    pub status: Option<Status>,
+    pub restarts: usize,
+    pub counts: CallCounts,
+    pub size: u64,
+}
+
+/// An installed plugin that uses another one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dependent {
+    pub id: PackageId,
+    pub required: bool,
+    pub enabled: bool,
+}
+
+/// A package somebody put into the plugins folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundPackage {
+    pub path: PathBuf,
+    /// ID and version, or why it cannot be installed.
+    pub package: Result<(PackageId, Version), String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overview {
+    pub plugins: Vec<PluginView>,
+    pub found: Vec<FoundPackage>,
+}
+
+/// A plugin in a downloaded catalogue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailablePlugin {
+    pub id: PackageId,
+    pub name: String,
+    pub summary: String,
+    pub source: String,
+    pub trust: String,
+    /// The newest version for this computer, if there is one.
+    pub version: Option<Version>,
+    pub size: Option<u64>,
+    pub notes: String,
+    pub installed: Option<Version>,
+}
+
+/// The result of asking one source for its catalogue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCheck {
+    pub source: String,
+    pub error: Option<CallError>,
+}
+
+/// What a package file contains, for `package inspect`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageView {
+    pub id: PackageId,
+    pub name: String,
+    pub version: Version,
+    pub description: String,
+    pub license: String,
+    pub target: String,
+    pub digest: String,
+    pub size: u64,
+    pub signature: String,
+    pub lifecycle: Lifecycle,
+    pub operations: Vec<OperationView>,
+    pub host: Vec<HostRequest>,
+    pub dependencies: Vec<String>,
+    pub limits: Value,
+    /// Why it cannot run on this computer.
+    pub incompatible: Option<String>,
+}
+
+/// Who is responsible for a package, in words.
+pub fn trust_label(id: &PackageId, publisher: Option<&PublisherKey>, revoked: bool) -> String {
+    let label = match publisher {
+        Some(_) if revoked => "signed by a revoked key",
+        Some(key) if is_official(key) => return "the RustHost project (verified)".to_owned(),
+        Some(_) => "verified publisher",
+        None => "unverified publisher",
+    };
+    if id.as_str().starts_with(OFFICIAL_PREFIX) {
+        format!("{label}, not from the RustHost project")
+    } else {
+        label.to_owned()
+    }
+}
+
+/// Release notes are shown on terminals, so they must not control them.
+pub fn plain_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .take(4_000)
+        .collect()
+}

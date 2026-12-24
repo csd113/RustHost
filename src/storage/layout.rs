@@ -20,6 +20,37 @@ pub fn access_log(data_dir: &Path) -> PathBuf {
     runtime_root(data_dir).join("logs/access.log")
 }
 
+/// Held while an instance runs, so two processes cannot share the directory.
+pub fn instance_lock(data_dir: &Path) -> PathBuf {
+    runtime_root(data_dir).join("instance.lock")
+}
+
+/// Where the command line finds a running instance.
+pub fn control(data_dir: &Path) -> PathBuf {
+    runtime_root(data_dir).join("control")
+}
+
+/// One folder for each plugin: its package, settings, secrets and state.
+pub fn plugins(data_dir: &Path) -> PathBuf {
+    data_dir.join("plugins")
+}
+
+/// Staged packages, sources and cached catalogues.
+pub fn plugin_cache(data_dir: &Path) -> PathBuf {
+    runtime_root(data_dir).join("plugins")
+}
+
+pub fn plugin_log(data_dir: &Path, id: &str) -> PathBuf {
+    runtime_root(data_dir)
+        .join("logs/plugins")
+        .join(format!("{id}.log"))
+}
+
+/// One folder for each running job, emptied at startup.
+pub fn jobs(data_dir: &Path) -> PathBuf {
+    runtime_root(data_dir).join("jobs")
+}
+
 pub fn site_root(data_dir: &Path, config: &Config) -> PathBuf {
     data_dir.join(&config.site.directory)
 }

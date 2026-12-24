@@ -23,6 +23,7 @@ use super::{
 use crate::{
     AppError, Result,
     config::Config,
+    plugins::engine::SiteIngress,
     runtime::{
         metrics::SharedMetrics,
         shutdown::{ServiceOutcome, Shutdown, deadline, drain_tasks},
@@ -112,6 +113,30 @@ pub async fn serve(
         deadline(started, grace),
     )
     .await
+}
+
+/// Lets plugins forward visitors to the public site. The connections count
+/// against the shared limit, and not against any address.
+pub fn site_ingress(context: &ListenerContext) -> SiteIngress {
+    let handler = handler_settings(ListenerRole::Http, context);
+    let semaphore = Arc::clone(&context.budget.semaphore);
+    let (metrics, shutdown) = (Arc::clone(&context.metrics), context.shutdown.clone());
+    Arc::new(move || {
+        let permit = Arc::clone(&semaphore).try_acquire_owned().ok()?;
+        let (handler, metrics, shutdown) =
+            (handler.clone(), Arc::clone(&metrics), shutdown.clone());
+        Some(Box::new(move |stream| {
+            Box::pin(async move {
+                let _permit = permit;
+                if handler::handle(stream, handler, metrics, shutdown)
+                    .await
+                    .is_err()
+                {
+                    log::debug!("Request handling failed");
+                }
+            })
+        }))
+    })
 }
 
 fn handler_settings(role: ListenerRole, context: &ListenerContext) -> handler::HandlerConfig {

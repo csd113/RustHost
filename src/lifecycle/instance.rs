@@ -13,10 +13,12 @@ use crate::{
     console::{
         self, ConsoleHandle,
         keys::{Action, KeyEvent},
+        pages,
         reports::ReportJobs,
         state::StatusMessage,
     },
     logging,
+    management::Management,
     platform::browser::open_browser,
     runtime::{
         metrics::{Metrics, format_bytes},
@@ -95,6 +97,7 @@ async fn operate(
         data_dir,
         settings_path,
     } = launch;
+    let has_plugins = settings_path.is_some();
     let site = prepare_site(Arc::clone(&config), data_dir.clone()).await?;
     runtime.set_site(site.active());
     if let Err(error) = logging::init_access_log(&config.logging, &data_dir) {
@@ -114,6 +117,7 @@ async fn operate(
         config,
     };
     services.start(&context).await?;
+    let management = has_plugins.then(|| services.start_plugins(&context));
     let keys = if context.config.console.interactive {
         Some(console::start(
             console,
@@ -142,6 +146,7 @@ async fn operate(
             })
         },
         reports: ReportJobs::new(&context, settings_path),
+        management,
         site: site_tx,
     };
     tokio::select! {
@@ -176,6 +181,8 @@ struct EventLoop<'a> {
     keys: Option<mpsc::Receiver<KeyEvent>>,
     reloads: SiteReloads,
     reports: ReportJobs,
+    /// Absent for `--serve`, which has no plugins.
+    management: Option<Management>,
     site: watch::Sender<Arc<SiteSnapshot>>,
 }
 
@@ -217,6 +224,9 @@ impl EventLoop<'_> {
             Action::ReloadSite => self.reloads.request(),
             Action::OpenBrowser => open_local_site(self.runtime),
             Action::Collect(request) => self.reports.request(request),
+            Action::Manage(request) => {
+                pages::plugins::run(self.console, self.management.as_ref(), request);
+            }
         }
         false
     }

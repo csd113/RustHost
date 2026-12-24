@@ -1,0 +1,499 @@
+//! Packages, folders and processes for the plugin tests.
+
+use std::{
+    error::Error,
+    fmt::Write as _,
+    fs,
+    io::{Read as _, Write as _},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
+
+use serde_json::Value;
+
+pub type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_rusthost-cli");
+/// Generous, because hosted runners can be slow.
+const PATIENCE: Duration = Duration::from_secs(60);
+const RETRY: Duration = Duration::from_millis(50);
+
+const AMOUNT: &str = r#"{"type":"object","additionalProperties":false,
+"properties":{"count":{"type":"integer","minimum":0}}}"#;
+const ANSWER: &str = r#"{"type":"object","additionalProperties":false,
+"properties":{"bops":{"type":"integer"},"greeting":{"type":"string"},"version":{"type":"string"}}}"#;
+const STATUS: &str = r#"{"type":"object","additionalProperties":false,
+"properties":{"page":{"type":"string"}}}"#;
+const SETTINGS: &str = r#"{"type":"object","additionalProperties":false,
+"properties":{"greeting":{"type":"string","minLength":1,"default":"hello","title":"Greeting"}}}"#;
+
+/// Reads fields of a JSON answer. A missing field reads as empty.
+pub trait Field {
+    fn text(&self, pointer: &str) -> String;
+    fn list(&self, pointer: &str) -> Vec<Value>;
+
+    /// The entry of a list whose field has a value.
+    fn item(&self, pointer: &str, field: &str, value: &str) -> Value {
+        let mut list = self.list(pointer).into_iter();
+        list.find(|item| item.text(&format!("/{field}")) == value)
+            .unwrap_or_default()
+    }
+}
+
+impl Field for Value {
+    fn text(&self, pointer: &str) -> String {
+        match self.pointer(pointer) {
+            None | Some(Self::Null) => String::new(),
+            Some(Self::String(text)) => text.clone(),
+            Some(other) => other.to_string(),
+        }
+    }
+
+    fn list(&self, pointer: &str) -> Vec<Value> {
+        let list = self.pointer(pointer).and_then(Self::as_array);
+        list.cloned().unwrap_or_default()
+    }
+}
+
+/// The manifest of a test plugin. Operations get their kind from their name.
+pub struct Package {
+    id: String,
+    manifest: String,
+    process: String,
+}
+
+impl Package {
+    pub fn new(id: &str, version: &str, operations: &[&str]) -> Self {
+        let mut manifest = String::new();
+        for name in operations {
+            let (kind, result) = match *name {
+                "watch" => ("service", "status = \"schemas/status.json\""),
+                "copy" | "convert" => (
+                    "job",
+                    "params = \"schemas/amount.json\"\nresult = \"schemas/amount.json\"\n\
+                     inputs = [{ slot = \"source\", media = [\"text/plain\"] }]\n\
+                     outputs = [{ slot = \"copy\", media = [\"text/plain\"] }]",
+                ),
+                _ => (
+                    "request",
+                    "params = \"schemas/amount.json\"\nresult = \"schemas/answer.json\"",
+                ),
+            };
+            let callers = if kind == "service" {
+                "[\"operator\"]"
+            } else {
+                "[\"operator\", \"plugin\"]"
+            };
+            let _ = write!(
+                manifest,
+                "[[operations]]\nid = \"{id}.{name}\"\nsummary = \"Test {name}\"\n\
+                 permission = \"Test {name}\"\nsince = \"0.1.0\"\nkind = \"{kind}\"\n\
+                 callers = {callers}\n{result}\n"
+            );
+        }
+        Self {
+            id: id.to_owned(),
+            process: "executable = \"bin/test-plugin\"\n".to_owned(),
+            manifest: format!("version = \"{version}\"\n\u{0}{manifest}"),
+        }
+    }
+
+    pub fn needs(mut self, id: &str, operations: &[&str]) -> Self {
+        let operations: Vec<String> = operations
+            .iter()
+            .map(|name| format!("\"{id}.{name}\""))
+            .collect();
+        let _ = write!(
+            self.manifest,
+            "[[plugins]]\nid = \"{id}\"\nversion = \"^0.1\"\noperations = [{}]\n\
+             required = true\nreason = \"Tests calls between plugins\"\n",
+            operations.join(", ")
+        );
+        self
+    }
+
+    /// Runs all the time and reads the public site.
+    pub fn persistent(mut self) -> Self {
+        self.process.push_str("lifecycle = \"persistent\"\n");
+        self.manifest.push_str(
+            "[[host]]\ncapability = \"site-ingress\"\nrequired = true\nreason = \"Read the site\"\n",
+        );
+        self
+    }
+
+    fn manifest(&self) -> String {
+        let (version, rest) = self.manifest.split_once('\u{0}').unwrap_or_default();
+        format!(
+            "format = 1\nid = \"{0}\"\nname = \"{0}\"\n{version}description = \"A test plugin\"\n\
+             license = \"MIT\"\nsettings = \"schemas/settings.json\"\n\
+             [compatibility]\nprotocol = [1]\n[process]\n{1}{rest}",
+            self.id, self.process
+        )
+    }
+}
+
+/// The Rust target of this test, which is also that of its programs.
+fn target() -> String {
+    let system = match std::env::consts::OS {
+        "macos" => "apple-darwin",
+        "windows" if cfg!(target_env = "gnu") => "pc-windows-gnu",
+        "windows" => "pc-windows-msvc",
+        _ if cfg!(target_env = "musl") => "unknown-linux-musl",
+        _ => "unknown-linux-gnu",
+    };
+    format!("{}-{system}", std::env::consts::ARCH)
+}
+
+/// Another program that Cargo builds before it runs the tests.
+fn built(name: &str) -> TestResult<String> {
+    let folder = Path::new(PROGRAM).parent().ok_or("no target folder")?;
+    let program = folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    if program.is_file() {
+        return Ok(program.display().to_string());
+    }
+    Err(
+        "run the tests of the whole workspace with --all-features, which builds \
+         rusthost-pack and the fixture"
+            .into(),
+    )
+}
+
+/// Run the tool for plugin authors, and return what it prints.
+fn pack(arguments: &[&str]) -> TestResult<String> {
+    let output = Command::new(built("rusthost-pack")?)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()?;
+    if output.status.success() {
+        return Ok(String::from_utf8(output.stdout)?);
+    }
+    Err(describe(arguments, &output).into())
+}
+
+/// A throwaway publisher key.
+pub struct Key {
+    path: String,
+    pub public: String,
+}
+
+/// Sign a package as `key`.
+pub fn sign(package: &str, key: &Key) -> TestResult {
+    pack(&["sign", package, "--key", &key.path]).map(drop)
+}
+
+/// A folder for one test, with a data directory in `data`.
+pub struct Scratch {
+    folder: PathBuf,
+    port: u16,
+    /// Extra certificate authority for downloads.
+    authority: Option<PathBuf>,
+}
+
+impl Scratch {
+    /// `settings` is added to a `settings.toml` with a free port.
+    pub fn new(settings: &str) -> TestResult<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("rusthost-plugins-{}-{number}", std::process::id());
+        let scratch = Self {
+            folder: std::env::temp_dir().join(name),
+            port: free_port()?,
+            authority: None,
+        };
+        let settings = format!(
+            "[server]\nport = {}\n[site]\n[logging]\n[console]\n[identity]\n{settings}",
+            scratch.port
+        );
+        scratch.write("data/settings.toml", &settings)?;
+        scratch.write("data/site/index.html", "a page")?;
+        Ok(scratch)
+    }
+
+    pub fn trusting(mut self, host: &CatalogueHost) -> Self {
+        self.authority = Some(host.certificate.clone());
+        self
+    }
+
+    pub fn path(&self, name: &str) -> String {
+        self.folder.join(name).display().to_string()
+    }
+
+    pub fn write(&self, name: &str, content: &str) -> TestResult<String> {
+        let path = self.folder.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, content)?;
+        Ok(path.display().to_string())
+    }
+
+    pub fn read(&self, name: &str) -> TestResult<String> {
+        Ok(fs::read_to_string(self.folder.join(name))?)
+    }
+
+    pub fn build(&self, package: &Package) -> TestResult<String> {
+        let manifest = self.write("source/plugin.toml", &package.manifest())?;
+        for (name, content) in [
+            ("amount.json", AMOUNT),
+            ("answer.json", ANSWER),
+            ("status.json", STATUS),
+            ("settings.json", SETTINGS),
+        ] {
+            self.write(&format!("source/schemas/{name}"), content)?;
+        }
+        self.write("source/README.md", "A test plugin")?;
+        self.write("source/LICENSE", "MIT")?;
+        let (binary, target) = (built("examples/test-plugin")?, target());
+        let out = self.path("packages");
+        let built = pack(&[
+            "plugin",
+            "--manifest",
+            &manifest,
+            "--binary",
+            &binary,
+            "--target",
+            &target,
+            "--out",
+            &out,
+        ])?;
+        let path = built
+            .strip_prefix("Built ")
+            .and_then(|text| text.split_once(" (unsigned)"));
+        Ok(path.ok_or("no package was named")?.0.to_owned())
+    }
+
+    /// A throwaway signing key.
+    pub fn key(&self, name: &str) -> TestResult<Key> {
+        let pair =
+            minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)?;
+        let path = self.write(name, &pair.sk.to_box(None)?.into_string())?;
+        Ok(Key {
+            path,
+            public: pair.pk.to_base64(),
+        })
+    }
+
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(PROGRAM);
+        // Management commands take the option after their own words.
+        command
+            .args(arguments)
+            .args(["--data-dir", &self.path("data")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(authority) = &self.authority {
+            command.env("SSL_CERT_FILE", authority);
+        }
+        command
+    }
+
+    pub fn spawn(&self, arguments: &[&str]) -> TestResult<Child> {
+        Ok(self.command(arguments).spawn()?)
+    }
+
+    fn run(&self, arguments: &[&str]) -> TestResult<Output> {
+        Ok(self.command(arguments).output()?)
+    }
+
+    /// Run a command that must succeed.
+    pub fn ok(&self, arguments: &[&str]) -> TestResult<String> {
+        let output = self.run(arguments)?;
+        if output.status.success() {
+            return Ok(String::from_utf8(output.stdout)?);
+        }
+        Err(describe(arguments, &output).into())
+    }
+
+    /// Run a command that must fail and mention `reason`.
+    pub fn refused(&self, arguments: &[&str], reason: &str) -> TestResult {
+        let output = self.run(arguments)?;
+        let description = describe(arguments, &output);
+        if !output.status.success() && description.contains(reason) {
+            return Ok(());
+        }
+        Err(format!("expected '{reason}': {description}").into())
+    }
+
+    pub fn json(&self, arguments: &[&str]) -> TestResult<Value> {
+        let text = self.ok(&[arguments, &["--json"]].concat())?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Repeat a query until its answer is the expected one.
+    pub fn wait_for(
+        &self,
+        arguments: &[&str],
+        expected: impl Fn(&Value) -> bool,
+    ) -> TestResult<Value> {
+        let start = Instant::now();
+        loop {
+            let answer = self.json(arguments)?;
+            if expected(&answer) {
+                return Ok(answer);
+            }
+            if start.elapsed() > PATIENCE {
+                return Err(format!("{arguments:?} still answers {answer:#}").into());
+            }
+            std::thread::sleep(RETRY);
+        }
+    }
+
+    pub fn is_answering(&self, instance: &Instance) -> bool {
+        instance.port == self.port && instance.get("/ready").is_ok()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn describe(arguments: &[&str], output: &Output) -> String {
+    format!(
+        "{arguments:?} ended with {}\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn free_port() -> TestResult<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// A running `RustHost`, stopped at the end.
+pub struct Instance {
+    process: Child,
+    port: u16,
+}
+
+impl Instance {
+    pub fn start(scratch: &Scratch) -> TestResult<Self> {
+        let mut command = scratch.command(&["--headless"]);
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut instance = Self {
+            process: command.spawn()?,
+            port: scratch.port,
+        };
+        let start = Instant::now();
+        while instance.get("/ready").is_err() {
+            if let Some(status) = instance.process.try_wait()? {
+                return Err(format!("RustHost ended with {status}").into());
+            }
+            if start.elapsed() > PATIENCE {
+                return Err("RustHost did not become ready".into());
+            }
+            std::thread::sleep(RETRY);
+        }
+        Ok(instance)
+    }
+
+    /// The body of a successful answer.
+    pub fn get(&self, path: &str) -> TestResult<String> {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer)?;
+        let (head, body) = answer.split_once("\r\n\r\n").ok_or("no answer")?;
+        if head.starts_with("HTTP/1.1 200 ") {
+            return Ok(body.to_owned());
+        }
+        Err(head.to_owned().into())
+    }
+
+    /// End the process without a chance to clean up.
+    pub fn stop(&mut self) -> TestResult {
+        self.process.kill()?;
+        self.process.wait()?;
+        Ok(())
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // It may have been stopped before.
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// A catalogue on another `RustHost`, over HTTPS with its own certificate.
+pub struct CatalogueHost {
+    // Stopped before its folder is removed.
+    _instance: Instance,
+    scratch: Scratch,
+    port: u16,
+    certificate: PathBuf,
+}
+
+pub fn catalogue_host() -> TestResult<CatalogueHost> {
+    let port = free_port()?;
+    let scratch = Scratch::new(&format!(
+        "[tls]
+enabled = true
+port = {port}
+"
+    ))?;
+    let instance = Instance::start(&scratch)?;
+    let folder = scratch.folder.join("data/runtime/tls");
+    let certificate = find_certificate(&folder)?.ok_or("no certificate was made")?;
+    scratch.write(
+        "data/site/catalogue.toml",
+        &format!(
+            "url = \"https://localhost:{port}/<file>\"\n[publisher]\nname = \"Test publisher\"\n"
+        ),
+    )?;
+    Ok(CatalogueHost {
+        _instance: instance,
+        scratch,
+        port,
+        certificate,
+    })
+}
+
+fn find_certificate(folder: &Path) -> TestResult<Option<PathBuf>> {
+    for entry in fs::read_dir(folder)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            if let Some(found) = find_certificate(&path)? {
+                return Ok(Some(found));
+            }
+        } else if fs::read_to_string(&path)?.contains("BEGIN CERTIFICATE") {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+impl CatalogueHost {
+    pub fn url(&self) -> String {
+        format!("https://localhost:{}/catalogue.json", self.port)
+    }
+
+    /// Sign a package, add it to the site and publish a new catalogue. Returns
+    /// the path of the published file.
+    pub fn publish(&self, package: &str, serial: u64, key: &Key) -> TestResult<String> {
+        let name = Path::new(package).file_name().ok_or("no file name")?;
+        let published = self.scratch.folder.join("data/site").join(name);
+        fs::copy(package, &published)?;
+        let published = published.display().to_string();
+        sign(&published, key)?;
+        self.publish_again(serial, key)?;
+        Ok(published)
+    }
+
+    pub fn publish_again(&self, serial: u64, key: &Key) -> TestResult {
+        let site = self.scratch.folder.join("data/site");
+        let (site, serial) = (site.display().to_string(), serial.to_string());
+        pack(&["catalogue", &site, "--serial", &serial, "--key", &key.path]).map(drop)
+    }
+}

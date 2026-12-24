@@ -26,6 +26,7 @@ USAGE:
     {bin} [OPTIONS]              Run the site configured in settings.toml
     {bin} --serve <dir> [...]    Serve one directory without settings
     {bin} doctor [OPTIONS]       Check the configured site and exit
+    {bin} <COMMAND> [OPTIONS]    Manage plugins, also while RustHost runs
 
 CONFIGURED SITE AND DOCTOR:
     --config   <path>   Override the path to settings.toml
@@ -37,6 +38,42 @@ ONE-SHOT SERVING (settings.toml, --config and --data-dir are not used):
     --serve    <dir>    Serve a directory directly — no first-run setup needed
                         Example: {bin} --serve ./docs --port 3000
     --port     <n>      Port for --serve mode (default: 8080)
+
+PLUGINS:
+    plugin list                      Installed plugins and their state
+    plugin show <id>                 Everything about one plugin
+    plugin available                 What the downloaded catalogues offer
+    plugin check-updates             Download the catalogues of all sources
+           [--source <name>]
+    plugin install <file|id>...      Show what it may do, then install
+           [--with <id>] [--without <service>] [--source <name>]
+           [--no-enable] [--trust-key <key>] [--trust-unverified] [--reuse-data]
+    plugin update [<id>...]          Install newer versions from the catalogues
+    plugin enable|disable|restart <id>
+    plugin remove <id>               Remove it and keep its settings and state
+    plugin delete-data <id>          Delete those as well
+    plugin settings <id>             Show settings and limits
+           [--set <key>=<value>] [--reset <key>] [--reset-all] [--check]
+    plugin secret <id> <name>        Set a secret from standard input
+           [--clear]
+    plugin call <operation>          Run an operation
+           [--args <json>] [--input <slot>=<file>] [--out <folder>]
+    plugin monitor <id> on|off       Watch its CPU and memory use
+    plugin usage <id>                Show the use that was measured
+    plugin report <id>               The same as an anonymous report
+    job list                         Running and recent jobs
+    job cancel|retry <number>
+
+SOURCES AND PACKAGES:
+    source list
+    source add <owner/repo|url> --key <public key> [--name <name>]
+    source remove <name>
+    source change-key <name> --key <public key>
+    source revoke-key <public key>
+    package inspect <file>           Check a package file and describe it
+
+    Commands accept --config and --data-dir, --yes to skip questions and
+    --json for machine-readable output.
 
 ANY MODE:
     --headless          Disable the interactive console (for CI and services)

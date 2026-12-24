@@ -1,0 +1,110 @@
+//! Keeps the process of a persistent plugin running.
+
+use std::{sync::Arc, time::Duration};
+
+use tokio::time::{Instant, sleep};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    engine::Engine,
+    plugin::{Plugin, PluginState, ServiceTask},
+    process::Process,
+    restarts::RestartBudget,
+};
+
+/// Provisional times.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+const PING_PATIENCE: Duration = Duration::from_secs(10);
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+pub fn spawn(engine: &Arc<Engine>, plugin: &Arc<Plugin>) -> ServiceTask {
+    let stop = CancellationToken::new();
+    plugin.set_state(PluginState::Starting, None);
+    let supervisor = Supervisor {
+        engine: Arc::clone(engine),
+        plugin: Arc::clone(plugin),
+        stop: stop.clone(),
+    };
+    ServiceTask {
+        stop,
+        task: tokio::spawn(supervisor.run()),
+    }
+}
+
+struct Supervisor {
+    engine: Arc<Engine>,
+    plugin: Arc<Plugin>,
+    stop: CancellationToken,
+}
+
+impl Supervisor {
+    async fn run(self) {
+        let mut budget = RestartBudget::default();
+        loop {
+            self.plugin.set_state(PluginState::Starting, None);
+            self.plugin.clear_status();
+            let started = tokio::select! {
+                () = self.stop.cancelled() => return,
+                started = self.engine.start_process(&self.plugin) => started,
+            };
+            let reason = match started {
+                Ok(process) => {
+                    self.plugin.set_state(PluginState::Running, None);
+                    self.plugin.current.send_replace(Some(Arc::clone(&process)));
+                    self.watch(&process).await;
+                    self.plugin.current.send_replace(None);
+                    if self.stop.is_cancelled() {
+                        self.plugin.set_state(PluginState::Stopping, None);
+                        process.stop(STOP_GRACE).await;
+                        return;
+                    }
+                    "the plugin ended unexpectedly".to_owned()
+                }
+                Err(error) => error.message,
+            };
+            let delay = budget.failed(Instant::now());
+            self.plugin.set_restarts(budget.count());
+            let Some(delay) = delay else {
+                log::error!(
+                    "Plugin {} failed too often and stays stopped: {reason}",
+                    self.plugin.id
+                );
+                self.plugin.set_state(
+                    PluginState::Unhealthy,
+                    Some(format!("{reason}; it failed too often, restart it by hand")),
+                );
+                self.stop.cancelled().await;
+                return;
+            };
+            log::warn!(
+                "Plugin {} will restart in {} ms: {reason}",
+                self.plugin.id,
+                delay.as_millis()
+            );
+            self.plugin.set_state(PluginState::BackingOff, Some(reason));
+            tokio::select! {
+                () = self.stop.cancelled() => return,
+                () = sleep(delay) => {}
+            }
+        }
+    }
+
+    /// Return once the process has ended or the plugin has to stop.
+    async fn watch(&self, process: &Process) {
+        loop {
+            tokio::select! {
+                () = self.stop.cancelled() => return,
+                () = process.ended() => return,
+                () = sleep(PING_INTERVAL) => {}
+            }
+            tokio::select! {
+                () = self.stop.cancelled() => return,
+                answers = process.ping(PING_PATIENCE) => if !answers {
+                    log::warn!("Plugin {} does not answer and is stopped", self.plugin.id);
+                    process.kill().await;
+                    return;
+                },
+            }
+        }
+    }
+}

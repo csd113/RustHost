@@ -1,0 +1,400 @@
+//! One activation of an installed plugin: its package, values and processes.
+
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
+
+use futures::future::join_all;
+use rusthost_package::{
+    id::PackageId,
+    manifest::{Lifecycle, LimitKey, Operation, OperationKind},
+    plugin::PluginPackage,
+};
+use rusthost_plugin::protocol::{Hello, Identity, PROTOCOL, ServiceState, Settings, Status};
+use serde::{Deserialize, Serialize};
+use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    failure::{Result, code, refuse},
+    process::Process,
+    scheduler::Capacity,
+    settings::Effective,
+    store::Approvals,
+};
+use crate::logging::PluginLog;
+
+/// How long an idle on-demand process waits for the next call. Provisional.
+const IDLE_REUSE: Duration = Duration::from_secs(10);
+const IDLE_STOP: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginState {
+    Disabled,
+    Idle,
+    Starting,
+    Running,
+    Stopping,
+    BackingOff,
+    Unhealthy,
+    Unusable,
+    /// Its settings and state were kept.
+    Removed,
+}
+
+impl PluginState {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Idle => "idle",
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::BackingOff => "backing off",
+            Self::Unhealthy => "unhealthy",
+            Self::Unusable => "unusable",
+            Self::Removed => "removed",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Health {
+    pub state: PluginState,
+    pub message: Option<String>,
+    /// The last status a persistent plugin reported.
+    pub status: Option<Status>,
+    pub restarts: usize,
+}
+
+/// Finished calls since this activation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallCounts {
+    pub succeeded: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub by_operation: BTreeMap<String, u64>,
+}
+
+struct Idle {
+    number: u64,
+    process: Arc<Process>,
+}
+
+#[derive(Default)]
+struct Pool {
+    idle: Vec<Idle>,
+    /// Every process that may still exist, for monitoring and for the end.
+    all: Vec<Arc<Process>>,
+    next_number: u64,
+}
+
+pub struct ServiceTask {
+    pub stop: CancellationToken,
+    pub task: JoinHandle<()>,
+}
+
+pub struct Plugin {
+    pub id: PackageId,
+    pub package: PluginPackage,
+    pub approved: Approvals,
+    pub package_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub log: Arc<PluginLog>,
+    values: Mutex<Arc<Effective>>,
+    health: Mutex<Health>,
+    counts: Mutex<CallCounts>,
+    pool: Mutex<Pool>,
+    /// The process of a persistent plugin while it is ready.
+    pub current: watch::Sender<Option<Arc<Process>>>,
+    pub service: Mutex<Option<ServiceTask>>,
+    active_calls: watch::Sender<usize>,
+    /// Cancels every running call.
+    pub stopping: CancellationToken,
+}
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What an activation is made from.
+pub struct Activation {
+    pub package: PluginPackage,
+    pub approved: Approvals,
+    pub package_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub log: Arc<PluginLog>,
+    pub values: Effective,
+}
+
+impl Plugin {
+    pub fn new(activation: Activation) -> Arc<Self> {
+        let Activation {
+            package,
+            approved,
+            package_dir,
+            state_dir,
+            log,
+            values,
+        } = activation;
+        Arc::new(Self {
+            id: package.manifest.id.clone(),
+            package,
+            approved,
+            package_dir,
+            state_dir,
+            log,
+            values: Mutex::new(Arc::new(values)),
+            health: Mutex::new(Health {
+                state: PluginState::Idle,
+                message: None,
+                status: None,
+                restarts: 0,
+            }),
+            counts: Mutex::default(),
+            pool: Mutex::default(),
+            current: watch::Sender::new(None),
+            service: Mutex::new(None),
+            active_calls: watch::Sender::new(0),
+            stopping: CancellationToken::new(),
+        })
+    }
+
+    pub const fn is_persistent(&self) -> bool {
+        matches!(
+            self.package.manifest.process.lifecycle,
+            Lifecycle::Persistent
+        )
+    }
+
+    pub fn executable(&self) -> PathBuf {
+        self.package_dir
+            .join(&self.package.manifest.process.executable)
+    }
+
+    pub fn values(&self) -> Arc<Effective> {
+        Arc::clone(&lock(&self.values))
+    }
+
+    pub fn capacity(&self) -> Capacity {
+        let values = self.values();
+        Capacity {
+            jobs: values.limit(LimitKey::MaxConcurrentJobs),
+            requests: values.limit(LimitKey::MaxConcurrentRequests),
+        }
+    }
+
+    /// Use new values from the next call on. Running work keeps the old ones.
+    pub fn set_values(&self, values: Effective) {
+        let message = Settings {
+            settings: values.settings.clone(),
+            limits: values.announced_limits(),
+        };
+        *lock(&self.values) = Arc::new(values);
+        let current = self.current.borrow().clone();
+        if let Some(process) = current {
+            process.update_settings(message);
+        }
+        // Idle processes were started with the old values.
+        let idle = std::mem::take(&mut lock(&self.pool).idle);
+        for idle in idle {
+            tokio::spawn(async move { idle.process.stop(IDLE_STOP).await });
+        }
+    }
+
+    pub fn hello(&self) -> Hello {
+        let values = self.values();
+        let manifest = &self.package.manifest;
+        Hello {
+            protocols: vec![PROTOCOL],
+            plugin: Identity {
+                id: manifest.id.to_string(),
+                version: manifest.version.clone(),
+            },
+            state_dir: self.state_dir.to_string_lossy().into_owned(),
+            limits: values.announced_limits(),
+            settings: values.settings.clone(),
+            secrets: values.secrets.clone(),
+            streams: None,
+        }
+    }
+
+    /// An operation that can be called, with its arguments checked.
+    pub fn callable(&self, id: &str, args: &serde_json::Value) -> Result<Operation> {
+        let operation = self
+            .package
+            .manifest
+            .operation(id)
+            .filter(|operation| operation.kind != OperationKind::Service)
+            .ok_or_else(|| refuse(code::UNKNOWN_OPERATION, format!("{id} does not exist")))?;
+        if !self.approved.operations.contains(&operation.id) {
+            return Err(refuse(
+                code::NOT_APPROVED,
+                format!("{id} was not approved when the plugin was installed"),
+            ));
+        }
+        let schema = operation
+            .params
+            .as_deref()
+            .and_then(|file| self.package.schema(file));
+        if let Some(Err(problems)) = schema.map(|schema| schema.check(args)) {
+            return Err(refuse(code::INVALID_ARGUMENTS, problems.join("; ")));
+        }
+        Ok(operation.clone())
+    }
+
+    pub fn health(&self) -> Health {
+        let mut health = lock(&self.health).clone();
+        if !self.is_persistent()
+            && health.state == PluginState::Idle
+            && *self.active_calls.borrow() > 0
+        {
+            health.state = PluginState::Running;
+        }
+        health
+    }
+
+    pub fn set_state(&self, state: PluginState, message: Option<String>) {
+        let mut health = lock(&self.health);
+        health.state = state;
+        health.message = message;
+    }
+
+    pub fn set_restarts(&self, restarts: usize) {
+        lock(&self.health).restarts = restarts;
+    }
+
+    /// Keep a status report of a persistent plugin.
+    ///
+    /// # Errors
+    /// Says why the plugin may not send this.
+    pub fn report_status(&self, status: Status) -> std::result::Result<(), String> {
+        let schema = self
+            .package
+            .manifest
+            .operations
+            .iter()
+            .find_map(|operation| operation.status.as_deref())
+            .and_then(|file| self.package.schema(file))
+            .ok_or("a status from a plugin without a service")?;
+        if let Some(data) = &status.data {
+            schema
+                .check(data)
+                .map_err(|problems| format!("status data: {}", problems.join("; ")))?;
+        }
+        if status.state == ServiceState::Failed {
+            log::warn!("Plugin {} reports a failure", self.id);
+        }
+        lock(&self.health).status = Some(status);
+        Ok(())
+    }
+
+    pub fn clear_status(&self) {
+        lock(&self.health).status = None;
+    }
+
+    pub fn counts(&self) -> CallCounts {
+        lock(&self.counts).clone()
+    }
+
+    pub fn count_call<T>(&self, operation: &str, outcome: &Result<T>) {
+        let mut counts = lock(&self.counts);
+        let total = match outcome {
+            Ok(_) => &mut counts.succeeded,
+            Err(error) if error.code == code::CANCELLED => &mut counts.cancelled,
+            Err(_) => &mut counts.failed,
+        };
+        *total = total.saturating_add(1);
+        let calls = counts.by_operation.entry(operation.to_owned()).or_default();
+        *calls = calls.saturating_add(1);
+        drop(counts);
+    }
+
+    /// Count a running call until the guard is dropped.
+    pub fn begin_call(self: &Arc<Self>) -> RunningCall {
+        self.active_calls
+            .send_modify(|active| *active = active.saturating_add(1));
+        RunningCall(Arc::clone(self))
+    }
+
+    /// Wait until no call is running. Returns whether that happened in time.
+    pub async fn finished(&self, patience: Duration) -> bool {
+        let mut active = self.active_calls.subscribe();
+        timeout(patience, active.wait_for(|active| *active == 0))
+            .await
+            .is_ok()
+    }
+
+    pub fn remember(&self, process: &Arc<Process>) {
+        let mut pool = lock(&self.pool);
+        pool.all.retain(|known| !known.has_ended());
+        pool.all.push(Arc::clone(process));
+    }
+
+    pub fn take_idle(&self) -> Option<Arc<Process>> {
+        let mut pool = lock(&self.pool);
+        while let Some(idle) = pool.idle.pop() {
+            if !idle.process.has_ended() {
+                return Some(idle.process);
+            }
+        }
+        None
+    }
+
+    /// Keep a process for the next call, for a short time.
+    pub fn keep_idle(self: &Arc<Self>, process: Arc<Process>) {
+        let mut pool = lock(&self.pool);
+        let number = pool.next_number;
+        pool.next_number = number.saturating_add(1);
+        pool.idle.push(Idle { number, process });
+        drop(pool);
+        let plugin = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(IDLE_REUSE).await;
+            let expired = plugin.upgrade().and_then(|plugin| {
+                let mut pool = lock(&plugin.pool);
+                let place = pool.idle.iter().position(|idle| idle.number == number)?;
+                Some(pool.idle.remove(place).process)
+            });
+            if let Some(process) = expired {
+                process.stop(IDLE_STOP).await;
+            }
+        });
+    }
+
+    /// Process IDs for monitoring.
+    pub fn pids(&self) -> Vec<u32> {
+        lock(&self.pool)
+            .all
+            .iter()
+            .filter(|process| !process.has_ended())
+            .filter_map(|process| process.pid)
+            .collect()
+    }
+
+    /// Stop every process that is left: politely first, then for good.
+    pub async fn stop_processes(&self, patience: Duration) {
+        let all = {
+            let mut pool = lock(&self.pool);
+            pool.idle.clear();
+            std::mem::take(&mut pool.all)
+        };
+        join_all(all.iter().map(|process| process.stop(patience))).await;
+    }
+}
+
+/// See [`Plugin::begin_call`].
+pub struct RunningCall(Arc<Plugin>);
+
+impl Drop for RunningCall {
+    fn drop(&mut self) {
+        self.0
+            .active_calls
+            .send_modify(|active| *active = active.saturating_sub(1));
+    }
+}

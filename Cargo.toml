@@ -19,16 +19,23 @@ path = "src/lib.rs"
 name = "rusthost-cli"
 path = "src/main.rs"
 
+[workspace]
+members = ["crates/rusthost-package", "crates/rusthost-plugin"]
+resolver = "3"
+
+[lints]
+workspace = true
+
 # ─── Lint configuration ───────────────────────────────────────────────────────
-# Apply the same policy to the library, CLI, build script and test targets.
+# Every workspace member inherits this policy, for all of its targets.
 # Keep exceptions on the affected item with a reason.
 
-[lints.rust]
+[workspace.lints.rust]
 warnings = { level = "deny", priority = -1 }
 unsafe_code = "forbid"
 raw_borrows_via_references = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 all      = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 nursery  = { level = "deny", priority = -1 }
@@ -103,7 +110,7 @@ tokio-util = { version = "0.7.20", features = ["io"] } # file bodies as streams
 
 # HTTP/1.1 keep-alive, ETag, Range, and compression support.
 # hyper provides a correct HTTP/1.1 connection loop with keep-alive.
-hyper      = { version = "1.13.1",   features = ["http1", "server"] }
+hyper      = { version = "1.13.1",   features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 http-body-util = "0.1.5"
 bytes          = "1.12.2"
@@ -113,9 +120,30 @@ httpdate       = "1.0.4"
 # significantly better compression ratios than Gzip.
 async-compression = { version = "0.4.54", features = ["tokio", "brotli", "gzip"] }
 
+# Plugins: package files, protocol messages, processes and resource use.
+rusthost-package   = { path = "crates/rusthost-package", features = ["container"] }
+rusthost-plugin    = { path = "crates/rusthost-plugin", default-features = false, features = ["streams"] }
+# 11.1.0 differs only by other Windows bindings than sysinfo uses.
+process-wrap       = { version = "=11.0.0", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
+ring               = "0.17.14"
+rustls-native-certs = "0.8.5" # the operating system's certificate authorities
+serde_json         = "1.0.157"
+sysinfo            = { version = "0.40.5", default-features = false, features = ["system"] }
+
 [dev-dependencies]
 # A controllable clock, so rescan schedule tests do not wait.
 tokio = { version = "1.54.2", features = ["test-util"] }
+# The end-to-end tests of plugins: throwaway keys, and the SDK for the fixture.
+minisign         = "0.11.0"
+rusthost-plugin  = { path = "crates/rusthost-plugin", features = ["sdk"] }
+
+[[example]]
+name = "test-plugin"
+path = "tests/fixtures/test_plugin.rs"
+
+[[test]]
+name = "plugins"
+path = "tests/plugins/main.rs"
 
 [profile.dev.package."*"]
 opt-level = 1  # dependency builds: faster compile, smaller debug symbols
