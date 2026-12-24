@@ -7,4 +7,3 @@ pub mod doctor;
 pub mod network;
 pub mod report;
 pub mod site;
-pub mod summary;

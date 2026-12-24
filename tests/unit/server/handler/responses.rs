@@ -6,7 +6,7 @@ use http_body_util::BodyExt as _;
 use hyper::{Method, Request, Response, StatusCode, header};
 
 use super::{
-    FeatureFlags, HandlerConfig, ReadinessConfig, RequestIngress,
+    FeatureFlags, HandlerConfig, ReadinessConfig,
     file_response::{BoxBody, FileRequest, failure_response, serve_favicon, serve_file},
     routes::{RouteConfig, route},
 };
@@ -39,7 +39,6 @@ fn handler(site: &TestSite, config: &Config) -> crate::Result<HandlerConfig> {
     let snapshot = SiteSnapshot::prepare(config, site.data_dir())?;
     let (_sender, site_watch) = tokio::sync::watch::channel(snapshot);
     Ok(HandlerConfig {
-        peer_addr: ([127, 0, 0, 1], 1).into(),
         site_watch,
         index_file: config.site.index_file.as_str().into(),
         flags: FeatureFlags {
@@ -47,17 +46,14 @@ fn handler(site: &TestSite, config: &Config) -> crate::Result<HandlerConfig> {
             expose_dotfiles: false,
             spa_routing: false,
             is_https: false,
-            keep_alive: true,
         },
-        state: RuntimeState::new(None),
+        state: RuntimeState::default(),
         readiness: ReadinessConfig {
             data_dir: Arc::from(site.data_dir()),
             log_dir: None,
         },
         csp: "".into(),
         redirects: Arc::default(),
-        trusted_proxies: Arc::default(),
-        ingress: RequestIngress::Http,
     })
 }
 

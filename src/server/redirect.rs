@@ -92,7 +92,7 @@ pub async fn serve(
         data_dir: _,
         site_watch: _,
     } = context;
-    let grace = role.shutdown_class().grace(&settings);
+    let grace = Duration::from_secs(settings.server.shutdown_grace_secs);
     let bind_addr = settings.server.bind;
     let max_per_ip = settings.server.max_connections_per_ip;
     state.set_listener(role, ListenerStatus::Starting);
@@ -116,7 +116,7 @@ pub async fn serve(
                 &budget.semaphore,
                 &budget.per_ip_map,
                 peer_ip,
-                Some(max_per_ip),
+                max_per_ip,
             ) {
                 Ok(admission) => admission,
                 Err(AdmissionRejection::PerIpLimit { limit }) => {

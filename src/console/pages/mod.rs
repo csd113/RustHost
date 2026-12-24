@@ -5,19 +5,16 @@ pub mod help;
 pub mod network;
 pub mod settings;
 pub mod site;
-pub mod tor;
 
 use std::{fmt::Write as _, sync::OnceLock, time::Instant};
 
-use super::{state::DiagnosticsPage, ui};
+use super::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Home,
     Logs,
     Doctor,
-    Diagnostics,
-    Tor,
     Network,
     Site,
     Settings,
@@ -25,12 +22,10 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 7] = [
         Self::Home,
         Self::Logs,
         Self::Doctor,
-        Self::Diagnostics,
-        Self::Tor,
         Self::Network,
         Self::Site,
         Self::Settings,
@@ -42,8 +37,6 @@ impl Page {
             Self::Home => "Home",
             Self::Logs => "Logs",
             Self::Doctor => "Doctor",
-            Self::Diagnostics => "Diagnostics",
-            Self::Tor => "Tor",
             Self::Network => "Network",
             Self::Site => "Site",
             Self::Settings => "Settings",
@@ -55,9 +48,7 @@ impl Page {
         match self {
             Self::Home => "Return to the main RustHost dashboard.",
             Self::Logs => "Inspect recent RustHost log output.",
-            Self::Doctor => "Check config, paths, ports, TLS, Tor, favicon, and runtime safety.",
-            Self::Diagnostics => "Collect operator diagnostics for troubleshooting.",
-            Self::Tor => "Inspect onion service status and what to do if it failed.",
+            Self::Doctor => "Check config, paths, ports, TLS, favicon, and runtime safety.",
             Self::Network => "Inspect bind addresses, ports, HTTPS, and local reachability.",
             Self::Site => "Inspect the active site and the files a reload would pick up.",
             Self::Settings => "Review runtime settings and configuration choices.",
@@ -86,29 +77,6 @@ pub fn render_menu(selected: Page) -> String {
     ui::push_controls_footer(
         &mut out,
         "[↑↓/jk] Navigate  [Enter] Open  [Esc] Back  [Q] Quit",
-    );
-    out
-}
-
-pub fn render_diagnostics(page: &DiagnosticsPage) -> String {
-    let mut out = String::with_capacity(1_024);
-    ui::push_header(&mut out, "RustHost Diagnostics");
-    out.push_str("\r\n");
-    if let Some(report) = &page.report {
-        for line in report.lines() {
-            let _ = writeln!(out, "{line}\r");
-        }
-    } else {
-        out.push_str("Collecting diagnostics…\r\n");
-    }
-    if let Some(status) = &page.status {
-        out.push_str("\r\n");
-        let _ = writeln!(out, "{}\r", ui::dim(status));
-    }
-    out.push_str("\r\n");
-    ui::push_controls_footer(
-        &mut out,
-        "[C] Copy diagnostics  [R] Refresh  [X] Clear status  [Esc] Back",
     );
     out
 }

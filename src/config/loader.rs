@@ -136,9 +136,6 @@ fn validate_site(cfg: &Config, errors: &mut Vec<String>) {
         if !matches!(ext.as_deref(), Some("ico" | "png" | "svg")) {
             errors.push("[site] favicon must end in .ico, .png, or .svg".into());
         }
-        if matches!(ext.as_deref(), Some("png")) && !cfg.site.enable_png_favicon {
-            errors.push("[site] enable_png_favicon must be true when favicon ends in .png".into());
-        }
     }
 }
 
@@ -179,25 +176,9 @@ fn validate(cfg: &Config) -> Result<()> {
 
     validate_redirects(cfg, &mut errors);
 
-    if cfg.tor.shutdown_grace_secs == 0 {
-        errors.push("[tor] shutdown_grace_secs must be at least 1".into());
-    }
-
     if cfg.tls.redirect_http && !cfg.tls.enabled {
         errors.push("[tls] redirect_http requires [tls] enabled = true".into());
     }
-    // Falling back to a self-signed certificate here would look like a working
-    // site to the operator and like an attack to visitors.
-    if cfg.tls.enabled
-        && cfg.tls.manual_cert.is_none()
-        && cfg.tls.acme.as_ref().is_some_and(|acme| acme.enabled)
-    {
-        errors.push(
-            "[tls.acme] automatic certificates are no longer built in; set [tls.manual_cert], or set [tls.acme] enabled = false to use a self-signed certificate. Existing certificate files were not changed"
-                .into(),
-        );
-    }
-
     if errors.is_empty() {
         Ok(())
     } else {

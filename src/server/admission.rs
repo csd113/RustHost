@@ -15,7 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// listeners release their overload protections through the same drop path.
 pub(super) struct AdmissionGuard {
     _permit: OwnedSemaphorePermit,
-    _per_ip: Option<PerIpGuard>,
+    _per_ip: PerIpGuard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,13 +46,9 @@ pub(super) fn admit_connection(
     semaphore: &Arc<Semaphore>,
     per_ip_map: &Arc<DashMap<IpAddr, Arc<AtomicU32>>>,
     addr: IpAddr,
-    max_per_ip: Option<u32>,
+    max_per_ip: u32,
 ) -> Result<AdmissionGuard, AdmissionRejection> {
-    let per_ip = if let Some(limit) = max_per_ip {
-        Some(try_acquire_per_ip(per_ip_map, addr, limit)?)
-    } else {
-        None
-    };
+    let per_ip = try_acquire_per_ip(per_ip_map, addr, max_per_ip)?;
 
     let permit = Arc::clone(semaphore)
         .try_acquire_owned()

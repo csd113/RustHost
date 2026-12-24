@@ -1,15 +1,13 @@
-use super::{ListenerRole, ListenerStatus, RuntimeState, Service, ServiceOutcome, Services};
+use super::{ListenerRole, ListenerStatus, RuntimeState, ServiceOutcome, Services};
 
 fn add_listener(services: &mut Services, role: ListenerRole, outcome: ServiceOutcome) {
     let task = services.tasks.spawn(async move { outcome });
-    services
-        .task_roles
-        .insert(task.id(), Service::Listener(role));
+    services.task_roles.insert(task.id(), role);
 }
 
 #[tokio::test]
 async fn drain_preserves_failure_and_reaps_the_other_listeners() {
-    let state = RuntimeState::new(None);
+    let state = RuntimeState::default();
     let mut services = Services::default();
     add_listener(
         &mut services,
@@ -26,7 +24,7 @@ async fn drain_preserves_failure_and_reaps_the_other_listeners() {
 
 #[tokio::test]
 async fn deadline_abort_is_expected_only_during_shutdown() {
-    let state = RuntimeState::new(None);
+    let state = RuntimeState::default();
     let mut services = Services::default();
     add_listener(&mut services, ListenerRole::Http, ServiceOutcome::Aborted);
     assert!(services.drain(&state).await.is_ok());

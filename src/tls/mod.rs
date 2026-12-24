@@ -86,8 +86,7 @@ fn acceptor_from_pem(cert_pem: &[u8], key_pem: &[u8]) -> Result<TlsAcceptor> {
     }
     let key_der = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|e| AppError::Tls(format!("parse key PEM: {e}")))?;
-    // Named here rather than taken from the process default, which `main` sets
-    // for Arti.
+    // Named here so no process-wide default has to be installed first.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

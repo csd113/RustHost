@@ -6,21 +6,17 @@ use crate::console::{state::Selection, ui};
 enum HelpTopic {
     ConsoleControls,
     CliCommands,
-    DoctorVsDiagnostics,
     NetworkAndHttps,
-    Tor,
     SiteFiles,
     Logs,
     Troubleshooting,
 }
 
 impl HelpTopic {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 6] = [
         Self::ConsoleControls,
         Self::CliCommands,
-        Self::DoctorVsDiagnostics,
         Self::NetworkAndHttps,
-        Self::Tor,
         Self::SiteFiles,
         Self::Logs,
         Self::Troubleshooting,
@@ -30,9 +26,7 @@ impl HelpTopic {
         match self {
             Self::ConsoleControls => "Console controls",
             Self::CliCommands => "CLI commands",
-            Self::DoctorVsDiagnostics => "Doctor vs diagnostics",
             Self::NetworkAndHttps => "Network and HTTPS",
-            Self::Tor => "Tor",
             Self::SiteFiles => "Site files",
             Self::Logs => "Logs",
             Self::Troubleshooting => "Troubleshooting",
@@ -53,20 +47,10 @@ impl HelpTopic {
                 "rusthost-cli doctor",
                 "rusthost-cli doctor --data-dir ./rusthost-data",
             ],
-            Self::DoctorVsDiagnostics => &[
-                "Doctor runs readiness checks and marks PASS, WARN, FAIL, or NOT RUN.",
-                "Diagnostics collects a compact support snapshot for troubleshooting.",
-                "Deep Doctor checks stay bounded and avoid public internet probes.",
-            ],
             Self::NetworkAndHttps => &[
                 "Network shows what each listener is really bound to and a local connection check.",
                 "TLS disabled by settings is shown as disabled, not as a warning.",
                 "Redirect disabled by settings is shown as off.",
-            ],
-            Self::Tor => &[
-                "Tor status comes from RustHost-managed runtime state.",
-                "The TUI does not start, stop, or restart Tor.",
-                "If Tor failed, the Tor page says what to fix before restarting RustHost.",
             ],
             Self::SiteFiles => &[
                 "Site shows the active site and the files the next reload would use.",
@@ -75,13 +59,12 @@ impl HelpTopic {
             ],
             Self::Logs => &[
                 "Use [L] from Home to open the log view.",
-                "Doctor writes doctor.log when logging is enabled.",
                 "Access logs are controlled by the logging setting.",
             ],
             Self::Troubleshooting => &[
                 "Run rusthost-cli doctor for preflight checks outside the TUI.",
-                "Use Diagnostics when sharing runtime details for support.",
-                "Check logs for startup, TLS, Tor, and file-serving errors.",
+                "Doctor marks each check PASS, WARN, FAIL, or NOT RUN.",
+                "Check logs for startup, TLS, and file-serving errors.",
             ],
         }
     }

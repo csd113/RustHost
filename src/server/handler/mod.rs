@@ -16,7 +16,7 @@ pub use connection::handle;
 /// Independent site and transport settings for a connection.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "Keep the public flags for independent site, TLS and keep-alive policies."
+    reason = "Keep the public flags for independent site and TLS policies."
 )]
 #[derive(Clone, Copy, Debug)]
 pub struct FeatureFlags {
@@ -24,19 +24,10 @@ pub struct FeatureFlags {
     pub expose_dotfiles: bool,
     pub spa_routing: bool,
     pub is_https: bool,
-    pub keep_alive: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RequestIngress {
-    Http,
-    Https,
-    Tor,
 }
 
 #[derive(Clone)]
 pub struct HandlerConfig {
-    pub peer_addr: std::net::SocketAddr,
     pub site_watch: tokio::sync::watch::Receiver<Arc<SiteSnapshot>>,
     pub index_file: Arc<str>,
     pub flags: FeatureFlags,
@@ -44,8 +35,6 @@ pub struct HandlerConfig {
     pub readiness: ReadinessConfig,
     pub csp: Arc<str>,
     pub redirects: Arc<Vec<crate::config::RedirectRule>>,
-    pub trusted_proxies: Arc<Vec<std::net::IpAddr>>,
-    pub ingress: RequestIngress,
 }
 
 #[derive(Clone)]

@@ -1,8 +1,6 @@
 //! Privacy-preserving counters shown on the dashboard. Nothing is persisted.
 
 use std::{
-    collections::hash_map::RandomState,
-    hash::{BuildHasher as _, Hash},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -12,35 +10,18 @@ use std::{
 
 pub type SharedMetrics = Arc<Metrics>;
 
-/// Visitor identity used only to derive a randomly keyed in-memory hash.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VisitorIdentity {
-    /// A clearnet visitor represented by the best available remote IP.
-    Clearnet(std::net::IpAddr),
-    /// Tor ingress has no stable client identity without invasive tracking.
-    TorAnonymous,
-}
-
-// ─── Metrics ────────────────────────────────────────────────────────────────
-
-/// Maximum retained visitor hashes. At capacity the count is a lifetime lower bound.
-pub const MAX_TRACKED_VISITORS: usize = 65_536;
-
 /// Hot-path request counters. Updated via atomics so the HTTP handler
 /// takes no lock to count a request.
 pub struct Metrics {
     started_at: Instant,
     pub requests: AtomicU64,
     pub errors: AtomicU64,
-    visitor_hasher: RandomState,
-    visitor_keys: std::sync::Mutex<std::collections::HashSet<u64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetricsSnapshot {
     pub requests: u64,
     pub errors: u64,
-    pub unique_visitors: usize,
     pub uptime: Duration,
 }
 
@@ -50,8 +31,6 @@ impl Metrics {
             started_at: Instant::now(),
             requests: AtomicU64::new(0),
             errors: AtomicU64::new(0),
-            visitor_hasher: RandomState::new(),
-            visitor_keys: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -63,26 +42,10 @@ impl Metrics {
         self.errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn add_unique_visitor(&self, identity: VisitorIdentity) {
-        let key = self.visitor_hasher.hash_one(identity);
-        let mut keys = self
-            .visitor_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if keys.len() < MAX_TRACKED_VISITORS {
-            keys.insert(key);
-        }
-    }
-
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
             requests: self.requests.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
-            unique_visitors: self
-                .visitor_keys
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
             uptime: self.started_at.elapsed(),
         }
     }

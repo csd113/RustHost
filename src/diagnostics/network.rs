@@ -38,7 +38,6 @@ pub fn collect(config: &Config, status: &RuntimeStatus, data_dir: &Path) -> Netw
         ListenerRole::Http,
         ListenerRole::Redirect,
         ListenerRole::Https,
-        ListenerRole::TorIngress,
     ]
     .into_iter()
     .map(|role| {
@@ -107,7 +106,7 @@ fn inspect(plan: &ListenerPlan, listener: &ListenerStatus, checks: &mut Section)
 
 /// Open and close one TCP connection. Success proves only that the listener
 /// accepts; it says nothing about certificates or outside access.
-pub fn probe(bound: SocketAddr, timeout: Duration) -> std::io::Result<()> {
+fn probe(bound: SocketAddr, timeout: Duration) -> std::io::Result<()> {
     TcpStream::connect_timeout(&address::reachable(bound), timeout).map(drop)
 }
 

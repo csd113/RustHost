@@ -9,7 +9,7 @@ async fn replays_a_split_terminator_and_pipelined_bytes_once() -> io::Result<()>
     let (mut client, mut server) = duplex(request.len());
     client.write_all(&request).await?;
     client.shutdown().await?;
-    let prefix = preflight_initial_headers_inner(&mut server, true)
+    let prefix = preflight_initial_headers_inner(&mut server)
         .await?
         .ok_or_else(|| io::Error::other("split header was rejected"))?;
     let mut stream = PrefixedStream::new(prefix, server);
@@ -28,7 +28,7 @@ async fn header_limit_includes_the_terminator() -> io::Result<()> {
         request.extend_from_slice(b"\r\n\r\n");
         client.write_all(&request).await?;
         client.shutdown().await?;
-        let prefix = preflight_initial_headers_inner(&mut server, true).await?;
+        let prefix = preflight_initial_headers_inner(&mut server).await?;
         drop(server);
         if size == MAX_REQUEST_BUFFER_BYTES {
             assert_eq!(prefix, Some(request));

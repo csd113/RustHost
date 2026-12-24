@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// An unbounded log can fill the disk, which also breaks Tor's directory state.
+/// An unbounded log can fill the disk.
 const MAX_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_BACKUPS: u32 = 5;
 /// The size is tracked in memory and corrected this often, in case another

@@ -11,7 +11,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
 use super::{
-    HandlerConfig, RequestIngress,
+    HandlerConfig,
     routes::{RouteConfig, route},
 };
 use crate::{
@@ -21,6 +21,7 @@ use crate::{
 
 const MAX_REQUEST_BUFFER_BYTES: usize = 16 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const REJECTED_HEADER_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_REJECTED_HEADER_DRAIN_BYTES: u64 = 64 * 1024;
 
@@ -40,12 +41,6 @@ pub async fn handle<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let idle_timeout = if config.ingress == RequestIngress::Tor {
-        crate::runtime::transfer::TRANSFER_IDLE
-    } else {
-        Duration::from_secs(5)
-    };
-    let log_request_error = config.ingress != RequestIngress::Tor;
     let progress = Arc::new(AtomicU64::new(0));
     let mut stream = crate::runtime::transfer::ProgressStream::new(
         stream,
@@ -55,7 +50,7 @@ where
     let prefetched = tokio::select! {
         biased;
         _ = shutdown.wait() => return Ok(()),
-        result = preflight_initial_headers(&mut stream, log_request_error) => result?,
+        result = preflight_initial_headers(&mut stream) => result?,
     };
     let Some(prefetched) = prefetched else {
         return Ok(());
@@ -66,7 +61,7 @@ where
 
     let mut builder = hyper::server::conn::http1::Builder::new();
     let connection = builder
-        .keep_alive(cfg.flags.keep_alive)
+        .keep_alive(true)
         .header_read_timeout(HEADER_READ_TIMEOUT)
         .timer(TokioTimer::new())
         .max_buf_size(MAX_REQUEST_BUFFER_BYTES)
@@ -93,7 +88,7 @@ where
     };
     let result = tokio::time::timeout(
         crate::runtime::transfer::MAX_CONNECTION_AGE,
-        crate::runtime::transfer::with_idle_timeout(connection, progress, idle_timeout),
+        crate::runtime::transfer::with_idle_timeout(connection, progress, IDLE_TIMEOUT),
     )
     .await
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))??;
@@ -101,11 +96,9 @@ where
     match result {
         Ok(()) => Ok(()),
         Err(error) if error.is_parse_too_large() => {
-            if log_request_error {
-                log::warn!(
-                    "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
-                );
-            }
+            log::warn!(
+                "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
+            );
             Ok(())
         }
         Err(error) => Err(crate::AppError::Io(std::io::Error::other(
@@ -182,33 +175,22 @@ where
     }
 }
 
-async fn preflight_initial_headers<S>(
-    stream: &mut S,
-    log_request_error: bool,
-) -> std::io::Result<Option<Vec<u8>>>
+async fn preflight_initial_headers<S>(stream: &mut S) -> std::io::Result<Option<Vec<u8>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Ok(result) = tokio::time::timeout(
-        HEADER_READ_TIMEOUT,
-        preflight_initial_headers_inner(stream, log_request_error),
-    )
-    .await
+    if let Ok(result) =
+        tokio::time::timeout(HEADER_READ_TIMEOUT, preflight_initial_headers_inner(stream)).await
     {
         result
     } else {
-        if log_request_error {
-            log::warn!("Timed out reading initial request headers");
-        }
+        log::warn!("Timed out reading initial request headers");
         write_simple_response(stream, StatusCode::REQUEST_TIMEOUT, "Request Timeout").await?;
         Ok(None)
     }
 }
 
-async fn preflight_initial_headers_inner<S>(
-    stream: &mut S,
-    log_request_error: bool,
-) -> std::io::Result<Option<Vec<u8>>>
+async fn preflight_initial_headers_inner<S>(stream: &mut S) -> std::io::Result<Option<Vec<u8>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -223,11 +205,9 @@ where
 
         if let Some(end) = buffered.get(start..).and_then(find_header_end) {
             if start.saturating_add(end) > MAX_REQUEST_BUFFER_BYTES {
-                if log_request_error {
-                    log::warn!(
-                        "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
-                    );
-                }
+                log::warn!(
+                    "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
+                );
                 write_simple_response(
                     stream,
                     StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
@@ -240,18 +220,16 @@ where
         }
 
         if buffered.len() > MAX_REQUEST_BUFFER_BYTES {
-            if log_request_error {
-                log::warn!(
-                    "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
-                );
-            }
+            log::warn!(
+                "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
+            );
             write_simple_response(
                 stream,
                 StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                 "Request Header Fields Too Large",
             )
             .await?;
-            drain_rejected_headers(stream, buffered, log_request_error).await;
+            drain_rejected_headers(stream, buffered).await;
             return Ok(None);
         }
     }
@@ -263,7 +241,7 @@ where
 /// which can discard the response before the client observes it. The strict
 /// time and byte bounds keep this best-effort drain from becoming a slow-client
 /// resource sink.
-async fn drain_rejected_headers<S>(stream: &mut S, mut scan: Vec<u8>, log_request_error: bool)
+async fn drain_rejected_headers<S>(stream: &mut S, mut scan: Vec<u8>)
 where
     S: AsyncRead + Unpin,
 {
@@ -277,9 +255,9 @@ where
         }
     };
     match tokio::time::timeout(REJECTED_HEADER_DRAIN_TIMEOUT, drain).await {
-        Ok(Err(_)) if log_request_error => log::debug!("Rejected header drain ended early"),
-        Err(_) if log_request_error => log::debug!("Rejected header drain reached its deadline"),
-        _ => {}
+        Ok(Err(_)) => log::debug!("Rejected header drain ended early"),
+        Err(_) => log::debug!("Rejected header drain reached its deadline"),
+        Ok(Ok(())) => {}
     }
 }
 

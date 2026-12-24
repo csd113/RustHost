@@ -12,30 +12,28 @@ Use the setup guide for common tasks. This reference covers deployment behavior 
 | `--config <path>` | Read an alternative settings file; does not change the data root |
 | `--serve <dir>` | Serve an existing folder with in-memory settings |
 | `--port <n>` | Change the one-shot port; only valid with `--serve` |
-| `--no-tor` | Disable Tor in one-shot mode; only valid with `--serve` |
 | `--headless` | Disable the interactive dashboard |
 | `doctor` | Check configuration and startup assumptions without serving |
 | `-h`, `--help` | Print usage |
 | `-V`, `--version` | Print version, profile, commit, and target |
 
-One-shot mode ignores managed settings (it warns if `--config` or `--data-dir` is also given), binds to `127.0.0.1`, enables directory listings and Tor, and disables file logging. It uses the resolved site's parent as its data root, so `runtime/` may be created there even though no settings file is written. Use `--no-tor` for a local-only run.
+One-shot mode ignores managed settings (it warns if `--config` or `--data-dir` is also given), binds to `127.0.0.1`, enables directory listings, and disables file logging. It uses the resolved site's parent as its data root, so `runtime/` may be created there even though no settings file is written.
 
 ## Configuration reference
 
-Start with the generated `settings.toml`. The required top-level sections are `[server]`, `[site]`, `[tor]`, `[logging]`, `[console]`, and `[identity]`; individual fields have defaults. `[tls]` and `[[redirects]]` are optional. A file containing only server and site sections is incomplete.
+Start with the generated `settings.toml`. The required top-level sections are `[server]`, `[site]`, `[logging]`, `[console]`, and `[identity]`; individual fields have defaults. `[tls]` and `[[redirects]]` are optional. A file containing only server and site sections is incomplete.
 
 | Section | Settings |
 | --- | --- |
-| `server` | `bind`, `port`, `auto_port_fallback`, `open_browser_on_start`, `max_connections`, `max_connections_per_ip`, `shutdown_grace_secs`, `csp_level`, `trusted_proxies` |
-| `site` | `directory`, `index_file`, `favicon`, `enable_png_favicon`, `enable_directory_listing`, `rescan_interval_secs`, `expose_dotfiles`, `spa_routing`, `error_404`, `error_503` |
-| `tor` | `enabled`, `shutdown_grace_secs` |
-| `logging` | `enabled`, `level`, `file`, `filter_dependencies` |
+| `server` | `bind`, `port`, `auto_port_fallback`, `open_browser_on_start`, `max_connections`, `max_connections_per_ip`, `shutdown_grace_secs`, `csp_level` |
+| `site` | `directory`, `index_file`, `favicon`, `enable_directory_listing`, `rescan_interval_secs`, `expose_dotfiles`, `spa_routing`, `error_404`, `error_503` |
+| `logging` | `enabled`, `level`, `file` |
 | `console` | `interactive`, `refresh_rate_ms`, `show_timestamps` |
 | `identity` | `instance_name` |
 | `tls` | `enabled`, `port`, `redirect_http`, `http_port`, `manual_cert` |
 | `tls.manual_cert` | `cert_path`, `key_path` |
 
-The [types and defaults](../src/config/mod.rs), [validation](../src/config/loader.rs), and [generated settings](../src/config/defaults.rs) define exact accepted values. Unknown fields in the main configuration sections are rejected. Restart for all settings changes.
+The [types and defaults](../src/config/mod.rs), [validation](../src/config/loader.rs), and [generated settings](../src/config/defaults.rs) define exact accepted values. Unknown fields are rejected. Restart for all settings changes.
 
 Add exact-path redirects with array entries:
 
@@ -55,21 +53,21 @@ curl -i http://127.0.0.1:8080/health
 curl -i http://127.0.0.1:8080/ready
 ```
 
-`/health` returns `OK`; `/ready` returns `READY` after startup and active-directory checks succeed. Use the HTTPS endpoint when HTTP redirects are enabled. Readiness does not prove that the onion address is reachable or that the certificate is trusted.
+`/health` returns `OK`; `/ready` returns `READY` after startup and active-directory checks succeed. Use the HTTPS endpoint when HTTP redirects are enabled. Readiness does not prove that the site is reachable from outside or that the certificate is trusted.
 
-The dashboard's Home, Logs, Doctor, Diagnostics, Tor, Network, Site, Settings, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
+The dashboard's Home, Logs, Doctor, Network, Site, Settings, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
 
 `R` and SIGHUP prepare a new site snapshot, including favicon and custom error pages. Each request selects one complete generation, even on existing keep-alive connections. A failed scan keeps the previous generation. It cannot undo external file changes: retain old deployment directories until in-flight requests finish, and switch a stable symlink or equivalent when publishing a new tree. Editing files in place is not a filesystem snapshot.
 
-RustHost's HTTP/HTTPS access log preserves the conventional field order, but stores only timestamps, status codes and known response sizes; client and request fields use placeholders. The built-in onion service emits no access records. Generic Tor service status is available in the dashboard and logs; the onion address itself is displayed only in the interactive console. The legacy `logging.filter_dependencies` option is still accepted, but opaque dependency records are suppressed at every log level. Existing active and rotated files are not retroactively anonymized. Reverse proxies and external logging are outside RustHost's control.
+RustHost's HTTP/HTTPS access log preserves the conventional field order, but stores only timestamps, status codes and known response sizes; client and request fields use placeholders. Opaque dependency records are suppressed at every log level. Existing active and rotated files are not retroactively anonymized. Reverse proxies and external logging are outside RustHost's control.
 
 ## Exposure and HTTP behavior
 
-The default HTTP bind is loopback, but **Tor is enabled by default**. Disable Tor explicitly if the site should remain local. Use firewall rules for public HTTP/HTTPS and put an authentication service in front if needed. RustHost has no accounts or access-control layer.
+The default HTTP bind is loopback. Use firewall rules for public HTTP/HTTPS and put an authentication service in front if needed. RustHost has no accounts or access-control layer.
 
 Keep sensitive content outside the site root. Dotfiles are blocked by default, including hidden symlink targets; path and favicon containment checks do not make a directory writable by hostile local users safe. Only regular files are served. Ancestor replacement by a local writer remains a filesystem race boundary.
 
-`trusted_proxies` is empty by default, so forwarded client addresses are ignored. Configure only proxies you control. CSP defaults to `off`; `relaxed` permits external resources and eval, while `strict` uses same-origin resources but still permits inline scripts/styles. `Referrer-Policy: no-referrer` is always sent.
+Forwarded client addresses are ignored. CSP defaults to `off`; `relaxed` permits external resources and eval, while `strict` uses same-origin resources but still permits inline scripts/styles. `Referrer-Policy: no-referrer` is always sent.
 
 HTTP supports GET, HEAD, and OPTIONS. Compression respects encoding negotiation; `.br` and `.gz` sidecars must match the selected encoding. Metadata ETags are not proof of byte identity: `If-Range` conservatively returns full content, and HEAD ignores ranges. Keep sidecars synchronized with their source files.
 
@@ -77,29 +75,27 @@ HTTP supports GET, HEAD, and OPTIONS. Compression respects encoding negotiation;
 
 | Resource | Limit / behavior |
 | --- | --- |
-| Connections | Default 256 total, 16 per IP; HTTP, HTTPS and Tor ingress share admission capacity |
-| Shutdown | Managed HTTP/HTTPS grace 30 seconds; managed Tor grace 5 seconds (one-shot Tor uses 30 seconds) |
+| Connections | Default 256 total, 16 per IP; HTTP and HTTPS share admission capacity |
+| Shutdown | 30-second grace for connections to finish |
 | Request headers | Five-second deadline and 16 KiB request buffer |
 | TLS handshake | Ten seconds |
-| Transfer inactivity | Five seconds for clearnet; 60 seconds for Tor relay/ingress; progress in either direction counts |
+| Transfer inactivity | Five seconds; progress in either direction counts |
 | Blocked write/flush/shutdown | 60 seconds; shorter inactivity limits can expire first |
-| Total connection lifetime | 24 hours for HTTP drivers and Tor relays, even with continuing trickle traffic |
+| Total connection lifetime | 24 hours, even with continuing trickle traffic |
 | HTTP redirect write | Ten seconds |
-| Tor bootstrap / local connect / stream accept | 120 seconds / five seconds / ten seconds; bootstrap retry/backoff is bounded |
 | Site scan | 64 directory levels, one million entries, 4,096 pending directories; unreadable entries reject the scan |
 | Directory listing | At most 512 entries |
-| Unique visitors | At most 65,536 in-memory hashes; `65536+` is a lifetime lower bound; identifiers are not persisted |
 | Logs | Rotated at 100 MiB with five backups. If rotation or writing fails, lines are dropped, retried about once a second, and reported on standard error and in the console log view |
 | Access logs / display / key input | Bounded queues of 4,096 records / 1,000 messages / 64 keys |
 | Certificate and key files | At most 1 MiB each |
 
 ## Persistence and backup
 
-Stop the instance and back up the whole data directory. Treat everything in `runtime/tls/` and `runtime/tor/arti_state/` as secrets, including account keys left in `runtime/tls/acme/` by older versions. Avoid sharing a data directory or log files between active instances.
+Stop the instance and back up the whole data directory. Treat everything in `runtime/tls/` as secret. Avoid sharing a data directory or log files between active instances.
 
-Development TLS stores the certificate and key together in `runtime/tls/dev/self-signed.pem`. Renewal retains `self-signed.previous.pem`. Valid legacy `.crt`/`.key` pairs can be imported without changing identity. Missing or malformed identity state without a valid recovery pair requires operator repair; it is not silently replaced.
+Development TLS stores the certificate and key together in `runtime/tls/dev/self-signed.pem`. Renewal retains `self-signed.previous.pem`. A missing or malformed certificate bundle without a valid recovery pair requires operator repair; it is not silently replaced.
 
-Settings, development TLS bundles, and Doctor reports use atomic publication. Defaults do not overwrite existing files. Manual certificates are validated and read, not rewritten.
+Settings and development TLS bundles use atomic publication. Defaults do not overwrite existing files. Manual certificates are validated and read, not rewritten.
 
 In directories under `runtime/`, RustHost reserves `.rusthost-persist.lock` and `.rusthost-persist.tmp`. Never remove the lock file while RustHost uses that directory. A later cooperating writer cleans abandoned staging files after acquiring the lock. A failed sync after rename means durability is unconfirmed; it does not guarantee the old file is still visible.
 
@@ -107,14 +103,13 @@ Unix writes sync file contents and directory metadata. These guarantees depend o
 
 ### Databases and formats
 
-RustHost has no database of its own, so there is no schema to migrate. Arti keeps SQLite files in `runtime/tor/arti_cache/` and manages their format itself. RustHost's own code never reads or edits them.
+RustHost has no database, so there is no schema to migrate.
 
-`settings.toml` is the only format operators edit. Unknown or invalid settings stop startup with a message for each problem, and the file is left unchanged. A certificate, key or identity that cannot be read is also reported, never replaced.
+`settings.toml` is the only format operators edit. Unknown or invalid settings stop startup with a message for each problem, and the file is left unchanged. A certificate or key that cannot be read is also reported, never replaced.
 
 ## Known limitations
 
-- **Tor internals and identity durability:** RustHost bounds its bootstrap and relay work; Arti owns internal circuit queues, databases, and key persistence. Power-loss durability of onion-key updates is not established. Live Tor load, reconnect, and failure behavior require separate validation.
 - **Filesystem and OS stalls:** cancellation cannot force a blocked synchronous syscall or filesystem worker to finish. Power-cut, disk-full, ACL, symlink-race, and platform-specific recovery behavior require deployment-specific testing.
-- **Validation scope:** compiler/build checks and isolated release probes do not establish public Tor reachability, or production throughput. See [Contributing](../CONTRIBUTING.md) for current checks and dependency exceptions.
+- **Validation scope:** compiler/build checks and isolated release probes do not establish public reachability or production throughput. See [Contributing](../CONTRIBUTING.md) for current checks and dependency exceptions.
 
 Superseded migration plans and audit narratives were removed from the working tree. Their historical evidence remains in Git history; [CHANGELOG.md](../CHANGELOG.md) retains release history. This page describes current operational constraints without treating old test runs as current coverage.

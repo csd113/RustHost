@@ -24,7 +24,6 @@ fn launch(
 ) -> Result<Launch, std::num::TryFromIntError> {
     let mut config = Config::default();
     config.server.port = http.try_into()?;
-    config.tor.enabled = false;
     config.logging.enabled = false;
     config.console.interactive = false;
     if let Some(https) = https {
@@ -82,7 +81,7 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
     let replacement = SiteSnapshot::prepare(&config, &data_dir)?;
     let (site, published) = watch::channel(Arc::clone(&active));
     let (_trigger, signal) = watch::channel(false);
-    let runtime = RuntimeState::new(None);
+    let runtime = RuntimeState::default();
     let context = ListenerContext {
         state: runtime.clone(),
         metrics: Arc::new(Metrics::new()),

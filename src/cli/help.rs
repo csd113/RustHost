@@ -35,9 +35,8 @@ CONFIGURED SITE AND DOCTOR:
 
 ONE-SHOT SERVING (settings.toml, --config and --data-dir are not used):
     --serve    <dir>    Serve a directory directly — no first-run setup needed
-                        Example: {bin} --serve ./docs --port 3000 --no-tor
+                        Example: {bin} --serve ./docs --port 3000
     --port     <n>      Port for --serve mode (default: 8080)
-    --no-tor            Disable Tor in --serve mode
 
 ANY MODE:
     --headless          Disable the interactive console (for CI and services)

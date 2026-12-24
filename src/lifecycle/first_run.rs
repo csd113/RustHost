@@ -144,10 +144,6 @@ fn first_run_interactive_message(data_dir: &Path, install_kind: InstallKind) -> 
         display_path(&runtime_root(data_dir))
     );
     out.push('\n');
-    out.push_str("  Tor onion service is built-in — no external install required.\n");
-    out.push_str("  On first run, Arti will download ~2 MB of directory data (~30 s).\n");
-    out.push_str("  Your .onion address will be shown in the dashboard once ready.\n");
-    out.push('\n');
     out.push_str("  Starting server now…\n\n");
     out
 }

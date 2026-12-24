@@ -3,10 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    pages::{
-        Page, doctor::DoctorPage, help::HelpPage, settings::SettingsPage, site::SitePage,
-        tor::TorPage,
-    },
+    pages::{Page, doctor::DoctorPage, help::HelpPage, settings::SettingsPage, site::SitePage},
     reports::Report,
 };
 use crate::diagnostics::network::NetworkReport;
@@ -56,20 +53,12 @@ impl Selection {
 }
 
 #[derive(Default)]
-pub struct DiagnosticsPage {
-    pub report: Option<String>,
-    pub status: Option<String>,
-}
-
-#[derive(Default)]
 pub struct ConsoleState {
     pub screen: Screen,
     /// Short operator-facing line on the dashboard.
     pub message: Option<StatusMessage>,
     pub menu: Selection,
     pub doctor: DoctorPage,
-    pub diagnostics: DiagnosticsPage,
-    pub tor: TorPage,
     pub network: Option<NetworkReport>,
     pub site: SitePage,
     pub settings: SettingsPage,
@@ -93,15 +82,9 @@ impl ConsoleState {
     pub fn apply_report(&mut self, report: Report) {
         match report {
             Report::Doctor(report) => self.doctor.set_report(report),
-            Report::Diagnostics(text) => {
-                if self.diagnostics.report.replace(text).is_some() {
-                    self.diagnostics.status = Some("Diagnostics refreshed.".to_owned());
-                }
-            }
             Report::Network(report) => self.network = Some(report),
             Report::Site(report) => self.site.set_report(report),
             Report::Settings { favicon } => self.settings.favicon = Some(favicon),
-            Report::SettingsDiagnostics(text) => self.settings.set_diagnostics(text),
         }
     }
 }

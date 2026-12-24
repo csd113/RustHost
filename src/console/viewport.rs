@@ -16,11 +16,6 @@ impl Viewport {
         self.offset = self.offset.saturating_add(1);
     }
 
-    /// Show the last rows; `compose` corrects the offset to the real content.
-    pub const fn jump_to_end(&mut self) {
-        self.offset = usize::MAX;
-    }
-
     /// Fit `body` above an always-visible `footer` in a `size` (columns, rows)
     /// window. The result never ends in a line break, which would scroll a
     /// full window.

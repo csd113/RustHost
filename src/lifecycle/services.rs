@@ -13,44 +13,21 @@ use crate::{
     console::{self, ConsoleHandle},
     logging,
     runtime::{
-        shutdown::{ServiceOutcome, Shutdown, ShutdownClass, deadline, drain_tasks},
-        status::{ListenerRole, ListenerStatus, RuntimeState, TorFailure, TorPhase},
+        shutdown::{ServiceOutcome, Shutdown, deadline, drain_tasks},
+        status::{ListenerRole, ListenerStatus, RuntimeState},
     },
     server::{
         listeners::{self, BindResult, ListenerContext},
         redirect,
     },
-    tls, tor,
+    tls,
 };
-
-#[derive(Clone, Copy)]
-enum Service {
-    Listener(ListenerRole),
-    Tor,
-}
-
-impl Service {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Listener(role) => role.label(),
-            Self::Tor => "Tor service",
-        }
-    }
-
-    const fn grace(self, config: &Config) -> Duration {
-        let class = match self {
-            Self::Listener(role) => role.shutdown_class(),
-            Self::Tor => ShutdownClass::Tor,
-        };
-        class.grace(config)
-    }
-}
 
 #[derive(Default)]
 pub(super) struct Services {
     tasks: JoinSet<ServiceOutcome>,
     pub(super) console_tasks: JoinSet<()>,
-    task_roles: HashMap<Id, Service>,
+    task_roles: HashMap<Id, ListenerRole>,
 }
 
 impl Services {
@@ -72,25 +49,6 @@ impl Services {
                     return Err(error);
                 }
             }
-        }
-        if config.tor.enabled {
-            // Publish now: the task may first run after startup is announced.
-            context.state.set_tor(TorPhase::Starting, None);
-            let address = self
-                .start_listener(context, ListenerRole::TorIngress, None)
-                .await?;
-            self.spawn(
-                Service::Tor,
-                context,
-                tor::serve(
-                    context.data_dir.clone(),
-                    address,
-                    super::instance::connection_limit(config)?,
-                    context.state.clone(),
-                    context.shutdown.clone(),
-                    Service::Tor.grace(config),
-                ),
-            );
         }
         Ok(())
     }
@@ -119,7 +77,7 @@ impl Services {
     ) -> Result<std::net::SocketAddr> {
         let (tx, rx) = oneshot::channel();
         self.spawn(
-            Service::Listener(role),
+            role,
             context,
             listeners::serve(role, acceptor, context.clone(), acknowledge_bind(tx, role)),
         );
@@ -135,7 +93,7 @@ impl Services {
         let role = ListenerRole::Redirect;
         let (tx, rx) = oneshot::channel();
         self.spawn(
-            Service::Listener(role),
+            role,
             context,
             redirect::serve(
                 context.clone(),
@@ -150,12 +108,12 @@ impl Services {
 
     fn spawn(
         &mut self,
-        service: Service,
+        role: ListenerRole,
         context: &ListenerContext,
         future: impl Future<Output = ServiceOutcome> + Send + 'static,
     ) {
         let mut shutdown = context.shutdown.clone();
-        let grace = service.grace(&context.config);
+        let grace = grace(&context.config);
         let task = self.tasks.spawn(async move {
             tokio::pin!(future);
             let started = tokio::select! {
@@ -169,7 +127,7 @@ impl Services {
                 () = tokio::time::sleep_until(deadline(started, grace)) => ServiceOutcome::Aborted,
             }
         });
-        self.task_roles.insert(task.id(), service);
+        self.task_roles.insert(task.id(), role);
     }
 
     async fn observe_exit(&mut self, state: &RuntimeState, stopping: bool) -> Option<Result<()>> {
@@ -181,12 +139,12 @@ impl Services {
                 ServiceOutcome::Failed("task join failed".to_owned()),
             ),
         };
-        let Some(service) = self.task_roles.remove(&id) else {
+        let Some(role) = self.task_roles.remove(&id) else {
             return Some(Err(AppError::ServerStartup(format!(
                 "untracked service task {id} exited"
             ))));
         };
-        let label = service.label();
+        let label = role.label();
         let failure = match outcome {
             ServiceOutcome::Drained if stopping => {
                 log::info!("{label} drained");
@@ -195,26 +153,24 @@ impl Services {
             ServiceOutcome::Drained => Some(format!("{label} stopped unexpectedly")),
             ServiceOutcome::Aborted if stopping => {
                 log::warn!("{label} aborted at its shutdown deadline");
-                publish_aborted(state, service);
+                state.set_listener(role, ListenerStatus::Stopped);
                 None
             }
             ServiceOutcome::Aborted => Some(format!("{label} aborted unexpectedly")),
             ServiceOutcome::Failed(message) => Some(message),
         };
-        if let Some(message) = failure {
-            log::error!("{label} failed: {message}");
-            publish_failure(state, service, message.clone());
-            if matches!(service, Service::Listener(_)) {
-                if stopping {
-                    return Some(Err(std::io::Error::other(format!(
-                        "{label} shutdown failed: {message}"
-                    ))
-                    .into()));
-                }
-                return Some(Err(AppError::ServerStartup(message)));
-            }
+        let Some(message) = failure else {
+            return Some(Ok(()));
+        };
+        log::error!("{label} failed: {message}");
+        state.set_listener(role, ListenerStatus::Failed(message.clone()));
+        if stopping {
+            return Some(Err(std::io::Error::other(format!(
+                "{label} shutdown failed: {message}"
+            ))
+            .into()));
         }
-        Some(Ok(()))
+        Some(Err(AppError::ServerStartup(message)))
     }
 
     pub(super) async fn wait_for_failure(&mut self, state: &RuntimeState) -> Result<()> {
@@ -247,17 +203,10 @@ impl Services {
         let started = shutdown.begin(trigger);
         runtime.set_ready(false);
         log::info!("Shutdown requested — stopping web server and background services...");
-        let tor_running = config.tor.enabled && !self.tasks.is_empty();
-        if tor_running {
-            log::info!(
-                "Tor cleanup may take up to {} s while active streams close.",
-                config.tor.shutdown_grace_secs
-            );
-        }
-        console.show_shutdown(tor_running);
+        console.show_shutdown();
         let mut result = self.drain(runtime).await;
         // The input and render tasks must release the terminal before cleanup.
-        let console_deadline = deadline(started, ShutdownClass::Clearnet.grace(config));
+        let console_deadline = deadline(started, grace(config));
         if let ServiceOutcome::Failed(message) =
             drain_tasks(&mut self.console_tasks, console_deadline, "Console").await
         {
@@ -273,6 +222,11 @@ impl Services {
         console::cleanup();
         result.and(access_log)
     }
+}
+
+/// Every service shares one grace period, measured from the same signal.
+const fn grace(config: &Config) -> Duration {
+    Duration::from_secs(config.server.shutdown_grace_secs)
 }
 
 fn acknowledge_bind(
@@ -299,25 +253,6 @@ async fn wait_for_bind(
         Err(_) => Err(AppError::ServerStartup(format!(
             "Timed out waiting for {label} to bind (10 s)"
         ))),
-    }
-}
-
-fn publish_failure(state: &RuntimeState, service: Service, message: String) {
-    match service {
-        Service::Listener(role) => state.set_listener(role, ListenerStatus::Failed(message)),
-        // The service publishes its own reason; only a lost task has none.
-        Service::Tor => {
-            if !matches!(state.read().tor, TorPhase::Failed(_)) {
-                state.set_tor(TorPhase::Failed(TorFailure::Internal), None);
-            }
-        }
-    }
-}
-
-fn publish_aborted(state: &RuntimeState, service: Service) {
-    match service {
-        Service::Listener(role) => state.set_listener(role, ListenerStatus::Stopped),
-        Service::Tor => state.set_tor(TorPhase::Stopped, None),
     }
 }
 

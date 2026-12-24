@@ -23,11 +23,8 @@ use super::file_response::{
 use super::site_paths::{
     ResolveOptions, Resolved, build_directory_listing, percent_decode, resolve_path,
 };
-use super::{FeatureFlags, HandlerConfig, ReadinessConfig, RequestIngress};
-use crate::runtime::{
-    metrics::{SharedMetrics, VisitorIdentity},
-    status::RuntimeState,
-};
+use super::{FeatureFlags, HandlerConfig, ReadinessConfig};
+use crate::runtime::{metrics::SharedMetrics, status::RuntimeState};
 use crate::site::{
     SiteSnapshot,
     favicon::{FaviconKind, FaviconResolution},
@@ -45,14 +42,6 @@ pub(super) struct RouteConfig {
     readiness: ReadinessConfig,
     /// Operator redirect or rewrite rules checked before filesystem resolution.
     redirects: Arc<Vec<crate::config::RedirectRule>>,
-    /// Real socket address of the accepted TCP connection.
-    /// Used only by in-memory visitor metrics.
-    peer_addr: std::net::SocketAddr,
-    /// Set of IPs allowed to supply X-Forwarded-For headers.
-    /// An empty Vec means XFF is ignored on every connection (default).
-    trusted_proxies: Arc<Vec<std::net::IpAddr>>,
-    /// Listener path that accepted this request.
-    ingress: RequestIngress,
 }
 
 impl RouteConfig {
@@ -65,9 +54,6 @@ impl RouteConfig {
             state: config.state.clone(),
             readiness: config.readiness.clone(),
             redirects: Arc::clone(&config.redirects),
-            peer_addr: config.peer_addr,
-            trusted_proxies: Arc::clone(&config.trusted_proxies),
-            ingress: config.ingress,
         }
     }
 }
@@ -80,29 +66,25 @@ pub(super) async fn route(
     cfg: &RouteConfig,
     metrics: &SharedMetrics,
 ) -> Response<BoxBody> {
-    let response = route_request(req, cfg, metrics)
-        .await
-        .unwrap_or_else(|error| {
-            failure_response(
-                &error,
-                req.method() == Method::HEAD,
-                &cfg.csp,
-                cfg.site.error_503_page.as_deref(),
-            )
-        });
+    let response = route_request(req, cfg).await.unwrap_or_else(|error| {
+        failure_response(
+            &error,
+            req.method() == Method::HEAD,
+            &cfg.csp,
+            cfg.site.error_503_page.as_deref(),
+        )
+    });
     let status = response.status();
     if is_error(status) {
         metrics.add_error();
     } else {
         metrics.add_request();
     }
-    if cfg.ingress != RequestIngress::Tor {
-        crate::logging::log_access(&crate::logging::AccessRecord {
-            status: status.as_u16(),
-            bytes_sent: response_size(&response),
-        });
-    }
-    inject_security_headers(response, req, cfg.flags.is_https, &cfg.csp, &cfg.state)
+    crate::logging::log_access(&crate::logging::AccessRecord {
+        status: status.as_u16(),
+        bytes_sent: response_size(&response),
+    });
+    inject_security_headers(response, cfg.flags.is_https, &cfg.csp)
 }
 
 /// A missing page is ordinary traffic. Every other 4xx or 5xx is an error.
@@ -111,11 +93,7 @@ fn is_error(status: StatusCode) -> bool {
 }
 
 /// Errors returned here are answered by [`failure_response`].
-async fn route_request(
-    req: &Request<()>,
-    cfg: &RouteConfig,
-    metrics: &SharedMetrics,
-) -> std::io::Result<Response<BoxBody>> {
+async fn route_request(req: &Request<()>, cfg: &RouteConfig) -> std::io::Result<Response<BoxBody>> {
     if !has_valid_host_header(req) {
         return Ok(text_response(
             StatusCode::BAD_REQUEST,
@@ -128,14 +106,6 @@ async fn route_request(
         return route_operational_endpoint(req, cfg, endpoint).await;
     }
 
-    // Operational probes are infrastructure traffic and do not count as visitors.
-    record_unique_visitor(
-        req,
-        cfg.peer_addr,
-        &cfg.trusted_proxies,
-        cfg.ingress,
-        metrics,
-    );
     match *req.method() {
         Method::OPTIONS => {
             return Ok(options_response());
@@ -355,35 +325,6 @@ fn write_readiness_probe(probe: &Path) -> bool {
     result.is_ok() && cleanup_ok
 }
 
-fn record_unique_visitor<B>(
-    req: &Request<B>,
-    peer_addr: std::net::SocketAddr,
-    trusted_proxies: &[std::net::IpAddr],
-    ingress: RequestIngress,
-    metrics: &SharedMetrics,
-) {
-    metrics.add_unique_visitor(visitor_identity(req, peer_addr, trusted_proxies, ingress));
-}
-
-fn visitor_identity<B>(
-    req: &Request<B>,
-    peer_addr: std::net::SocketAddr,
-    trusted_proxies: &[std::net::IpAddr],
-    ingress: RequestIngress,
-) -> VisitorIdentity {
-    match ingress {
-        RequestIngress::Http | RequestIngress::Https => {
-            VisitorIdentity::Clearnet(resolved_remote_addr(req, peer_addr, trusted_proxies))
-        }
-        // The in-process Tor proxy intentionally avoids adding cookies,
-        // fingerprints, or circuit-level identifiers. Once Arti proxies a
-        // stream into the local ingress listener, the stable identity available
-        // to HTTP is just the local proxy socket, so Tor is counted as one
-        // anonymous runtime bucket.
-        RequestIngress::Tor => VisitorIdentity::TorAnonymous,
-    }
-}
-
 /// Map a [`Resolved`] value to an HTTP response.
 ///
 /// Extracted from [`route`] to keep that function within the 100-line limit.
@@ -441,24 +382,6 @@ async fn dispatch_resolved(
         }
         Resolved::CustomError(page) => page.response(is_head, &cfg.csp, ""),
     })
-}
-
-fn resolved_remote_addr<B>(
-    req: &Request<B>,
-    peer_addr: std::net::SocketAddr,
-    trusted_proxies: &[std::net::IpAddr],
-) -> std::net::IpAddr {
-    let remote = peer_addr.ip();
-    if trusted_proxies.contains(&remote) {
-        req.headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-            .unwrap_or(remote)
-    } else {
-        remote
-    }
 }
 
 fn has_valid_host_header<B>(req: &Request<B>) -> bool {

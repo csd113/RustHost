@@ -11,17 +11,19 @@ For example, you can preview a portfolio before putting it online and check that
 RustHost serves **static sites**. These are sites made of files that are ready for the browser, such as hand-written pages, the finished output of a site generator, or a folder of PDFs and images. JavaScript can still run in the browser. If your site needs code to run on the server, a database, logins, or uploads, those need a separate service.
 
 - **Preview on your own computer.** The quick start below uses `127.0.0.1`, an address that points back to the computer where you open it.
-- **Share with other people.** For devices on your network, configure RustHost to listen on that network and allow connections through your firewall. A public website needs a way for internet traffic to reach the machine running RustHost. If you want a domain name, set up DNS records to point that name to the machine. RustHost can also publish a `.onion` address for people using Tor Browser. Keep private files outside the folder you serve. [Setup guide](https://github.com/csd113/RustHost/blob/main/SETUP.md)
+- **Share with other people.** For devices on your network, configure RustHost to listen on that network and allow connections through your firewall. A public website needs a way for internet traffic to reach the machine running RustHost. If you want a domain name, set up DNS records to point that name to the machine.. Keep private files outside the folder you serve. [Setup guide](https://github.com/csd113/RustHost/blob/main/SETUP.md)
 
 ## Privacy
 
-RustHost does not log visitor IP addresses, forwarded addresses, request URLs, referrers, user agents, or Tor client, relay, circuit or stream details. Its HTTP/HTTPS access log records only the time, response status, and known response size. Requests through the built-in onion service do not produce access log entries. Connection limits may use an address in memory, and the dashboard's approximate visitor count uses memory-only keys. Neither is written to disk.
+RustHost does not log visitor IP addresses, forwarded addresses, request URLs, referrers or user agents. Its HTTP/HTTPS access log records only the time, response status, and known response size. Connection limits hold an address in memory; it is not written to disk.
 
-RustHost does not phone home: no telemetry, analytics, crash uploads, automatic update checks, or visitor data sent to the project. Tor makes the network connections needed to publish and serve the onion site when enabled. RustHost's privacy policy does not control reverse-proxy logs or anything your site's own HTML or JavaScript loads in a visitor's browser.
+RustHost does not phone home: no telemetry, analytics, crash uploads, automatic update checks, or visitor data sent to the project. RustHost's privacy policy does not control reverse-proxy logs or anything your site's own HTML or JavaScript loads in a visitor's browser.
 
 These guarantees apply to new records. Older installs may still have identifying information in existing or rotated logs. Review those files separately before sharing them.
 
 ## Download and run
+
+These pages describe the unreleased engine alpha. The downloads below are the separate legacy v1.2.1 release, which also publishes your site over Tor unless you add `--no-tor`. To run what is described here, [build from source](https://github.com/csd113/RustHost/blob/main/CONTRIBUTING.md#build-from-source).
 
 ### 1. Get the ZIP for your computer
 
@@ -54,26 +56,24 @@ Create a folder called `first-site` next to the program. In that folder, save th
 <p>RustHost is serving this page from my <code>first-site</code> folder.</p>
 ```
 
-Run the command for your system. Keep `--no-tor` for this preview. RustHost normally tries to publish a Tor address, even when the regular web address is local.
+Run the command for your system.
 
 **macOS or Linux**
 
 ```sh
 chmod +x ./rusthost-cli
-./rusthost-cli --serve ./first-site --no-tor
+./rusthost-cli --serve ./first-site
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-.\rusthost-cli.exe --serve .\first-site --no-tor
+.\rusthost-cli.exe --serve .\first-site
 ```
 
 ### 3. Open your site
 
 Leave RustHost running and open **[http://127.0.0.1:8080](http://127.0.0.1:8080)** in your browser. The terminal dashboard shows the address under **Endpoints**, and the browser should show **Hello from my first site!**
-
-![RustHost's terminal dashboard showing HTTP listening on 127.0.0.1:8080 with Tor disabled](docs/images/terminal-dashboard.png)
 
 ![The sample site open in Chrome with the heading Hello from my first site!](docs/images/first-site-in-browser.png)
 
@@ -83,8 +83,8 @@ You can point `--serve` at an existing website folder instead of `first-site`. P
 
 - **Keep a site and its settings together.** RustHost can create `rusthost-data/settings.toml` and a starter page at `rusthost-data/site/index.html`. Use this mode to keep the same settings across restarts. [Setup guide](https://github.com/csd113/RustHost/blob/main/SETUP.md#keep-your-site-and-settings-together)
 - **Keep old links working.** Set a redirect to send visitors from an old address to its replacement, or set a custom page for missing files. RustHost can also serve the main page for sites whose JavaScript handles navigation. [Configuration reference](https://github.com/csd113/RustHost/blob/main/docs/operations.md#configuration-reference)
-- **Choose how people connect.** Set up HTTPS for encrypted browser connections or share your site with Tor Browser users through a `.onion` address. [HTTPS setup](https://github.com/csd113/RustHost/blob/main/SETUP.md#enable-https) · [Tor setup](https://github.com/csd113/RustHost/blob/main/SETUP.md#use-tor)
-- **Check on a site you leave running.** The terminal dashboard shows addresses, activity, and logs. With a settings file, you can run on a server or in a container without the dashboard and check whether RustHost is ready to serve requests. [Monitoring](https://github.com/csd113/RustHost/blob/main/docs/operations.md#monitoring-and-reloads) · [Docker setup](https://github.com/csd113/RustHost/blob/main/SETUP.md#use-docker)
+- **Use HTTPS.** Set up HTTPS for encrypted browser connections, with your own certificate or a generated one for local development. [HTTPS setup](https://github.com/csd113/RustHost/blob/main/SETUP.md#enable-https)
+- **Check on a site you leave running.** The terminal dashboard shows addresses, activity, and logs. With a settings file, you can run on a server without the dashboard and check whether RustHost is ready to serve requests. [Monitoring](https://github.com/csd113/RustHost/blob/main/docs/operations.md#monitoring-and-reloads)
 
 ## If you get stuck
 

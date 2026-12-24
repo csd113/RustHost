@@ -2,7 +2,7 @@
 # Run a native binary the way an operator does and check what it answers.
 # Usage: smoke.sh <binary>
 #
-# Everything is local: no Tor and no public network. Signals cannot be
+# Everything is local, with no public network. Signals cannot be
 # sent to a native Windows process from Git Bash, so reload and graceful stop
 # are checked on Unix only.
 set -euo pipefail
@@ -81,14 +81,14 @@ expect_exit 2 --port 0 --serve "$site"
 
 # A server that exits early must fail the check, or later results prove nothing.
 # The output is not named *.log, because a failure prints those files.
-if (trap - EXIT; start --serve "$work/no-such-site" --port "$port" --no-tor --headless) > "$work/early" 2>&1; then
+if (trap - EXIT; start --serve "$work/no-such-site" --port "$port" --headless) > "$work/early" 2>&1; then
   fail "a server that exited early was accepted"
 fi
 grep -q "did not become ready" "$work/early" || fail "an early exit was not reported"
 rm "$work/early"
 
 echo "One-shot site"
-start --serve "$site" --port "$port" --no-tor --headless --config unused.toml
+start --serve "$site" --port "$port" --headless --config unused.toml
 grep -q -- '--config is ignored' "$work/server.log" || fail "an ignored option was not reported"
 answers 200 "$site/index.html" / || fail "the sample page differs from the file"
 stop_now
@@ -103,8 +103,6 @@ cat > "$data/settings.toml" <<TOML
 port = $port
 [site]
 error_404 = "404.html"
-[tor]
-enabled = false
 [logging]
 enabled = true
 [console]
@@ -128,7 +126,7 @@ answers 200 "$work/ready" /health && fail "the body check accepts a wrong body"
 answers 200 "$work/404-one" /no-such-page && fail "the status check accepts a wrong status"
 
 echo "Port conflict"
-expect_exit 1 --serve "$site" --port "$port" --no-tor --headless
+expect_exit 1 --serve "$site" --port "$port" --headless
 
 if [[ $windows == true ]]; then
   stop_now

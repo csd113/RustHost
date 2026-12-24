@@ -16,11 +16,13 @@ fn redrawing_shows_the_collected_report_until_a_refresh() -> std::io::Result<()>
     dir.write("index.html", "hello")?;
     dir.write("favicon.ico", "icon")?;
     let config = Config::default();
-    let status = RuntimeState::new(None).snapshot();
+    let status = RuntimeState::default().snapshot();
     let mut site_page = site::SitePage::default();
     site_page.set_report(collect(&config, &status, dir.data_dir()));
-    let mut settings_page = settings::SettingsPage::default();
-    settings_page.favicon = Some(favicon_label(&config, dir.data_dir()));
+    let mut settings_page = settings::SettingsPage {
+        favicon: Some(favicon_label(&config, dir.data_dir())),
+        ..settings::SettingsPage::default()
+    };
     let mut draw = |site_page: &mut site::SitePage| {
         (
             site::render(site_page, SIZE),

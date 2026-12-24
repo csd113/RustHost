@@ -87,7 +87,7 @@ impl Log for Logger {
         if metadata.level() > self.max_level {
             return false;
         }
-        // Dependency records can carry raw request headers, peer addresses or Tor identifiers.
+        // Dependency records can carry raw request headers, peer addresses or other visitor identifiers.
         // This privacy boundary is unconditional, including at trace level.
         let target = metadata.target();
         target == "rusthost" || target.starts_with("rusthost::")

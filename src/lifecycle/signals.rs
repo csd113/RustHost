@@ -20,7 +20,7 @@ impl Signals {
     ///
     /// # Errors
     /// Fails if the operating system refuses a handler: the server could then
-    /// neither drain connections nor close Tor cleanly when stopped.
+    /// neither drain connections nor flush logs when stopped.
     #[cfg(unix)]
     pub(super) fn register() -> Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};

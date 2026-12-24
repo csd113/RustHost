@@ -177,7 +177,7 @@ pub fn publish_new(path: &Path, contents: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     };
-    // In a container a crashed run had the same process ID as this one.
+    // A crashed run may have left this name behind: process IDs are reused.
     discard()?;
     let published = (|| {
         let mut file = private_options().create_new(true).open(&staged)?;

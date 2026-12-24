@@ -76,7 +76,7 @@ pub fn render(page: &DoctorPage) -> String {
     out.push_str("\r\n");
     ui::push_controls_footer(
         &mut out,
-        "[R] Re-run fast checks  [D] Run deep checks  [Enter] Expand/collapse\r\n\
+        "[R] Re-run checks  [Enter] Expand/collapse\r\n\
          [↑↓/jk] Navigate sections  [Esc] Back",
     );
     out

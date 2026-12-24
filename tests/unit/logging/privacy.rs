@@ -17,13 +17,7 @@ fn dependency_messages_cannot_reach_log_sinks_even_at_trace_level() {
         max_level: LevelFilter::Trace,
         file: None,
     };
-    for target in [
-        "arti_client",
-        "tor_proto",
-        "hyper",
-        "rustls",
-        "rusthost_external",
-    ] {
+    for target in ["hyper", "rustls", "rusthost_external"] {
         let metadata = Metadata::builder()
             .level(Level::Error)
             .target(target)

@@ -59,7 +59,7 @@ pub async fn serve(
     context: ListenerContext,
     ready: impl FnOnce(BindResult),
 ) -> ServiceOutcome {
-    let grace = role.shutdown_class().grace(&context.config);
+    let grace = Duration::from_secs(context.config.server.shutdown_grace_secs);
     context.state.set_listener(role, ListenerStatus::Starting);
     let (listener, address) = match bind(role, &context.config) {
         Ok(bound) => bound,
@@ -71,7 +71,7 @@ pub async fn serve(
     ready(Ok(address));
     log::info!("{} listener ready", role.label());
 
-    let handler = handler_settings(role, &context, address);
+    let handler = handler_settings(role, &context);
     let mut connections = JoinSet::new();
     let connection_shutdown = context.shutdown.clone();
     let mut accepting_shutdown = context.shutdown.clone();
@@ -81,11 +81,10 @@ pub async fn serve(
         &mut connections,
         &mut accepting_shutdown,
         |stream, peer, tasks| {
-            let mut settings = handler.clone();
-            settings.peer_addr = peer;
             spawn_connection(
                 stream,
-                settings,
+                peer,
+                handler.clone(),
                 acceptor.clone(),
                 &context,
                 connection_shutdown.clone(),
@@ -115,19 +114,9 @@ pub async fn serve(
     .await
 }
 
-fn handler_settings(
-    role: ListenerRole,
-    context: &ListenerContext,
-    address: SocketAddr,
-) -> handler::HandlerConfig {
+fn handler_settings(role: ListenerRole, context: &ListenerContext) -> handler::HandlerConfig {
     let config = &context.config;
-    let ingress = match role {
-        ListenerRole::Https => handler::RequestIngress::Https,
-        ListenerRole::TorIngress => handler::RequestIngress::Tor,
-        ListenerRole::Http | ListenerRole::Redirect => handler::RequestIngress::Http,
-    };
     handler::HandlerConfig {
-        peer_addr: address,
         site_watch: context.site_watch.clone(),
         index_file: Arc::from(config.site.index_file.as_str()),
         flags: handler::FeatureFlags {
@@ -135,7 +124,6 @@ fn handler_settings(
             dir_listing: config.site.enable_directory_listing,
             expose_dotfiles: config.site.expose_dotfiles,
             spa_routing: config.site.spa_routing,
-            keep_alive: role != ListenerRole::TorIngress,
         },
         state: context.state.clone(),
         readiness: handler::ReadinessConfig {
@@ -147,22 +135,19 @@ fn handler_settings(
         },
         csp: Arc::from(config.server.csp_level.as_header_value()),
         redirects: Arc::new(config.redirects.clone()),
-        trusted_proxies: Arc::new(config.server.trusted_proxies.clone().unwrap_or_default()),
-        ingress,
     }
 }
 
 fn spawn_connection(
     stream: TcpStream,
+    peer: SocketAddr,
     settings: handler::HandlerConfig,
     acceptor: Option<TlsAcceptor>,
     context: &ListenerContext,
     mut shutdown: Shutdown,
     connections: &mut JoinSet<()>,
 ) {
-    let peer = settings.peer_addr;
-    let log_request_error = settings.ingress != handler::RequestIngress::Tor;
-    let max_per_ip = log_request_error.then_some(context.config.server.max_connections_per_ip);
+    let max_per_ip = context.config.server.max_connections_per_ip;
     let admission = match admit_connection(
         &context.budget.semaphore,
         &context.budget.per_ip_map,
@@ -175,9 +160,7 @@ fn spawn_connection(
             return;
         }
         Err(AdmissionRejection::GlobalLimit) => {
-            if log_request_error {
-                log::warn!("Connection limit reached; dropping connection");
-            }
+            log::warn!("Connection limit reached; dropping connection");
             return;
         }
     };
@@ -205,7 +188,7 @@ fn spawn_connection(
         } else {
             handler::handle(stream, settings, metrics, shutdown).await
         };
-        if result.is_err() && log_request_error {
+        if result.is_err() {
             log::debug!("Request handling failed");
         }
     });
@@ -253,14 +236,14 @@ pub(super) async fn accept_connections(
             biased;
             started = shutdown.wait() => return Ok(started),
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                if result.is_err() && role != ListenerRole::TorIngress {
+                if result.is_err() {
                     log::warn!("{} connection task failed", role.label());
                 }
             }
             result = listener.accept() => match result {
                 Ok((stream, peer)) => {
                     backoff_ms = 1;
-                    if stream.set_nodelay(true).is_err() && role != ListenerRole::TorIngress {
+                    if stream.set_nodelay(true).is_err() {
                         log::debug!("Could not enable TCP_NODELAY");
                     }
                     spawn(stream, peer, tasks);

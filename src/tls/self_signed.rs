@@ -29,8 +29,7 @@ const BACKUP_NAME: &str = "self-signed.previous.pem";
 /// Reuse the certificate in `runtime/tls/dev/`, or create one for `localhost`.
 ///
 /// One `self-signed.pem` bundle holds certificate and key. Renewal keeps the
-/// previous bundle for recovery, and a `.crt`/`.key` pair from an older version
-/// is imported without changing it. Damaged state without a usable backup is an
+/// previous bundle for recovery. Damaged state without a usable backup is an
 /// error, never a silent change of identity.
 pub(super) fn load_or_generate(data_dir: &Path) -> Result<PreparedTls> {
     let bundle = current_bundle(data_dir)?;
@@ -47,10 +46,7 @@ fn current_bundle(data_dir: &Path) -> Result<Vec<u8>> {
     let current = load_bundle(&path.join(BUNDLE_NAME));
     let existing = match current {
         Ok(Some(bundle)) => Some(bundle),
-        Ok(None) => match load_bundle(&path.join(BACKUP_NAME))? {
-            Some(previous) => Some(previous),
-            None => load_legacy(&path)?,
-        },
+        Ok(None) => load_bundle(&path.join(BACKUP_NAME))?,
         Err(error) => {
             if let Some(previous) = load_bundle(&path.join(BACKUP_NAME))? {
                 log::warn!(
@@ -66,7 +62,7 @@ fn current_bundle(data_dir: &Path) -> Result<Vec<u8>> {
     };
     if let Some(bundle) = existing {
         if certificate::remaining_days(&bundle).is_some_and(|days| days >= REGENERATE_BEFORE_DAYS) {
-            // Also completes a legacy import or recovery without changing identity.
+            // Also completes a recovery without changing identity.
             if read_bounded(&path.join(BUNDLE_NAME), MAX_PEM_BYTES)
                 .ok()
                 .as_deref()
@@ -92,20 +88,6 @@ fn load_bundle(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) => return Err(e.into()),
     };
     acceptor_from_pem(&bundle, &bundle)?;
-    Ok(Some(bundle))
-}
-
-fn load_legacy(path: &Path) -> Result<Option<Vec<u8>>> {
-    let cert = path.join("self-signed.crt");
-    let key = path.join("self-signed.key");
-    if !cert.try_exists()? && !key.try_exists()? {
-        return Ok(None);
-    }
-    let mut bundle = read_bounded(&cert, MAX_PEM_BYTES)?;
-    let key = read_bounded(&key, MAX_PEM_BYTES)?;
-    acceptor_from_pem(&bundle, &key)?;
-    bundle.push(b'\n');
-    bundle.extend_from_slice(&key);
     Ok(Some(bundle))
 }
 

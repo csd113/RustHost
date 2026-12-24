@@ -41,8 +41,6 @@ pub struct CliArgs {
     pub serve_dir: Option<PathBuf>,
     /// Port for `serve_dir`.
     pub serve_port: u16,
-    /// Disable Tor for `serve_dir`.
-    pub no_tor: bool,
     /// Never start the interactive console.
     pub headless: bool,
 }
@@ -95,8 +93,6 @@ fn one_shot_launch(dir: &Path, args: &CliArgs) -> Result<Launch> {
     config.server.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
     config.site.directory = site_dir;
     config.site.enable_directory_listing = true;
-    config.tor.enabled = !args.no_tor;
-    config.tor.shutdown_grace_secs = 30;
     config.logging.enabled = false;
     config.console.interactive = !args.headless;
     Ok(Launch {

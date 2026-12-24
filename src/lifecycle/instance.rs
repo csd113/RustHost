@@ -57,8 +57,7 @@ pub(super) async fn serve_until(
 
     let (trigger, signal) = watch::channel(false);
     let shutdown = Shutdown::from_receiver(signal);
-    let observer = (!config.console.interactive).then(headless::tor_observer);
-    let runtime = RuntimeState::new(observer);
+    let runtime = RuntimeState::default();
     let console = ConsoleHandle::default();
     let mut services = Services::default();
 
@@ -211,10 +210,7 @@ impl EventLoop<'_> {
 
     /// Returns `true` to quit.
     fn handle_key(&mut self, key: KeyEvent) -> bool {
-        let onion = self.runtime.read().onion_address.clone();
-        let action = self
-            .console
-            .update(|state| state.handle_key(key, onion.as_deref()));
+        let action = self.console.update(|state| state.handle_key(key));
         match action {
             Action::None => {}
             Action::Quit => return true,

@@ -13,15 +13,6 @@ pub struct SettingsPage {
     /// Prepared in the background because it reads the site directory.
     pub favicon: Option<String>,
     pub viewport: Viewport,
-    diagnostics: Option<String>,
-}
-
-impl SettingsPage {
-    pub fn set_diagnostics(&mut self, text: String) {
-        self.diagnostics = Some(text);
-        // It is appended below the settings, possibly outside a short window.
-        self.viewport.jump_to_end();
-    }
 }
 
 pub fn render(
@@ -35,21 +26,10 @@ pub fn render(
     ui::push_header(&mut body, "RustHost Menu / Settings");
     let _ = writeln!(body, "\n{}\n", ui::bold("Runtime Settings"));
     render_settings(&mut body, page, config, status, data_dir);
-    if let Some(text) = &page.diagnostics {
-        let _ = writeln!(
-            body,
-            "\n{}",
-            ui::dim("Clipboard support unavailable; diagnostics text is shown below.")
-        );
-        let _ = writeln!(body, "\n{}\n{text}", ui::bold("Diagnostics"));
-    }
     body.push('\n');
     page.viewport.compose(
         &body,
-        &format!(
-            "{}\n[↑↓/jk] Scroll  [R] Refresh  [C] Copy diagnostics  [Esc] Back",
-            ui::RULE
-        ),
+        &format!("{}\n[↑↓/jk] Scroll  [R] Refresh  [Esc] Back", ui::RULE),
         size,
     )
 }
@@ -93,13 +73,6 @@ fn render_settings(
         out,
         "Favicon:        {}",
         page.favicon.as_deref().unwrap_or("checking…")
-    );
-
-    let _ = writeln!(out, "\n{}", ui::bold("Tor"));
-    let _ = writeln!(
-        out,
-        "Onion service:  {}",
-        ui::enabled_label(config.tor.enabled)
     );
 
     let _ = writeln!(out, "\n{}", ui::bold("Logging"));

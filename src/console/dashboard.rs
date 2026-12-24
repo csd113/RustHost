@@ -2,14 +2,14 @@
 
 use std::{fmt::Write as _, path::Path};
 
-use super::{pages::tor, ui};
+use super::ui;
 use crate::{
     config::Config,
     logging,
     runtime::{
         address,
         metrics::{MetricsSnapshot, format_bytes, format_uptime},
-        status::{CertStatus, ListenerStatus, RuntimeStatus, TorPhase},
+        status::{CertStatus, ListenerStatus, RuntimeStatus},
     },
     storage::{display::display_path, layout},
 };
@@ -27,10 +27,6 @@ pub fn render_dashboard(
     // ── Status ───────────────────────────────────────────────────────────────
     let _ = writeln!(out, "{}\r", ui::bold("Status"));
     render_listener_status(&mut out, status);
-    let _ = writeln!(out, " Tor : {}\r", tor::phase_label(status.tor));
-    if let TorPhase::Failed(failure) = status.tor {
-        let _ = writeln!(out, " {}\r", failure.action());
-    }
     if let Some(message) = message {
         let _ = writeln!(out, " Status : {}\r", ui::yellow(message));
     }
@@ -45,25 +41,6 @@ pub fn render_dashboard(
         let url = ui::green(&address::https_url(bound));
         let _ = writeln!(out, " HTTPS : {url}\r");
     }
-    let onion = status.onion_address.as_ref().map_or_else(
-        || {
-            ui::dim(match status.tor {
-                TorPhase::Disabled => "(disabled)",
-                TorPhase::Starting => "(bootstrapping…)",
-                TorPhase::Reconnecting
-                | TorPhase::RetryScheduled {
-                    attempt: _,
-                    limit: _,
-                    delay: _,
-                } => "(reconnecting…)",
-                TorPhase::Ready | TorPhase::Draining | TorPhase::Stopped | TorPhase::Failed(_) => {
-                    "(unavailable)"
-                }
-            })
-        },
-        |onion| format!("http://{onion}"),
-    );
-    let _ = writeln!(out, " Onion : {onion}\r");
     out.push_str("\r\n");
     // ── Site ─────────────────────────────────────────────────────────────────
     let _ = writeln!(out, "{}\r", ui::bold("Site"));
@@ -81,7 +58,6 @@ pub fn render_dashboard(
     let _ = writeln!(out, "{}\r", ui::bold("Activity"));
     let _ = writeln!(out, " Uptime : {}\r", format_uptime(metrics.uptime));
     let _ = writeln!(out, " Requests : {}\r", metrics.requests);
-    render_visitors(&mut out, metrics.unique_visitors);
     let err_str = if metrics.errors > 0 {
         ui::red(&metrics.errors.to_string())
     } else {
@@ -111,13 +87,6 @@ fn render_listener_status(out: &mut String, status: &RuntimeStatus) {
         CertStatus::Manual => " · manual cert".into(),
     };
     let _ = writeln!(out, " HTTPS : {https}{cert}\r");
-    if status.tor_ingress != ListenerStatus::Inactive {
-        let _ = writeln!(
-            out,
-            " Tor ingress : {}\r",
-            listener_status(&status.tor_ingress)
-        );
-    }
 }
 
 fn listener_status(status: &ListenerStatus) -> String {
@@ -196,17 +165,11 @@ pub fn render_confirm_quit() -> String {
     let _ = writeln!(out, "{}\r", ui::RULE);
     out
 }
-pub fn render_shutdown(tor_enabled: bool) -> String {
+pub fn render_shutdown() -> String {
     let mut out = String::with_capacity(512);
     ui::push_header(&mut out, "Shutdown requested");
     out.push_str("\r\n");
     let _ = writeln!(out, " Stopping web server and background services...\r");
-    if tor_enabled {
-        let _ = writeln!(
-            out,
-            " Tor cleanup may take a few seconds while active streams close.\r"
-        );
-    }
     out.push_str("\r\n");
     let _ = writeln!(out, " RustHost will exit when cleanup is complete.\r");
     let _ = writeln!(out, "{}\r", ui::RULE);
@@ -228,17 +191,4 @@ fn clean_log_line(line: &str) -> String {
         .filter(|c| !matches!(c, '╔' | '═' | '╗' | '╠' | '╣' | '╚' | '╝' | '║'))
         .collect();
     filtered.trim().to_owned()
-}
-// ─── Unit tests ───────────────────────────────────────────────────────────────
-fn render_visitors(out: &mut String, count: usize) {
-    let _ = writeln!(out, " Unique visitors : {}\r", visitor_count_label(count));
-}
-
-fn visitor_count_label(count: usize) -> String {
-    let suffix = if count >= crate::runtime::metrics::MAX_TRACKED_VISITORS {
-        "+"
-    } else {
-        ""
-    };
-    format!("{count}{suffix}")
 }

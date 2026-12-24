@@ -1,22 +1,17 @@
 //! Preflight checks from the command line, and the same checks while running.
 //!
-//! Doctor creates nothing except `doctor.log`, and only inside a log directory
-//! that already exists.
+//! Doctor creates nothing.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{collections::HashMap, path::Path};
 
 use super::{
-    network::{probe, push_certificate},
+    network::push_certificate,
     report::{DoctorReport, Section},
 };
 use crate::{
     AppError,
     config::{self, Config},
-    runtime::status::{ListenerRole, ListenerStatus, RuntimeStatus, TorPhase},
+    runtime::status::{ListenerStatus, RuntimeStatus},
     server::plan::ListenerPlan,
     site::{
         FaviconConfig, configured_error_pages, error_page,
@@ -26,9 +21,6 @@ use crate::{
     tls::CertificateSource,
 };
 
-const DEEP_CONNECT_TIMEOUT: Duration = Duration::from_millis(750);
-const LOGS: &str = "Logs";
-
 /// Check a settings file and data directory without starting anything.
 #[must_use]
 pub fn run_offline(data_dir: &Path, settings_path: &Path) -> DoctorReport {
@@ -36,7 +28,7 @@ pub fn run_offline(data_dir: &Path, settings_path: &Path) -> DoctorReport {
     let config = check_config(&mut section, settings_path);
     let mut sections = vec![section];
     let Some(config) = config else {
-        for name in ["Paths", "Network", "TLS", "Tor", "Favicon", LOGS] {
+        for name in ["Paths", "Network", "TLS", "Favicon", "Logs"] {
             let mut section = Section::new(name);
             section.not_run("settings.toml must load before these checks run");
             sections.push(section);
@@ -44,16 +36,15 @@ pub fn run_offline(data_dir: &Path, settings_path: &Path) -> DoctorReport {
         return DoctorReport::new(data_dir, Some(settings_path), sections);
     };
     sections.extend(common_sections(&config, None, data_dir));
-    finish(&config, data_dir, Some(settings_path), sections)
+    DoctorReport::new(data_dir, Some(settings_path), sections)
 }
 
-/// Check the running configuration. `deep` adds local connection attempts.
+/// Check the running configuration.
 pub fn run_live(
     config: &Config,
     status: &RuntimeStatus,
     data_dir: &Path,
     settings_path: Option<&Path>,
-    deep: bool,
 ) -> DoctorReport {
     let mut section = Section::new("Config");
     section.pass(settings_path.map_or_else(
@@ -62,36 +53,14 @@ pub fn run_live(
     ));
     let mut sections = vec![section];
     sections.extend(common_sections(config, Some(status), data_dir));
-    sections.push(if deep {
-        deep_checks(config, status)
-    } else {
-        let mut section = Section::new("Deep Checks");
-        section.not_run("press D to run bounded interactive checks");
-        section
-    });
-    finish(config, data_dir, settings_path, sections)
+    DoctorReport::new(data_dir, settings_path, sections)
 }
 
-fn finish(
-    config: &Config,
-    data_dir: &Path,
-    settings_path: Option<&Path>,
-    sections: Vec<Section>,
-) -> DoctorReport {
-    let mut report = DoctorReport::new(data_dir, settings_path, sections);
-    let logs = layout::log_dir(data_dir, config);
-    if logs.is_dir() {
-        report.save(&logs.join("doctor.log"), config.logging.enabled, LOGS);
-    }
-    report
-}
-
-fn common_sections(config: &Config, live: Option<&RuntimeStatus>, data_dir: &Path) -> [Section; 6] {
+fn common_sections(config: &Config, live: Option<&RuntimeStatus>, data_dir: &Path) -> [Section; 5] {
     [
         check_paths(config, data_dir),
         check_network(config, live),
         check_tls(config, data_dir),
-        check_tor(config, live, data_dir),
         check_favicon(config, data_dir),
         check_logs(config, data_dir),
     ]
@@ -187,9 +156,7 @@ fn check_network(config: &Config, live: Option<&RuntimeStatus>) -> Section {
     let mut claimed = HashMap::new();
     for plan in &plans {
         let label = plan.role.label();
-        if plan.role != ListenerRole::TorIngress
-            && let Some(other) = claimed.insert(plan.requested, label)
-        {
+        if let Some(other) = claimed.insert(plan.requested, label) {
             section.fail(format!(
                 "{label} and {other} are both configured for {}",
                 plan.requested
@@ -200,20 +167,13 @@ fn check_network(config: &Config, live: Option<&RuntimeStatus>) -> Section {
             probe_plan(&mut section, plan);
         }
     }
-    if config.tls.enabled && config.tls.redirect_http {
-        section.pass("HTTP requests are redirected to HTTPS");
-    }
-    section
-        .not_run("Public reachability is not tested; check your public URL from another network.");
     section
 }
 
 fn report_listener(section: &mut Section, plan: &ListenerPlan, listener: &ListenerStatus) {
     let label = plan.role.label();
     match listener {
-        ListenerStatus::Listening(bound)
-            if plan.role == ListenerRole::TorIngress || *bound == plan.requested =>
-        {
+        ListenerStatus::Listening(bound) if *bound == plan.requested => {
             section.pass(format!("{label} is listening on {bound}"));
         }
         ListenerStatus::Listening(bound) => section.warn(format!(
@@ -233,9 +193,6 @@ fn report_listener(section: &mut Section, plan: &ListenerPlan, listener: &Listen
 fn probe_plan(section: &mut Section, plan: &ListenerPlan) {
     let label = plan.role.label();
     match plan.bind().and_then(|listener| Ok(listener.local_addr()?)) {
-        Ok(_) if plan.role == ListenerRole::TorIngress => {
-            section.pass(format!("{label} can use a private loopback port"));
-        }
         Ok(address) if address == plan.requested => {
             section.pass(format!("{label} address {address} is available"));
         }
@@ -259,33 +216,6 @@ fn check_tls(config: &Config, data_dir: &Path) -> Section {
         ),
         Some(CertificateSource::Manual(_)) | None => {}
     }
-    if config.tls.acme.is_some() {
-        section.not_run("[tls.acme] in settings.toml is no longer used and can be removed");
-    }
-    section
-}
-
-fn check_tor(config: &Config, live: Option<&RuntimeStatus>, data_dir: &Path) -> Section {
-    let mut section = Section::new("Tor");
-    if !config.tor.enabled {
-        section.not_run("Tor is disabled in settings");
-        return section;
-    }
-    for (label, path) in [
-        ("Tor state directory", layout::tor_state(data_dir)),
-        ("Tor cache directory", layout::tor_cache(data_dir)),
-    ] {
-        check_directory(&mut section, label, &path, Owner::RustHost);
-        check_no_symlink_chain(&mut section, label, &path);
-    }
-    match live.map(|status| status.tor) {
-        None => section.not_run("Tor bootstrap is not tested because it needs the network"),
-        Some(TorPhase::Failed(failure)) => {
-            section.warn(format!("Tor failed: {failure}. {}", failure.action()));
-        }
-        Some(phase @ TorPhase::Ready) => section.pass(format!("Tor is {phase}")),
-        Some(phase) => section.not_run(format!("Tor is {phase}")),
-    }
     section
 }
 
@@ -302,7 +232,6 @@ fn check_favicon(config: &Config, data_dir: &Path) -> Section {
     let favicon = FaviconConfig {
         path: site_root.join(name),
         site_root: site_root.into(),
-        enable_png: config.site.enable_png_favicon,
     };
     let (route, name) = (kind.route(), name.display());
     match favicon.resolve(kind) {
@@ -321,38 +250,13 @@ fn check_favicon(config: &Config, data_dir: &Path) -> Section {
 }
 
 fn check_logs(config: &Config, data_dir: &Path) -> Section {
-    let mut section = Section::new(LOGS);
+    let mut section = Section::new("Logs");
     let logs = layout::log_dir(data_dir, config);
     if config.logging.enabled {
         check_directory(&mut section, "log directory", &logs, Owner::RustHost);
     } else {
         section.not_run("logging is disabled in settings");
     }
-    if !logs.is_dir() {
-        section.not_run("doctor.log is not written because the log directory does not exist yet");
-    }
-    section
-}
-
-/// Attempt one local connection per web listener.
-fn deep_checks(config: &Config, status: &RuntimeStatus) -> Section {
-    let mut section = Section::new("Deep Checks");
-    for plan in ListenerPlan::for_config(config) {
-        let label = plan.role.label();
-        let Some(bound) = status.listener(plan.role).bound_addr() else {
-            section.warn(format!(
-                "{label} was not tested because it is not listening"
-            ));
-            continue;
-        };
-        match probe(bound, DEEP_CONNECT_TIMEOUT) {
-            Ok(()) => section.pass(format!("{label} accepted a TCP connection on {bound}")),
-            Err(error) => section.warn(format!(
-                "{label} did not accept a connection on {bound}: {error}"
-            )),
-        }
-    }
-    section.not_run("Certificates, public access and capacity need external tools");
     section
 }
 
@@ -391,23 +295,5 @@ fn check_creatable(section: &mut Section, label: &str, path: &Path) {
         _ => section.not_run(format!(
             "{label} does not exist yet; RustHost creates it when it starts"
         )),
-    }
-}
-
-fn check_no_symlink_chain(section: &mut Section, label: &str, path: &Path) {
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component.as_os_str());
-        // An unreadable or missing component is reported by the directory check.
-        if current
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
-        {
-            section.fail(format!(
-                "{label} path contains a symlink, which Tor storage refuses: {}",
-                current.display()
-            ));
-            return;
-        }
     }
 }

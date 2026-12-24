@@ -113,8 +113,8 @@ pub(in crate::server::handler) fn redirect_response(
     location: &str,
     csp: &str,
 ) -> Response<BoxBody> {
-    // Emit security headers on 301 so the .onion address does not leak via
-    // Referer when the browser follows the redirect.
+    // Security headers on a redirect keep this URL out of the Referer header
+    // when the browser follows it.
     let data = Bytes::from(format!("Redirecting to {location}"));
     let mut builder = Response::builder()
         .status(StatusCode::MOVED_PERMANENTLY)

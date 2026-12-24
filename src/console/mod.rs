@@ -63,10 +63,10 @@ impl ConsoleHandle {
     }
 
     /// Show the final screen now: the render task is about to stop.
-    pub fn show_shutdown(&self, tor_running: bool) {
+    pub fn show_shutdown(&self) {
         self.update(|state| state.screen = Screen::ShuttingDown);
         if RAW_MODE_ACTIVE.load(Ordering::SeqCst)
-            && let Err(error) = draw(&dashboard::render_shutdown(tor_running))
+            && let Err(error) = draw(&dashboard::render_shutdown())
         {
             log::debug!("Render error: {error}");
         }
@@ -188,10 +188,8 @@ impl Renderer {
             }
             Screen::Help => dashboard::render_help(),
             Screen::ConfirmQuit => dashboard::render_confirm_quit(),
-            Screen::ShuttingDown => dashboard::render_shutdown(config.tor.enabled),
+            Screen::ShuttingDown => dashboard::render_shutdown(),
             Screen::Page(Page::Doctor) => pages::doctor::render(&state.doctor),
-            Screen::Page(Page::Diagnostics) => pages::render_diagnostics(&state.diagnostics),
-            Screen::Page(Page::Tor) => pages::tor::render(&state.tor, &status),
             Screen::Page(Page::Network) => pages::network::render(state.network.as_ref()),
             Screen::Page(Page::Site) => pages::site::render(&mut state.site, size),
             Screen::Page(Page::Settings) => {

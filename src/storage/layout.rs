@@ -11,16 +11,6 @@ pub fn runtime_root(data_dir: &Path) -> PathBuf {
     data_dir.join("runtime")
 }
 
-/// Holds the onion service identity. Losing it changes the onion address.
-pub fn tor_state(data_dir: &Path) -> PathBuf {
-    runtime_root(data_dir).join("tor/arti_state")
-}
-
-/// Downloaded Tor directory data; safe to rebuild.
-pub fn tor_cache(data_dir: &Path) -> PathBuf {
-    runtime_root(data_dir).join("tor/arti_cache")
-}
-
 /// Self-signed development certificate and key.
 pub fn dev_tls(data_dir: &Path) -> PathBuf {
     runtime_root(data_dir).join("tls/dev")

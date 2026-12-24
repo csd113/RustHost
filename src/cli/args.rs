@@ -3,7 +3,6 @@
 use std::{io::Write as _, path::PathBuf};
 
 use rusthost::lifecycle::CliArgs;
-use rusthost::terminal::RelaunchIntent;
 
 // ─── Argument-parsing errors ──────────────────────────────────────────────────
 
@@ -130,31 +129,17 @@ fn parse_port(raw: &str) -> Result<u16, ArgError> {
     Ok(port)
 }
 
-/// Return an error if `--port` or `--no-tor` were given without `--serve`.
+/// Return an error if `--port` was given without `--serve`.
 ///
 /// # Errors
 ///
-/// Returns [`ArgError::Inapplicable`] when either flag is set but
-/// `has_serve` is `false`.
-fn validate_serve_flags(
-    has_serve: bool,
-    explicit_port: bool,
-    no_tor: bool,
-) -> Result<(), ArgError> {
-    if has_serve {
-        return Ok(());
-    }
-    if explicit_port {
+/// Returns [`ArgError::Inapplicable`] when the flag is set but `has_serve` is
+/// `false`.
+fn validate_serve_flags(has_serve: bool, explicit_port: bool) -> Result<(), ArgError> {
+    if explicit_port && !has_serve {
         return Err(ArgError::Inapplicable(
             "--port has no effect without --serve\n       \
              Example: rusthost-cli --serve ./docs --port 3000"
-                .to_owned(),
-        ));
-    }
-    if no_tor {
-        return Err(ArgError::Inapplicable(
-            "--no-tor has no effect without --serve\n       \
-             Example: rusthost-cli --serve ./docs --no-tor"
                 .to_owned(),
         ));
     }
@@ -216,7 +201,7 @@ pub enum ParseOutcome {
 pub fn parse_args_from(
     args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<ParseOutcome, ArgError> {
-    // Validate before relaunch or filesystem access. Lossy conversion could
+    // Validate before filesystem access. Lossy conversion could
     // silently select a different site or settings file.
     let args = args
         .map(|arg| {
@@ -233,7 +218,6 @@ fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutco
     let mut data_dir: Option<PathBuf> = None;
     let mut serve_dir: Option<PathBuf> = None;
     let mut serve_port: u16 = 8080;
-    let mut no_tor = false;
     let mut headless = false;
     let mut explicit_port = false;
     let mut doctor = false;
@@ -305,11 +289,6 @@ fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutco
                 explicit_port = true;
                 serve_port = parse_port(&resolve_value(inline_value, &mut args, "--port")?)?;
             }
-            "--no-tor" => {
-                reject_inline_value(inline_value.as_deref(), "--no-tor")?;
-                check_duplicate(no_tor, "--no-tor")?;
-                no_tor = true;
-            }
             "--headless" => {
                 reject_inline_value(inline_value.as_deref(), "--headless")?;
                 check_duplicate(headless, "--headless")?;
@@ -324,7 +303,7 @@ fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutco
         }
     }
 
-    validate_serve_flags(serve_dir.is_some(), explicit_port, no_tor)?;
+    validate_serve_flags(serve_dir.is_some(), explicit_port)?;
     finish_parse(
         doctor,
         CliArgs {
@@ -332,23 +311,9 @@ fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutco
             data_dir,
             serve_dir,
             serve_port,
-            no_tor,
             headless,
         },
     )
-}
-
-pub const fn relaunch_intent_for_parse_result(
-    parsed: &std::result::Result<ParseOutcome, ArgError>,
-) -> RelaunchIntent {
-    match parsed {
-        Ok(ParseOutcome::Args(args)) if args.headless => RelaunchIntent::Headless,
-        Ok(ParseOutcome::Doctor(_)) => RelaunchIntent::Headless,
-        Ok(ParseOutcome::Args(_)) => RelaunchIntent::Interactive,
-        Ok(ParseOutcome::Help) => RelaunchIntent::Help,
-        Ok(ParseOutcome::Version) => RelaunchIntent::Version,
-        Err(_) => RelaunchIntent::InvalidArguments,
-    }
 }
 
 #[cfg(all(test, unix))]

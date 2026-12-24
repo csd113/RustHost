@@ -4,10 +4,10 @@ version = "1.2.1"
 edition = "2024"
 # Requires Rust 1.100.1+.
 rust-version = "1.100.1"
-description = "Single-binary, zero-setup static site hosting appliance with Tor support"
+description = "Single-binary, zero-setup static site hosting appliance"
 license = "MIT"
 repository = "https://github.com/csd113/RustHost"
-keywords = ["static-site", "hosting", "https", "tor", "server"]
+keywords = ["static-site", "hosting", "https", "web", "server"]
 categories = ["command-line-utilities", "network-programming", "web-programming::http-server"]
 authors = []
 
@@ -61,9 +61,9 @@ time           = { version = "0.3.55", features = ["formatting", "local-offset",
 
 # TLS / HTTPS support.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
-# 0.23.48 deprecated ring's default provider. Arti uses the process provider
-# installed in main.rs. Revisit this pin with a verified provider migration.
-rustls       = { version = "=0.23.47", features = ["ring"] }
+# 0.23.48 deprecated ring's default provider, which src/tls uses. Revisit this
+# pin with a verified provider migration.
+rustls       = { version = "=0.23.47", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rcgen        = "0.14.12"                                      # self-signed dev cert generation
 
 tokio = { version = "1.54.2", features = [
@@ -77,20 +77,8 @@ tokio = { version = "1.54.2", features = [
     "signal",
 ] }
 
-# default-features = false removes the implicit "native-tls" default that
-# would otherwise pull in openssl-sys and break cross-compilation.
-arti-client = { version = "0.49.0", default-features = false, features = [
-    "tokio",
-    "rustls",
-    "onion-service-service",
-] }
-tor-hsservice = { version = "0.49.0", default-features = false }
-tor-cell      = { version = "0.49.0", default-features = false }
-tor-rtcompat  = { version = "0.49.0", default-features = false, features = ["tokio", "rustls"] }
 futures       = "0.3.34"
 
-sha3          = "0.12.0"
-data-encoding = "2.11.1"
 thiserror     = "2.0.21"
 serde         = { version = "1.0.230",   features = ["derive"] }
 toml          = "1.2.3"
@@ -100,14 +88,6 @@ crossterm     = "0.29.0"
 # OS error codes used in the accept-loop backoff to distinguish EMFILE/ENFILE
 # (resource exhaustion → log error) from transient errors (log debug).
 libc = "0.2.191"
-
-# Force rusqlite's bundled SQLite for cross-compilation targets.
-# arti-client pulls rusqlite transitively; declaring it here unifies the feature
-# across the whole dep tree so cross-compiling to Linux/Windows works without a
-# system sqlite3 library present on the host Mac.
-# Arti 0.49's tor-dirmgr requires rusqlite >=0.36.0, <0.43.0. Use the same
-# 0.42 line here so Cargo resolves a single libsqlite3-sys provider.
-rusqlite = { version = "0.42.0", features = ["bundled"] }
 
 # Per-IP connection tracking for rate limiting.
 # DashMap is a concurrent hash map with fine-grained shard locking; it avoids
@@ -122,9 +102,7 @@ percent-encoding = "2.3.2"
 tokio-util = { version = "0.7.20", features = ["io"] } # file bodies as streams
 
 # HTTP/1.1 keep-alive, ETag, Range, and compression support.
-# hyper provides a correct HTTP/1.1 connection loop with keep-alive; replacing
-# the hand-rolled single-shot parser eliminates the 30-45 s Tor page-load
-# penalty caused by Connection: close on every response.
+# hyper provides a correct HTTP/1.1 connection loop with keep-alive.
 hyper      = { version = "1.13.1",   features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 http-body-util = "0.1.5"
@@ -132,8 +110,7 @@ bytes          = "1.12.2"
 httpdate       = "1.0.4"
 
 # async-compression provides Brotli and Gzip stream encoders. Brotli gives
-# significantly better compression ratios than Gzip, which matters a lot for
-# Tor users who pay per-byte in latency.
+# significantly better compression ratios than Gzip.
 async-compression = { version = "0.4.54", features = ["tokio", "brotli", "gzip"] }
 
 [dev-dependencies]

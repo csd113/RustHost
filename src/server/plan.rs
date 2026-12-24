@@ -9,11 +9,7 @@ use std::{
     net::{SocketAddr, TcpListener},
 };
 
-use crate::{
-    AppError, Result,
-    config::Config,
-    runtime::{address, status::ListenerRole},
-};
+use crate::{AppError, Result, config::Config, runtime::status::ListenerRole};
 
 /// Ports tried when `[server] auto_port_fallback` is on, the first included.
 const FALLBACK_PORTS: u16 = 10;
@@ -29,7 +25,7 @@ pub struct ListenerPlan {
 impl ListenerPlan {
     /// Every listener this configuration starts, in start order.
     pub fn for_config(config: &Config) -> Vec<Self> {
-        let mut roles = Vec::with_capacity(4);
+        let mut roles = Vec::with_capacity(3);
         if !(config.tls.enabled && config.tls.redirect_http) {
             roles.push(ListenerRole::Http);
         }
@@ -38,9 +34,6 @@ impl ListenerPlan {
             if config.tls.redirect_http {
                 roles.push(ListenerRole::Redirect);
             }
-        }
-        if config.tor.enabled {
-            roles.push(ListenerRole::TorIngress);
         }
         roles
             .into_iter()
@@ -54,8 +47,6 @@ impl ListenerPlan {
             ListenerRole::Http => SocketAddr::new(bind, config.server.port.get()),
             ListenerRole::Https => SocketAddr::new(bind, config.tls.port.get()),
             ListenerRole::Redirect => SocketAddr::new(bind, config.tls.http_port.get()),
-            // The operating system picks a private port for the onion relay.
-            ListenerRole::TorIngress => SocketAddr::new(address::loopback(bind), 0),
         };
         let fallback = role == ListenerRole::Http && config.server.auto_port_fallback;
         Self {

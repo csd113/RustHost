@@ -2,16 +2,12 @@
 
 use std::{
     fmt::Write as _,
-    io,
     path::{Path, PathBuf},
 };
 
 use time::format_description::well_known::Rfc3339;
 
-use crate::{
-    platform::local_time,
-    storage::{display::display_path, files::Directory},
-};
+use crate::{platform::local_time, storage::display::display_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
@@ -156,51 +152,4 @@ impl DoctorReport {
         let _ = writeln!(out, "\nResult\n{} {}", result.label(), self.conclusion());
         out
     }
-
-    /// Save the report, the only file Doctor writes, and record the outcome in
-    /// the section called `section`. `required` makes a failed write a failure.
-    pub fn save(&mut self, path: &Path, required: bool, section: &str) {
-        self.record_save(
-            section,
-            CheckStatus::Pass,
-            format!("doctor.log is intentionally written at {}", path.display()),
-        );
-        if let Err(error) = write_report(path, &self.render_text()) {
-            let status = if required {
-                CheckStatus::Fail
-            } else {
-                CheckStatus::Warn
-            };
-            self.record_save(
-                section,
-                status,
-                format!("doctor.log could not be written: {error}"),
-            );
-        }
-    }
-
-    fn record_save(&mut self, name: &str, status: CheckStatus, message: String) {
-        if let Some(section) = self
-            .sections
-            .iter_mut()
-            .find(|section| section.name == name)
-        {
-            section
-                .checks
-                .retain(|check| !check.message.starts_with("doctor.log"));
-            section.push(status, message);
-        }
-    }
-}
-
-fn write_report(path: &Path, text: &str) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid report path"))?;
-    Directory::open(parent)?.write(name, text.as_bytes())?;
-    Ok(())
 }

@@ -8,9 +8,7 @@ mod cli;
 
 use std::io::Write as _;
 
-use cli::{
-    ParseOutcome, parse_args_from, print_help, relaunch_intent_for_parse_result, safe_cleanup,
-};
+use cli::{ParseOutcome, parse_args_from, print_help, safe_cleanup};
 
 const BLOCKING_TASK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -18,20 +16,6 @@ const BLOCKING_TASK_GRACE: std::time::Duration = std::time::Duration::from_secs(
 
 fn main() -> std::process::ExitCode {
     let parsed_args = parse_args_from(std::env::args_os().skip(1));
-
-    // ── Terminal auto-launcher ────────────────────────────────────────────────
-    // Must happen before startup side effects. Relaunch is only attempted for
-    // the narrow detached-interactive case; help/version/headless/invalid
-    // invocations stay in the current process.
-    if rusthost::terminal::maybe_relaunch(relaunch_intent_for_parse_result(&parsed_args)) {
-        return std::process::ExitCode::SUCCESS;
-    }
-
-    // Install ring as the process-wide rustls provider before anything uses TLS.
-    // Arti also compiles aws-lc-rs in, and with two providers rustls panics on
-    // first use unless one was chosen. `Err` means one is already installed,
-    // which is just as good.
-    let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Parse arguments before starting the async runtime so that --help and
     // --version never pay the runtime-construction cost.

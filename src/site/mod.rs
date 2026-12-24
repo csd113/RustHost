@@ -18,7 +18,7 @@ use crate::{
 pub use error_page::CustomErrorPage;
 pub use favicon::FaviconConfig;
 
-/// Immutable routing state shared by HTTP, HTTPS and Tor ingress.
+/// Immutable routing state shared by HTTP and HTTPS.
 ///
 /// Configuration itself remains restart-only. The underlying site files must
 /// remain present for in-flight requests; this is not a filesystem snapshot.
@@ -69,7 +69,6 @@ impl SiteSnapshot {
             favicon: Arc::new(FaviconConfig {
                 path: canonical_root.join(&config.site.favicon),
                 site_root: Arc::clone(&canonical_root),
-                enable_png: config.site.enable_png_favicon,
             }),
             canonical_root,
             error_404_page: error_404_page?,

@@ -50,24 +50,11 @@ index_file = "index.html"
 # /favicon.ico serves this file by default.
 favicon = "favicon.ico"
 
-# Enable /favicon.png support. Leave false unless you set favicon to a .png file.
-enable_png_favicon = false
-
 # Show directory listing instead of index_file.
 enable_directory_listing = false
 
 # Seconds between background site rescans. Zero disables scheduled rescans.
 rescan_interval_secs = 0
-
-# ─── [tor] ────────────────────────────────────────────────────────────────────
-
-[tor]
-# Enable built-in Tor onion service (Arti client, no external binary needed).
-# Enabled by default so the local site also comes up on Tor immediately.
-enabled = true
-
-# Grace period for active Tor streams during shutdown.
-shutdown_grace_secs = 5
 
 # ─── [logging] ────────────────────────────────────────────────────────────────
 
@@ -78,9 +65,6 @@ level = "info"
 
 # Log file relative to ./rusthost-data/
 file = "runtime/logs/rusthost.log"
-
-# Legacy compatibility only: third-party records are always suppressed.
-filter_dependencies = true
 
 # ─── [console] ────────────────────────────────────────────────────────────────
 

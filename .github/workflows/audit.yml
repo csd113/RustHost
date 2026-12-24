@@ -39,7 +39,6 @@ jobs:
       - run: cargo deny --locked check advisories bans licenses sources
 
   # Every Cargo.lock entry, including optional crates that are never compiled.
-  # CONTRIBUTING.md explains the open upstream findings; none is hidden here.
   audit:
     name: Full lockfile (cargo-audit)
     if: github.event_name != 'pull_request'

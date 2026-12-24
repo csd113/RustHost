@@ -49,15 +49,11 @@ pub enum FaviconResolution {
 pub struct FaviconConfig {
     pub path: PathBuf,
     pub site_root: Arc<Path>,
-    pub enable_png: bool,
 }
 
 impl FaviconConfig {
     /// Find the file answering a request for `kind`. Blocking.
     pub fn resolve(&self, kind: FaviconKind) -> FaviconResolution {
-        if kind == FaviconKind::Png && !self.enable_png {
-            return FaviconResolution::NotFound;
-        }
         let resolved = match self.path.canonicalize() {
             Ok(path) => path,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {

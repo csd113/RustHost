@@ -67,9 +67,6 @@ const fn default_max_connections_per_ip() -> u32 {
 const fn default_shutdown_grace_secs() -> u64 {
     30
 }
-const fn default_tor_shutdown_grace_secs() -> u64 {
-    5
-}
 const fn default_true() -> bool {
     true
 }
@@ -132,8 +129,7 @@ fn default_instance_name() -> String {
 /// The default is `off` so pages render correctly out of the box.
 /// Tighten once you know which external origins your site actually needs.
 ///
-/// **Tor note:** `Referrer-Policy: no-referrer` is always sent regardless of
-/// this setting, preventing the `.onion` address from leaking to third parties.
+/// `Referrer-Policy: no-referrer` is always sent regardless of this setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CspLevel {
@@ -180,6 +176,7 @@ impl CspLevel {
 /// All fields default to off/safe values so existing configs with no `[tls]`
 /// section continue to work identically (`TlsConfig::default()` → HTTP-only).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -189,9 +186,6 @@ pub struct TlsConfig {
     pub redirect_http: bool,
     #[serde(default = "default_http_port")]
     pub http_port: NonZeroU16,
-    /// Accepted so that settings written by older versions still load.
-    #[serde(default)]
-    pub acme: Option<RetiredAcme>,
     pub manual_cert: Option<ManualCertConfig>,
 }
 impl Default for TlsConfig {
@@ -201,20 +195,9 @@ impl Default for TlsConfig {
             port: default_https_port(),
             redirect_http: false,
             http_port: default_http_port(),
-            acme: None,
             manual_cert: None,
         }
     }
-}
-
-/// The `[tls.acme]` section of versions that issued certificates themselves.
-///
-/// Only `enabled` still matters: it tells an operator who relied on automatic
-/// certificates apart from one who never changed the generated section.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct RetiredAcme {
-    #[serde(default)]
-    pub enabled: bool,
 }
 
 /// Paths to a manually-managed certificate chain and private key
@@ -222,6 +205,7 @@ pub struct RetiredAcme {
 ///
 /// Both paths are resolved relative to the data directory at runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManualCertConfig {
     pub cert_path: String,
     pub key_path: String,
@@ -253,7 +237,6 @@ pub struct RedirectRule {
 pub struct Config {
     pub server: ServerConfig,
     pub site: SiteConfig,
-    pub tor: TorConfig,
     pub logging: LoggingConfig,
     pub console: ConsoleConfig,
     pub identity: IdentityConfig,
@@ -311,26 +294,10 @@ pub struct ServerConfig {
     /// Defaults to `"off"` — no CSP header, maximum browser compatibility.
     #[serde(default)]
     pub csp_level: CspLevel,
-
-    /// IPs trusted to set the `X-Forwarded-For` header. When `None` or empty,
-    /// the header is ignored and the TCP peer address is always used for
-    /// rate-limiting and logging. This is the safe default for direct-edge
-    /// deployments; set it only when running behind a known reverse proxy.
-    ///
-    /// Example `settings.toml` entry:
-    /// ```toml
-    /// trusted_proxies = ["127.0.0.1", "::1"]
-    /// ```
-    #[serde(default)]
-    pub trusted_proxies: Option<Vec<IpAddr>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Site config carries independent operator toggles parsed directly from settings.toml."
-)]
 pub struct SiteConfig {
     #[serde(default = "default_site_directory")]
     pub directory: String,
@@ -345,13 +312,6 @@ pub struct SiteConfig {
     /// `/favicon.ico`.
     #[serde(default = "default_favicon_path")]
     pub favicon: String,
-
-    /// Allow serving PNG favicons from `/favicon.png`.
-    ///
-    /// Disabled by default so the conventional `/favicon.ico` remains the
-    /// only automatically-supported favicon endpoint unless explicitly opted in.
-    #[serde(default)]
-    pub enable_png_favicon: bool,
 
     #[serde(default)]
     pub enable_directory_listing: bool,
@@ -388,20 +348,6 @@ pub struct SiteConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TorConfig {
-    /// Master on/off switch. When `false`, Tor is never started and the
-    /// onion address section of the dashboard is hidden.
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-
-    /// Maximum time to allow active onion-service streams to drain during
-    /// graceful shutdown before remaining tasks are aborted.
-    #[serde(default = "default_tor_shutdown_grace_secs")]
-    pub shutdown_grace_secs: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -413,11 +359,6 @@ pub struct LoggingConfig {
 
     #[serde(default = "default_logging_file")]
     pub file: String,
-
-    /// Legacy setting accepted for compatibility. Dependency records are always
-    /// suppressed because they may contain visitor or network identifiers.
-    #[serde(default = "default_true")]
-    pub filter_dependencies: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -453,13 +394,11 @@ impl Default for Config {
                 max_connections_per_ip: default_max_connections_per_ip(),
                 shutdown_grace_secs: default_shutdown_grace_secs(),
                 csp_level: CspLevel::Off,
-                trusted_proxies: None,
             },
             site: SiteConfig {
                 directory: default_site_directory(),
                 index_file: default_index_file(),
                 favicon: default_favicon_path(),
-                enable_png_favicon: false,
                 enable_directory_listing: false,
                 rescan_interval_secs: 0,
                 expose_dotfiles: false,
@@ -467,15 +406,10 @@ impl Default for Config {
                 error_404: None,
                 error_503: None,
             },
-            tor: TorConfig {
-                enabled: default_true(),
-                shutdown_grace_secs: default_tor_shutdown_grace_secs(),
-            },
             logging: LoggingConfig {
                 enabled: default_true(),
                 level: default_logging_level(),
                 file: default_logging_file(),
-                filter_dependencies: true,
             },
             console: ConsoleConfig {
                 interactive: default_true(),

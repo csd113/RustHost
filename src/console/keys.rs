@@ -1,7 +1,7 @@
 //! What each key means on each screen.
 
 use super::{
-    pages::{Page, tor::TorAction},
+    pages::Page,
     reports::ReportRequest,
     state::{ConsoleState, Screen},
 };
@@ -10,10 +10,7 @@ use super::{
 pub enum KeyEvent {
     Help,
     Menu,
-    CopyDiagnostics,
     Reload,
-    ClearStatus,
-    RunDoctorDeep,
     Open,
     ToggleLogs,
     NavigateUp,
@@ -43,7 +40,7 @@ pub enum Action {
 
 impl ConsoleState {
     /// Apply one key. Never blocks: slow work is returned as an [`Action`].
-    pub fn handle_key(&mut self, key: KeyEvent, onion: Option<&str>) -> Action {
+    pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         if self.screen == Screen::ShuttingDown {
             return Action::None;
         }
@@ -53,7 +50,7 @@ impl ConsoleState {
             _ => {}
         }
         if let Screen::Page(page) = self.screen
-            && let Some(action) = self.handle_page_key(page, key, onion)
+            && let Some(action) = self.handle_page_key(page, key)
         {
             return action;
         }
@@ -114,11 +111,10 @@ impl ConsoleState {
         };
         let missing = match page {
             Page::Doctor => self.doctor.report.is_none(),
-            Page::Diagnostics => self.diagnostics.report.is_none(),
             Page::Network => self.network.is_none(),
             Page::Site => self.site.report.is_none(),
             Page::Settings => self.settings.favicon.is_none(),
-            Page::Home | Page::Logs | Page::Tor | Page::Help => false,
+            Page::Home | Page::Logs | Page::Help => false,
         };
         ReportRequest::for_page(page)
             .filter(|_| missing)
@@ -126,78 +122,25 @@ impl ConsoleState {
     }
 
     /// `None` means the page does not use this key.
-    fn handle_page_key(
-        &mut self,
-        page: Page,
-        key: KeyEvent,
-        onion: Option<&str>,
-    ) -> Option<Action> {
+    fn handle_page_key(&mut self, page: Page, key: KeyEvent) -> Option<Action> {
         if key == KeyEvent::Reload {
             // Pages without a report have nothing to refresh, and [R] there
             // must not reload the site behind the operator's back.
-            return Some(
-                ReportRequest::for_page(page).map_or(Action::None, |request| {
-                    if page == Page::Diagnostics {
-                        self.diagnostics.status = Some("Refreshing…".to_owned());
-                    }
-                    Action::Collect(request)
-                }),
-            );
+            return Some(ReportRequest::for_page(page).map_or(Action::None, Action::Collect));
         }
         match (page, key) {
             (Page::Doctor, KeyEvent::NavigateUp) => self.doctor.up(),
             (Page::Doctor, KeyEvent::NavigateDown) => self.doctor.down(),
             (Page::Doctor, KeyEvent::OpenSelected) => self.doctor.toggle_section(),
-            (Page::Doctor, KeyEvent::RunDoctorDeep) => {
-                return Some(Action::Collect(ReportRequest::DeepDoctor));
-            }
-            (Page::Diagnostics, KeyEvent::CopyDiagnostics) => {
-                self.diagnostics.status = Some(
-                    "Clipboard support unavailable; select and copy the diagnostics text."
-                        .to_owned(),
-                );
-            }
-            (Page::Diagnostics, KeyEvent::ClearStatus) => self.diagnostics.status = None,
-            (Page::Tor, KeyEvent::NavigateUp) => self.tor.selected.up(TorAction::ALL.len()),
-            (Page::Tor, KeyEvent::NavigateDown) => self.tor.selected.down(TorAction::ALL.len()),
-            (Page::Tor, KeyEvent::OpenSelected) => return Some(self.run_tor_action(onion)),
             (Page::Site, KeyEvent::NavigateUp) => self.site.viewport.up(),
             (Page::Site, KeyEvent::NavigateDown) => self.site.viewport.down(),
             (Page::Settings, KeyEvent::NavigateUp) => self.settings.viewport.up(),
             (Page::Settings, KeyEvent::NavigateDown) => self.settings.viewport.down(),
-            (Page::Settings, KeyEvent::CopyDiagnostics) => {
-                return Some(Action::Collect(ReportRequest::SettingsDiagnostics));
-            }
             (Page::Help, KeyEvent::NavigateUp) => self.help.up(),
             (Page::Help, KeyEvent::NavigateDown) => self.help.down(),
             (Page::Help, KeyEvent::OpenSelected) => self.help.open_selected(),
             _ => return None,
         }
         Some(Action::None)
-    }
-
-    fn run_tor_action(&mut self, onion: Option<&str>) -> Action {
-        match self.tor.selected_action() {
-            TorAction::Restart => {
-                self.tor.status = Some("Restart Tor: not supported yet".to_owned());
-            }
-            TorAction::CopyOnion => {
-                self.tor.status = Some(onion.map_or_else(
-                    || "No onion address is available to copy.".to_owned(),
-                    |onion| {
-                        format!(
-                            "Clipboard support unavailable; onion address remains visible: {onion}"
-                        )
-                    },
-                ));
-            }
-            TorAction::Diagnostics => {
-                self.screen = Screen::Page(Page::Diagnostics);
-                return Action::Collect(ReportRequest::Diagnostics);
-            }
-            TorAction::Explain => self.tor.show_details = true,
-            TorAction::Back => self.screen = Screen::Menu,
-        }
-        Action::None
     }
 }
