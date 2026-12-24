@@ -1,7 +1,12 @@
 //! The program inside every test package. What it does follows from the
 //! manifest it was packaged with, so one program serves as many plugins.
 
-use std::{error::Error, fs, path::Path, time::Duration};
+use std::{
+    error::Error,
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use rusthost_package::manifest::PluginManifest;
 use rusthost_plugin::{
@@ -57,6 +62,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 reply.send::<Value>().map(|reply| reply.result)
             }),
             Some("copy") => plugin.job(id, copy),
+            Some("work") => plugin.job(id, |call: &Call, args| work(call, &args)),
             Some("break") => plugin.job(id, break_off),
             Some("convert") => plugin.job(id, move |call, args| convert(call, &args, &first)),
             Some("watch") => plugin.service(id, watch),
@@ -90,6 +96,30 @@ fn copy(call: &Call, args: Amount) -> Result<Amount, CallError> {
     let text = fs::read_to_string(input.path).map_err(failed)?;
     fs::write(output, text.to_uppercase()).map_err(failed)?;
     Ok(args)
+}
+
+/// Keep as many threads busy as the operator allows, for `count` ticks, and
+/// tell how many there were.
+fn work(call: &Call, args: &Amount) -> Result<Amount, CallError> {
+    let end = Instant::now() + TICK * u32::try_from(args.count).map_err(failed)?;
+    call.progress("working", None);
+    let count = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..call.worker_threads())
+            .map(|_| {
+                scope.spawn(|| {
+                    while Instant::now() < end && call.check_cancelled().is_ok() {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| u64::from(thread.join().is_ok()))
+            .sum()
+    });
+    call.check_cancelled()?;
+    Ok(Amount { count })
 }
 
 /// Crash with half of the output written.

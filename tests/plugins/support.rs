@@ -71,6 +71,10 @@ impl Package {
         for name in operations {
             let (kind, result) = match *name {
                 "watch" => ("service", "status = \"schemas/status.json\""),
+                "work" => (
+                    "job",
+                    "params = \"schemas/amount.json\"\nresult = \"schemas/amount.json\"",
+                ),
                 "copy" | "convert" | "break" => (
                     "job",
                     "params = \"schemas/amount.json\"\nresult = \"schemas/amount.json\"\n\

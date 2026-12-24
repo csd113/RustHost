@@ -231,6 +231,50 @@ fn an_instance_keeps_serving_whatever_its_plugins_do() -> TestResult {
     Ok(())
 }
 
+/// Detects a limit of the operator that does not reach a plugin with several
+/// threads, or that lets more jobs start than it allows.
+#[test]
+fn an_operator_limits_threads_and_jobs() -> TestResult {
+    let scratch = Scratch::new("")?;
+    scratch.write("data/site/index.html", "the start page")?;
+    let busy = scratch.build(&Package::new("busy", "0.1.0", &["work"]))?;
+    let instance = Instance::start(&scratch)?;
+    scratch.ok(&install_all(&[&busy]))?;
+
+    let limit = |limit: &str| scratch.ok(&["plugin", "settings", "busy", "--set", limit]);
+    for threads in ["1", "3"] {
+        limit(&format!("limits.worker_threads={threads}"))?;
+        let answer = scratch.json(&["plugin", "call", "busy.work", "--args", "{\"count\":1}"])?;
+        assert_eq!(answer.text("/data/result/count"), threads);
+    }
+    limit("limits.worker_threads=1")?;
+    for (allowed, expected) in [("1", (1, 1)), ("2", (2, 0))] {
+        limit(&format!("limits.max_concurrent_jobs={allowed}"))?;
+        let work = ["plugin", "call", "busy.work", "--args", "{\"count\":3000}"];
+        let calls = [scratch.spawn(&work)?, scratch.spawn(&work)?];
+        let jobs = scratch.wait_for(&["job", "list"], |jobs| {
+            let jobs = jobs.list("/data");
+            let count = |state| {
+                jobs.iter()
+                    .filter(|job| job.text("/state") == state)
+                    .count()
+            };
+            (count("running"), count("queued")) == expected
+        })?;
+        assert_eq!(instance.get("/")?, "the start page");
+        for job in jobs.list("/data") {
+            if ["running", "queued"].contains(&job.text("/state").as_str()) {
+                scratch.ok(&["job", "cancel", &job.text("/id")])?;
+            }
+        }
+        for call in calls {
+            let output = call.wait_with_output()?;
+            assert!(String::from_utf8_lossy(&output.stderr).contains("[cancelled]"));
+        }
+    }
+    Ok(())
+}
+
 /// Detects updates that come from the wrong publisher or with the wrong
 /// content, lose the operator's data, or leave a broken version behind.
 #[test]
