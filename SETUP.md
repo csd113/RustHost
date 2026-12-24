@@ -136,7 +136,7 @@ Release images are published to `ghcr.io/csd113/rusthost` for Linux AMD64 and AR
 docker run -d --name rusthost --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -v rusthost-data:/data \
-  ghcr.io/csd113/rusthost:1.2.0
+  ghcr.io/csd113/rusthost:1.2.1
 ```
 
 Open `http://127.0.0.1:8080`. The named volume keeps settings, site files, TLS state, and the Tor identity across container replacements. Container defaults are headless, bind internally to `0.0.0.0:8080`, and enable Tor. The host port above accepts local HTTP connections only; onion access is still enabled.
