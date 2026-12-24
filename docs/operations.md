@@ -90,7 +90,7 @@ HTTP supports GET, HEAD, and OPTIONS. Compression respects encoding negotiation;
 | Site scan | 64 directory levels, one million entries, 4,096 pending directories; unreadable entries reject the scan |
 | Directory listing | At most 512 entries |
 | Unique visitors | At most 65,536 in-memory hashes; `65536+` is a lifetime lower bound; identifiers are not persisted |
-| Logs | File writes stop at 100 MiB if rotation fails; periodic rotation attempts continue |
+| Logs | Rotated at 100 MiB with five backups. If rotation or writing fails, lines are dropped, retried about once a second, and reported on standard error and in the console log view |
 | Access logs / display / key input | Bounded queues of 4,096 records / 1,000 messages / 64 keys |
 | Manual TLS files and ACME cache objects | At most 1 MiB each |
 

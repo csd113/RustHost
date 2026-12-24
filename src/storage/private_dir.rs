@@ -1,6 +1,6 @@
 //! Directories holding key material, readable only by the current account.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 use crate::platform::windows_identity::current_windows_identity;
@@ -41,8 +41,13 @@ pub fn is_symlink_refusal(error: &std::io::Error) -> bool {
 /// call to `SetNamedSecurityInfoW` via the `windows-sys` crate. That
 /// eliminates the subprocess entirely and removes all injection surface.
 pub async fn ensure_private_dir(path: PathBuf) -> std::io::Result<PathBuf> {
-    let path = tokio::task::spawn_blocking(move || ensure_directory_chain(path)).await??;
-    // Recheck the leaf without yielding before chmod or launching icacls.
+    // Blocking file and process work must not hold up local requests.
+    tokio::task::spawn_blocking(move || create_private_dir(path)).await?
+}
+
+fn create_private_dir(path: PathBuf) -> std::io::Result<PathBuf> {
+    let path = ensure_directory_chain(path)?;
+    // Recheck the leaf right before changing its permissions.
     let ft = std::fs::symlink_metadata(&path)?.file_type();
     if ft.is_symlink() || !ft.is_dir() {
         return Err(std::io::Error::new(
@@ -54,16 +59,39 @@ pub async fn ensure_private_dir(path: PathBuf) -> std::io::Result<PathBuf> {
         ));
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
-    }
-
-    #[cfg(windows)]
-    harden_windows_permissions(&path).await?;
-
+    restrict_to_owner(&path)?;
     Ok(path)
+}
+
+/// Make an existing directory accessible only to the current account.
+#[cfg(unix)]
+pub fn restrict_to_owner(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+}
+
+/// Make an existing directory accessible only to the current account.
+#[cfg(windows)]
+pub fn restrict_to_owner(directory: &Path) -> std::io::Result<()> {
+    let (userdomain, username) = current_windows_identity()?;
+    // One argument, no shell: names with spaces need no quoting here.
+    let grant = format!("{userdomain}\\{username}:(OI)(CI)F");
+    let status = crate::platform::process::run_bounded(
+        std::process::Command::new("icacls").arg(directory).args([
+            "/inheritance:r",
+            "/grant:r",
+            &grant,
+        ]),
+        std::time::Duration::from_secs(5),
+    )?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "icacls failed (exit {:?})",
+            status.code()
+        )))
+    }
 }
 
 fn ensure_directory_chain(path: PathBuf) -> std::io::Result<PathBuf> {
@@ -78,7 +106,7 @@ fn ensure_directory_chain(path: PathBuf) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-fn ensure_real_directory(path: &std::path::Path) -> std::io::Result<()> {
+fn ensure_real_directory(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             let file_type = meta.file_type();
@@ -102,7 +130,7 @@ fn ensure_real_directory(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn create_single_directory(path: &std::path::Path) -> std::io::Result<()> {
+fn create_single_directory(path: &Path) -> std::io::Result<()> {
     use std::fs::DirBuilder;
     use std::os::unix::fs::DirBuilderExt as _;
 
@@ -114,45 +142,10 @@ fn create_single_directory(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn create_single_directory(path: &std::path::Path) -> std::io::Result<()> {
+fn create_single_directory(path: &Path) -> std::io::Result<()> {
     match std::fs::create_dir(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => ensure_real_directory(path),
         Err(err) => Err(err),
     }
-}
-
-#[cfg(windows)]
-async fn harden_windows_permissions(path: &std::path::Path) -> std::io::Result<()> {
-    use std::{process::Stdio, time::Duration};
-
-    let (userdomain, username) = current_windows_identity(&[])?;
-    let grant_arg = format!("{userdomain}\\{username}:(OI)(CI)F");
-
-    // Let the runtime serve local requests while Windows applies the ACL.
-    // Cancellation at the service deadline must also terminate the helper.
-    let mut child = tokio::process::Command::new("icacls")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &grant_arg])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let Ok(status) = tokio::time::timeout(Duration::from_secs(5), child.wait()).await else {
-        let _ = child.kill().await;
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "icacls timed out",
-        ));
-    };
-    let status = status?;
-    if !status.success() {
-        return Err(std::io::Error::other(format!(
-            "icacls failed (exit {:?})",
-            status.code()
-        )));
-    }
-
-    Ok(())
 }

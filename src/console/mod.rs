@@ -33,6 +33,7 @@ use tokio::{
 use crate::{
     AppError, Result,
     config::Config,
+    logging,
     runtime::{metrics::SharedMetrics, status::RuntimeState},
     server::listeners::ListenerContext,
 };
@@ -123,6 +124,7 @@ fn enter_terminal() -> Result<()> {
         .map_err(|e| AppError::Console(format!("Failed to enable raw mode: {e}")))?;
     // Set before any escape sequence so every later failure is cleaned up.
     RAW_MODE_ACTIVE.store(true, Ordering::SeqCst);
+    logging::set_terminal_in_use(true);
     execute!(
         stdout(),
         terminal::EnterAlternateScreen,
@@ -217,5 +219,6 @@ pub fn cleanup() {
         let _ = execute!(stdout(), cursor::Show, terminal::LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
         let _ = writeln!(stdout());
+        logging::set_terminal_in_use(false);
     }
 }

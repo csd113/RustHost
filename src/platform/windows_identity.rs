@@ -2,10 +2,7 @@
 use std::io;
 
 #[cfg(windows)]
-pub fn validate_windows_identity_name_component(
-    s: &str,
-    extra_disallowed: &[char],
-) -> io::Result<()> {
+fn validate_windows_identity_name_component(s: &str) -> io::Result<()> {
     if s.is_empty() || s.len() > 256 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -37,7 +34,6 @@ pub fn validate_windows_identity_name_component(
                     | '('
                     | ')'
             )
-            || extra_disallowed.contains(&c)
     });
     if has_bad_char {
         return Err(io::Error::new(
@@ -50,7 +46,7 @@ pub fn validate_windows_identity_name_component(
 }
 
 #[cfg(windows)]
-pub fn current_windows_identity(extra_disallowed: &[char]) -> io::Result<(String, String)> {
+pub fn current_windows_identity() -> io::Result<(String, String)> {
     let username = std::env::var("USERNAME").map_err(|e| {
         io::Error::other(format!("USERNAME environment variable not available: {e}"))
     })?;
@@ -60,8 +56,8 @@ pub fn current_windows_identity(extra_disallowed: &[char]) -> io::Result<(String
         ))
     })?;
 
-    validate_windows_identity_name_component(&username, extra_disallowed)?;
-    validate_windows_identity_name_component(&userdomain, extra_disallowed)?;
+    validate_windows_identity_name_component(&username)?;
+    validate_windows_identity_name_component(&userdomain)?;
 
     Ok((userdomain, username))
 }
