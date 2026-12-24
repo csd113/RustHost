@@ -145,7 +145,7 @@ fn an_instance_keeps_serving_whatever_its_plugins_do() -> TestResult {
     scratch.write("data/site/index.html", "the start page")?;
     let watcher = Package::new("watcher", "0.1.0", &["watch", "bops", "crash"]).persistent();
     let watcher = scratch.build(&watcher)?;
-    let one = scratch.build(&Package::new("one", "0.1.0", &["copy"]))?;
+    let one = scratch.build(&Package::new("one", "0.1.0", &["copy", "break"]))?;
     let two = scratch.build(&Package::new("two", "0.1.0", &["copy"]))?;
     let mut instance = Instance::start(&scratch)?;
     scratch.ok(&[&["plugin", "install", &watcher, &one, &two][..], &UNSIGNED].concat())?;
@@ -167,9 +167,25 @@ fn an_instance_keeps_serving_whatever_its_plugins_do() -> TestResult {
     page("the start page")?;
     scratch.ok(&["plugin", "call", "watcher.bops"])?;
 
-    // Two plugins work at the same time, and everything else still answers.
+    // A crashed job fails, leaves no files and is not repeated.
     let input = format!("source={}", scratch.write("note.txt", "small text")?);
     let out = scratch.path("results");
+    let broken = ["plugin", "call", "one.break", "--input", &input, "--out"];
+    scratch.refused(&[&broken[..], &[&out]].concat(), "[plugin-crashed]")?;
+    assert!(!Path::new(&out).join("copy.txt").exists());
+    let jobs = scratch.json(&["job", "list"])?;
+    let states: Vec<String> = jobs
+        .list("/data")
+        .iter()
+        .map(|job| job.text("/state"))
+        .collect();
+    assert_eq!(states, ["failed"]);
+    let left = std::fs::read_dir(scratch.path("data/runtime/jobs"))?;
+    assert_eq!(left.count(), 0);
+    let shown = scratch.json(&["plugin", "show", "one"])?;
+    assert_eq!(shown.text("/data/plugin/state"), "idle");
+
+    // Two plugins work at the same time, and everything else still answers.
     let long = |operation: &str| {
         let args = [
             "plugin",
@@ -292,6 +308,17 @@ fn a_signed_catalogue_installs_and_updates() -> TestResult {
     scratch.refused(&check, "older")?;
     runs("0.2.0")?;
 
+    // What a plugin needs is shown first, and then comes from the same source.
+    let user = Package::new("user", "0.1.0", &["relay"]).needs("helper", &["bops"]);
+    host.publish(&scratch.build(&user)?, 4, &key)?;
+    let helper = Package::new("helper", "0.1.0", &["bops"]);
+    host.publish(&scratch.build(&helper)?, 5, &key)?;
+    scratch.ok(&check)?;
+    scratch.refused(&["plugin", "install", "user"], "helper")?;
+    scratch.refused(&["plugin", "call", "helper.bops"], "[not-installed]")?;
+    scratch.ok(&["plugin", "install", "user", "--yes"])?;
+    scratch.ok(&["plugin", "call", "user.relay"])?;
+
     // The publisher moves to a new key, which counts once the operator says so.
     // Packages under the old key leave the catalogue.
     let site = Path::new(&broken).parent().ok_or("no folder")?;
@@ -302,11 +329,11 @@ fn a_signed_catalogue_installs_and_updates() -> TestResult {
         }
     }
     let moved = scratch.build(&Package::new("thing", "0.5.0", &["bops"]))?;
-    host.publish(&moved, 4, &stranger)?;
+    host.publish(&moved, 6, &stranger)?;
     scratch.refused(&check, "test")?;
     scratch.ok(&["source", "change-key", "test", "--key", &other, "--yes"])?;
     scratch.ok(&check)?;
-    scratch.ok(&["plugin", "update", "--yes"])?;
+    scratch.ok(&["plugin", "update", "thing", "--yes"])?;
     runs("0.5.0")?;
 
     // Nothing signed with a revoked key is accepted. What is installed stays.

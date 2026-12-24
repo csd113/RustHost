@@ -57,6 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 reply.send::<Value>().map(|reply| reply.result)
             }),
             Some("copy") => plugin.job(id, copy),
+            Some("break") => plugin.job(id, break_off),
             Some("convert") => plugin.job(id, move |call, args| convert(call, &args, &first)),
             Some("watch") => plugin.service(id, watch),
             _ => return Err(format!("{id} has no behaviour in this fixture").into()),
@@ -89,6 +90,13 @@ fn copy(call: &Call, args: Amount) -> Result<Amount, CallError> {
     let text = fs::read_to_string(input.path).map_err(failed)?;
     fs::write(output, text.to_uppercase()).map_err(failed)?;
     Ok(args)
+}
+
+/// Crash with half of the output written.
+fn break_off(call: &Call, _: Amount) -> Result<Amount, CallError> {
+    let output = call.output("copy", "copy.txt", "text/plain")?;
+    fs::write(output, "half").map_err(failed)?;
+    std::process::abort()
 }
 
 /// Let another plugin do the work, and deliver its file.
