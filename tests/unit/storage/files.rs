@@ -7,6 +7,8 @@ use crate::test_support::TestSite;
 fn defaults_never_replace_a_file_or_leave_helpers() -> std::io::Result<()> {
     let dir = TestSite::new()?;
     let path = dir.path("index.html");
+    let staged = format!(".rusthost-new-{}.tmp", std::process::id());
+    dir.write(&staged, "left by a crash")?;
     publish_new(&path, b"default")?;
     std::fs::write(&path, "edited")?;
     publish_new(&path, b"default")?;

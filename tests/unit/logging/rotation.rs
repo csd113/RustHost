@@ -79,12 +79,28 @@ fn failed_rotation_keeps_backups_and_recovers_once() -> TestResult {
     );
     assert_eq!(fs::read_to_string(&path)?, "back\n");
 
-    // Now the active file cannot be moved because its name is gone, while the
-    // open handle still works.
-    let moved = dir.path("elsewhere");
-    fs::rename(&path, &moved)?;
+    // An active file that someone else moved is replaced, not rotated.
+    fs::rename(&path, dir.path("elsewhere"))?;
+    assert_eq!(log.write_line_at("too long", now), None);
+    assert_eq!(fs::read_to_string(&path)?, "too long\n");
+    assert_eq!(fs::read_to_string(log.backup(1))?, "active 1\n");
+    Ok(())
+}
+
+/// Detects a backup overwritten because the one after it could not be moved.
+#[test]
+fn a_backup_that_cannot_move_stops_the_rotation() -> TestResult {
+    let dir = TestSite::new()?;
+    let path = dir.write("app.log", "active 1\n")?;
+    let mut log = RotatingFile::with(LOG, &path, 10, open_private)?;
+    for n in 1..MAX_BACKUPS {
+        fs::write(log.backup(n), n.to_string())?;
+    }
+    // A directory with content cannot be replaced by a file.
+    fs::create_dir(log.backup(MAX_BACKUPS))?;
+    fs::write(log.backup(MAX_BACKUPS).join("kept"), "")?;
+    let mut now = Instant::now();
     for _ in 0..3 {
-        now = later(now, NOTICE_INTERVAL)?;
         let notice = log.write_line_at("too long", now);
         assert!(matches!(
             notice,
@@ -94,11 +110,12 @@ fn failed_rotation_keeps_backups_and_recovers_once() -> TestResult {
                 lost: _
             })
         ));
+        now = later(now, NOTICE_INTERVAL)?;
     }
-    assert!(!log.backup(1).exists());
-    assert_eq!(fs::read_to_string(log.backup(2))?, "active 1\n");
-    assert_eq!(fs::read_to_string(log.backup(3))?, "older\n");
-    assert!(!log.backup(4).exists());
+    for n in 1..MAX_BACKUPS {
+        assert_eq!(fs::read_to_string(log.backup(n))?, n.to_string());
+    }
+    assert_eq!(fs::read_to_string(&path)?, "active 1\n");
     Ok(())
 }
 

@@ -173,6 +173,12 @@ pub fn publish_new(path: &Path, contents: &[u8]) -> io::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     create_dir_all(parent)?;
     let staged = parent.join(format!(".rusthost-new-{}.tmp", std::process::id()));
+    let discard = || match std::fs::remove_file(&staged) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    // In a container a crashed run had the same process ID as this one.
+    discard()?;
     let published = (|| {
         let mut file = private_options().create_new(true).open(&staged)?;
         file.write_all(contents)?;
@@ -182,11 +188,9 @@ pub fn publish_new(path: &Path, contents: &[u8]) -> io::Result<()> {
             _ => Ok(()),
         }
     })();
-    let removed = match std::fs::remove_file(&staged) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    };
-    published.and(removed)?;
+    // Clean up even when publishing failed.
+    let discarded = discard();
+    published.and(discarded)?;
     #[cfg(unix)]
     sync_dir(parent)?;
     Ok(())

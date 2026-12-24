@@ -153,6 +153,11 @@ impl RotatingFile {
 
     /// Free the first backup slot and move the active file into it.
     fn move_to_backup(&mut self) -> io::Result<()> {
+        if !self.path.try_exists()? {
+            // Someone moved or deleted it, so there is nothing to rotate.
+            self.file = None;
+            return Ok(());
+        }
         // Without a free slot the last backup is replaced.
         let free = (1..MAX_BACKUPS)
             .find(|n| !self.backup(*n).exists())
