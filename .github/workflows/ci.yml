@@ -1,11 +1,16 @@
 name: CI
 
+# Validate each candidate once: on its pull request, then on main after merging.
+# Pushes to development branches do not start a second run for the same commit.
+# To check a development branch without an open pull request, run it manually:
+#   gh workflow run CI --ref <branch>
 on:
   pull_request:
-    branches: [main, master, dev]
+    branches: [main, master, dev, rusthost-engine-alpha-1]
   push:
-    branches: [main, master, dev]
+    branches: [main, master]
   merge_group:
+  workflow_dispatch:
 
 permissions:
   contents: read
