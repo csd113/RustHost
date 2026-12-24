@@ -94,15 +94,22 @@ jobs:
           }
           start
           docker exec rusthost-test test -d /data/runtime
-          docker exec rusthost-test cp /data/site/index.html /data/site/kept.html
+          docker exec rusthost-test sh -c "echo kept > /data/site/kept.html"
           settings=$(docker exec rusthost-test sha256sum /data/settings.toml)
           docker stop --time 40 rusthost-test
           [[ $(docker inspect --format "{{.State.ExitCode}}" rusthost-test) == 0 ]]
           docker rm rusthost-test
           # A replacement container must find the same volume untouched.
           start
-          docker exec rusthost-test test -f /data/site/kept.html
+          [[ $(curl --silent --fail http://127.0.0.1:8080/kept.html) == kept ]]
           [[ $(docker exec rusthost-test sha256sum /data/settings.toml) == "$settings" ]]
+          docker rm -f rusthost-test
+          # An empty bind mount must start with settings reachable from the host.
+          bind=$(mktemp -d)
+          chmod 777 "$bind"
+          docker run -d --name rusthost-test -p 127.0.0.1:8080:8080 -v "$bind:/data" rusthost:test
+          for _ in {1..60}; do ready && break; sleep 2; done
+          ready
       - name: Push image by digest
         id: push
         if: env.PUBLISH == 'true'

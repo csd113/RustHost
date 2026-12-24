@@ -24,6 +24,7 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 - `--config` and `--data-dir` print a warning when `--serve` makes them irrelevant.
 - Visitor-facing failures now use one policy. An unreadable directory listing or favicon gives the same status and custom error page as an unreadable file. Every request is counted once; 404 counts as a request, and other 4xx and 5xx responses count as errors.
 - First run no longer leaves lock files beside `settings.toml` or in `site/`.
+- A container started with an empty bind mount now uses settings that can be reached from the host. Before, it listened only inside the container.
 - Reorganize the source by responsibility and move tests to `tests/unit/`.
 
 ### Fixed

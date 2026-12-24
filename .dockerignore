@@ -6,3 +6,4 @@
 !src/**
 !docker/
 !docker/settings.toml
+!docker/entrypoint.sh

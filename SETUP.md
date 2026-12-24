@@ -134,7 +134,7 @@ docker run -d --name rusthost --restart unless-stopped \
 
 Open `http://127.0.0.1:8080`. The named volume keeps settings, site files, TLS state, and the Tor identity across container replacements. Container defaults are headless, bind internally to `0.0.0.0:8080`, and enable Tor. The host port above accepts local HTTP connections only; onion access is still enabled.
 
-Edit `/data/settings.toml`, populate `/data/site`, then restart. The process uses UID/GID `10001`. Bind-mounted directories must be writable by that identity and contain settings with `server.bind = "0.0.0.0"`. An empty bind mount hides the image's settings, so copy [`docker/settings.toml`](docker/settings.toml) into it first. Map an additional port if you enable HTTPS. The built-in health check requests HTTP `/ready` on port 8080; override it if you change ports or enable redirects.
+Edit `/data/settings.toml`, populate `/data/site`, then restart. The process uses UID/GID `10001`. A bind-mounted directory must be writable by that identity. An empty one receives [the container settings](docker/settings.toml) and a `site` folder on first start; if you supply your own `settings.toml`, set `server.bind = "0.0.0.0"`. Map an additional port if you enable HTTPS. The built-in health check requests HTTP `/ready` on port 8080; override it if you change ports or enable redirects.
 
 To build the image yourself, run `docker build -t rusthost:local .` from the source checkout.
 
