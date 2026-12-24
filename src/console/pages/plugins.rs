@@ -175,7 +175,8 @@ impl PluginsPage {
                         enable: true,
                         without: std::collections::BTreeSet::new(),
                         trust_unverified: true,
-                        reuse_data: true,
+                        // Only what the question below names.
+                        reuse_data: plan.items.iter().any(|item| item.foreign_data),
                     };
                     let request = Request::Commit(commit);
                     // These need an answer of their own.
@@ -186,7 +187,7 @@ impl PluginsPage {
                     if plan.items.iter().any(|item| item.foreign_data) {
                         doubts.push_str(
                             "A plugin would use settings and state that another \
-                             publisher's plugin left.\n",
+                             publisher's plugin may have left.\n",
                         );
                     }
                     if !doubts.is_empty() {

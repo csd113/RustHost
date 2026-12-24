@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, fmt::Write as _};
 
 use rusthost_package::{
-    manifest::{LimitKey, PluginManifest},
+    manifest::{Lifecycle, LimitKey, PluginManifest},
     plugin::PluginPackage,
     schema::{Apply, Kind, Schema},
 };
@@ -299,7 +299,7 @@ impl SettingsFile {
                     bounds.min.map(|min| limit.display(min)),
                     bounds.max.map(|max| limit.display(max)),
                 ),
-                needs_restart: false,
+                needs_restart: read_at_start(manifest, limit),
                 problem: problems.remove(&key),
                 key,
             }
@@ -361,11 +361,22 @@ impl SettingsFile {
     /// Whether going from `old` to `self` changes a value that a running
     /// plugin reads only when it starts.
     pub fn needs_restart(&self, old: &Self, package: &PluginPackage) -> bool {
-        properties(package).any(|(name, schema)| {
-            schema.hints.apply == Apply::Restart
-                && self.settings.get(name) != old.settings.get(name)
-        })
+        let manifest = &package.manifest;
+        let limits = LimitKey::ALL.into_iter().any(|key| {
+            read_at_start(manifest, key) && self.limit(manifest, key) != old.limit(manifest, key)
+        });
+        limits
+            || properties(package).any(|(name, schema)| {
+                schema.hints.apply == Apply::Restart
+                    && self.settings.get(name) != old.settings.get(name)
+            })
     }
+}
+
+/// Whether a running plugin may use the old value of a limit until it restarts.
+/// The host enforces the others itself. A service sets up its threads once.
+fn read_at_start(manifest: &PluginManifest, key: LimitKey) -> bool {
+    key == LimitKey::WorkerThreads && manifest.process.lifecycle == Lifecycle::Persistent
 }
 
 fn settings_schema(package: &PluginPackage) -> Option<&Schema> {

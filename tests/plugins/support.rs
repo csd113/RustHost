@@ -26,9 +26,10 @@ const AMOUNT: &str = r#"{"type":"object","additionalProperties":false,
 const ANSWER: &str = r#"{"type":"object","additionalProperties":false,
 "properties":{"bops":{"type":"integer"},"greeting":{"type":"string"},"version":{"type":"string"}}}"#;
 const STATUS: &str = r#"{"type":"object","additionalProperties":false,
-"properties":{"page":{"type":"string"}}}"#;
+"properties":{"page":{"type":"string"},"threads":{"type":"integer"}}}"#;
 const SETTINGS: &str = r#"{"type":"object","additionalProperties":false,
-"properties":{"greeting":{"type":"string","minLength":1,"default":"hello","title":"Greeting"}}}"#;
+"properties":{"greeting":{"type":"string","minLength":1,"default":"hello","title":"Greeting"},
+"pace":{"type":"integer","default":1,"title":"Pace","x-apply":"restart"}}}"#;
 
 /// Reads fields of a JSON answer. A missing field reads as empty.
 pub trait Field {
@@ -70,7 +71,7 @@ impl Package {
         let mut manifest = String::new();
         for name in operations {
             let (kind, result) = match *name {
-                "watch" => ("service", "status = \"schemas/status.json\""),
+                "watch" | "linger" | "quit" => ("service", "status = \"schemas/status.json\""),
                 "work" => (
                     "job",
                     "params = \"schemas/amount.json\"\nresult = \"schemas/amount.json\"",
@@ -352,6 +353,21 @@ impl Scratch {
         }
     }
 
+    /// Repeat a command until its text has the expected content.
+    pub fn wait_for_text(&self, arguments: &[&str], expected: &str) -> TestResult<String> {
+        let start = Instant::now();
+        loop {
+            let text = self.ok(arguments)?;
+            if text.contains(expected) {
+                return Ok(text);
+            }
+            if start.elapsed() > PATIENCE {
+                return Err(format!("{arguments:?} still prints {text}").into());
+            }
+            std::thread::sleep(RETRY);
+        }
+    }
+
     pub fn is_answering(&self, instance: &Instance) -> bool {
         instance.port == self.port && instance.get("/ready").is_ok()
     }
@@ -435,6 +451,24 @@ impl Instance {
             return Ok(body.to_owned());
         }
         Err(head.to_owned().into())
+    }
+
+    /// The body of an answer whose visitor reads a little, does nothing for
+    /// `pause`, and then reads the rest.
+    pub fn get_slowly(&self, path: &str, pause: Duration) -> TestResult<Vec<u8>> {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port))?;
+        stream.set_read_timeout(Some(PATIENCE))?;
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut answer = vec![0; 64 * 1024];
+        stream.read_exact(&mut answer)?;
+        std::thread::sleep(pause);
+        stream.read_to_end(&mut answer)?;
+        let head = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n");
+        let start = head.ok_or("no answer")?.saturating_add(4);
+        Ok(answer.split_off(start))
     }
 
     /// End the process without a chance to clean up.

@@ -16,6 +16,8 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 - **Plugins.** Optional native programs, packaged as `.rhp` files, can be installed, updated, configured and called from the command line and the console's new Plugins page, offline or from signed catalogues. Failed updates are undone, and a failing plugin does not affect the site. No official plugin has been released yet. See [operations](docs/operations.md#plugins).
 - The crates `rusthost-package`, with the packaging tool `rusthost-pack`, and `rusthost-plugin`, the plugin protocol and Rust SDK.
 - `[plugins]` and `[packages]` limits in `settings.toml`.
+- `[server] response_idle_secs`: how long a visitor may take nothing of a response, 60 seconds by default.
+- `plugin show` prints the status a persistent plugin reports and why it stopped, and saving `limits.worker_threads` of a persistent plugin says that it needs a restart.
 - Only one RustHost can use a data directory at a time. A second one stops with an explanation.
 
 ### Removed
@@ -37,6 +39,9 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 
 ### Fixed
 
+- Downloads are no longer cut off when a visitor pauses for more than five seconds, neither directly nor behind a plugin.
+- A passing shortage of file descriptors no longer ends the private connection between RustHost and a running plugin.
+- An unsigned plugin package no longer gets the settings, secrets and state of another unsigned package with the same ID unless you add `--reuse-data`.
 - A failed startup, or a stop request during startup, now stops every service that had started and releases its ports.
 - Tor failures after a working connection are retried within limits, and the console no longer shows an outdated onion address.
 - Log rotation counts the size of an existing file. A failed reopen no longer pushes out older backups, and lost lines are counted and reported at a limited rate.

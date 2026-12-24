@@ -312,7 +312,9 @@ impl Session {
             commit.trust_unverified = true;
         }
         if asks && foreign && !commit.reuse_data {
-            self.confirm("Let it use the settings and state another publisher's plugin left?")?;
+            self.confirm(
+                "Let it use settings and state that another publisher's plugin may have left?",
+            )?;
             commit.reuse_data = true;
         }
         self.confirm("Allow all of this and install?")?;

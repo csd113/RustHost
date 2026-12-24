@@ -27,7 +27,7 @@ Start with the generated `settings.toml`. The required top-level sections are `[
 
 | Section | Settings |
 | --- | --- |
-| `server` | `bind`, `port`, `auto_port_fallback`, `open_browser_on_start`, `max_connections`, `max_connections_per_ip`, `shutdown_grace_secs`, `csp_level` |
+| `server` | `bind`, `port`, `auto_port_fallback`, `open_browser_on_start`, `max_connections`, `max_connections_per_ip`, `shutdown_grace_secs`, `response_idle_secs`, `csp_level` |
 | `site` | `directory`, `index_file`, `favicon`, `enable_directory_listing`, `rescan_interval_secs`, `expose_dotfiles`, `spa_routing`, `error_404`, `error_503` |
 | `logging` | `enabled`, `level`, `file` |
 | `console` | `interactive`, `refresh_rate_ms`, `show_timestamps` |
@@ -85,11 +85,12 @@ rusthost-engine plugin disable thing
 | --- | --- |
 | Offline packages | `plugin install` takes one or more `.rhp` files, in any order. Files in `plugins/` are listed as found, never installed on their own |
 | Sources | `source add <owner/repo> --key <public key>` adds a publisher's signed catalogue. Compare the key with one from the publisher directly. RustHost contacts a source only for `plugin check-updates` and downloads |
-| Unsigned packages | Need `--trust-unverified`, or a separate yes when asked. `--yes` does not cover it |
+| Unsigned packages | Need `--trust-unverified`, or a separate yes when asked. `--yes` does not cover it. Without a signature, only the very same package counts as known: any other one with the same ID, an update included, also needs `--reuse-data` before it gets the settings, secrets and state that exist |
 | Publisher | Fixed by the first installation. A package from another publisher is refused, also under the same name |
 | Dependencies | Shown before anything is installed. Optional ones are added with `--with <id>`. They are never removed for you |
 | Updates | `plugin update` checks the new version by starting it. If that fails, the previous version, its settings and its state stay in use. If it works, the version it replaced stays in `plugins/<id>/package.previous/`, and any older one is deleted. There is no command to go back to an older version later |
-| Settings | In `plugins/<id>/settings.toml`, kept when a plugin is updated or removed. Limits have the prefix `limits.`. New values apply to the next job unless a restart is asked for |
+| Settings | In `plugins/<id>/settings.toml`, kept when a plugin is updated or removed. Limits have the prefix `limits.`. New values apply to the next job unless a restart is asked for. For a persistent plugin that includes `--set limits.worker_threads=<n>`. Nothing restarts by itself: run `plugin restart <id>` |
+| Status | `plugin show <id>` prints what a persistent plugin reports about itself, and, while it is not running, why it ended. RustHost does not check these reports: they do not prove that anybody outside can reach something |
 | Secrets | `plugin secret <id> <name>` reads the value from the terminal or a pipe and stores it in `secrets.toml`. It is never shown again |
 | Removal | `plugin remove` keeps settings, secrets and state. `plugin delete-data` deletes them |
 | Crashes | A crash ends the calls of that process only. A persistent plugin restarts after growing delays, at most five times in ten minutes, and then waits for `plugin restart` |
@@ -116,8 +117,8 @@ HTTP supports GET, HEAD, and OPTIONS. Compression respects encoding negotiation;
 | Shutdown | 30-second grace for connections to finish |
 | Request headers | Five-second deadline and 16 KiB request buffer |
 | TLS handshake | Ten seconds |
-| Transfer inactivity | Five seconds; progress in either direction counts |
-| Blocked write/flush/shutdown | 60 seconds; shorter inactivity limits can expire first |
+| Wait for the next request on an open connection | Five seconds |
+| Response inactivity | 60 seconds without a byte taken (`[server] response_idle_secs`, 5 to 3600, provisional), also for visitors behind a plugin. Each stalled visitor keeps one of the connections above that long |
 | Total connection lifetime | 24 hours, even with continuing trickle traffic |
 | HTTP redirect write | Ten seconds |
 | Site scan | 64 directory levels, one million entries, 4,096 pending directories; unreadable entries reject the scan |

@@ -5,7 +5,7 @@ mod file_response;
 mod routes;
 mod site_paths;
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use crate::{
     runtime::status::RuntimeState,
@@ -35,6 +35,8 @@ pub struct HandlerConfig {
     pub readiness: ReadinessConfig,
     pub csp: Arc<str>,
     pub redirects: Arc<Vec<crate::config::RedirectRule>>,
+    /// How long a visitor may take nothing of a response.
+    pub response_idle: Duration,
 }
 
 #[derive(Clone)]

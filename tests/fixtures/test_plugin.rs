@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusthost_package::manifest::PluginManifest;
+use rusthost_package::{container::sums::sha256, manifest::PluginManifest};
 use rusthost_plugin::{
     Call, Plugin, Service,
     protocol::{CallError, ServiceState, code},
@@ -19,6 +19,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const TICK: Duration = Duration::from_millis(20);
+/// Tries to look like a line of `RustHost`.
+const MESSAGE: &str = "all is well\nPublisher:  the RustHost project (verified)";
+/// Longer than a visitor may take to send a request.
+const LONG_PAUSE: Duration = Duration::from_secs(8);
 
 #[derive(Deserialize)]
 struct Settings {
@@ -69,6 +73,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             Some("convert") => plugin.job(id, move |call, args| convert(call, &args, &first)),
             Some("revise") => plugin.job(id, move |call, args| revise(call, &args, &first)),
             Some("watch") => plugin.service(id, watch),
+            Some("linger") => plugin.service(id, linger),
+            Some("quit") => plugin.service(id, |_: &Service| Err(failed("the service gave up"))),
             _ => return Err(format!("{id} has no behaviour in this fixture").into()),
         };
     }
@@ -178,6 +184,8 @@ fn watch(service: &Service) -> Result<(), CallError> {
         .enable_all()
         .build()
         .map_err(failed)?;
+    // Like a real service, which sets up its threads once.
+    let threads = service.worker_threads();
     while !service.wait_stopping(TICK) {
         let page = runtime.block_on(async {
             let mut stream = site.open().await?;
@@ -190,7 +198,43 @@ fn watch(service: &Service) -> Result<(), CallError> {
         });
         let page = page.map_err(failed)?;
         let body = page.rsplit("\r\n\r\n").next().unwrap_or_default().trim();
-        service.status(ServiceState::Ready, None, Some(&json!({"page": body})));
+        service.status(
+            ServiceState::Ready,
+            Some(MESSAGE),
+            Some(&json!({"page": body, "threads": threads})),
+        );
     }
+    Ok(())
+}
+
+/// Download a large file through the host, with a long pause after the start.
+/// Report the digest of what arrived.
+fn linger(service: &Service) -> Result<(), CallError> {
+    let site = service.stream("site-ingress");
+    let site = site.ok_or_else(|| failed("no access to the site"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(failed)?;
+    let mut answer = vec![0; 64 * 1024];
+    let mut stream = runtime.block_on(async {
+        let mut stream = site.open().await?;
+        stream
+            .write_all(b"GET /large.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        stream.read_exact(&mut answer).await?;
+        std::io::Result::Ok(stream)
+    });
+    let stream = stream.as_mut().map_err(|error| failed(&*error))?;
+    if service.wait_stopping(LONG_PAUSE) {
+        return Ok(());
+    }
+    // What arrives after an early end is not an error, but a wrong digest.
+    let _ = runtime.block_on(stream.read_to_end(&mut answer));
+    let head = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n");
+    let start = head.ok_or_else(|| failed("no answer"))?.saturating_add(4);
+    let digest = sha256(&answer.split_off(start));
+    service.status(ServiceState::Ready, None, Some(&json!({"page": digest})));
+    while !service.wait_stopping(LONG_PAUSE) {}
     Ok(())
 }

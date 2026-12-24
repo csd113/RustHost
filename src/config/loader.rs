@@ -1,6 +1,6 @@
 //! # Config Loader
 
-use super::Config;
+use super::{Config, RESPONSE_IDLE_SECS};
 use crate::{AppError, Result, storage::layout::relative_path_problem};
 use std::path::Path;
 
@@ -90,6 +90,13 @@ fn validate_server(cfg: &Config, errors: &mut Vec<String>) {
     }
     if cfg.server.shutdown_grace_secs == 0 {
         errors.push("[server] shutdown_grace_secs must be at least 1".into());
+    }
+    if !RESPONSE_IDLE_SECS.contains(&cfg.server.response_idle_secs) {
+        errors.push(format!(
+            "[server] response_idle_secs must be from {} to {}",
+            RESPONSE_IDLE_SECS.start(),
+            RESPONSE_IDLE_SECS.end()
+        ));
     }
 }
 

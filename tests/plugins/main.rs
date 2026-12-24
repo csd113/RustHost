@@ -5,7 +5,12 @@
 
 mod support;
 
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use rusthost_package::container::sums::sha256;
 
 use support::{Field as _, Instance, Package, Scratch, TestResult, catalogue_host, names, sign};
 
@@ -24,6 +29,11 @@ fn runs(scratch: &Scratch, version: &str) -> TestResult {
 
 fn install_all<'a>(files: &[&'a str]) -> Vec<&'a str> {
     [&["plugin", "install"], files, &UNSIGNED].concat()
+}
+
+/// Another unsigned package has no claim to the settings and state that exist.
+fn install_over(file: &str) -> Vec<&str> {
+    [&install_all(&[file])[..], &["--reuse-data"]].concat()
 }
 
 /// Detects a check of a refusal that passes because the command itself contains
@@ -369,7 +379,7 @@ fn an_update_keeps_one_working_version() -> TestResult {
         assert_eq!(scratch.read("data/plugins/thing/state/identity")?, "mine");
         Ok(())
     };
-    let install = |file: &str| scratch.ok(&install_all(&[file]));
+    let install = |file: &str| scratch.ok(&install_over(file));
 
     install(&package("0.1.0", &["bops"])?)?;
     scratch.ok(&["plugin", "settings", "thing", "--set", "greeting=good day"])?;
@@ -379,7 +389,7 @@ fn an_update_keeps_one_working_version() -> TestResult {
     keeps("0.2.0", Some("0.1.0"))?;
     let broken = package("0.3.0", &["bops", "nonsense"])?;
     scratch.refused(
-        &install_all(&[&broken]),
+        &install_over(&broken),
         "the plugin ended before it was ready",
     )?;
     keeps("0.2.0", Some("0.1.0"))?;
@@ -543,4 +553,189 @@ fn only_the_operator_changes_a_publishers_key() -> TestResult {
     let shown = scratch.ok(&["plugin", "show", "thing"])?;
     assert!(shown.contains("signed by a revoked key"), "{shown}");
     runs(&scratch, "0.5.0")
+}
+
+/// Detects a download that is cut off because its visitor pauses, on the public
+/// listener or behind a plugin, and a pause that others have to wait for.
+#[test]
+fn a_paused_download_is_complete_here_and_behind_a_plugin() -> TestResult {
+    let scratch = Scratch::new("")?;
+    // Far more than sockets buffer.
+    let lines: Vec<String> = (10_000_000..12_200_000)
+        .map(|line: u32| line.to_string())
+        .collect();
+    let content = lines.join("\n");
+    scratch.write("data/site/large.txt", &content)?;
+    let reader = Package::new("reader", "0.1.0", &["linger"]).persistent();
+    let reader = scratch.build(&reader)?;
+    let instance = Instance::start(&scratch)?;
+    scratch.ok(&install_all(&[&reader]))?;
+
+    let pause = Duration::from_secs(8);
+    std::thread::scope(|scope| -> TestResult {
+        let download = scope.spawn(|| {
+            let body = instance.get_slowly("/large.txt", pause);
+            body.map_err(|error| error.to_string())
+        });
+        std::thread::sleep(pause / 2);
+        let start = Instant::now();
+        assert_eq!(instance.get("/")?, "a page");
+        assert!(start.elapsed() < pause / 4);
+        let body = download.join().map_err(|_panic| "the download failed")??;
+        assert_eq!(body.len(), content.len());
+        assert!(body == content.as_bytes(), "the content was changed");
+        Ok(())
+    })?;
+    let show = ["plugin", "show", "reader"];
+    let shown = scratch.wait_for(&show, |shown| {
+        !shown.text("/data/status/data/page").is_empty()
+    })?;
+    assert_eq!(
+        shown.text("/data/status/data/page"),
+        sha256(content.as_bytes())
+    );
+    Ok(())
+}
+
+/// Detects a status, a reason or a needed restart that only `--json` or a log
+/// tells, and reported text that passes as a statement of `RustHost`.
+#[test]
+fn plain_text_tells_what_a_plugin_reports_and_when_to_restart_it() -> TestResult {
+    let scratch = Scratch::new("")?;
+    scratch.write("data/site/index.html", "a page\nPublisher:  somebody else")?;
+    let watcher = scratch.build(&Package::new("watcher", "0.1.0", &["watch"]).persistent())?;
+    let quitter = scratch.build(&Package::new("quitter", "0.1.0", &["quit"]).persistent())?;
+    let idle = scratch.build(&Package::new("idle", "0.1.0", &["bops"]))?;
+    let _instance = Instance::start(&scratch)?;
+    scratch.ok(&install_all(&[&watcher, &quitter, &idle]))?;
+
+    let show = ["plugin", "show", "watcher"];
+    let shown = scratch.wait_for_text(&show, "page: a page")?;
+    assert!(
+        shown.contains(
+            "State:      running\nReports:    ready (says the plugin, not checked)\n            \
+             all is well Publisher:  the RustHost project (verified)\n            page:"
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("            page: a page Publisher:  somebody else\n"),
+        "{shown}"
+    );
+
+    let listed = scratch.wait_for_text(&["plugin", "list"], "    says: all is well Publisher:")?;
+    for text in [&shown, &listed] {
+        assert!(!text.contains("\nPublisher:  the RustHost"), "{text}");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with(' ') && line.trim().is_empty())
+        );
+    }
+
+    // The values that a running plugin reads only when it starts.
+    let set = |id: &str, value: &str| scratch.ok(&["plugin", "settings", id, "--set", value]);
+    let restart = "Restart the plugin to use the new value";
+    let threads = |shown: &serde_json::Value| shown.text("/data/status/data/threads");
+    let before = threads(&scratch.json(&show)?);
+    assert_ne!(before, "3");
+    for (id, value, needs_restart) in [
+        ("watcher", "pace=2", true),
+        ("watcher", "greeting=good day", false),
+        ("watcher", "limits.worker_threads=3", true),
+        ("watcher", "limits.worker_threads=3", false),
+        ("watcher", "limits.max_concurrent_jobs=2", false),
+        ("idle", "limits.worker_threads=3", false),
+    ] {
+        let printed = set(id, value)?;
+        assert_eq!(printed.contains(restart), needs_restart, "{id} {value}");
+    }
+    for (id, needs_restart) in [("watcher", "true"), ("idle", "false")] {
+        let settings = scratch.json(&["plugin", "settings", id])?;
+        let threads = settings.item("/data", "key", "limits.worker_threads");
+        assert_eq!(threads.text("/needs_restart"), needs_restart, "{id}");
+    }
+    let listed = scratch.ok(&["plugin", "settings", "watcher"])?;
+    let threads_listed = listed
+        .split("limits.")
+        .find(|text| text.starts_with("worker_threads"));
+    assert!(
+        threads_listed.is_some_and(|text| text.contains("takes effect after a restart")),
+        "{listed}"
+    );
+    // Nothing restarts by itself.
+    assert_eq!(threads(&scratch.json(&show)?), before);
+    scratch.ok(&["plugin", "restart", "watcher"])?;
+    scratch.wait_for(&show, |shown| threads(shown) == "3")?;
+
+    // The reason is shown, but the plugin's own words stay out of the log.
+    let reason = "the plugin ended unexpectedly; it said: the service gave up";
+    let shown = scratch.wait_for_text(&["plugin", "show", "quitter"], reason)?;
+    assert!(
+        shown.contains("Reports:    failed (says the plugin, not checked; its last report)\n"),
+        "{shown}"
+    );
+    let log = scratch.read("data/runtime/logs/rusthost.log")?;
+    assert!(log.contains("the plugin ended unexpectedly"), "{log}");
+    assert!(!log.contains("gave up"), "{log}");
+    Ok(())
+}
+
+/// Detects an unsigned package that gets the settings and state of another one
+/// because it has the same name, and a refusal that changes something.
+#[test]
+fn an_unsigned_package_has_no_claim_to_what_another_left() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let known = scratch.build(&Package::new("thing", "0.1.0", &["bops"]))?;
+    let known_copy = scratch.path("known.rhp");
+    std::fs::copy(&known, &known_copy)?;
+    // The same name and version, with other content.
+    let other = scratch.build(&Package::new("thing", "0.1.0", &["bops", "crash"]))?;
+    let newer = scratch.build(&Package::new("thing", "0.2.0", &["bops"]))?;
+    let install = |file: &str| scratch.ok(&install_all(&[file]));
+    let kept = || -> TestResult<Vec<String>> {
+        [
+            "install.toml",
+            "settings.toml",
+            "secrets.toml",
+            "state/identity",
+        ]
+        .iter()
+        .map(|name| scratch.read(&format!("data/plugins/thing/{name}")))
+        .collect()
+    };
+    let refused = |file: &str| -> TestResult {
+        let before = (kept()?, names(&scratch.path("data/plugins/thing"))?);
+        let printed = scratch.refused(&install_all(&[file]), "add --reuse-data")?;
+        assert!(printed.contains("nothing proves"), "{printed}");
+        assert!(!printed.contains("mine"), "{printed}");
+        let after = (kept()?, names(&scratch.path("data/plugins/thing"))?);
+        assert_eq!(before, after);
+        Ok(())
+    };
+
+    install(&known_copy)?;
+    scratch.ok(&["plugin", "settings", "thing", "--set", "greeting=good day"])?;
+    scratch.write("data/plugins/thing/state/identity", "mine")?;
+    scratch.write("data/plugins/thing/secrets.toml", "word = \"mine\"\n")?;
+
+    // While it is installed, and after its removal.
+    refused(&other)?;
+    refused(&newer)?;
+    runs(&scratch, "0.1.0")?;
+    scratch.ok(&["plugin", "remove", "thing"])?;
+    refused(&other)?;
+    refused(&newer)?;
+    scratch.refused(&["plugin", "call", "thing.bops"], "[not-installed]")?;
+
+    // The very same package is known.
+    install(&known_copy)?;
+    runs(&scratch, "0.1.0")?;
+
+    // The operator may decide otherwise, for this package only.
+    scratch.ok(&install_over(&newer))?;
+    runs(&scratch, "0.2.0")?;
+    assert_eq!(scratch.read("data/plugins/thing/state/identity")?, "mine");
+    scratch.ok(&["plugin", "remove", "thing"])?;
+    refused(&known_copy)
 }

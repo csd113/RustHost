@@ -160,6 +160,7 @@ fn handler_settings(role: ListenerRole, context: &ListenerContext) -> handler::H
         },
         csp: Arc::from(config.server.csp_level.as_header_value()),
         redirects: Arc::new(config.redirects.clone()),
+        response_idle: Duration::from_secs(config.server.response_idle_secs),
     }
 }
 

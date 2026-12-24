@@ -17,6 +17,7 @@ fn index_must_be_a_single_filename() {
 fn reports_invalid_sections_in_configuration_order() {
     let mut config = Config::default();
     config.server.shutdown_grace_secs = 0;
+    config.server.response_idle_secs = 4;
     config.site.index_file.clear();
     config.tls.redirect_http = true;
     config.tls.enabled = false;
@@ -24,6 +25,7 @@ fn reports_invalid_sections_in_configuration_order() {
     assert!(
         matches!(validate(&config), Err(AppError::ConfigValidation(errors)) if errors == [
             "[server] shutdown_grace_secs must be at least 1",
+            "[server] response_idle_secs must be from 5 to 3600",
             "[site] index_file must not be empty",
             "[tls] redirect_http requires [tls] enabled = true",
             "[plugins] max_queued_jobs must be at least 1",

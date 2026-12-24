@@ -133,6 +133,27 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     std::fs::DirBuilder::new().mode(0o700).create(path)
 }
 
+/// Whether an accept error may pass while the endpoint stays usable, such as a
+/// shortage of file descriptors or a visitor that left at once.
+pub fn is_passing(error: &io::Error) -> bool {
+    use io::ErrorKind::{
+        BrokenPipe, ConnectionAborted, ConnectionReset, Interrupted, OutOfMemory, WouldBlock,
+    };
+    #[cfg(unix)]
+    const SHORTAGES: &[i32] = &[libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM];
+    /// Too many open files, no memory (two codes), all pipe instances busy, and
+    /// no system resources.
+    #[cfg(windows)]
+    const SHORTAGES: &[i32] = &[4, 8, 14, 231, 1450];
+
+    matches!(
+        error.kind(),
+        BrokenPipe | ConnectionAborted | ConnectionReset | Interrupted | OutOfMemory | WouldBlock
+    ) || error
+        .raw_os_error()
+        .is_some_and(|code| SHORTAGES.contains(&code))
+}
+
 /// Check the first message of a connection. The caller answers with
 /// [`admit`] once it can serve it.
 pub async fn is_authorized(stream: &mut LocalStream, kind: &str, token: &str) -> bool {

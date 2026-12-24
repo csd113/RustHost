@@ -818,7 +818,7 @@ audio_bitrate_kbps = 128
 - The file is created with defaults at installation, written atomically and kept across updates. Operators can validate, save, and reset one value or all of them to defaults.
 - Core renders the controls from the schema. Plugins supply no HTML or JavaScript.
 - `min` and `max` on a limit are for real technical constraints. A plugin must not use them to impose a preference.
-- `x-apply` is `next-job` (default) or `restart`. Running jobs keep the values they started with.
+- `x-apply` is `next-job` (default) or `restart`. Running jobs keep the values they started with. A persistent plugin reads `worker_threads` when it starts, so interfaces ask for a restart after a change.
 - After an update, values the new schema rejects stop activation, and the preview names them. Values it no longer knows are kept in the file and ignored.
 - Secret values live in `secrets.toml`, never in `settings.toml`. The interface can replace or clear one, never show it. A plugin receives only its own.
 - Keys a plugin generates itself, such as an onion identity, belong in its `state/`.
@@ -946,7 +946,7 @@ Streams serve network forwarding and live data. The host creates one private loc
 
 After the reply `{"ok":true}` the connection carries raw bytes until either side closes. The operating system provides backpressure. The number of open connections is limited, and all of them close when the process ends.
 
-**`site-ingress`** is the only stream in the first release. The bytes are HTTP/1.1, handled by the same `handler::handle` function as a normal connection, which already accepts any async stream. It reaches the public site only. The administration listener is a different service with no route from here. These connections count against the shared connection limit, under the plugin rather than under an address. The current five-second inactivity timeout may be too strict for Tor and is reviewed at checkpoint 2.
+**`site-ingress`** is the only stream in the first release. The bytes are HTTP/1.1, handled by the same `handler::handle` function as a normal connection, which already accepts any async stream. It reaches the public site only. The administration listener is a different service with no route from here. These connections count against the shared connection limit, under the plugin rather than under an address. A visitor who takes nothing of a response loses the connection after `[server] response_idle_secs` (*provisional:* 60 s, from 5 to 3600), as on the public listener; request headers keep their five-second limit. If accepting fails for a reason that may pass, such as a shortage of file descriptors, the host tries again after 1 ms to 1 s and open connections go on. If the endpoint is broken for good, the host ends the process and shows the reason; the restart rules of 8.6 then apply.
 
 Streams declared by an operation, needed by RustWave, will use the same mechanism when that plugin is built. Shared memory is not used.
 
@@ -1057,7 +1057,8 @@ A GitHub repository `owner/repo` maps to `catalogue/catalogue.json` and `catalog
 | Local `.rhp` without a signature | "Unverified publisher" warning. Needs explicit trust |
 | Local `.rhp` with an invalid signature, or signed by a revoked key | Refused |
 | Replacing a plugin with one from another key, or unsigned after signed | Refused as an update, except after a confirmed key change (10.6). Otherwise the operator removes the plugin first; its settings and state are kept, and reusing them needs confirmation |
-| A newer unsigned local `.rhp` over an unsigned installation | Allowed as an update, with the same warning and approval |
+| A newer unsigned local `.rhp` over an unsigned installation | Allowed as an update, with the same warning and approval. Nothing proves who made it, so reusing the settings and state needs confirmation as well |
+| An unsigned local `.rhp` after an unsigned one with this ID was removed | The very same package gets its settings and state back. For any other one, reusing them needs confirmation |
 | A plugin named `rusthost-…` without the official key | Marked "not from the RustHost project" |
 
 Managed downloads must be signed inside as well, by the same key as the catalogue. Keys are compared in full; minisign's short key ID is only a hint. Private keys never enter a repository, a package, a log or a RustHost installation. Key changes and revocation are covered in 10.6.

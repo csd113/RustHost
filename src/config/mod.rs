@@ -48,6 +48,10 @@ fn deserialize_size<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     parse_size(&text).map_err(serde::de::Error::custom)
 }
 
+/// Accepted `response_idle_secs`: no shorter than the time for request headers,
+/// and short enough that stalled visitors give back their connections.
+pub const RESPONSE_IDLE_SECS: std::ops::RangeInclusive<u64> = 5..=3600;
+
 // ─── Default value helpers (for serde + Config::default) ─────────────────────
 // Numeric / bool / enum helpers are `const fn` (compile-time evaluable).
 // String helpers are ordinary `fn` for maximum Rust version compatibility
@@ -73,6 +77,9 @@ const fn default_max_connections_per_ip() -> u32 {
 }
 const fn default_shutdown_grace_secs() -> u64 {
     30
+}
+const fn default_response_idle_secs() -> u64 {
+    60
 }
 const fn default_true() -> bool {
     true
@@ -384,6 +391,15 @@ pub struct ServerConfig {
     #[serde(default = "default_shutdown_grace_secs")]
     pub shutdown_grace_secs: u64,
 
+    /// Seconds a visitor may take nothing of a response before the connection
+    /// is closed. Every byte taken starts the time again. Also applies to
+    /// visitors whom a plugin forwards.
+    ///
+    /// Must be within [`RESPONSE_IDLE_SECS`]. The default and the range are
+    /// provisional.
+    #[serde(default = "default_response_idle_secs")]
+    pub response_idle_secs: u64,
+
     /// Content-Security-Policy preset. See [`CspLevel`] for available values
     /// (`"off"`, `"relaxed"`, `"strict"`) and the header each one sends.
     /// Defaults to `"off"` — no CSP header, maximum browser compatibility.
@@ -488,6 +504,7 @@ impl Default for Config {
                 max_connections: default_max_connections(),
                 max_connections_per_ip: default_max_connections_per_ip(),
                 shutdown_grace_secs: default_shutdown_grace_secs(),
+                response_idle_secs: default_response_idle_secs(),
                 csp_level: CspLevel::Off,
             },
             site: SiteConfig {

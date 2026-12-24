@@ -89,7 +89,7 @@ pub struct CommitRequest {
     /// Accept packages that nobody signed.
     #[serde(default)]
     pub trust_unverified: bool,
-    /// Reuse settings and state left by another publisher's plugin.
+    /// Reuse settings and state that another publisher's plugin may have left.
     #[serde(default)]
     pub reuse_data: bool,
 }
@@ -649,14 +649,7 @@ impl Manager {
                 from: record.version.clone(),
             },
         };
-        let own_data = record.is_some_and(|record| {
-            same_publisher(
-                record.publisher.as_ref(),
-                candidate.publisher.as_ref(),
-                &self.sources(),
-            )
-        });
-        let foreign_data = active.is_none() && !own_data && self.engine.store.has_kept_data(id);
+        let foreign_data = self.has_foreign_data(staged, record);
         let mut warnings = vec![
             "Plugins are native programs. RustHost does not confine them: this one can do \
              anything the account that runs RustHost can do"
@@ -666,9 +659,13 @@ impl Manager {
             warnings.push("Nobody signed this package, so its origin cannot be checked".to_owned());
         }
         if foreign_data {
-            warnings.push(
-                "Settings or state from another publisher's plugin with this ID exist".to_owned(),
-            );
+            warnings.push(if candidate.publisher.is_none() {
+                "Settings or state of another package with this ID exist, and nothing proves that \
+                 this one is from the same publisher"
+                    .to_owned()
+            } else {
+                "Settings or state from another publisher's plugin with this ID exist".to_owned()
+            });
         }
         let approved = active.map_or_else(Default::default, |record| {
             record.approved.operations.clone()
@@ -703,6 +700,19 @@ impl Manager {
             rejected_settings: self.rejected_settings(&staged.package)?,
             foreign_data,
         })
+    }
+
+    /// Whether there are settings or state that this package has no claim to.
+    ///
+    /// A key proves who made two packages. Without one, only the very package
+    /// that was installed last is known.
+    fn has_foreign_data(&self, staged: &Staged, record: Option<&Record>) -> bool {
+        let new = staged.candidate.publisher.as_ref();
+        let is_known = record.is_some_and(|record| match (&record.publisher, new) {
+            (None, None) => record.digest == staged.package.digest(),
+            (old, new) => same_publisher(old.as_ref(), new, &self.sources()),
+        });
+        !is_known && self.engine.store.has_kept_data(&staged.candidate.id)
     }
 
     /// Saved values that a new version does not accept.
@@ -743,7 +753,13 @@ impl Manager {
             .iter()
             .position(|prepared| prepared.plan.id == request.plan)
             .ok_or_else(|| refuse(NOT_FOUND, "this installation expired; prepare it again"))?;
-        if let Some(prepared) = waiting.get(place) {
+        if let Some(prepared) = waiting.get_mut(place) {
+            // Another installation or removal may have left data since.
+            for (item, staged) in prepared.plan.items.iter_mut().zip(&prepared.staged) {
+                let entry = self.engine.entry(&item.id);
+                item.foreign_data =
+                    self.has_foreign_data(staged, entry.as_ref().map(|entry| &entry.record));
+            }
             check_confirmation(&prepared.plan, request)?;
         }
         Ok(waiting.remove(place))
@@ -985,8 +1001,8 @@ fn check_confirmation(plan: &Plan, request: &CommitRequest) -> Result<()> {
         }
         if item.foreign_data && !request.reuse_data {
             return needs(
-                "settings or state from another publisher exist; confirm that it may use them, \
-                 or delete them first",
+                "settings or state exist that another publisher may have left; confirm that it may \
+                 use them, or delete them first",
             );
         }
         if !item.rejected_settings.is_empty() {

@@ -1,6 +1,7 @@
 //! Initial request headers and the Hyper HTTP/1.1 connection driver.
 
 use std::{
+    error::Error as _,
     io::Cursor,
     sync::{Arc, atomic::AtomicU64},
     time::Duration,
@@ -16,12 +17,16 @@ use super::{
 };
 use crate::{
     Result,
-    runtime::{metrics::SharedMetrics, shutdown::Shutdown},
+    runtime::{
+        metrics::SharedMetrics,
+        shutdown::Shutdown,
+        transfer::{MAX_CONNECTION_AGE, ProgressStream, with_idle_timeout},
+    },
 };
 
 const MAX_REQUEST_BUFFER_BYTES: usize = 16 * 1024;
+/// For the headers of a request, and for the wait until the next one.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const REJECTED_HEADER_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_REJECTED_HEADER_DRAIN_BYTES: u64 = 64 * 1024;
 
@@ -41,12 +46,9 @@ pub async fn handle<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let response_idle = config.response_idle;
     let progress = Arc::new(AtomicU64::new(0));
-    let mut stream = crate::runtime::transfer::ProgressStream::new(
-        stream,
-        Arc::clone(&progress),
-        crate::runtime::transfer::TRANSFER_IDLE,
-    );
+    let mut stream = ProgressStream::new(stream, Arc::clone(&progress), response_idle);
     let prefetched = tokio::select! {
         biased;
         _ = shutdown.wait() => return Ok(()),
@@ -86,14 +88,21 @@ where
             result = connection.as_mut() => result,
         }
     };
-    let result = tokio::time::timeout(
-        crate::runtime::transfer::MAX_CONNECTION_AGE,
-        crate::runtime::transfer::with_idle_timeout(connection, progress, IDLE_TIMEOUT),
+    let served = tokio::time::timeout(
+        MAX_CONNECTION_AGE,
+        with_idle_timeout(connection, progress, response_idle),
     )
     .await
-    .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))??;
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))?;
 
-    match result {
+    let stalled = served
+        .as_ref()
+        .map_or(true, |result| result.as_ref().is_err_and(is_stalled));
+    if stalled {
+        log::debug!("Closed a connection: the visitor stopped taking the response");
+        return Ok(());
+    }
+    match served? {
         Ok(()) => Ok(()),
         Err(error) if error.is_parse_too_large() => {
             log::warn!(
@@ -105,6 +114,14 @@ where
             error.to_string(),
         ))),
     }
+}
+
+/// Whether a write waited too long for the visitor, who sent nothing wrong.
+fn is_stalled(error: &hyper::Error) -> bool {
+    error
+        .source()
+        .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+        .is_some_and(|cause| cause.kind() == std::io::ErrorKind::TimedOut)
 }
 
 struct PrefixedStream<S> {

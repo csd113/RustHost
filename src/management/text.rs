@@ -3,12 +3,18 @@
 use std::fmt::Write as _;
 
 use rusthost_package::units::format_size;
+use rusthost_plugin::protocol::{ServiceState, Status};
+use serde_json::Value;
 
 use super::{
     AvailablePlugin, CallAnswer, Change, DependencyView, Dependent, InstallResult, JobView,
-    Overview, PackageView, Plan, PluginDetails, Response, SettingView, SourceCheck, SourceView,
-    Usage, show_cpu, show_memory,
+    Overview, PackageView, Plan, PluginDetails, PluginState, PluginView, Response, SettingView,
+    SourceCheck, SourceView, Usage, show_cpu, show_memory,
 };
+
+/// Of what a plugin reports about itself, for text interfaces.
+const MAX_REPORTED_FIELDS: usize = 32;
+const MAX_REPORTED_CHARS: usize = 200;
 
 /// Text from plugins and publishers must not control the terminal.
 #[must_use]
@@ -67,8 +73,12 @@ fn list(overview: &Overview) -> String {
             plugin.state.label(),
             plugin.trust
         );
-        if let Some(message) = &plugin.message {
-            line!(out, "    {message}");
+        match &plugin.message {
+            Some(message) if is_own_message(plugin) => {
+                line!(out, "    says: {}", one_line(message));
+            }
+            Some(message) => line!(out, "    {message}"),
+            None => {}
         }
         if let Some(update) = &plugin.update {
             line!(out, "    version {update} is available");
@@ -138,6 +148,71 @@ fn dependencies(out: &mut String, dependencies: &[DependencyView]) {
     }
 }
 
+/// Whether the message comes from the plugin. `RustHost` has something to say
+/// only in the other states.
+const fn is_own_message(view: &PluginView) -> bool {
+    matches!(
+        view.state,
+        PluginState::Idle | PluginState::Starting | PluginState::Running | PluginState::Stopping
+    )
+}
+
+/// What a persistent plugin says about itself. Nothing here has checked it, so
+/// it must not look like something `RustHost` knows.
+fn reported(out: &mut String, view: &PluginView, status: &Status, shown: Option<&str>) {
+    let state = match status.state {
+        ServiceState::Starting => "starting",
+        ServiceState::Ready => "ready",
+        ServiceState::Degraded => "degraded",
+        ServiceState::Failed => "failed",
+    };
+    let when = if view.state == PluginState::Running {
+        ""
+    } else {
+        "; its last report"
+    };
+    line!(
+        out,
+        "Reports:    {state} (says the plugin, not checked{when})"
+    );
+    let message = status.message.as_deref().map_or_default(one_line);
+    let is_shown = shown.is_some_and(|shown| shown.contains(&message));
+    if !message.is_empty() && !is_shown {
+        line!(out, "            {message}");
+    }
+    match &status.data {
+        Some(Value::Object(fields)) => {
+            for (name, value) in fields.iter().take(MAX_REPORTED_FIELDS) {
+                line!(out, "            {}: {}", one_line(name), value_text(value));
+            }
+            if fields.len() > MAX_REPORTED_FIELDS {
+                line!(out, "            and more, with --json");
+            }
+        }
+        Some(value) => line!(out, "            {}", value_text(value)),
+        None => {}
+    }
+}
+
+fn value_text(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| one_line(&value.to_string()), one_line)
+}
+
+/// Reported text must not add lines that look like ours.
+fn one_line(text: &str) -> String {
+    let mut line: String = text
+        .chars()
+        .take(MAX_REPORTED_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if text.chars().nth(MAX_REPORTED_CHARS).is_some() {
+        line.push('…');
+    }
+    line
+}
+
 #[must_use]
 pub fn plugin(details: &PluginDetails) -> String {
     let view = &details.plugin;
@@ -146,8 +221,13 @@ pub fn plugin(details: &PluginDetails) -> String {
     line!(out, "{}", details.description);
     line!(out);
     line!(out, "State:      {}", view.state.label());
-    if let Some(message) = &view.message {
+    // The plugin's own message is shown as such below.
+    let message = view.message.as_deref().filter(|_| !is_own_message(view));
+    if let Some(message) = message {
         line!(out, "            {message}");
+    }
+    if let Some(status) = &details.status {
+        reported(&mut out, view, status, message);
     }
     line!(out, "Lifecycle:  {}", details.lifecycle);
     line!(out, "Publisher:  {}", view.trust);

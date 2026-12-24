@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     failure::{Result, code, refuse},
-    process::Process,
+    process::{Process, clean},
     scheduler::Capacity,
     settings::Effective,
     store::Approvals,
@@ -292,6 +292,13 @@ impl Plugin {
         }
         lock(&self.health).status = Some(status);
         Ok(())
+    }
+
+    /// Why the service said it failed, if it did.
+    pub fn reported_failure(&self) -> Option<String> {
+        let status = lock(&self.health).status.clone()?;
+        let message = status.message.as_deref().map(clean)?;
+        (status.state == ServiceState::Failed && !message.is_empty()).then_some(message)
     }
 
     pub fn clear_status(&self) {

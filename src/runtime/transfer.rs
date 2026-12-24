@@ -17,7 +17,6 @@ use tokio::{
 
 /// Long downloads are allowed, but trickle traffic cannot retain a slot forever.
 pub const MAX_CONNECTION_AGE: Duration = Duration::from_hours(24);
-pub const TRANSFER_IDLE: Duration = Duration::from_secs(60);
 
 type Deadline = Option<Pin<Box<Sleep>>>;
 
@@ -88,6 +87,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProgressStream<S> {
         let result = Pin::new(&mut self.inner).poll_write(cx, buf);
         if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
             self.progress.fetch_add(1, Ordering::Relaxed);
+            // A TLS stream may never be flushed completely while data keeps
+            // flowing, so bytes that were taken also count for the flush.
+            self.flush_deadline = None;
         }
         Self::write_result(self.write_timeout, &mut self.write_deadline, cx, result)
     }

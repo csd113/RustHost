@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    io,
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError, RwLock, atomic::AtomicU32},
     time::Duration,
@@ -10,11 +11,14 @@ use std::{
 use futures::future::{BoxFuture, join_all};
 use rusthost_package::{id::PackageId, manifest::HostCapability};
 use rusthost_plugin::protocol::StreamAccess;
-use tokio::task::JoinSet;
+use tokio::{
+    task::JoinSet,
+    time::{Instant, sleep},
+};
 
 use super::{
     calls::PluginHost,
-    endpoint::{Endpoint, LocalStream, admit, is_authorized},
+    endpoint::{Endpoint, LocalStream, admit, is_authorized, is_passing},
     failure::{CallError, Result, code, failed, refuse},
     jobs::Jobs,
     monitor::Monitor,
@@ -35,6 +39,11 @@ const DRAIN: Duration = Duration::from_secs(10);
 /// How long a call may take to react to its cancellation. Provisional.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// Waiting times after a failed accept, doubled each time. Provisional.
+const FIRST_ACCEPT_DELAY: Duration = Duration::from_millis(1);
+const MAX_ACCEPT_DELAY: Duration = Duration::from_secs(1);
+/// A shortage can last, so it is logged at most this often.
+const ACCEPT_LOG_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Serves one admitted private stream until it closes.
 pub type StreamServer = Box<dyn FnOnce(LocalStream) -> BoxFuture<'static, ()> + Send>;
@@ -418,7 +427,11 @@ impl Engine {
         .await?;
         plugin.remember(&process);
         if let Some((endpoint, ingress)) = endpoint {
-            tokio::spawn(serve_streams(endpoint, ingress, Arc::clone(&process)));
+            let process = Arc::clone(&process);
+            tokio::spawn(async move {
+                let accept = || endpoint.accept();
+                forward_streams(accept, &endpoint.token, ingress, &process).await;
+            });
         }
         Ok(process)
     }
@@ -428,35 +441,80 @@ fn not_installed(id: &PackageId) -> CallError {
     refuse(code::NOT_INSTALLED, format!("{id} is not installed"))
 }
 
-/// Forward private streams to the public site until the process ends, which
-/// also closes all of them.
-async fn serve_streams(endpoint: Endpoint, ingress: SiteIngress, process: Arc<Process>) {
-    let mut open = JoinSet::new();
-    loop {
-        tokio::select! {
-            () = process.ended() => return,
-            Some(_) = open.join_next() => {}
-            accepted = endpoint.accept() => {
-                let Ok(mut stream) = accepted else {
-                    log::warn!("A plugin's private stream endpoint failed");
-                    return;
-                };
-                let (ingress, token) = (Arc::clone(&ingress), endpoint.token.clone());
-                open.spawn(async move {
-                    let kind = HostCapability::SiteIngress.label();
-                    if !is_authorized(&mut stream, kind, &token).await {
-                        log::warn!("A private stream was refused: wrong kind or token");
-                        return;
-                    }
-                    let Some(serve) = ingress() else {
-                        log::warn!("Connection limit reached; refusing a plugin's stream");
-                        return;
-                    };
-                    if admit(&mut stream).await.is_ok() {
-                        serve(stream).await;
-                    }
-                });
-            }
-        }
+/// Serve the private streams of a process until it ends.
+///
+/// Without them the plugin would look healthy and reach nobody. So a broken
+/// endpoint ends the process, which its supervisor notices and replaces.
+async fn forward_streams<F: Future<Output = io::Result<LocalStream>>>(
+    accept: impl Fn() -> F,
+    token: &str,
+    ingress: SiteIngress,
+    process: &Process,
+) {
+    if let Err(error) = serve_streams(accept, token, ingress, process.ended()).await {
+        log::error!("A plugin's private stream endpoint failed: {error}");
+        process
+            .fail(format!("its private stream endpoint failed: {error}"))
+            .await;
     }
 }
+
+/// Forward private streams to the public site until `ended`, which also closes
+/// all of them.
+///
+/// # Errors
+/// Fails if the endpoint cannot accept anything any more. Errors that may pass
+/// are waited out, and streams that are open already go on meanwhile.
+async fn serve_streams<F: Future<Output = io::Result<LocalStream>>>(
+    accept: impl Fn() -> F,
+    token: &str,
+    ingress: SiteIngress,
+    ended: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let mut ended = std::pin::pin!(ended);
+    let mut open = JoinSet::new();
+    let mut delay = FIRST_ACCEPT_DELAY;
+    let mut logged: Option<Instant> = None;
+    loop {
+        let mut stream = tokio::select! {
+            () = &mut ended => return Ok(()),
+            Some(_) = open.join_next() => continue,
+            accepted = accept() => match accepted {
+                Ok(stream) => stream,
+                Err(error) if is_passing(&error) => {
+                    if logged.is_none_or(|last| last.elapsed() >= ACCEPT_LOG_INTERVAL) {
+                        log::warn!("A plugin's private streams cannot be accepted, retrying: {error}");
+                        logged = Some(Instant::now());
+                    }
+                    tokio::select! {
+                        () = &mut ended => return Ok(()),
+                        () = sleep(delay) => {}
+                    }
+                    delay = delay.saturating_mul(2).min(MAX_ACCEPT_DELAY);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        delay = FIRST_ACCEPT_DELAY;
+        let (ingress, token) = (Arc::clone(&ingress), token.to_owned());
+        open.spawn(async move {
+            let kind = HostCapability::SiteIngress.label();
+            if !is_authorized(&mut stream, kind, &token).await {
+                log::warn!("A private stream was refused: wrong kind or token");
+                return;
+            }
+            let Some(serve) = ingress() else {
+                log::warn!("Connection limit reached; refusing a plugin's stream");
+                return;
+            };
+            if admit(&mut stream).await.is_ok() {
+                serve(stream).await;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugins/engine.rs"]
+mod tests;

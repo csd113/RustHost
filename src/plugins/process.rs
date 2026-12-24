@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     process::Stdio,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -92,6 +92,8 @@ pub struct Process {
     last_pong: watch::Sender<u64>,
     kill: CancellationToken,
     ended: CancellationToken,
+    /// Why the host ended it, for the operator.
+    failure: OnceLock<String>,
 }
 
 impl Process {
@@ -137,6 +139,7 @@ impl Process {
             last_pong: watch::Sender::new(0),
             kill: CancellationToken::new(),
             ended: CancellationToken::new(),
+            failure: OnceLock::new(),
         });
         let (sender, received) = mpsc::channel(RECEIVE_QUEUE);
         let connection = Connection {
@@ -251,6 +254,17 @@ impl Process {
     /// Wait until the process and everything it started are gone.
     pub async fn ended(&self) {
         self.ended.cancelled().await;
+    }
+
+    /// Kill the process because it cannot do its work. The first reason counts.
+    pub async fn fail(&self, reason: String) {
+        drop(self.failure.set(reason));
+        self.kill().await;
+    }
+
+    /// See [`Self::fail`].
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
     }
 
     pub async fn kill(&self) {
@@ -399,11 +413,11 @@ impl Connection {
                 }
                 message = messages.recv() => match message {
                     Some(Ok(message)) => if let Err(problem) = self.receive(message) {
-                        log::warn!("A plugin broke the protocol and is stopped: {problem}");
+                        self.broke_protocol(&problem);
                         break;
                     },
                     Some(Err(error)) => {
-                        log::warn!("A plugin broke the protocol and is stopped: {error}");
+                        self.broke_protocol(&error.to_string());
                         break;
                     }
                     None => break,
@@ -434,6 +448,13 @@ impl Connection {
             cancel.cancel();
         }
         self.nested.detach_all();
+    }
+
+    fn broke_protocol(&self, problem: &str) {
+        let problem = clean(problem);
+        log::warn!("A plugin broke the protocol and is stopped: {problem}");
+        let reason = format!("it broke the protocol: {problem}");
+        drop(self.process.failure.set(reason));
     }
 
     /// # Errors
@@ -534,7 +555,7 @@ impl Connection {
 }
 
 /// Text from a plugin is shown on terminals, so it must not control them.
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control())
         .take(MAX_STAGE_CHARS)

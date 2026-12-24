@@ -31,6 +31,11 @@ max_connections = 256
 # Grace period for active HTTP/HTTPS requests during shutdown.
 shutdown_grace_secs = 30
 
+# Seconds a visitor may take nothing of a response, for example on a slow or
+# paused download, before the connection is closed (5 to 3600). Each one keeps a
+# connection of max_connections that long.
+response_idle_secs = 60
+
 # Content-Security-Policy preset:
 # "off"     = no CSP header; best compatibility while setting up.
 # "relaxed" = allows any origin, inline scripts/styles, eval, data:, and blob:.

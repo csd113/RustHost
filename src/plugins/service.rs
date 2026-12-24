@@ -47,7 +47,9 @@ impl Supervisor {
                 () = self.stop.cancelled() => return,
                 started = self.engine.start_process(&self.plugin) => started,
             };
-            let reason = match started {
+            // The second one is for the operator only: a plugin may name addresses
+            // in its own words, which do not belong in the log.
+            let (reason, shown) = match started {
                 Ok(process) => {
                     self.plugin.set_state(PluginState::Running, None);
                     self.plugin.current.send_replace(Some(Arc::clone(&process)));
@@ -58,9 +60,17 @@ impl Supervisor {
                         process.stop(STOP_GRACE).await;
                         return;
                     }
-                    "the plugin ended unexpectedly".to_owned()
+                    let reason = process.failure().map_or_else(
+                        || "the plugin ended unexpectedly".to_owned(),
+                        |reason| format!("the plugin was stopped: {reason}"),
+                    );
+                    let shown = self.plugin.reported_failure().map_or_else(
+                        || reason.clone(),
+                        |said| format!("{reason}; it said: {said}"),
+                    );
+                    (reason, shown)
                 }
-                Err(error) => error.message,
+                Err(error) => (error.message.clone(), error.message),
             };
             let delay = budget.failed(Instant::now());
             self.plugin.set_restarts(budget.count());
@@ -71,7 +81,7 @@ impl Supervisor {
                 );
                 self.plugin.set_state(
                     PluginState::Unhealthy,
-                    Some(format!("{reason}; it failed too often, restart it by hand")),
+                    Some(format!("{shown}; it failed too often, restart it by hand")),
                 );
                 self.stop.cancelled().await;
                 return;
@@ -81,7 +91,7 @@ impl Supervisor {
                 self.plugin.id,
                 delay.as_millis()
             );
-            self.plugin.set_state(PluginState::BackingOff, Some(reason));
+            self.plugin.set_state(PluginState::BackingOff, Some(shown));
             tokio::select! {
                 () = self.stop.cancelled() => return,
                 () = sleep(delay) => {}
@@ -101,7 +111,7 @@ impl Supervisor {
                 () = self.stop.cancelled() => return,
                 answers = process.ping(PING_PATIENCE) => if !answers {
                     log::warn!("Plugin {} does not answer and is stopped", self.plugin.id);
-                    process.kill().await;
+                    process.fail("it does not answer".to_owned()).await;
                     return;
                 },
             }

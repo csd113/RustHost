@@ -92,7 +92,8 @@ pub struct PlanItem {
     pub warnings: Vec<String>,
     /// Settings that this version rejects. They stop the update.
     pub rejected_settings: Vec<String>,
-    /// Settings and state left by another publisher's plugin of this name.
+    /// Settings or state exist that another publisher's plugin of this name may
+    /// have left. An unsigned package only has a claim to its own.
     pub foreign_data: bool,
 }
 

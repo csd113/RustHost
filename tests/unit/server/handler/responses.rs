@@ -35,7 +35,7 @@ async fn body(response: Response<BoxBody>) -> io::Result<Vec<u8>> {
     Ok(response.into_body().collect().await?.to_bytes().to_vec())
 }
 
-fn handler(site: &TestSite, config: &Config) -> crate::Result<HandlerConfig> {
+pub fn handler(site: &TestSite, config: &Config) -> crate::Result<HandlerConfig> {
     let snapshot = SiteSnapshot::prepare(config, site.data_dir())?;
     let (_sender, site_watch) = tokio::sync::watch::channel(snapshot);
     Ok(HandlerConfig {
@@ -54,6 +54,7 @@ fn handler(site: &TestSite, config: &Config) -> crate::Result<HandlerConfig> {
         },
         csp: "".into(),
         redirects: Arc::default(),
+        response_idle: Duration::from_secs(config.server.response_idle_secs),
     })
 }
 
