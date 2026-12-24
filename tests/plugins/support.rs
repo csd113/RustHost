@@ -467,6 +467,13 @@ impl<'a> Operator<'a> {
         }
     }
 
+    /// Answer no to a plan.
+    pub fn cancel(&self, plan: &Plan) -> TestResult {
+        let plan = plan.id.clone();
+        self.ask(Request::Discard { plan })?;
+        Ok(())
+    }
+
     /// Remove a plugin and keep its data.
     pub fn remove(&self, id: &str) -> TestResult {
         let id = id.parse()?;

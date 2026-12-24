@@ -15,7 +15,7 @@ use std::{
 
 use rusthost_package::container::sums::sha256;
 
-use rusthost::management::Request;
+use rusthost::management::{Consent, Request};
 use support::{
     Field as _, Instance, Key, Operator, Package, Scratch, TestResult, catalogue_host, names, sign,
 };
@@ -714,12 +714,22 @@ fn only_the_operator_goes_back_to_an_older_version() -> TestResult {
 }
 
 /// Detects a downgrade that loses settings or state, that leaves parts of two
-/// versions behind if it fails or is interrupted, or that blocks later updates.
+/// versions behind if it is cancelled, fails or is interrupted, that can still be
+/// confirmed after it was cancelled, or that blocks later updates.
 #[test]
 fn a_downgrade_keeps_one_working_version() -> TestResult {
     let test = Downgrade::new()?;
     let scratch = &test.scratch;
     let folder = |name: &str| scratch.path(&format!("data/plugins/thing/{name}"));
+
+    let operator = Operator::new(scratch)?;
+    let plan = operator.prepare(&test.old, &test.key)?;
+    assert!(plan.consents().contains(&Consent::Downgrade));
+    operator.cancel(&plan)?;
+    let answer = operator.commit(&plan);
+    assert!(answer.is_err_and(|error| error.to_string().contains("prepare it again")));
+    drop(operator);
+    test.keeps("0.1.5")?;
 
     let broken = test.build(&Package::new("thing", "0.1.3", &["bops", "nonsense"]))?;
     scratch.refused(
