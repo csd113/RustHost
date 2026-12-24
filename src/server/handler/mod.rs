@@ -53,3 +53,7 @@ pub struct ReadinessConfig {
     pub data_dir: Arc<Path>,
     pub log_dir: Option<Arc<Path>>,
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/server/responses.rs"]
+mod response_tests;

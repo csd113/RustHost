@@ -75,7 +75,9 @@ where
             hyper::service::service_fn(move |req| {
                 let cfg = RouteConfig::for_request(&cfg);
                 let met = Arc::clone(&metrics);
-                async move { route(req, &cfg, &met).await }
+                // No route reads a request body.
+                let req = req.map(drop);
+                async move { Ok::<_, std::convert::Infallible>(route(&req, &cfg, &met).await) }
             }),
         );
     let connection = async {

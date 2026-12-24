@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, path::Path};
 
-use hyper::{Request, Response, body::Incoming, header};
+use hyper::{Request, Response, header};
 
 use crate::runtime::status::RuntimeState;
 
@@ -24,7 +24,7 @@ use super::BoxBody;
 /// [`security_headers`] only handles the content-type-dependent CSP header.
 pub(in crate::server::handler) fn inject_security_headers(
     mut resp: Response<BoxBody>,
-    req: &Request<Incoming>,
+    req: &Request<()>,
     is_https: bool,
     csp: &str,
     state: &RuntimeState,
@@ -66,7 +66,7 @@ pub(in crate::server::handler) fn inject_security_headers(
 }
 
 fn onion_location_header_value(
-    req: &Request<Incoming>,
+    req: &Request<()>,
     state: &RuntimeState,
 ) -> Option<header::HeaderValue> {
     let host = req

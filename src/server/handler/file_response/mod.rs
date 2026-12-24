@@ -5,19 +5,17 @@ use std::path::Path;
 use bytes::Bytes;
 use futures::TryStreamExt as _;
 use http_body_util::{BodyExt as _, Full, StreamBody};
-use hyper::{Request, Response, StatusCode, body::Incoming, header};
+use hyper::{Request, Response, StatusCode, header};
 use tokio::{io::AsyncReadExt as _, sync::SemaphorePermit};
 use tokio_util::io::ReaderStream;
 
 use super::super::mime;
-use crate::runtime::metrics::SharedMetrics;
-use crate::site::CustomErrorPage;
 
 use self::compression::{acquire_live_compression_permit, encoding_header, stream_body};
 use self::encoding::{Encoding, best_encoding, should_compress};
 use self::headers::{cache_control_for, security_headers};
 use self::range::{build_range_response, parse_range};
-use self::replies::{finalize_response, open_error_response};
+use self::replies::finalize_response;
 use self::sidecar::{PrecompressedVariant, open_precompressed_variant};
 use self::validators::{
     last_modified_header, not_modified_response, not_modified_variant_response,
@@ -34,8 +32,9 @@ mod validators;
 
 pub(super) use self::headers::{inject_security_headers, sanitize_header_value};
 pub(super) use self::replies::{
-    external_redirect_response, html_response, method_not_allowed, method_not_allowed_with_allow,
-    operational_text_response, options_response, redirect_response, text_response,
+    external_redirect_response, failure_response, html_response, method_not_allowed,
+    method_not_allowed_with_allow, operational_text_response, options_response, redirect_response,
+    text_response,
 };
 
 pub(super) type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
@@ -78,7 +77,7 @@ struct FileResponseContext<'a> {
 
 pub(super) async fn serve_favicon(
     abs_path: &Path,
-    req: &Request<Incoming>,
+    req: &Request<()>,
     is_head: bool,
     csp: &str,
     url_path: &str,
@@ -151,12 +150,10 @@ async fn open_regular_file(path: &Path) -> std::io::Result<(tokio::fs::File, std
 }
 
 pub(super) struct FileRequest<'a> {
-    pub(super) req: &'a Request<Incoming>,
+    pub(super) req: &'a Request<()>,
     pub(super) is_head: bool,
-    pub(super) metrics: &'a SharedMetrics,
     pub(super) canonical_root: &'a Path,
     pub(super) csp: &'a str,
-    pub(super) error_503_page: Option<&'a CustomErrorPage>,
 }
 
 /// Serve a file, honoring conditional requests, ranges, and compression.
@@ -164,18 +161,7 @@ pub(super) async fn serve_file(
     abs_path: &std::path::Path,
     ctx: &FileRequest<'_>,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
-    let (file, metadata) = match open_regular_file(abs_path).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            return Ok(open_error_response(
-                &e,
-                ctx.metrics,
-                ctx.csp,
-                ctx.is_head,
-                ctx.error_503_page,
-            ));
-        }
-    };
+    let (file, metadata) = open_regular_file(abs_path).await?;
 
     let file_len = metadata.len();
     let ext = abs_path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -216,7 +202,6 @@ pub(super) async fn serve_file(
 
     // ── Conditional request ──────────────────────────────────────────────────
     if selected_representation_not_modified(ctx.req, &etag, &metadata) {
-        ctx.metrics.add_request();
         let resp = encoding_header(preferred_encoding).map_or_else(
             || {
                 not_modified_response(
@@ -244,23 +229,19 @@ pub(super) async fn serve_file(
         && let Some(range_result) = parse_range(ctx.req, file_len)
     {
         return if let Ok(range) = range_result {
-            let response = build_range_response(file, range, file_len, &response_ctx).await?;
-            ctx.metrics.add_request();
-            Ok(response)
+            build_range_response(file, range, file_len, &response_ctx).await
         } else {
-            ctx.metrics.add_error();
-            Ok(finalize_response(
+            finalize_response(
                 Response::builder()
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header("Content-Range", format!("bytes */{file_len}")),
                 empty_body(),
                 "range not satisfiable response",
-            )?)
+            )
         };
     }
 
     // ── Full-file response ────────────────────────────────────────────────────
-    ctx.metrics.add_request();
     let live_permit = acquire_live_compression_permit(ctx.is_head, preferred_encoding).await?;
     build_full_response(
         preferred_encoding,
@@ -278,7 +259,6 @@ fn respond_with_sidecar(
 ) -> std::io::Result<Response<BoxBody>> {
     let etag = weak_variant_etag(&sidecar.metadata, sidecar.encoding_token);
     let last_modified = last_modified_header(&sidecar.metadata);
-    request.metrics.add_request();
     if selected_representation_not_modified(request.req, &etag, &sidecar.metadata) {
         return Ok(not_modified_variant_response(
             &etag,

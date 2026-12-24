@@ -3,7 +3,6 @@
 use bytes::Bytes;
 use hyper::{Response, StatusCode, header};
 
-use crate::runtime::metrics::SharedMetrics;
 use crate::site::CustomErrorPage;
 
 use super::headers::{cache_control_for, security_headers};
@@ -169,46 +168,33 @@ pub(in crate::server::handler) fn options_response() -> Response<BoxBody> {
     build_or_500(builder, empty_body())
 }
 
-pub(super) fn open_error_response(
-    e: &std::io::Error,
-    metrics: &SharedMetrics,
-    csp: &str,
+/// The response for any failure before the body starts. File, favicon and listing
+/// failures all end here, so they look the same to a visitor. The log names only
+/// the kind: error text can contain a private path.
+pub(in crate::server::handler) fn failure_response(
+    error: &std::io::Error,
     is_head: bool,
+    csp: &str,
     error_503_page: Option<&CustomErrorPage>,
 ) -> Response<BoxBody> {
-    metrics.add_error();
-    match e.kind() {
-        std::io::ErrorKind::PermissionDenied => {
-            log::warn!("403 Forbidden (file permission denied)");
-            text_response(StatusCode::FORBIDDEN, "Forbidden", csp, "")
+    let (status, body) = match error.kind() {
+        std::io::ErrorKind::PermissionDenied => (StatusCode::FORBIDDEN, "Forbidden"),
+        std::io::ErrorKind::NotFound => (StatusCode::NOT_FOUND, "Not Found"),
+        kind => {
+            log::error!("A request failed unexpectedly ({kind:?})");
+            if let Some(page) = error_503_page {
+                return page.response(is_head, csp, "");
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
         }
-        std::io::ErrorKind::NotFound => {
-            log::warn!("404 Not Found (file disappeared after resolve)");
-            text_response(StatusCode::NOT_FOUND, "Not Found", csp, "")
-        }
-        _ => {
-            log::error!("Unexpected file open error ({:?})", e.kind());
-            internal_error_response(csp, is_head, error_503_page)
-        }
+    };
+    if status != StatusCode::INTERNAL_SERVER_ERROR {
+        log::warn!(
+            "A file or directory became unavailable ({:?})",
+            error.kind()
+        );
     }
-}
-
-fn internal_error_response(
-    csp: &str,
-    is_head: bool,
-    error_503_page: Option<&CustomErrorPage>,
-) -> Response<BoxBody> {
-    error_503_page.map_or_else(
-        || {
-            text_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Internal Server Error",
-                csp,
-                "",
-            )
-        },
-        |page| page.response(is_head, csp, ""),
-    )
+    text_response(status, body, csp, "")
 }
 
 #[cfg(test)]

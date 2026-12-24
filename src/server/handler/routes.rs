@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
+use hyper::{Method, Request, Response, StatusCode, header};
 use std::{
     fs::OpenOptions,
     io::Write as _,
@@ -15,9 +15,10 @@ use std::{
 
 use super::super::fallback;
 use super::file_response::{
-    BoxBody, FileRequest, external_redirect_response, html_response, inject_security_headers,
-    method_not_allowed, method_not_allowed_with_allow, operational_text_response, options_response,
-    redirect_response, sanitize_header_value, serve_favicon, serve_file, text_response,
+    BoxBody, FileRequest, external_redirect_response, failure_response, html_response,
+    inject_security_headers, method_not_allowed, method_not_allowed_with_allow,
+    operational_text_response, options_response, redirect_response, sanitize_header_value,
+    serve_favicon, serve_file, text_response,
 };
 use super::site_paths::{
     ResolveOptions, Resolved, build_directory_listing, percent_decode, resolve_path,
@@ -71,34 +72,51 @@ impl RouteConfig {
     }
 }
 
+/// Answer one request. This is the only place that turns a failure into a
+/// response, counts the outcome and writes the access record, so each request
+/// gets exactly one of each.
 pub(super) async fn route(
-    req: Request<Incoming>,
+    req: &Request<()>,
     cfg: &RouteConfig,
     metrics: &SharedMetrics,
-) -> std::io::Result<Response<BoxBody>> {
-    let response = route_request(&req, cfg, metrics).await?;
+) -> Response<BoxBody> {
+    let response = route_request(req, cfg, metrics)
+        .await
+        .unwrap_or_else(|error| {
+            failure_response(
+                &error,
+                req.method() == Method::HEAD,
+                &cfg.csp,
+                cfg.site.error_503_page.as_deref(),
+            )
+        });
+    let status = response.status();
+    if is_error(status) {
+        metrics.add_error();
+    } else {
+        metrics.add_request();
+    }
     if cfg.ingress != RequestIngress::Tor {
         crate::logging::log_access(&crate::logging::AccessRecord {
-            status: response.status().as_u16(),
+            status: status.as_u16(),
             bytes_sent: response_size(&response),
         });
     }
-    Ok(inject_security_headers(
-        response,
-        &req,
-        cfg.flags.is_https,
-        &cfg.csp,
-        &cfg.state,
-    ))
+    inject_security_headers(response, req, cfg.flags.is_https, &cfg.csp, &cfg.state)
 }
 
+/// A missing page is ordinary traffic. Every other 4xx or 5xx is an error.
+fn is_error(status: StatusCode) -> bool {
+    status != StatusCode::NOT_FOUND && (status.is_client_error() || status.is_server_error())
+}
+
+/// Errors returned here are answered by [`failure_response`].
 async fn route_request(
-    req: &Request<Incoming>,
+    req: &Request<()>,
     cfg: &RouteConfig,
     metrics: &SharedMetrics,
 ) -> std::io::Result<Response<BoxBody>> {
     if !has_valid_host_header(req) {
-        metrics.add_error();
         return Ok(text_response(
             StatusCode::BAD_REQUEST,
             "Bad Request",
@@ -107,7 +125,7 @@ async fn route_request(
         ));
     }
     if let Some(endpoint) = OperationalEndpoint::from_path(req.uri().path()) {
-        return route_operational_endpoint(req, cfg, metrics, endpoint).await;
+        return route_operational_endpoint(req, cfg, endpoint).await;
     }
 
     // Operational probes are infrastructure traffic and do not count as visitors.
@@ -120,12 +138,10 @@ async fn route_request(
     );
     match *req.method() {
         Method::OPTIONS => {
-            metrics.add_request();
             return Ok(options_response());
         }
         Method::GET | Method::HEAD => {}
         _ => {
-            metrics.add_error();
             return Ok(method_not_allowed());
         }
     }
@@ -133,19 +149,17 @@ async fn route_request(
     let decoded = percent_decode(req.uri().path());
     if let Some(rule) = cfg.redirects.iter().find(|rule| decoded == rule.from) {
         let safe = sanitize_header_value(&rule.to);
-        metrics.add_request();
         return external_redirect_response(&safe, rule.status, &cfg.csp);
     }
-    if let Some(response) = route_favicon(req, cfg, metrics, &decoded).await? {
+    if let Some(response) = route_favicon(req, cfg, &decoded).await? {
         return Ok(response);
     }
-    route_static(req, cfg, metrics, decoded).await
+    route_static(req, cfg, decoded).await
 }
 
 async fn route_favicon(
-    req: &Request<Incoming>,
+    req: &Request<()>,
     cfg: &RouteConfig,
-    metrics: &SharedMetrics,
     decoded: &str,
 ) -> std::io::Result<Option<Response<BoxBody>>> {
     let Some(kind) = FaviconKind::from_route(decoded) else {
@@ -160,15 +174,12 @@ async fn route_favicon(
         })?;
     let response = match resolution {
         FaviconResolution::File(path) => {
-            metrics.add_request();
             serve_favicon(&path, req, req.method() == Method::HEAD, &cfg.csp, decoded).await?
         }
         FaviconResolution::NotFound => {
-            metrics.add_request();
             text_response(StatusCode::NOT_FOUND, "Not Found", &cfg.csp, decoded)
         }
         FaviconResolution::Forbidden => {
-            metrics.add_error();
             text_response(StatusCode::FORBIDDEN, "Forbidden", &cfg.csp, decoded)
         }
     };
@@ -176,9 +187,8 @@ async fn route_favicon(
 }
 
 async fn route_static(
-    req: &Request<Incoming>,
+    req: &Request<()>,
     cfg: &RouteConfig,
-    metrics: &SharedMetrics,
     decoded: String,
 ) -> std::io::Result<Response<BoxBody>> {
     let canonical_root = Arc::clone(&cfg.site.canonical_root);
@@ -203,7 +213,7 @@ async fn route_static(
     .await
     .map_err(|e| std::io::Error::other(format!("path resolution task failed: {e}")))?;
 
-    dispatch_resolved(resolved, req, cfg, metrics, &decoded).await
+    dispatch_resolved(resolved, req, cfg, &decoded).await
 }
 
 #[derive(Clone, Copy)]
@@ -223,27 +233,22 @@ impl OperationalEndpoint {
 }
 
 async fn route_operational_endpoint(
-    req: &Request<Incoming>,
+    req: &Request<()>,
     cfg: &RouteConfig,
-    metrics: &SharedMetrics,
     endpoint: OperationalEndpoint,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
     if req.method() != Method::GET && req.method() != Method::HEAD {
-        metrics.add_error();
         return Ok(method_not_allowed_with_allow("GET, HEAD"));
     }
 
     let is_head = req.method() == Method::HEAD;
     match endpoint {
-        OperationalEndpoint::Health => {
-            metrics.add_request();
-            Ok(operational_text_response(
-                StatusCode::OK,
-                "OK\n",
-                is_head,
-                &cfg.csp,
-            ))
-        }
+        OperationalEndpoint::Health => Ok(operational_text_response(
+            StatusCode::OK,
+            "OK\n",
+            is_head,
+            &cfg.csp,
+        )),
         OperationalEndpoint::Ready => {
             let readiness = cfg.readiness.clone();
             let canonical_root = Arc::clone(&cfg.site.canonical_root);
@@ -255,17 +260,13 @@ async fn route_operational_endpoint(
             .map_err(|e| std::io::Error::other(format!("readiness check task failed: {e}")))?;
 
             match status {
-                Ok(()) => {
-                    metrics.add_request();
-                    Ok(operational_text_response(
-                        StatusCode::OK,
-                        "READY\n",
-                        is_head,
-                        &cfg.csp,
-                    ))
-                }
+                Ok(()) => Ok(operational_text_response(
+                    StatusCode::OK,
+                    "READY\n",
+                    is_head,
+                    &cfg.csp,
+                )),
                 Err(reason) => {
-                    metrics.add_error();
                     let body = format!("NOT READY: {}\n", reason.as_str());
                     Ok(operational_text_response(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -388,9 +389,8 @@ fn visitor_identity<B>(
 /// Extracted from [`route`] to keep that function within the 100-line limit.
 async fn dispatch_resolved(
     resolved: Resolved,
-    req: &Request<Incoming>,
+    req: &Request<()>,
     cfg: &RouteConfig,
-    metrics: &SharedMetrics,
     decoded: &str,
 ) -> std::io::Result<Response<BoxBody>> {
     let is_head = req.method() == Method::HEAD;
@@ -401,46 +401,34 @@ async fn dispatch_resolved(
                 &FileRequest {
                     req,
                     is_head,
-                    metrics,
                     canonical_root: &cfg.site.canonical_root,
                     csp: &cfg.csp,
-                    error_503_page: cfg.site.error_503_page.as_deref(),
                 },
             )
             .await?
         }
-        Resolved::NotFound => {
-            metrics.add_request();
-            text_response(StatusCode::NOT_FOUND, "Not Found", &cfg.csp, "")
-        }
+        Resolved::NotFound => text_response(StatusCode::NOT_FOUND, "Not Found", &cfg.csp, ""),
         Resolved::Redirect(mut location) => {
             if let Some(query) = req.uri().query() {
                 location.push('?');
                 location.push_str(query);
             }
             let safe = sanitize_header_value(&location);
-            metrics.add_request();
             redirect_response(&safe, &cfg.csp)
         }
-        Resolved::Fallback => {
-            metrics.add_request();
-            cfg.site.error_503_page.as_deref().map_or_else(
-                || {
-                    html_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        fallback::NO_SITE_HTML,
-                        is_head,
-                        &cfg.csp,
-                        "",
-                    )
-                },
-                |page| page.response(is_head, &cfg.csp, ""),
-            )
-        }
-        Resolved::Forbidden => {
-            metrics.add_error();
-            text_response(StatusCode::FORBIDDEN, "Forbidden", &cfg.csp, "")
-        }
+        Resolved::Fallback => cfg.site.error_503_page.as_deref().map_or_else(
+            || {
+                html_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    fallback::NO_SITE_HTML,
+                    is_head,
+                    &cfg.csp,
+                    "",
+                )
+            },
+            |page| page.response(is_head, &cfg.csp, ""),
+        ),
+        Resolved::Forbidden => text_response(StatusCode::FORBIDDEN, "Forbidden", &cfg.csp, ""),
         Resolved::DirectoryListing(dir_path) => {
             let decoded_owned = decoded.to_owned();
             let expose_dotfiles = cfg.flags.expose_dotfiles;
@@ -448,33 +436,10 @@ async fn dispatch_resolved(
                 build_directory_listing(&dir_path, &decoded_owned, expose_dotfiles)
             })
             .await
-            .map_err(|e| std::io::Error::other(format!("directory listing task failed: {e}")))?;
-            match listing {
-                Ok(html) => {
-                    metrics.add_request();
-                    html_response(StatusCode::OK, &html, is_head, &cfg.csp, decoded)
-                }
-                Err(error) => {
-                    metrics.add_error();
-                    log::warn!("Directory listing failed ({:?})", error.kind());
-                    cfg.site.error_503_page.as_deref().map_or_else(
-                        || {
-                            operational_text_response(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "Service Unavailable",
-                                is_head,
-                                &cfg.csp,
-                            )
-                        },
-                        |page| page.response(is_head, &cfg.csp, ""),
-                    )
-                }
-            }
+            .map_err(|e| std::io::Error::other(format!("directory listing task failed: {e}")))??;
+            html_response(StatusCode::OK, &listing, is_head, &cfg.csp, decoded)
         }
-        Resolved::CustomError(page) => {
-            metrics.add_request();
-            page.response(is_head, &cfg.csp, "")
-        }
+        Resolved::CustomError(page) => page.response(is_head, &cfg.csp, ""),
     })
 }
 
