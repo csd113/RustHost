@@ -1,14 +1,10 @@
-//! Shared version/build helpers.
+//! Version and build details.
 
-const FALLBACK_VERSION: &str = "1.2.1";
-const UNKNOWN_BUILD_METADATA: &str = "unknown";
+const UNKNOWN: &str = "unknown";
 
 #[must_use]
 pub const fn package_version() -> &'static str {
-    match option_env!("CARGO_PKG_VERSION") {
-        Some(version) => version,
-        None => FALLBACK_VERSION,
-    }
+    env!("CARGO_PKG_VERSION")
 }
 
 #[must_use]
@@ -16,37 +12,14 @@ pub fn product_version_line() -> String {
     format!("RustHost {}", package_version())
 }
 
-#[must_use]
-pub const fn build_profile() -> &'static str {
-    match option_env!("RUSTHOST_BUILD_PROFILE") {
-        Some(profile) => profile,
-        None => UNKNOWN_BUILD_METADATA,
-    }
-}
-
-#[must_use]
-pub const fn commit_sha() -> &'static str {
-    match option_env!("RUSTHOST_GIT_COMMIT") {
-        Some(commit) => commit,
-        None => UNKNOWN_BUILD_METADATA,
-    }
-}
-
-#[must_use]
-pub const fn target_triple() -> &'static str {
-    match option_env!("RUSTHOST_BUILD_TARGET") {
-        Some(target) => target,
-        None => UNKNOWN_BUILD_METADATA,
-    }
-}
-
+/// Output of `--version`. Release builds set the variables; others say so.
 #[must_use]
 pub fn cli_version_output() -> String {
     format!(
         "{}\nBuild: {}\nCommit: {}\nTarget: {}",
         product_version_line(),
-        build_profile(),
-        commit_sha(),
-        target_triple()
+        option_env!("RUSTHOST_BUILD_PROFILE").unwrap_or(UNKNOWN),
+        option_env!("RUSTHOST_GIT_COMMIT").unwrap_or(UNKNOWN),
+        option_env!("RUSTHOST_BUILD_TARGET").unwrap_or(UNKNOWN),
     )
 }

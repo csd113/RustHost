@@ -56,7 +56,7 @@ allow_attributes_without_reason = "deny"
 
 [dependencies]
 
-x509-cert      = "0.3.2"      # cert expiry parsing — used in self_signed.rs
+x509-cert      = "0.3.2"      # certificate expiry and names
 time           = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
 
 # TLS / HTTPS support.
@@ -69,7 +69,6 @@ rcgen        = "0.14.12"                                      # self-signed dev 
 tokio = { version = "1.54.2", features = [
     "rt-multi-thread",
     "net",
-    "process",
     "io-util",
     "fs",
     "sync",
@@ -89,12 +88,6 @@ tor-hsservice = { version = "0.49.0", default-features = false }
 tor-cell      = { version = "0.49.0", default-features = false }
 tor-rtcompat  = { version = "0.49.0", default-features = false, features = ["tokio", "rustls"] }
 futures       = "0.3.34"
-
-# Terminal auto-launcher: TTY detection uses std::io::IsTerminal
-# (stable since Rust 1.70; this project's MSRV is 1.100.1) — no additional crate
-# required. The previously used `atty` crate has been removed: it carried a
-# memory-safety vulnerability on Windows (RUSTSEC-2021-0145) and was
-# unmaintained.
 
 sha3          = "0.12.0"
 data-encoding = "2.11.1"

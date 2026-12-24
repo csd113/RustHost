@@ -201,7 +201,7 @@ fn validate(cfg: &Config) -> Result<()> {
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(AppError::config_validation(errors))
+        Err(AppError::ConfigValidation(errors))
     }
 }
 

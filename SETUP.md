@@ -10,17 +10,21 @@ Start with the [download instructions](README.md#download-and-run). The commands
 ./rusthost-cli --data-dir ./rusthost-data
 ```
 
-The first run creates a settings file and a starter page. Runtime subdirectories appear as their services need them:
+The first run creates `settings.toml` and a starter page. You own those two; RustHost manages everything in `runtime/`, which is never served. Its subdirectories appear when a service first needs them:
 
 ```text
 rusthost-data/
-  settings.toml
-  site/
+  settings.toml          your configuration
+  site/                  your public files
     index.html
   runtime/
-    logs/
-    tls/
+    logs/                rusthost.log, access.log and rotated copies
     tor/
+      arti_state/        onion identity: keep it private and back it up
+      arti_cache/        downloaded Tor directory data, safe to rebuild
+    tls/
+      dev/               self-signed certificate and key
+      manual/            suggested place for your own certificate and key
 ```
 
 Put your files in `site/`. Edit `settings.toml` to change how RustHost runs, then restart. Pressing `R` only rescans the site; it does not reload settings. Without `--data-dir`, the data folder defaults to `rusthost-data` next to the executable.
@@ -53,7 +57,7 @@ To automatically refresh the site snapshot when files change, set `rescan_interv
 
 Directory listings and dotfile access are off in managed mode. Their settings are `enable_directory_listing` and `expose_dotfiles` under `[site]`. Keep private files outside the site folder.
 
-For a PNG favicon, edit `[site]`:
+To use a PNG as the site icon, edit `[site]`:
 
 ```toml
 [site]
@@ -61,7 +65,7 @@ favicon = "assets/site-icon.png"
 enable_png_favicon = true
 ```
 
-The path must stay inside the site folder. PNG support adds `/favicon.png`; `/favicon.ico` uses the configured favicon.
+The path must stay inside the site folder. Both `/favicon.ico` and `/favicon.png` then serve it. `/favicon.png` answers 404 while `enable_png_favicon` is off.
 
 ## Run without the dashboard
 
@@ -95,32 +99,21 @@ cert_path = "runtime/tls/manual/fullchain.pem"
 key_path = "runtime/tls/manual/privkey.pem"
 ```
 
-Both paths must stay within the data directory, and each file must be at most 1 MiB. Restart after replacing them. Manual certificates take priority over ACME when both are configured.
+Both paths must stay within the data directory, and each file must be at most 1 MiB. Restart after replacing them.
 
-### Let's Encrypt
+To use the standard ports, set `port = 443` under `[tls]`. To send plain HTTP visitors to HTTPS, also set `redirect_http = true` and `http_port = 80`. The redirect then replaces the normal HTTP listener. It accepts only host names covered by the certificate, plus the bind address and loopback names. Ports below 1024 may need OS privileges or port forwarding.
 
-Point your domain's DNS at this machine and allow inbound TCP port 443. RustHost uses **TLS-ALPN-01** validation, so the ACME connection must reach RustHost's TLS listener. A proxy that terminates TLS may prevent validation. Wildcards are not supported by this challenge method.
+RustHost does not request or renew certificates. Use a separate ACME client or a TLS-terminating proxy, and restart RustHost after each renewal.
 
-Edit the generated sections:
+### Upgrading from built-in Let's Encrypt
 
-```toml
-[tls]
-enabled = true
-port = 443
-redirect_http = true
-http_port = 80
+Versions up to 1.2.1 could request certificates themselves. That feature is no longer part of RustHost:
 
-[tls.acme]
-enabled = true
-domains = ["example.com", "www.example.com"]
-email = "admin@example.com"
-staging = true
-cache_dir = "runtime/tls/acme"
-```
+- An unused `[tls.acme]` section is ignored and can be deleted.
+- With `[tls.acme] enabled = true` and no manual certificate, RustHost stops at startup and says why. It does not switch your visitors to a self-signed certificate.
+- Everything in `runtime/tls/acme/` stays where it is.
 
-Replace the example domain and email. Remove any `[tls.manual_cert]` section when choosing ACME. Test with `staging = true`, then change it to `false` and restart for trusted certificates. Staging certificates produce browser warnings. Binding ports 80/443 may require OS privileges or port forwarding.
-
-Port 80 is needed for the HTTP redirect in this example, not for certificate validation. In redirect mode, `[tls].http_port` replaces the normal HTTP file-serving listener; it may equal `[server].port`. Redirects require TLS to be enabled. See the [ACME limitations](docs/operations.md#known-limitations) before relying on unattended renewal.
+Until it expires, you can keep using the certificate you already have. Set both `cert_path` and `key_path` to the newest `runtime/tls/acme/cached_cert_*` file, which holds the certificate and its key. Then arrange a replacement.
 
 ## Use Tor
 
@@ -141,7 +134,7 @@ docker run -d --name rusthost --restart unless-stopped \
 
 Open `http://127.0.0.1:8080`. The named volume keeps settings, site files, TLS state, and the Tor identity across container replacements. Container defaults are headless, bind internally to `0.0.0.0:8080`, and enable Tor. The host port above accepts local HTTP connections only; onion access is still enabled.
 
-Edit `/data/settings.toml`, populate `/data/site`, then restart. The process uses UID/GID `10001`. Bind-mounted directories must be writable by that identity and contain settings with `server.bind = "0.0.0.0"`; an empty bind mount hides the image's settings. Map an additional port if you enable HTTPS. The built-in health check requests HTTP `/ready` on port 8080; override it if you change ports or enable redirects.
+Edit `/data/settings.toml`, populate `/data/site`, then restart. The process uses UID/GID `10001`. Bind-mounted directories must be writable by that identity and contain settings with `server.bind = "0.0.0.0"`. An empty bind mount hides the image's settings, so copy [`docker/settings.toml`](docker/settings.toml) into it first. Map an additional port if you enable HTTPS. The built-in health check requests HTTP `/ready` on port 8080; override it if you change ports or enable redirects.
 
 To build the image yourself, run `docker build -t rusthost:local .` from the source checkout.
 
@@ -159,7 +152,7 @@ Doctor checks the configuration, paths, listeners, TLS, Tor setup, and logging w
 | Changed settings have no effect | Restart; `R` only rescans site files |
 | Site rescan fails | Check permissions, file paths, configured error pages, and the scan limits in the operations reference |
 | Tor is slow or fails | Check outbound internet access and logs; disable Tor if it is not needed |
-| HTTPS browser warning | Self-signed and staging certificates are untrusted; use a trusted manual certificate or production ACME |
+| HTTPS browser warning | Self-signed certificates are untrusted; configure your own trusted certificate |
 | Favicon missing | Check the path under the site folder and enable PNG support if needed |
 
 ## Upgrade

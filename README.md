@@ -17,7 +17,7 @@ RustHost serves **static sites**. These are sites made of files that are ready f
 
 RustHost does not log visitor IP addresses, forwarded addresses, request URLs, referrers, user agents, or Tor client, relay, circuit or stream details. Its HTTP/HTTPS access log records only the time, response status, and known response size. Requests through the built-in onion service do not produce access log entries. Connection limits may use an address in memory, and the dashboard's approximate visitor count uses memory-only keys. Neither is written to disk.
 
-RustHost does not phone home: no telemetry, analytics, crash uploads, automatic update checks, or visitor data sent to the project. Tor makes the network connections needed to publish and serve the onion site when enabled; If you enable ACME, certificate issuance and renewal contact Let’s Encrypt. RustHost's privacy policy does not control reverse-proxy logs or anything your site's own HTML or JavaScript loads in a visitor's browser.
+RustHost does not phone home: no telemetry, analytics, crash uploads, automatic update checks, or visitor data sent to the project. Tor makes the network connections needed to publish and serve the onion site when enabled. RustHost's privacy policy does not control reverse-proxy logs or anything your site's own HTML or JavaScript loads in a visitor's browser.
 
 These guarantees apply to new records. Older installs may still have identifying information in existing or rotated logs. Review those files separately before sharing them.
 

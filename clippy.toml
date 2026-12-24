@@ -12,13 +12,12 @@ disallowed-methods = [
     { path = "tokio::sync::RwLock::blocking_write", reason = "Use write().await on runtime workers." },
 ]
 
-# Arti/Tor, ACME/TLS and their derive macros require incompatible semver lines.
+# Arti/Tor, TLS and their derive macros require incompatible semver lines.
 # This per-crate inventory keeps multiple_crate_versions enabled for unexpected
 # duplicates. Remove entries when upstream dependencies converge; see
 # CONTRIBUTING.md for the current dependency policy and rationale.
 allowed-duplicate-crates = [
     "atomic",
-    "base64",
     "block-buffer",
     "cipher",
     "const-oid",
@@ -44,14 +43,12 @@ allowed-duplicate-crates = [
     "jiff-static",
     "jiff-tzdb",
     "jiff-tzdb-platform",
-    "pem",
     "pem-rfc7468",
     "pkcs8",
     "r-efi",
     "rand",
     "rand_chacha",
     "rand_core",
-    "rcgen",
     "schemars",
     "serde_spanned",
     "sha2",
@@ -69,5 +66,4 @@ allowed-duplicate-crates = [
     "windows-link",
     "windows-sys",
     "winnow",
-    "yasna",
 ]

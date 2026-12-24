@@ -18,7 +18,7 @@ Use the setup guide for common tasks. This reference covers deployment behavior 
 | `-h`, `--help` | Print usage |
 | `-V`, `--version` | Print version, profile, commit, and target |
 
-One-shot mode ignores managed settings, binds to `127.0.0.1`, enables directory listings and Tor, and disables file logging. It uses the resolved site's parent as its data root, so `runtime/` may be created there even though no settings file is written. Use `--no-tor` for a local-only run.
+One-shot mode ignores managed settings (it warns if `--config` or `--data-dir` is also given), binds to `127.0.0.1`, enables directory listings and Tor, and disables file logging. It uses the resolved site's parent as its data root, so `runtime/` may be created there even though no settings file is written. Use `--no-tor` for a local-only run.
 
 ## Configuration reference
 
@@ -27,13 +27,12 @@ Start with the generated `settings.toml`. The required top-level sections are `[
 | Section | Settings |
 | --- | --- |
 | `server` | `bind`, `port`, `auto_port_fallback`, `open_browser_on_start`, `max_connections`, `max_connections_per_ip`, `shutdown_grace_secs`, `csp_level`, `trusted_proxies` |
-| `site` | `directory`, `index_file`, `favicon`, `enable_png_favicon`, `enable_directory_listing`, `expose_dotfiles`, `spa_routing`, `error_404`, `error_503` |
+| `site` | `directory`, `index_file`, `favicon`, `enable_png_favicon`, `enable_directory_listing`, `rescan_interval_secs`, `expose_dotfiles`, `spa_routing`, `error_404`, `error_503` |
 | `tor` | `enabled`, `shutdown_grace_secs` |
 | `logging` | `enabled`, `level`, `file`, `filter_dependencies` |
 | `console` | `interactive`, `refresh_rate_ms`, `show_timestamps` |
 | `identity` | `instance_name` |
-| `tls` | `enabled`, `port`, `redirect_http`, `http_port`, `acme`, `manual_cert` |
-| `tls.acme` | `enabled`, `domains`, `email`, `staging`, `cache_dir` |
+| `tls` | `enabled`, `port`, `redirect_http`, `http_port`, `manual_cert` |
 | `tls.manual_cert` | `cert_path`, `key_path` |
 
 The [types and defaults](../src/config/mod.rs), [validation](../src/config/loader.rs), and [generated settings](../src/config/defaults.rs) define exact accepted values. Unknown fields in the main configuration sections are rejected. Restart for all settings changes.
@@ -56,7 +55,7 @@ curl -i http://127.0.0.1:8080/health
 curl -i http://127.0.0.1:8080/ready
 ```
 
-`/health` returns `OK`; `/ready` returns `READY` after startup and active-directory checks succeed. Use the HTTPS endpoint when HTTP redirects are enabled. Readiness is not proof of external onion reachability or successful ACME renewal.
+`/health` returns `OK`; `/ready` returns `READY` after startup and active-directory checks succeed. Use the HTTPS endpoint when HTTP redirects are enabled. Readiness does not prove that the onion address is reachable or that the certificate is trusted.
 
 The dashboard's Home, Logs, Doctor, Diagnostics, Tor, Network, Site, Settings, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
 
@@ -81,7 +80,7 @@ HTTP supports GET, HEAD, and OPTIONS. Compression respects encoding negotiation;
 | Connections | Default 256 total, 16 per IP; HTTP, HTTPS and Tor ingress share admission capacity |
 | Shutdown | Managed HTTP/HTTPS grace 30 seconds; managed Tor grace 5 seconds (one-shot Tor uses 30 seconds) |
 | Request headers | Five-second deadline and 16 KiB request buffer |
-| TLS handshake | Ten seconds, including ACME ALPN negotiation |
+| TLS handshake | Ten seconds |
 | Transfer inactivity | Five seconds for clearnet; 60 seconds for Tor relay/ingress; progress in either direction counts |
 | Blocked write/flush/shutdown | 60 seconds; shorter inactivity limits can expire first |
 | Total connection lifetime | 24 hours for HTTP drivers and Tor relays, even with continuing trickle traffic |
@@ -92,25 +91,30 @@ HTTP supports GET, HEAD, and OPTIONS. Compression respects encoding negotiation;
 | Unique visitors | At most 65,536 in-memory hashes; `65536+` is a lifetime lower bound; identifiers are not persisted |
 | Logs | Rotated at 100 MiB with five backups. If rotation or writing fails, lines are dropped, retried about once a second, and reported on standard error and in the console log view |
 | Access logs / display / key input | Bounded queues of 4,096 records / 1,000 messages / 64 keys |
-| Manual TLS files and ACME cache objects | At most 1 MiB each |
+| Certificate and key files | At most 1 MiB each |
 
 ## Persistence and backup
 
-Stop the instance and back up the whole data directory. Treat TLS bundles, ACME account keys, and Tor state as secrets. Avoid sharing a data directory or log files between active instances.
+Stop the instance and back up the whole data directory. Treat everything in `runtime/tls/` and `runtime/tor/arti_state/` as secrets, including account keys left in `runtime/tls/acme/` by older versions. Avoid sharing a data directory or log files between active instances.
 
 Development TLS stores the certificate and key together in `runtime/tls/dev/self-signed.pem`. Renewal retains `self-signed.previous.pem`. Valid legacy `.crt`/`.key` pairs can be imported without changing identity. Missing or malformed identity state without a valid recovery pair requires operator repair; it is not silently replaced.
 
-Settings, development TLS bundles, ACME cache entries, and Doctor reports use atomic publication. Defaults do not overwrite existing files. ACME cache writes retain a validated previous generation, and cache failures stop issuance while an already deployed certificate can remain active. Manual certificates are validated and read, not rewritten.
+Settings, development TLS bundles, and Doctor reports use atomic publication. Defaults do not overwrite existing files. Manual certificates are validated and read, not rewritten.
 
-The persistence helper reserves `.rusthost-persist.lock` and `.rusthost-persist.tmp`. Never remove the lock file while RustHost uses that directory. A later cooperating writer cleans abandoned staging files after acquiring the lock. A failed sync after rename means durability is unconfirmed; it does not guarantee the old file is still visible.
+In directories under `runtime/`, RustHost reserves `.rusthost-persist.lock` and `.rusthost-persist.tmp`. Never remove the lock file while RustHost uses that directory. A later cooperating writer cleans abandoned staging files after acquiring the lock. A failed sync after rename means durability is unconfirmed; it does not guarantee the old file is still visible.
 
 Unix writes sync file contents and directory metadata. These guarantees depend on filesystem support; default creation needs hard links. Windows file flushing is retained, but power-loss durability of rename/directory metadata is not established. Logs are best-effort diagnostics: crashes may lose buffered records, and rotation is not a multi-file transaction.
 
+### Databases and formats
+
+RustHost has no database of its own, so there is no schema to migrate. Arti keeps SQLite files in `runtime/tor/arti_cache/` and manages their format itself. RustHost's own code never reads or edits them.
+
+`settings.toml` is the only format operators edit. Unknown or invalid settings stop startup with a message for each problem, and the file is left unchanged. A certificate, key or identity that cannot be read is also reported, never replaced.
+
 ## Known limitations
 
-- **ACME network bounds:** the selected upstream client lacks exposed per-operation deadlines and a response-body size limit. A stalled or excessive authenticated response can stall renewal or consume memory. Readiness may remain successful with an existing certificate even if issuance stops. Monitor certificate expiry separately. Timing out `state.next()` alone would not reliably cancel the retained order future.
 - **Tor internals and identity durability:** RustHost bounds its bootstrap and relay work; Arti owns internal circuit queues, databases, and key persistence. Power-loss durability of onion-key updates is not established. Live Tor load, reconnect, and failure behavior require separate validation.
 - **Filesystem and OS stalls:** cancellation cannot force a blocked synchronous syscall or filesystem worker to finish. Power-cut, disk-full, ACL, symlink-race, and platform-specific recovery behavior require deployment-specific testing.
-- **Validation scope:** compiler/build checks and isolated release probes do not establish live ACME issuance/renewal, public Tor reachability, or production throughput. See [Contributing](../CONTRIBUTING.md) for current checks and dependency exceptions.
+- **Validation scope:** compiler/build checks and isolated release probes do not establish public Tor reachability, or production throughput. See [Contributing](../CONTRIBUTING.md) for current checks and dependency exceptions.
 
 Superseded migration plans and audit narratives were removed from the working tree. Their historical evidence remains in Git history; [CHANGELOG.md](../CHANGELOG.md) retains release history. This page describes current operational constraints without treating old test runs as current coverage.

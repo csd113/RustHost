@@ -2,7 +2,7 @@
 # Run a native binary the way an operator does and check what it answers.
 # Usage: smoke.sh <binary>
 #
-# Everything is local: no Tor, no ACME, no public network. Signals cannot be
+# Everything is local: no Tor and no public network. Signals cannot be
 # sent to a native Windows process from Git Bash, so reload and graceful stop
 # are checked on Unix only.
 set -euo pipefail

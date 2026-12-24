@@ -117,33 +117,17 @@ redirect_http = false
 # default can match [server].port.
 http_port = 8080
 
-# ── Let's Encrypt / ACME ─────────────────────────────────────────────────────
-
-[tls.acme]
-enabled = false
-# Domains to request cert for (required if ACME enabled).
-domains = []
-# Contact email for expiry notices.
-# Leave unset to skip contact email.
-# email = "admin@example.com"
-# true = staging (recommended for testing), false = production.
-staging = true
-# Cache directory relative to data dir.
-cache_dir = "runtime/tls/acme"
-
-# ── Manual certificate (uncomment to use your own cert) ───────────────────────
-
+# HTTPS uses this certificate, or a self-signed one that browsers warn about.
+# RustHost does not request or renew certificates. Both paths are relative to
+# ./rusthost-data/. Uncomment all three lines to use them.
 # [tls.manual_cert]
-# Paths inside ./rusthost-data/.
 # cert_path = "runtime/tls/manual/fullchain.pem"
 # key_path = "runtime/tls/manual/privkey.pem"
 "#;
 
 /// Write the default `settings.toml` **only if it does not already exist**.
-/// This prevents accidentally destroying a user's custom configuration.
 ///
 /// Parent directories are created automatically.
-/// Uses a simple, atomic-enough write for a one-time default file.
 ///
 /// # Errors
 ///
@@ -152,3 +136,7 @@ pub fn write_default_config(path: &Path) -> Result<()> {
     crate::storage::files::publish_new(path, DEFAULT_SETTINGS.as_bytes())?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/config/defaults.rs"]
+mod tests;

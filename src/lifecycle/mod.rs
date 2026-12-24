@@ -1,7 +1,7 @@
 //! Startup, supervision and shutdown.
 //!
-//! [`run`] resolves what to serve and hands one [`Launch`] to
-//! [`instance::serve_until`], which owns every service it starts and stops
+//! [`run`] resolves what to serve and hands one `Launch` to
+//! `instance::serve_until`, which owns every service it starts and stops
 //! them all on every way out: a signal, a quit key, or a failure at any stage.
 
 mod first_run;

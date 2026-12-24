@@ -7,6 +7,31 @@ RustHost uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [Unreleased]
+
+First step from the static-site appliance towards the RustHost engine. Static hosting, HTTPS and the built-in onion service work as before.
+
+### Removed
+
+- **Automatic certificates.** RustHost no longer requests or renews Let's Encrypt certificates. Use your own certificate or a TLS-terminating proxy. Files in `runtime/tls/acme/` are kept, and an unused `[tls.acme]` section is ignored. If automatic certificates were enabled without a manual certificate, startup stops with an explanation. See [upgrading](SETUP.md#upgrading-from-built-in-lets-encrypt).
+- The `rustls-acme`, `webpki-roots` and `anyhow` dependencies and 17 packages only they needed.
+
+### Changed
+
+- The console and Doctor report the listener that is running separately from the addresses startup would try. Long console pages scroll.
+- Reload requests that arrive during a rescan are combined into one more rescan.
+- HTTP to HTTPS redirects accept the names in the active certificate.
+- `--config` and `--data-dir` print a warning when `--serve` makes them irrelevant.
+- Visitor-facing failures now use one policy. An unreadable directory listing or favicon gives the same status and custom error page as an unreadable file. Every request is counted once; 404 counts as a request, and other 4xx and 5xx responses count as errors.
+- First run no longer leaves lock files beside `settings.toml` or in `site/`.
+- Reorganize the source by responsibility and move tests to `tests/unit/`.
+
+### Fixed
+
+- A failed startup, or a stop request during startup, now stops every service that had started and releases its ports.
+- Tor failures after a working connection are retried within limits, and the console no longer shows an outdated onion address.
+- Log rotation counts the size of an existing file. A failed reopen no longer pushes out older backups, and lost lines are counted and reported at a limited rate.
+
 ## [v1.2.1] — 2026-12-23
 
 **Legacy RustHost:** This is the final release of the standalone static-site hosting appliance before RustHost is developed into a modular hosting engine.
