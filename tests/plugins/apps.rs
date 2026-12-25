@@ -657,10 +657,12 @@ fn a_failed_migration_keeps_the_data() -> TestResult {
     assert_eq!(count, "1");
 
     let first = "data/site/migrations/0001_init.sql";
+    // As it was checked out: its line ends differ by platform.
+    let original = scratch.read(first)?;
     scratch.write(first, "CREATE TABLE marks (name TEXT, extra TEXT) STRICT;")?;
     scratch.refused(&["app", "approve", "--yes"], "0001_init.sql")?;
     assert_eq!(visitor.get("/")?.status, 503);
-    scratch.write(first, "CREATE TABLE marks (name TEXT NOT NULL) STRICT;\n")?;
+    scratch.write(first, &original)?;
     approve(&scratch)?;
     assert_eq!(visitor.get("/probe/count?text=kept")?.body, "1");
     Ok(())
