@@ -110,7 +110,7 @@ Versions were checked on 2026-12-24. Exact pins are chosen when each checkpoint 
 | WASM engine | **Wasmtime**, current LTS line (48.x) | See 2.1 |
 | Application ABI | **WebAssembly Component Model**, with a RustHost-owned WIT package | Typed, language-neutral, no hand-written pointer ABI |
 | Handler target for Rust authors | `wasm32-wasip2` | Stock `cargo build` emits a component; no extra packaging tool |
-| Container | ZIP. Core reads it with its own strict reader in `rusthost-package`; the `zip` crate, with only a deflate backend, writes it in `rusthost-pack`. The code writes it differently today: see P13 | Standard; opens in any archive tool. A general reader accepts more than 4.1 allows |
+| Container | ZIP. One strict reader and deterministic writer in `rusthost-package`, shared by the engine and `rusthost-pack`. The `zip` crate remains a test dependency only (A11) | Standard; opens in ordinary ZIP tools. Both builders follow the same strict subset in 4.1 without adding a runtime ZIP dependency |
 | Hashing | SHA-256, via the `ring` already used by core | No new dependency |
 | Signatures | **minisign**, Ed25519 prehashed; `minisign-verify` in core | Documented format, standard signing tool, small verifier with no dependencies. Core never signs |
 | Plugin control channel | Length-prefixed JSON over the child's stdin and stdout | Portable, private, closes when either side dies |
@@ -1507,6 +1507,12 @@ Record of the code after [RustHost #64](https://github.com/csd113/RustHost/issue
 | A4, A10 | Explicit activation | No change | — | 7.1, 7.2 | Implemented for packages as well |
 | A5 | Explicit downgrades | No change | — | 7.3 | Implemented for applications whose versions have the same schema. If the installed schema is newer, a downgrade is always refused, because neither a compatible backup nor a supported path exists. See P8 |
 
+Approved by Connor on 2026-12-25 for [RustHost #64](https://github.com/csd113/RustHost/issues/64), following the package lifecycle audit and repair.
+
+| # | Topic | Decision | Replaces | Section | State |
+| --- | --- | --- | --- | --- | --- |
+| A11 | ZIP container writer | Retain the existing strict, deterministic writer in `rusthost-package` shared by the engine and `rusthost-pack`, alongside the strict reader. The `zip` crate remains test-only. Preserve the approved archive format, limits, integrity and signing boundaries | Section 2's original writer choice; resolves P13 | 2, 4.1, 11.2 | Implemented |
+
 ### 14.3 Edits after the approval
 
 Reviewed on 2026-12-24: every change to this document since 14.1, and the behaviour behind it. Being listed here approves nothing.
@@ -1521,7 +1527,7 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | `4bb0d41` | A persistent plugin reads `worker_threads` when it starts (8.5). A failed accept does not end the endpoint (9.5) |
 | `cf10314` | Tor hosting is a row in the list of actions (11.1) |
 | #39 | Status at the top. Files that the administration page received wait in `runtime/admin/uploads/` (3). The page is a client of the management service (11.1). It shows the controls for `.rha` packages switched off, because [#64](https://github.com/csd113/RustHost/issues/64) is open |
-| #64 | Status at the top. The list of application commands (11.1). A strict writer in `rusthost-package`, shared by the engine and `rusthost-pack`, makes every archive; the `zip` crate only makes test archives (P13). An installed package ends only by its removal, and cancelling is for a package that waits or an unpacked application (7.1). If the cleanup of a completed change fails, nothing else can be changed until it works (7.4). A new package that only lacks settings or secrets waits for them, and an approval counts only for the plugins that the preview showed (7.2). The administration page has working controls for `.rha` packages, which the row of #39 still calls switched off |
+| #64 | Status at the top. The list of application commands (11.1). A strict writer in `rusthost-package`, shared by the engine and `rusthost-pack`, makes every archive; the `zip` crate only makes test archives (approved in A11, formerly P13). An installed package ends only by its removal, and cancelling is for a package that waits or an unpacked application (7.1). If the cleanup of a completed change fails, nothing else can be changed until it works (7.4). A new package that only lacks settings or secrets waits for them, and an approval counts only for the plugins that the preview showed (7.2). The administration page has working controls for `.rha` packages, which the row of #39 still calls switched off |
 | With the amendments | Core has an instance lock and rejects unknown options. Core reads packages with its own ZIP reader. The FFmpeg examples are gone |
 
 **Provisional defaults.** In use, not approved as final values.
@@ -1549,4 +1555,3 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | P10 | #39 | Which addresses may the administration page listen on, apart from loopback? Today: only a private one, that is RFC 1918, 100.64.0.0/10, link-local and unique local addresses, with a manual certificate and a changed sign-in. Public addresses, `0.0.0.0` and `::` are refused, and no setting overrides this. The approved text asks for explicit configuration and changed credentials, not for this list or for HTTPS (11.5) |
 | P11 | #39 | Are any rules wanted for the administrator's password? Today there are none, except that it has 1 to 1024 bytes and no line break, and that the password `admin` works on loopback only |
 | P12 | #39 | The page keeps the token of its session in the storage of the browser, so that a reload does not sign the operator out. The cookie, which no script can read, is needed as well. Is that wanted, or should a reload ask again? |
-| P13 | #64 | Section 2 says that the `zip` crate writes packages in `rusthost-pack`. Since #64 also asks for a builder in the engine, both use one strict writer in `rusthost-package` instead, and `zip` is only a test dependency. Is that the wanted choice, or should the `zip` crate write packages? |
