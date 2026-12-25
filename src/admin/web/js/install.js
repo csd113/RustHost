@@ -61,17 +61,18 @@ export async function proceed(activity, type, data) {
       continue;
     }
     const results = await activity.run("Installing", "commit", { plan: prepared.plan.id, ...answer.commit });
-    if (results) report(activity, results);
+    if (results) report(activity, results, prepared.plan);
     changed();
     return;
   }
 }
 
-function report(activity, results) {
+function report(activity, results, { items }) {
+  const nameOf = ({ id }) => items.find((item) => item.id === id)?.name ?? id;
   const failed = results.some((result) => result.error);
   const partly = results.some((result) => result.note);
   activity.show(failed ? "error" : partly ? "warning" : "good", list(results.map((result) => point(
-    result.error ? `${result.id} ${result.version} was not installed.` : `${result.id} ${result.version} is installed${result.enabled ? " and on" : " and off"}.`,
+    result.error ? `${nameOf(result)} ${result.version} was not installed.` : `${nameOf(result)} ${result.version} is installed${result.enabled ? " and on" : " and off"}.`,
     result.error?.message ?? result.note))));
 }
 
@@ -79,9 +80,9 @@ async function askForKey(message) {
   const input = h("input", { id: "trust-key", autocomplete: "off", spellcheck: "false", "aria-describedby": "trust-key-help" });
   const answer = await openDialog("Unknown publisher", [
     notice("warning", message),
-    h("div", { class: "field" }, h("label", { for: "trust-key" }, "Full public key of the publisher"), input,
+    h("div", { class: "field wide" }, h("label", { for: "trust-key" }, "Full public key of the publisher"), input,
       h("p", { class: "quiet", id: "trust-key-help" }, "Get it from the publisher directly, not from where you got the file. RustHost then checks that the file was signed with it.")),
-  ], [{ text: "Cancel", value: null }, { text: "Check the signature", kind: "primary", value: () => input.value.trim() }]);
+  ], [{ text: "Cancel", value: null }, { text: "Check the signature", kind: "primary", value: () => input.value.trim(), ready: () => input.value.trim() !== "" }]);
   return answer || null;
 }
 

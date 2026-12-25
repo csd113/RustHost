@@ -23,6 +23,9 @@ const MEANING = {
 
 const list = (items) => h("ul", { class: "items" }, items.map(([text, sub]) => h("li", {}, text, sub && h("span", { class: "sub" }, sub))));
 
+// The application that was approved last, as the newest status has it.
+let approved = null;
+
 const preview = (isStatic) => activity.only(() => check(isStatic));
 
 async function check(isStatic) {
@@ -34,9 +37,11 @@ async function check(isStatic) {
 
 async function approve({ plan, permissions }) {
   const boxes = new Map();
+  // What was not allowed before stays off until somebody allows it.
+  const before = approved?.id === plan.id ? new Set([...approved.capabilities, ...approved.plugins]) : null;
   const choice = (name, isRequired, text, sub) => {
     if (isRequired) return h("li", {}, text, h("span", { class: "sub" }, sub));
-    const box = h("input", { type: "checkbox", checked: true });
+    const box = h("input", { type: "checkbox", checked: before?.has(name) ?? true });
     boxes.set(name, box);
     return h("li", {}, h("label", { class: "check" }, box, h("span", {}, text, h("span", { class: "sub" }, `Optional. ${sub}`))));
   };
@@ -74,16 +79,18 @@ const reload = () => activity.only(async () => {
   changed();
 });
 
+const STOPPED = "The site folder is served as static files.";
+
 async function returnToStatic() {
   if (!(await confirm("Return to static files?", "The application stops, and the site folder is served as plain files. Its data is kept.", "Return to static files"))) return;
   try {
-    await activity.run("Returning to static files", "cancel-app", { publish_files: false }, ["conflict"]);
+    if ((await activity.run("Returning to static files", "cancel-app", { publish_files: false }, ["conflict"])) !== undefined) activity.show("good", STOPPED);
   } catch (error) {
     const isSure = await confirm("Make private files public?", [
       notice("warning", sentence(error.message)),
       "Moving the application out of the site folder first is the safe way. RustHost does not delete or move anything here.",
     ], "Make all of these files public", "danger");
-    if (isSure) await activity.run("Returning to static files", "cancel-app", { publish_files: true });
+    if (isSure && (await activity.run("Returning to static files", "cancel-app", { publish_files: true })) !== undefined) activity.show("good", STOPPED);
   }
   changed();
 }
@@ -94,17 +101,19 @@ function drawApplication(reading) {
     if (!view) return h("p", { class: "quiet" }, reading?.problem ?? "Not known yet.");
     const { app } = view;
     const isStatic = view.state === "static";
-    const [kind, label] = STATES[view.state] ?? ["", view.state];
+    // Static files need no more than the folder.
+    const isMissing = isStatic && view.problem;
+    const [kind, label] = isMissing ? ["error", "Site folder not found"] : STATES[view.state] ?? ["", view.state];
     return [
       facts([
-        ["Served now", state(kind, label), h("span", { class: "quiet" }, MEANING[view.state], " ", age(reading))],
+        ["Served now", state(kind, label), h("span", { class: "quiet" }, isMissing ? "Visitors get an error page (503) until the folder is back." : MEANING[view.state], " ", age(reading))],
+        !isStatic && view.problem && ["Reason", view.problem],
         app && ["Application", app.id, h("span", { class: "quiet" }, `Version ${app.version}`)],
         app && ["Runs as", "WebAssembly, in a sandbox", h("span", { class: "quiet" }, `Database schema ${app.schema}, ${app.jobs} open jobs and tasks`)],
         app && ["May use", app.capabilities.join(", ") || "Nothing beyond its own files"],
         app && ["Plugins", app.plugins.join(", ") || "None"],
       ], true),
-      h("div", { class: "inner" },
-        view.problem && notice("error", view.problem),
+      !isMissing && h("div", { class: "inner" },
         isStatic && view.has_manifest && notice("warning", "The site folder has an app.toml. It is served as an ordinary file, like everything else in the folder, and starts nothing. Approve the application before you put anything secret into the folder."),
         isStatic && !view.has_manifest && h("p", { class: "quiet" }, "To run an application instead, unpack it in the site folder. It starts only after you have seen what it may do and approved it."),
         buttons(
@@ -150,6 +159,7 @@ let isSkipped = remembered();
 
 function skip(value) {
   isSkipped = value;
+  torActivity.clear();
   try { localStorage.setItem(SKIPPED, value ? "yes" : "no"); } catch { /* It is only forgotten. */ }
   changed();
 }
@@ -185,8 +195,8 @@ function drawTor(reading) {
         h("label", { class: "switch" }, box, "Tor hosting"),
         h("p", { class: "quiet" }, "Switching it off keeps the onion address. It comes back when you switch it on again."),
         h("div", { class: "buttons" },
-          view.enabled && button("Restart", act("Restarting", "restart", view.plugin)),
-          button("Look for an update", () => install(torActivity, "prepare-tor")))),
+          view.enabled && button("Restart", act("Restarting", "restart", view.plugin), null, "Tor hosting"),
+          button("Look for an update", () => install(torActivity, "prepare-tor"), null, "Tor hosting"))),
     ];
   });
 }
@@ -213,6 +223,7 @@ function offer() {
 }
 
 export function update(status) {
+  if (status.app?.value) approved = status.app.value.app;
   drawApplication(status.app);
   if (status.app?.value) drawSettings(status.app.value);
   drawTor(status.tor);

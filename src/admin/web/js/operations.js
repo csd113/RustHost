@@ -34,7 +34,7 @@ async function adopt(operation) {
     // The next status brings it back.
     if (error.code === "offline") target.remove();
     const text = operation.lane === "job" ? quoted(error.message) : sentence(error.message);
-    shown = ["error", `${title}: ${text}`];
+    shown = error.code === "cancelled" ? ["good", `${title}: cancelled.`] : ["error", `${title}: ${text}`];
   }
   if (lines.get(operation.id) === activity) lines.delete(operation.id);
   if (!target.isConnected) return;

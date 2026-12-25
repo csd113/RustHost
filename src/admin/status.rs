@@ -75,7 +75,13 @@ fn warnings(admin: &Admin, status: &RuntimeStatus, account: &AdminView) -> Vec<V
         .as_ref()
         .and_then(|app| app.get("state"))
         .and_then(Value::as_str);
+    let problem = app.as_ref().and_then(|app| app.get("problem"));
     match app_state {
+        Some("static") if problem.is_some_and(Value::is_string) => warnings.push(warning(
+            "error",
+            "application",
+            "The site folder is missing. Visitors get an error page (503).",
+        )),
         Some("unavailable") => warnings.push(warning(
             "error",
             "application",

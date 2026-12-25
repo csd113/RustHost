@@ -65,7 +65,7 @@ function drawFacts(status) {
 
 // One value over the last five minutes.
 class Chart {
-  constructor(target, { title, index, format, least }) {
+  constructor(target, { title, note, index, format, least }) {
     Object.assign(this, { title, index, format, least });
     this.now = h("p", { class: "chart-now numbers" });
     this.plot = svg("svg", { viewBox: `0 0 ${WIDTH} ${HEIGHT}`, role: "img", tabindex: "0", preserveAspectRatio: "none" });
@@ -73,7 +73,7 @@ class Chart {
     this.spoken = h("p", { class: "visually-hidden", role: "status" });
     this.table = h("div", { class: "table-scroll", tabindex: "0", role: "region", "aria-label": `${title}, values` });
     this.details = h("details", { class: "plain quiet", ontoggle: () => this.fillTable() }, h("summary", {}, "Values as a table"), this.table);
-    target.append(h("div", { class: "chart-head" }, h("figcaption", {}, title), this.now), h("div", { class: "plot" }, this.plot, this.tip), this.spoken, this.details);
+    target.append(h("div", { class: "chart-head" }, h("figcaption", {}, title, note && h("span", { class: "quiet" }, ` ${note}`)), this.now), h("div", { class: "plot" }, this.plot, this.tip), this.spoken, this.details);
     this.plot.addEventListener("pointermove", (event) => this.pointAt(event));
     this.plot.addEventListener("pointerleave", () => this.choose(null));
     this.plot.addEventListener("blur", () => this.choose(null));
@@ -133,7 +133,9 @@ class Chart {
     this.plot.replaceChildren(...lines,
       svg("text", { x: EDGE.left, y: HEIGHT - 5 }, "5 min ago"),
       svg("text", { x: right, y: HEIGHT - 5, "text-anchor": "end" }, "now"),
-      svg("path", { class: "series", d: path || "M0 0" }), this.cursor);
+      svg("path", { class: "series", d: path || "M0 0" }),
+      // A line needs two values. The newest one is a point as well.
+      ...this.points.slice(-1).map((point) => svg("circle", { class: "point", cx: point.x, cy: point.y, r: 3.5 })), this.cursor);
     if (this.chosen) this.choose(this.points.reduce((best, point) => (!best || Math.abs(point.x - this.chosen.x) < Math.abs(best.x - this.chosen.x) ? point : best), null));
   }
 
@@ -171,7 +173,7 @@ function scale(value) {
   return [1, 2, 5, 10].map((step) => step * power).find((step) => step >= value) ?? value;
 }
 
-const cpu = new Chart(byId("cpu-chart"), { title: "CPU, 100% is one core", index: 1, least: 5, format: (value) => `${value.toFixed(value < 10 && value > 0 ? 1 : 0)}%` });
+const cpu = new Chart(byId("cpu-chart"), { title: "CPU", note: "100% is one core", index: 1, least: 5, format: (value) => `${value.toFixed(value < 10 && value > 0 ? 1 : 0)}%` });
 const memory = new Chart(byId("memory-chart"), { title: "Memory", index: 2, least: 1, format: (value) => `${value.toFixed(value < 10 && value > 0 ? 1 : 0)} MiB` });
 
 const size = (measured) => (measured ? `${measured.all ? "" : "At least "}${bytes(measured.bytes)}` : "Could not be measured");
@@ -194,26 +196,26 @@ const JOB_STATES = { queued: ["", "Waiting"], running: ["good", "Running"], succ
 
 const SHOWN_JOBS = 20;
 const jobRows = new Map();
+let newest = 0;
 
 function drawJobs(reading) {
   // The newest come first.
   const jobs = reading?.value ?? [];
   const shown = jobs.slice(0, SHOWN_JOBS);
   for (const id of jobRows.keys()) if (!shown.some((job) => job.id === id)) jobRows.delete(id);
+  newest = jobs[0]?.id ?? 0;
   for (const job of shown) {
     if (!jobRows.has(job.id)) jobRows.set(job.id, new JobRow(job.id));
-    jobRows.get(job.id).update(job);
+    jobRows.get(job.id).update(job, reading.age);
   }
   const number = (state) => jobs.filter((job) => job.state === state).length;
   draw(byId("jobs-summary"), [number("running"), number("queued"), jobs.length, age(reading), !reading?.value], () => {
     if (!reading?.value) return h("p", { class: "quiet" }, reading?.problem ?? "Not known yet.");
-    if (!jobs.length) return h("p", { class: "quiet" }, "No jobs. What you start with rusthost-engine plugin call shows up here with its progress. Work that an application gives to a plugin is not listed.");
+    if (!jobs.length) return h("p", { class: "quiet" }, "No jobs. What you start with ", h("code", {}, "rusthost-engine plugin call"), " shows up here with its progress. Work that an application gives to a plugin is not listed.");
     const older = jobs.length - shown.length;
-    return h("p", { class: "quiet" }, [
-      `${number("running")} running, ${number("queued")} waiting.`,
-      older > 0 && `${older} older ones are not shown; rusthost-engine job list has them.`,
-      age(reading),
-    ].filter(Boolean).join(" "));
+    return h("p", { class: "quiet" }, `${number("running")} running, ${number("queued")} waiting.`,
+      older > 0 && [` ${count(older, "older one is", "older ones are")} not shown; `, h("code", {}, "rusthost-engine job list"), " has all of them."],
+      age(reading) && ` ${age(reading)}`);
   });
   draw(byId("jobs"), shown.map((job) => job.id), () => shown.map((job) => jobRows.get(job.id).node));
 }
@@ -222,6 +224,7 @@ class JobRow {
   constructor(id) {
     const line = h("div", { class: "activity" });
     const activity = new Activity(line);
+    this.activity = activity;
     this.id = id;
     this.name = h("p", {});
     this.sub = h("p", { class: "sub numbers" });
@@ -232,13 +235,13 @@ class JobRow {
       changed();
     }), null, `job ${id}`);
     this.again = button("Run again", () => activity.only(async () => {
-      // The new job has a row of its own, also for its progress and its end.
-      let isStarted = false;
+      const before = newest;
       activity.clear();
+      this.refused = null;
       try {
-        await run("retry-job", id, ({ phase }) => { isStarted ||= Boolean(phase); });
+        await run("retry-job", id);
       } catch (error) {
-        if (!isStarted && error.code !== "signed-out") activity.show("error", error.message);
+        if (error.code !== "signed-out") this.refused = { before, at: Date.now(), message: error.message };
       }
       changed();
     }), null, `job ${id}`);
@@ -250,11 +253,15 @@ class JobRow {
       this.bar, line);
   }
 
-  update(job) {
-    const isMeasured = typeof job.fraction === "number";
+  // `age` is how many seconds ago the list was read.
+  update(job, age) {
     const isOpen = job.state === "queued" || job.state === "running";
+    const isMeasured = typeof job.fraction === "number";
+    // How far a finished job had come matters only if it did not succeed.
+    const isPartial = job.state !== "succeeded";
+    const hadFocus = document.activeElement === this.cancel;
     this.name.textContent = job.operation;
-    this.sub.textContent = [`Job ${this.id}`, job.stage && quoted(job.stage), isMeasured && `${Math.floor(job.fraction * 100)}%`, duration(job.seconds)].filter(Boolean).join(", ");
+    this.sub.textContent = [`Job ${this.id}`, isPartial && job.stage && quoted(job.stage), isPartial && isMeasured && `${Math.floor(job.fraction * 100)}%`, duration(job.seconds)].filter(Boolean).join(", ");
     this.error.textContent = job.error?.message ?? "";
     this.state.replaceChildren(state(...(JOB_STATES[job.state] ?? ["", job.state])));
     this.cancel.hidden = !isOpen;
@@ -262,6 +269,17 @@ class JobRow {
     this.bar.hidden = !isOpen;
     if (isMeasured) this.bar.value = job.fraction;
     else this.bar.removeAttribute("value");
+    if (hadFocus && !this.again.hidden) this.again.focus({ preventScroll: true });
+    this.explain(age);
+  }
+
+  // A job that was started again has a row of its own, also for its failure. Only
+  // if a later list has no new job is there nothing else that says why.
+  explain(age) {
+    if (!this.refused || Date.now() - (age + 1) * 1000 < this.refused.at) return;
+    const { before, message } = this.refused;
+    this.refused = null;
+    if (newest === before) this.activity.show("error", message);
   }
 }
 

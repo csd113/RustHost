@@ -1,7 +1,7 @@
 // Signing in, keeping the page current, the account and the theme.
 
 import * as application from "./application.js";
-import { ask, busy, byId, changeAccount, changed, draw, duration, findOperations, findSession, forgetOperations, h, notice, onChange, onSignedOut, sentence, signIn, signOut } from "./core.js";
+import { ask, busy, byId, changeAccount, changed, draw, duration, findOperations, findSession, forgetOperations, h, icon, notice, onChange, onSignedOut, sentence, signIn, signOut } from "./core.js";
 import * as operations from "./operations.js";
 import * as overview from "./overview.js";
 import * as plugins from "./plugins.js";
@@ -15,7 +15,7 @@ let round = 0;
 
 // What was learned since the sign-in. RustHost can have been started again with
 // other settings before the next one.
-const nothingKnown = () => ({ lastAnswer: null, status: null, settings: null, isAsking: false });
+const nothingKnown = () => ({ lastAnswer: null, status: null, settings: null, isAsking: false, isStillIn: false });
 let known = nothingKnown();
 
 function show(view) {
@@ -78,22 +78,27 @@ async function poll() {
     const status = await ask("/api/status");
     if (mine !== round || !isOpen) return;
     known.lastAnswer = Date.now();
+    known.isStillIn = false;
     byId("offline").hidden = true;
     drawStatus(status);
   } catch (error) {
     if (mine !== round || error.code === "signed-out" || !isOpen) return;
-    const seconds = known.lastAnswer ? (Date.now() - known.lastAnswer) / 1000 : null;
-    const offline = byId("offline");
-    offline.hidden = false;
-    draw(offline, error.message, () => [
-      notice("error", `${sentence(error.message)} This page tries again by itself. If it stays like this, check on the server whether RustHost runs.`),
-      h("p", { class: "quiet", id: "offline-age" }),
-    ]);
-    // Outside the alert, which would be read aloud again each time.
-    byId("offline-age").textContent = seconds === null ? "" : `What you see is ${duration(seconds)} old.`;
-    if (known.status) drawHealth(known.status, true);
+    drawOffline(error);
   }
   if (!document.hidden) timer = setTimeout(poll, INTERVAL);
+}
+
+function drawOffline(error) {
+  const seconds = known.lastAnswer ? (Date.now() - known.lastAnswer) / 1000 : null;
+  const offline = byId("offline");
+  offline.hidden = false;
+  draw(offline, [error.message, known.isStillIn], () => [
+    notice("error", `${known.isStillIn ? "You are still signed in. " : ""}${sentence(error.message)} This page tries again by itself. If it stays like this, check on the server whether RustHost runs.`),
+    h("p", { class: "quiet", id: "offline-age" }),
+  ]);
+  // Outside the alert, which would be read aloud again each time.
+  byId("offline-age").textContent = seconds === null ? "" : `What you see is ${duration(seconds)} old.`;
+  if (known.status) drawHealth(known.status, true);
 }
 
 function open() {
@@ -106,6 +111,12 @@ function open() {
   plugins.renew();
 }
 
+function drawProblem(message) {
+  const problem = byId("sign-in-problem");
+  problem.hidden = !message;
+  problem.replaceChildren(...(message ? [icon("error"), h("div", {}, sentence(message))] : []));
+}
+
 function close(message) {
   isOpen = false;
   known = nothingKnown();
@@ -115,17 +126,14 @@ function close(message) {
   // Other things that were typed are still there after the next sign-in.
   for (const input of byId("page").querySelectorAll("input[type=password]")) input.value = "";
   show("sign-in");
-  const problem = byId("sign-in-problem");
-  problem.hidden = !message;
-  problem.textContent = message ?? "";
+  drawProblem(message);
   byId("name").focus();
 }
 
 function setUpSignIn() {
   const form = byId("sign-in");
   const submit = async () => {
-    const problem = byId("sign-in-problem");
-    problem.hidden = true;
+    drawProblem(null);
     try {
       await signIn(byId("name").value, byId("password").value);
       forgetOperations();
@@ -133,8 +141,7 @@ function setUpSignIn() {
       open();
       byId("overview-title").focus({ preventScroll: true });
     } catch (error) {
-      problem.textContent = sentence(error.message);
-      problem.hidden = false;
+      drawProblem(error.message);
       byId("password").select();
     }
   };
@@ -148,9 +155,9 @@ function setUpSignIn() {
       close();
     } catch (error) {
       if (error.code === "signed-out") return;
-      const offline = byId("offline");
-      draw(offline, ["sign-out", error.message], () => [notice("error", `You are still signed in. ${sentence(error.message)}`), h("p", { id: "offline-age" })]);
-      offline.hidden = false;
+      known.isStillIn = true;
+      drawOffline(error);
+      byId("offline").scrollIntoView({ block: "nearest" });
     }
   });
   onSignedOut(() => close(isOpen ? "You were signed out. Sign in again." : null));

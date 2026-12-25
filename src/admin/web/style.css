@@ -76,7 +76,8 @@ body {
 }
 ::selection { background: var(--accent); color: var(--on-accent); }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-h2:focus, .activity:empty:focus { outline: none; }
+/* A place to continue from, not a control. */
+[tabindex="-1"]:focus { outline: none; }
 .column { width: 100%; max-width: 60rem; margin-inline: auto; padding-inline: 1.5rem; }
 .visually-hidden {
   position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
@@ -113,13 +114,20 @@ footer { display: flex; align-items: center; justify-content: space-between; gap
 .panel + .panel { margin-top: 0.75rem; }
 .panel > p, #jobs-summary > p, .inner { padding: 0.875rem 1rem; }
 .inner > :first-child { margin-top: 0; }
-summary { cursor: pointer; padding: 0.625rem 1rem; font-weight: 500; border-radius: 0.5rem; }
+.inner > p + p { margin-top: 0.25rem; }
+.inner .row { padding-inline: 0; }
+summary { display: flex; align-items: center; gap: 0.5rem; cursor: pointer; padding: 0.625rem 1rem; font-weight: 500; border-radius: 0.5rem; list-style: none; }
+summary::-webkit-details-marker { display: none; }
+/* The same arrow as in front of a plugin. */
+summary::before { content: ""; flex: none; width: 0.4375rem; height: 0.4375rem; margin-inline: 0.1875rem 0.375rem; border: solid var(--quiet); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); transition: transform 150ms; }
+details[open] > summary::before { transform: translateY(-0.125rem) rotate(45deg); }
 summary:hover { background: var(--hover); }
 details[open] > summary { border-radius: 0.5rem 0.5rem 0 0; }
 .panel > * + .inner { border-top: 1px solid var(--line); }
-.plain > summary { padding-inline: 0; }
-.plain > summary:hover { background: none; text-decoration: underline; }
-.plain { margin-top: 0.5rem; }
+.plain > summary { padding: 0.375rem 0; }
+.plain > summary:hover { background: none; text-decoration: underline; text-underline-offset: 0.15em; }
+.plain { margin-top: 0.25rem; }
+.plain > summary + * { margin-top: 0.25rem; }
 
 /* Rows of a name and what is known about it. */
 .facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -147,7 +155,8 @@ details[open] > summary { border-radius: 0.5rem 0.5rem 0 0; }
 .notice.error { background: var(--error-back); border-color: var(--error); }
 .notice.error > svg { color: var(--error); }
 .notice.good > svg { color: var(--good); }
-.notice > button { flex: none; }
+/* Beside one line of text, a button is not higher than the notice. */
+.notice > button { flex: none; margin-block: -0.3125rem; }
 #offline { margin-bottom: 1rem; }
 .warnings { display: grid; gap: 0.5rem; margin-bottom: 1.25rem; }
 .warnings a { white-space: nowrap; }
@@ -173,6 +182,8 @@ input:not([type="checkbox"], [type="radio"], [type="file"]), select, textarea {
   font: inherit; width: 100%; min-height: 2.125rem; padding: 0.3125rem 0.625rem; color: var(--text); background: var(--surface);
   border: 1px solid var(--control-line); border-radius: 0.375rem;
 }
+/* Browsers add some space of their own. */
+select { padding-left: 0.375rem; }
 textarea { font: 0.8125rem/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; resize: vertical; }
 input::placeholder { color: var(--quiet); opacity: 1; }
 input[aria-invalid="true"] { border-color: var(--error); }
@@ -181,6 +192,10 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .fields { padding: 1rem; display: grid; gap: 1rem; }
 .field { display: grid; gap: 0.25rem; max-width: 26rem; }
 .field.wide { max-width: none; }
+/* A whole key is 56 characters long. */
+.field.key { max-width: 34rem; }
+.field > [role="alert"]:not(:empty) { margin-top: 0.25rem; }
+#account-result:empty { margin-top: -1rem; }
 .with-unit { display: flex; align-items: center; gap: 0.5rem; }
 .with-unit > input { flex: 1; min-width: 0; }
 .plain > .fields { padding: 0.75rem 0 0; }
@@ -201,9 +216,9 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .sign-in button { margin-block: 0.25rem 0.75rem; }
 .sign-in .notice { margin-bottom: 0.75rem; }
 
-.charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; margin-block: 0.75rem 0.5rem; }
+.charts { align-items: start; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; margin-block: 0.75rem 0.5rem; }
 .charts .panel { margin: 0; padding: 0.75rem 1rem 0.5rem; }
-.chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; }
+.chart-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 0.5rem; }
 .chart-head figcaption { font-weight: 600; }
 .chart-now { font-size: 0.875rem; }
 .plot { position: relative; margin-top: 0.5rem; }
@@ -244,6 +259,7 @@ thead th { border-top: 0; color: var(--quiet); font-weight: 500; }
 .body .facts { margin-top: 0.75rem; }
 .body .fact, .body .fields, .inner .fields { padding-inline: 0; }
 .body form > .buttons { margin-bottom: 0.25rem; }
+.body .with-unit.field { margin-top: 0.5rem; }
 .body .activity:not(:empty), .inner .activity:not(:empty) { margin-block: 0.75rem 0; }
 .items { display: grid; gap: 0.375rem; }
 .items .sub { margin-top: 0; }
@@ -252,7 +268,8 @@ thead th { border-top: 0; color: var(--quiet); font-weight: 500; }
 .activity { scroll-margin: 5rem 1rem; }
 .activity:not(:empty) { margin-block: 0 0.75rem; }
 .toolbar + .activity:not(:empty) { margin-top: 0.75rem; }
-progress { display: block; width: 100%; height: 0.5rem; margin-top: 0.375rem; }
+/* With a darker accent color, browsers choose a bright track in the dark theme. */
+progress { display: block; width: 100%; height: 0.5rem; margin-top: 0.375rem; accent-color: var(--series); }
 
 .drop { border: 1px dashed var(--control-line); border-radius: 0.5rem; padding: 1rem; text-align: center; }
 .drop > * + * { margin-top: 0.5rem; }
@@ -276,7 +293,8 @@ dialog[open] { display: flex; flex-direction: column; }
 .dialog-body > * + * { margin-top: 0.75rem; }
 .dialog-body h2 { margin: 0; }
 .dialog-body h4 { margin-top: 1rem; }
-.dialog-body > code { display: block; }
+.dialog-body > code, .dialog-body > label:not(.check) { display: block; }
+.dialog-body > label + textarea { margin-top: 0.25rem; }
 .dialog-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; padding: 0.75rem 1.25rem; border-top: 1px solid var(--line); }
 .package > h3 { margin: 0 0 0.25rem; }
 .package > .notice { margin-block: 0.625rem; }
@@ -294,14 +312,17 @@ dialog[open] { display: flex; flex-direction: column; }
   .row-side { padding-left: 1.5rem; justify-content: flex-start; }
   .flat .row-side { padding-left: 0; }
   .body { padding-left: 0; }
-  button { min-height: 2.5rem; }
+  button, summary { min-height: 2.5rem; }
+  .notice > button { margin-block: 0; }
+  .notice > .link { margin-block: -0.5rem; }
   .switch, .check { min-height: 2.5rem; }
   /* Smaller text makes iOS zoom into the field. */
-  input:not([type="checkbox"], [type="radio"], [type="file"]), select, textarea { font-size: 1rem; }
+  input:not([type="checkbox"], [type="radio"], [type="file"]), select, textarea { font-size: 1rem; min-height: 2.5rem; }
   .theme span { padding-block: 0.5rem; }
   .warnings a { white-space: normal; }
   .notice { flex-wrap: wrap; }
-  .notice > div { flex-basis: calc(100% - 2rem); }
+  /* A button stays beside a short text and goes below a long one. */
+  .notice > div { flex-basis: auto; max-width: calc(100% - 2rem); }
 }
 @media (max-width: 24rem) {
   .bar { gap: 0.5rem; }

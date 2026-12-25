@@ -674,7 +674,8 @@ impl Manager {
                     super::failure::DEPENDENCY,
                     format!(
                         "{0} {1} is needed, but {newer} was installed and left its settings or \
-                         state; name {0}@{1} as well if you want to go back to it",
+                         state; delete the kept data of {0}, or name {0}@{1} as well, to go \
+                         back to it",
                         candidate.id, candidate.version
                     ),
                 ));
@@ -717,7 +718,14 @@ impl Manager {
         };
         self.fetcher()?
             .download(&listing.url, candidate.size, &mut output, report)
-            .await?;
+            .await
+            .map_err(|mut error| {
+                error.message = format!(
+                    "{} {} could not be downloaded: {}",
+                    candidate.id, candidate.version, error.message
+                );
+                error
+            })?;
         let (writer, digest, size) = output.finish();
         writer
             .into_inner()

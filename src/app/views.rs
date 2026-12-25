@@ -33,7 +33,7 @@ impl SiteState {
 pub struct AppView {
     pub state: SiteState,
     pub app: Option<AppSummary>,
-    /// Why it is unavailable.
+    /// Why it is unavailable, or why a static site has nothing to serve.
     pub problem: Option<String>,
     /// A static site has this file, which starts nothing by itself.
     pub manifest_in_site: Option<PathBuf>,

@@ -20,7 +20,7 @@ use crate::{
         CommitRequest, Management, Overview, PlanItem, PrepareRequest, Request, Response,
         SettingChange, SourceCheck, Wanted, show_key, tor_install_request,
     },
-    plugins::failure::{NOT_FOUND, Result, failed, refuse},
+    plugins::failure::{NOT_FOUND, Result, code, failed, refuse},
 };
 
 #[derive(Deserialize)]
@@ -44,6 +44,20 @@ impl From<WantedPlugin> for Wanted {
             version,
             source,
         }
+    }
+}
+
+/// A key as somebody typed it. A wrong one is refused with a reason, unlike a
+/// request that cannot be read.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub struct TypedKey(String);
+
+impl TypedKey {
+    fn read(&self) -> Result<PublisherKey> {
+        self.0
+            .parse()
+            .map_err(|problem: String| refuse(code::INVALID_ARGUMENTS, problem))
     }
 }
 
@@ -76,14 +90,14 @@ pub enum Action {
         upload: String,
         #[serde(default)]
         with: BTreeSet<PackageId>,
-        trust_key: Option<PublisherKey>,
+        trust_key: Option<TypedKey>,
     },
     /// A package in the plugins folder, by the name of its file.
     PrepareFound {
         name: String,
         #[serde(default)]
         with: BTreeSet<PackageId>,
-        trust_key: Option<PublisherKey>,
+        trust_key: Option<TypedKey>,
     },
     PrepareTor,
     Commit(CommitRequest),
@@ -123,13 +137,13 @@ pub enum Action {
     AddSource {
         name: Option<String>,
         location: String,
-        key: PublisherKey,
+        key: TypedKey,
     },
     RemoveSource(String),
     ChangeSourceKey {
         name: String,
         old: PublisherKey,
-        key: PublisherKey,
+        key: TypedKey,
     },
     RevokeKey(PublisherKey),
     // The application in the site folder.
@@ -309,7 +323,7 @@ impl Action {
                 return Ok(Work::PrepareUpload {
                     upload,
                     with,
-                    trust_key,
+                    trust_key: trust_key.as_ref().map(TypedKey::read).transpose()?,
                 });
             }
             Self::PrepareFound {
@@ -320,7 +334,7 @@ impl Action {
                 return Ok(Work::PrepareFound {
                     name,
                     with,
-                    trust_key,
+                    trust_key: trust_key.as_ref().map(TypedKey::read).transpose()?,
                 });
             }
             Self::PrepareTor => Request::Prepare(tor_install_request()?),
@@ -352,10 +366,14 @@ impl Action {
             } => Request::AddSource {
                 name,
                 location,
-                key,
+                key: key.read()?,
             },
             Self::RemoveSource(name) => Request::RemoveSource(name),
-            Self::ChangeSourceKey { name, old, key } => Request::ChangeSourceKey { name, old, key },
+            Self::ChangeSourceKey { name, old, key } => Request::ChangeSourceKey {
+                name,
+                old,
+                key: key.read()?,
+            },
             Self::RevokeKey(key) => Request::RevokeKey(key),
             Self::PreviewApp => Request::PreviewApp,
             Self::ApproveApp { plan, without } => Request::ApproveApp { plan, without },

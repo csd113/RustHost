@@ -49,11 +49,15 @@ class Row {
     this.update(view);
   }
 
-  update(view) {
+  // `isNews` says that something it works with has changed.
+  update(view, isNews) {
     const key = JSON.stringify(view);
-    if (key === this.key) return;
+    if (key === this.key && !isNews) return;
     this.key = key;
+    const isOther = this.view && this.view.version !== view.version;
     this.view = view;
+    // Another version can have other settings.
+    if (isOther && this.form?.isLoaded) this.form.load();
     const [kind, label] = STATES[view.state] ?? ["", view.state];
     this.title.textContent = view.name;
     this.sub.replaceChildren(`${view.version}, ${view.trust}`, ...(view.update ? [" ", h("span", { class: "badge accent" }, `${view.update} available`)] : []));
@@ -94,12 +98,10 @@ class Row {
 
   // Who stops working without this plugin.
   users(details) {
-    const plugins = details.dependents.filter((other) => other.enabled);
-    const app = latest.app?.app?.plugins.includes(this.id) ? latest.app.app : null;
-    return [
-      ...plugins.map((other) => point(other.id, `It ${other.required ? "cannot work" : "does less"} without ${this.view.name}`)),
-      ...(app ? [point(`The application ${app.id}`, "It may become unavailable to visitors")] : []),
-    ];
+    const app = latest.app?.app?.plugins.includes(this.id) ? latest.app.app.id : null;
+    return details.dependents.filter((other) => other.enabled).map((other) => (other.id === app
+      ? point(`The application ${other.id}`, other.required ? "It cannot work without it, and visitors get an error page (503)" : "It does less without it")
+      : point(other.id, `It ${other.required ? "cannot work" : "does less"} without ${this.view.name}`)));
   }
 
   async switchTo(isOn) {
@@ -124,7 +126,7 @@ class Row {
     if (!details) return false;
     const users = this.users(details);
     if (type === "remove" || users.length) {
-      const isSure = await confirm(`${word}: ${this.view.name}?`, [
+      const isSure = await confirm(`${word} ${this.view.name}?`, [
         users.length ? h("div", {}, h("p", {}, "These use it now:"), list(users)) : null,
         note,
       ].filter(Boolean), word, type === "remove" ? "danger" : "primary");
@@ -134,7 +136,7 @@ class Row {
       return (await this.act(word, type, { id: this.id, confirmed: users.length > 0 }, ["dependency"])) !== undefined;
     } catch (error) {
       // Something else began to use it meanwhile.
-      if (!(await confirm(`${word}: ${this.view.name}?`, [notice("warning", error.message), note], word, "danger"))) return false;
+      if (!(await confirm(`${word} ${this.view.name}?`, [notice("warning", error.message), note], word, "danger"))) return false;
       return (await this.act(word, type, { id: this.id, confirmed: true })) !== undefined;
     }
   }
@@ -154,6 +156,8 @@ class Row {
     this.details = details;
     if (!this.parts) {
       this.parts = { top: h("div", {}), settings: h("div", {}), usage: h("div", {}) };
+      const line = h("div", { class: "activity" });
+      this.watching = new Activity(line);
       const settings = h("details", {
         class: "plain",
         ontoggle: (event) => {
@@ -170,7 +174,7 @@ class Row {
         ontoggle: (event) => {
           if (event.target === event.currentTarget && event.target.open) this.showUsage();
         },
-      }, h("summary", {}, "CPU and memory use"), this.parts.usage);
+      }, h("summary", {}, "CPU and memory use"), this.parts.usage, line);
       this.usage = usage;
       this.body.replaceChildren(this.parts.top, settings, usage);
     }
@@ -189,9 +193,9 @@ class Row {
         h("details", { class: "plain" }, h("summary", {}, `What's new in ${plugin.update}`), h("p", { class: "notes" }, offer?.notes || "The publisher wrote no release notes.")),
       ],
       buttons(
-        plugin.update && button(`Review update to ${plugin.update}`, () => get(plugin.update), "primary"),
-        plugin.enabled && button("Restart", () => this.restart()),
-        button("Remove", () => this.remove(), "danger")),
+        plugin.update && button(`Review update to ${plugin.update}`, () => get(plugin.update), "primary", plugin.name),
+        plugin.enabled && button("Restart", () => this.restart(), null, plugin.name),
+        button("Remove", () => this.remove(), "danger", plugin.name)),
       facts([
         ["Runs", details.lifecycle === "persistent" ? "All the time" : "Only for a job", details.restarts > 0 && h("span", { class: "quiet" }, `${count(details.restarts, "restart", "restarts")} after failures lately. After 5 within 10 minutes it stays stopped until you restart it.`)],
         details.status && ["Reports", report(details.status), h("span", { class: "quiet" }, UNCHECKED, plugin.state === "running" ? "" : " This is its last report.")],
@@ -212,14 +216,14 @@ class Row {
         ])),
       others.length > 0 && h("details", { class: "plain" }, h("summary", {}, "Install another version"),
         h("p", { class: "quiet" }, "An older version may lack fixes, and may not read the state that a newer one wrote."),
-        h("div", { class: "with-unit field" }, pick, button("Review", () => get(pick.value)))),
+        h("div", { class: "with-unit field" }, pick, button("Review", () => get(pick.value), null, `another version of ${plugin.name}`))),
     ].flat();
   }
 
   // The switch shows only what the server confirmed.
   async monitor(isOn) {
-    await this.activity.only(async () => {
-      if ((await this.act("Saving", "monitor", { id: this.id, enabled: isOn })) !== undefined) {
+    await this.watching.only(async () => {
+      if ((await this.watching.run("Saving", "monitor", { id: this.id, enabled: isOn })) !== undefined) {
         this.view.monitored = isOn;
         return;
       }
@@ -240,7 +244,7 @@ class Row {
       h("label", { class: "switch" }, box, "Watch this plugin"),
       h("p", { class: "quiet" }, "Off unless you switch it on. The last five minutes stay in the memory of this server and are sent nowhere."),
       values,
-      h("div", { class: "buttons" }, button("Write a report", () => this.report())));
+      h("div", { class: "buttons" }, button("Write a report", () => this.report(), null, this.view.name)));
     if (!this.view.monitored) return;
     const show = async () => {
       try {
@@ -268,7 +272,7 @@ class Row {
   }
 
   async report() {
-    const text = await this.activity.only(() => this.act("Writing the report", "report"));
+    const text = await this.watching.only(() => this.watching.run("Writing the report", "report", this.id));
     if (typeof text !== "string") return;
     const field = h("textarea", { id: "report", rows: 16, value: text, spellcheck: "false" });
     const result = h("p", { class: "quiet", role: "status" });
@@ -304,7 +308,7 @@ function report({ state: label, message, data }) {
   return [
     h("p", {}, label, message && `: ${quoted(message)}`),
     ...fields.slice(0, MAX_REPORTED).map(([name, value]) => h("p", { class: "quiet" }, `${quoted(name)}: ${quoted(typeof value === "string" ? value : JSON.stringify(value))}`)),
-    fields.length > MAX_REPORTED && h("p", { class: "quiet" }, "And more, with rusthost-engine plugin show."),
+    fields.length > MAX_REPORTED && h("p", { class: "quiet" }, "And more, with ", h("code", {}, "rusthost-engine plugin show"), "."),
   ].filter(Boolean);
 }
 
@@ -328,6 +332,15 @@ function prefilled(address, id, body) {
 }
 
 const rows = new Map();
+let around = null;
+
+// Whether plugins or the application changed in a way that other plugins show.
+function isNew(plugins) {
+  const now = JSON.stringify([plugins.map(({ id, version, enabled }) => [id, version, enabled]), latest.app?.app?.plugins]);
+  const before = around;
+  around = now;
+  return before !== null && before !== now;
+}
 
 function drawInstalled(reading) {
   const target = byId("installed");
@@ -342,17 +355,19 @@ function drawInstalled(reading) {
   } else {
     const ids = plugins.map((plugin) => plugin.id);
     for (const id of rows.keys()) if (!ids.includes(id)) rows.delete(id);
+    const isNews = isNew(plugins);
     for (const plugin of plugins) {
-      if (rows.has(plugin.id)) rows.get(plugin.id).update(plugin);
+      if (rows.has(plugin.id)) rows.get(plugin.id).update(plugin, isNews);
       else rows.set(plugin.id, new Row(plugin));
     }
     draw(target, ids, () => ids.map((id) => rows.get(id).node));
   }
-  draw(byId("extras"), [found, kept, age(reading, 60)], () => [
+  const isThere = (file) => plugins.some((plugin) => plugin.id === file.id && plugin.version === file.version);
+  draw(byId("extras"), [found, found.map(isThere), kept, age(reading, 60)], () => [
     age(reading, 60) && h("p", { class: "quiet" }, age(reading, 60)),
     found.length > 0 && [h("h3", {}, "Found in the plugins folder"), h("div", { class: "panel" }, found.map((file) => simpleRow(
-      file.id ? `${file.id} ${file.version}` : file.name, file.problem ?? `${file.name}, not installed`,
-      file.id && button("Review and install", () => install(activity, "prepare-found", { name: file.name }), null, file.id))))],
+      file.id ? `${file.id} ${file.version}` : file.name, file.problem ?? `${file.name}, ${isThere(file) ? "this version is installed" : "not installed"}`,
+      file.id && !isThere(file) && button("Review and install", () => install(activity, "prepare-found", { name: file.name }), null, file.id))))],
     kept.length > 0 && [h("h3", {}, "Data of removed plugins"), h("div", { class: "panel" }, kept.map((id) => simpleRow(
       id, "Settings, secrets or state are kept for a later installation",
       button("Delete data", () => activity.only(async () => {
@@ -491,7 +506,7 @@ function sourceRow(source, key, act) {
       h("p", {}, "Do this only if the publisher announced the new key in a way you trust. Compare all characters."),
       h("p", {}, "Key in use:"), h("code", {}, key),
       h("div", { class: "field wide" }, h("label", { for: "new-key" }, "New public key"), input),
-    ], [{ text: "Cancel", value: null }, { text: "Trust the new key", kind: "danger", value: () => input.value.trim() }]);
+    ], [{ text: "Cancel", value: null }, { text: "Trust the new key", kind: "danger", value: () => input.value.trim(), ready: () => ![source.key, ""].includes(input.value.trim()) }]);
     if (answer) await act("Changing the key", "change-source-key", { name: source.name, old: source.key, key: answer }, "The new key is in use.")();
   };
   return h("div", { class: "row" },
@@ -510,20 +525,25 @@ function sourceRow(source, key, act) {
 }
 
 function addSource() {
-  const input = (id, label, help, required = true) => {
+  const input = (id, label, help, required = true, kind = "field") => {
     const field = h("input", { id, required, autocomplete: "off", spellcheck: "false", "aria-describedby": `${id}-help` });
-    return [field, h("div", { class: "field" }, h("label", { for: id }, label), field, h("p", { class: "quiet", id: `${id}-help` }, help))];
+    return [field, h("div", { class: kind }, h("label", { for: id }, label), field, h("p", { class: "quiet", id: `${id}-help` }, help))];
   };
   const [location, locationField] = input("source-location", "Address", "owner/repo on GitHub, or the https:// address of a catalogue.json.");
-  const [key, keyField] = input("source-key", "Public key of the publisher", "Get it from the publisher directly and compare all characters.");
+  const [key, keyField] = input("source-key", "Public key of the publisher", "Get it from the publisher directly and compare all characters.", true, "field key");
   const [name, nameField] = input("source-name", "Name", "Optional. The address is used if it is empty.", false);
   const add = async () => {
-    const isSure = await confirm("Trust this source?", ["Plugins are programs that run on this server. RustHost will accept everything from this source that is signed with this key:", h("code", {}, key.value.trim())], "Trust and add");
+    const isSure = await confirm("Trust this source?", [
+      "Plugins are programs that run on this server. RustHost will accept everything from this address that is signed with this key.",
+      h("p", {}, "Address: ", h("code", {}, location.value.trim())),
+      h("p", {}, "Key: ", h("code", {}, key.value.trim())),
+    ], "Trust and add");
     if (!isSure) return;
     const added = await sourcesActivity.run("Adding the source", "add-source", { name: name.value.trim() || null, location: location.value.trim(), key: key.value.trim() });
     if (added === undefined) return;
     for (const field of [location, key, name]) field.value = "";
     form.open = false;
+    form.querySelector("summary").focus({ preventScroll: true });
     await refresh();
     sourcesActivity.show("good", "The source was added. Check for plugin updates to see what it offers.");
   };

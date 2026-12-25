@@ -840,7 +840,7 @@ impl Host {
             return AppView {
                 state: SiteState::Static,
                 app: None,
-                problem: None,
+                problem: (!root.is_dir()).then(|| "the site folder is missing".to_owned()),
                 manifest_in_site: has_manifest(&root).then(|| root.join(APP_MANIFEST)),
             };
         }

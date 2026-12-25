@@ -54,7 +54,7 @@ export const buttons = (...nodes) => {
 
 // A name at the start, such as a file, stays as it is.
 export const sentence = (text) => {
-  const start = /^\p{L}+(?=[ ,]|$)/u.test(text) ? text[0].toUpperCase() : text.slice(0, 1);
+  const start = /^\p{L}+(?=[ ,;]|$)/u.test(text) ? text[0].toUpperCase() : text.slice(0, 1);
   return `${start}${text.slice(1)}${/[.!?]$/.test(text) ? "" : "."}`;
 };
 
@@ -84,6 +84,13 @@ export function replace(target, ...nodes) {
   }
 }
 
+// The control that had the focus can be gone. Stay at this place of the page.
+function land(target) {
+  if (document.activeElement !== document.body) return;
+  target.tabIndex = -1;
+  target.focus({ preventScroll: true });
+}
+
 // Run `work` once at a time. A disabled button would lose the focus.
 export async function busy(trigger, work) {
   if (trigger.getAttribute("aria-disabled") === "true") return;
@@ -104,11 +111,14 @@ export function draw(target, data, build) {
   target.drawnFor = key;
   const old = new Set(target.querySelectorAll("details > summary"));
   const opened = [...old].filter((summary) => summary.parentElement.open);
-  replace(target, ...[build(data)].flat(Infinity).filter(Boolean));
-  const lost = new Set(opened.filter((summary) => !summary.isConnected).map(nameOf));
-  for (const summary of target.querySelectorAll("details > summary")) {
+  const nodes = [build(data)].flat(Infinity).filter(Boolean);
+  const built = nodes.filter((node) => node instanceof Element);
+  // Before the focus moves: nothing in closed details can have it.
+  const lost = new Set(opened.filter((summary) => !built.some((node) => node.contains(summary))).map(nameOf));
+  for (const summary of built.flatMap((node) => [...node.querySelectorAll("details > summary")])) {
     if (!old.has(summary) && lost.has(nameOf(summary))) summary.parentElement.open = true;
   }
+  replace(target, ...nodes);
 }
 
 const MAX_QUOTED = 300;
@@ -447,6 +457,7 @@ export class Activity {
       return await work();
     } finally {
       this.isBusy = false;
+      land(this.target);
     }
   }
 
@@ -460,7 +471,7 @@ export class Activity {
   }
 
   show(kind, text, ...actions) {
-    this.target.replaceChildren(notice(kind, text, ...actions, button("Close", () => replace(this.target), "link")));
+    replace(this.target, notice(kind, text, ...actions, button("Close", () => replace(this.target), "link")));
     this.reveal();
   }
 
@@ -498,7 +509,7 @@ export class Activity {
     } catch (error) {
       this.clear();
       if (expected.includes(error.code)) throw error;
-      if (error.code !== "signed-out") this.show("error", error.message);
+      if (error.code !== "signed-out") this.show(error.code === "cancelled" ? "good" : "error", error.message);
       return undefined;
     }
   }
@@ -529,7 +540,7 @@ function showDialog(title, content, buttons) {
     }, kind);
     if (ready) {
       const check = () => { node.disabled = !ready(); };
-      body.addEventListener("change", check);
+      for (const type of ["change", "input"]) body.addEventListener(type, check);
       check();
     }
     return node;

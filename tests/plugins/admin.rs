@@ -383,11 +383,52 @@ fn a_file_from_the_browser_is_reviewed_like_any_other() -> TestResult {
         0
     );
 
+    // A key that somebody typed wrongly needs a reason, not "bad request".
+    let source = json!({
+        "type": "add-source",
+        "data": { "name": null, "location": "owner/repository", "key": "RWtyped" }
+    });
+    let refused = browser.act(&source)?;
+    assert!(
+        refused.text("/error/message").contains("56 characters"),
+        "{refused}"
+    );
+
     let damaged = browser.send("POST", "/api/uploads", kind, b"not a package")?;
     let prepare =
         json!({ "type": "prepare-upload", "data": { "upload": damaged.body.text("/upload") } });
     assert!(browser.act(&prepare)?.pointer("/error/message").is_some());
     Ok(())
+}
+
+/// Detects a page that calls a site healthy while visitors get only errors.
+#[test]
+fn a_missing_site_folder_is_shown() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let instance = Instance::start(&scratch)?;
+    scratch.wait_for(&["admin", "status"], |view| {
+        view.text("/data/state") == "listening"
+    })?;
+    let mut browser = Browser::new(&scratch);
+    browser.sign_in()?;
+    fs::remove_dir_all(scratch.path("data/site"))?;
+    assert!(instance.get("/index.html").is_err());
+    let is_shown = |status: &Value| {
+        let warnings = status.pointer("/warnings").and_then(Value::as_array);
+        warnings.is_some_and(|all| {
+            all.iter()
+                .any(|warning| warning.text("/section") == "application")
+        })
+    };
+    let mut status = browser.get("/api/status")?.body;
+    for _ in 0..50 {
+        if is_shown(&status) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        status = browser.get("/api/status")?.body;
+    }
+    Err(format!("no warning: {status}").into())
 }
 
 /// Detects an administration page that takes the public site down with it.
