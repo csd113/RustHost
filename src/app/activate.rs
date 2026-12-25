@@ -662,7 +662,7 @@ impl Host {
                 code::LIMIT_EXCEEDED,
                 format!(
                     "a migration first copies the database, which needs {} MiB, but the disk has \
-                     only {} MiB free; nothing was changed",
+                     only {} MiB free; the database was not changed",
                     needed.div_ceil(MIB),
                     free / MIB
                 ),

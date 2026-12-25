@@ -4,8 +4,10 @@ use std::path::Path;
 
 use sysinfo::{Disk, DiskRefreshKind, Disks};
 
-/// The bytes that can still be written where `folder` is, or `None` if that is
-/// not known: network and memory filesystems are not looked at. Blocking.
+/// The bytes available where `folder` is, as far as this can be found out, or
+/// `None` if its disk or the space cannot be determined. The system and
+/// `sysinfo` leave out some mounts, but not every network or memory filesystem,
+/// for example on Linux. Blocking.
 pub fn available(folder: &Path) -> Option<u64> {
     let only_space = DiskRefreshKind::nothing().with_storage();
     let disks = Disks::new_with_refreshed_list_specifics(only_space).ok()?;

@@ -23,8 +23,10 @@ async fn add_mark(database: &Database, cancel: &CancellationToken) -> Result<u64
         .await
 }
 
-/// Detects a write that keeps the only writer after its call has ended, one
-/// that is committed then, and a cancellation that reaches the next write.
+/// Cancels a write and a transaction while they wait for the writer lock.
+/// Detects one that keeps waiting, one that writes later, and a cancellation
+/// that reaches the next write. The separate check before `COMMIT`, after the
+/// statements have run, is not reached.
 #[tokio::test]
 async fn a_cancelled_write_stops_waiting_for_the_lock() -> TestResult {
     let site = TestSite::new()?;
