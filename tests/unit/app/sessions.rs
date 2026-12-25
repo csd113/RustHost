@@ -59,7 +59,8 @@ fn attempts_are_counted_for_each_network() -> TestResult {
     assert_ne!(key("2001:db8:0:1::5")?, key("2001:db8:0:2::5")?);
     assert_eq!(key("::ffff:192.0.2.1")?, key("192.0.2.1")?);
     assert_ne!(key("192.0.2.2")?, key("192.0.2.1")?);
-    assert!(!key("192.0.2.1")?.contains("192"));
+    // Three digits alone can be part of a random key.
+    assert!(!key("192.0.2.1")?.contains("192.0.2.1"));
 
     let limits = RateLimits::default();
     let window = Duration::from_millis(50);
