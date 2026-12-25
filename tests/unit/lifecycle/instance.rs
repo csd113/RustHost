@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     app::{Mode, sessions::VisitorKeys},
+    config::PackagesConfig,
     console::state::Screen,
     test_support::TestSite,
 };
@@ -123,6 +124,7 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
     let (keys, received) = mpsc::channel(8);
     let mode = watch::Sender::new(Mode::Static);
     let events = EventLoop {
+        packages: PackagesConfig::default(),
         console: &console,
         runtime: &runtime,
         keys: Some(received),

@@ -3,7 +3,7 @@
 use crate::management::{Request, tor_install_request};
 
 use super::{
-    pages::Page,
+    pages::{Page, app::Job},
     reports::ReportRequest,
     state::{ConsoleState, Screen},
 };
@@ -71,7 +71,7 @@ pub enum Action {
     /// Ask the management service. The page shows the answer.
     Manage(Request),
     /// The same for the page of the application.
-    ManageApp(Request),
+    ManageApp(Job),
     /// The same for the account of the administration page.
     ManageAdmin(Request),
 }

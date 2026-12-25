@@ -1,6 +1,10 @@
 //! One running server: prepare, start, serve events, stop.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use dashmap::DashMap;
 use futures::{Stream, StreamExt as _};
@@ -12,7 +16,7 @@ use crate::{
     AppError, Result,
     admin::access::Access,
     app::{Mode, ModeWatch, activate, sessions::VisitorKeys},
-    config::{Config, loader::Origins},
+    config::{Config, PackagesConfig, loader::Origins},
     console::{
         self, ConsoleHandle,
         keys::{Action, KeyEvent},
@@ -181,18 +185,14 @@ async fn operate(
         console,
         runtime,
         keys,
-        reloads: {
-            let (config, data_dir) = (Arc::clone(&context.config), context.data_dir.clone());
-            SiteReloads::new(context.config.site.rescan_interval_secs, move || {
-                SiteSnapshot::prepare(&config, &data_dir)
-            })
-        },
+        reloads: site_reloads(&context.config, &context.data_dir),
         reports: ReportJobs::new(
             &context,
             settings_path,
             management.as_ref().map(Management::access),
         ),
         management,
+        packages: context.config.packages.clone(),
         site: site_tx,
         mode: gate.subscribe(),
     };
@@ -213,6 +213,13 @@ async fn open_access(data_dir: PathBuf) -> Result<Arc<Access>> {
         .map_err(|error| AppError::ServerStartup(format!("the account task failed: {error}")))?
         .map(Arc::new)
         .map_err(|error| AppError::ServerStartup(error.message))
+}
+
+fn site_reloads(config: &Arc<Config>, data_dir: &Path) -> SiteReloads {
+    let (config, data_dir) = (Arc::clone(config), data_dir.to_owned());
+    SiteReloads::new(config.site.rescan_interval_secs, move || {
+        SiteSnapshot::prepare(&config, &data_dir)
+    })
 }
 
 async fn prepare_site(config: Arc<Config>, data_dir: PathBuf) -> Result<Arc<SiteSnapshot>> {
@@ -238,6 +245,7 @@ struct EventLoop<'a> {
     reports: ReportJobs,
     /// Absent for `--serve`, which has no plugins.
     management: Option<Management>,
+    packages: PackagesConfig,
     site: watch::Sender<Arc<SiteSnapshot>>,
     mode: ModeWatch,
 }
@@ -284,8 +292,9 @@ impl EventLoop<'_> {
             Action::ManageAdmin(request) => {
                 pages::admin::run(self.console, self.management.as_ref(), request);
             }
-            Action::ManageApp(request) => {
-                pages::app::run(self.console, self.management.as_ref(), request);
+            Action::ManageApp(job) => {
+                let management = self.management.as_ref();
+                pages::app::run(self.console, management, &self.packages, job);
             }
             Action::Manage(request) => {
                 pages::plugins::run(self.console, self.management.as_ref(), request);

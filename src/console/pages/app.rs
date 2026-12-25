@@ -1,7 +1,7 @@
 //! The application of this site: its state, its packages, its preview and the
 //! questions that install, activate, replace or remove it.
 
-use std::{fmt::Write as _, sync::Arc};
+use std::{fmt::Write as _, path::PathBuf, sync::Arc};
 
 use rusthost_package::id::PackageId;
 use tokio_util::sync::CancellationToken;
@@ -15,8 +15,11 @@ use crate::{
     },
     management::{
         AppPackageRequest, AppPlan, AppView, CallError, ChangeKind, KeptData, Management,
-        ProgressSink, Protected, Request, Response, SiteState, app_text, text,
+        ProgressSink, Protected, Request, Response, SiteState, app_text,
+        packages::{self, Inspected, PackagesConfig},
+        text,
     },
+    plugins::install::blocking,
 };
 
 #[derive(Default)]
@@ -27,10 +30,33 @@ enum Question {
     Cancel,
     /// Private files would become public.
     Publish,
+    /// Only to read.
+    Report(String),
+}
+
+/// What the page may start.
+#[derive(Clone)]
+pub enum Job {
+    Ask(Request),
+    /// Pack the application in the first folder into the second.
+    Build(PathBuf, PathBuf),
+    /// Check a package file, or the folder of an application.
+    Check(PathBuf),
+}
+
+enum Answer {
+    Service(Box<Response>),
+    /// About a package. Nothing was changed.
+    Report(String),
 }
 
 /// What Enter does with the text being typed.
 enum Purpose {
+    /// The folder of an application to pack.
+    Source,
+    /// Where its package goes.
+    Destination(PathBuf),
+    Check,
     Package(ChangeKind),
     /// The full public key of the publisher that nobody has trusted yet.
     PublisherKey(AppPackageRequest),
@@ -92,6 +118,9 @@ impl AppPage {
         }
         if !matches!(self.question, Question::None) {
             return match key {
+                KeyEvent::OpenSelected if matches!(self.question, Question::Report(_)) => {
+                    Some(self.decline())
+                }
                 KeyEvent::Confirm => Some(self.confirm()),
                 KeyEvent::Cancel | KeyEvent::Back => Some(self.decline()),
                 _ => Some(Action::None),
@@ -126,6 +155,14 @@ impl AppPage {
                     format!("Remove {id} and keep its data? Administrator password (not shown)");
                 self.type_password(prompt, Protected::RemoveApp(id));
             }
+            (KeyEvent::Char('b'), _) => self.type_text(
+                Purpose::Source,
+                "Folder of an application that is compiled already".to_owned(),
+            ),
+            (KeyEvent::Char('p'), _) => self.type_text(
+                Purpose::Check,
+                "Path of a package, or folder of an application".to_owned(),
+            ),
             (KeyEvent::Char('d'), _) if !self.kept.is_empty() => self.type_text(
                 Purpose::DeletedId,
                 "Type the ID of the application whose data is deleted for good".to_owned(),
@@ -175,18 +212,28 @@ impl AppPage {
 
     fn submit(&mut self, entry: Entry) -> Action {
         let typed = entry.text;
-        match entry.purpose {
-            Purpose::Package(kind) => match std::path::absolute(typed.trim()) {
-                Ok(file) => {
-                    return self.start(Request::PrepareApp(AppPackageRequest {
-                        file,
-                        kind,
-                        trust_key: None,
-                    }));
-                }
-                Err(error) => self.message = Some(error.to_string()),
-            },
-            Purpose::PublisherKey(request) => match typed.trim().parse() {
+        let path = std::path::absolute(typed.trim());
+        match (entry.purpose, path) {
+            (
+                Purpose::Source | Purpose::Destination(_) | Purpose::Check | Purpose::Package(_),
+                Err(error),
+            ) => self.message = Some(error.to_string()),
+            (Purpose::Source, Ok(folder)) => self.type_text(
+                Purpose::Destination(folder),
+                "Folder for the package".to_owned(),
+            ),
+            (Purpose::Destination(folder), Ok(out)) => {
+                return self.start_job(Job::Build(folder, out));
+            }
+            (Purpose::Check, Ok(path)) => return self.start_job(Job::Check(path)),
+            (Purpose::Package(kind), Ok(file)) => {
+                return self.start(Request::PrepareApp(AppPackageRequest {
+                    file,
+                    kind,
+                    trust_key: None,
+                }));
+            }
+            (Purpose::PublisherKey(request), _) => match typed.trim().parse() {
                 Ok(key) => {
                     return self.start(Request::PrepareApp(AppPackageRequest {
                         trust_key: Some(key),
@@ -195,7 +242,7 @@ impl AppPage {
                 }
                 Err(error) => self.message = Some(format!("This is not a public key: {error}")),
             },
-            Purpose::DeletedId => {
+            (Purpose::DeletedId, _) => {
                 let typed: Option<PackageId> = typed.trim().parse().ok();
                 let is_known = |id: &PackageId| self.kept.iter().any(|kept| kept.id == *id);
                 match typed.filter(is_known) {
@@ -211,7 +258,7 @@ impl AppPage {
                     }
                 }
             }
-            Purpose::Password(action) => {
+            (Purpose::Password(action), _) => {
                 return self.start(Request::Authorize {
                     action,
                     password: typed,
@@ -228,19 +275,24 @@ impl AppPage {
     }
 
     fn start(&mut self, request: Request) -> Action {
+        self.start_job(Job::Ask(request))
+    }
+
+    fn start_job(&mut self, job: Job) -> Action {
         self.ask(Question::None);
         self.busy = Some("Working".to_owned());
-        self.checked = match &request {
-            Request::PrepareApp(package) => Some(package.clone()),
+        self.checked = match &job {
+            Job::Ask(Request::PrepareApp(package)) => Some(package.clone()),
             _ => None,
         };
-        self.cancel = self.checked.is_some().then(CancellationToken::new);
-        Action::ManageApp(request)
+        let is_harmless = self.checked.is_some() || !matches!(job, Job::Ask(_));
+        self.cancel = is_harmless.then(CancellationToken::new);
+        Action::ManageApp(job)
     }
 
     fn confirm(&mut self) -> Action {
         match std::mem::take(&mut self.question) {
-            Question::None => Action::None,
+            Question::None | Question::Report(_) => Action::None,
             Question::Approve(plan) if plan.problems.is_empty() => {
                 // A new version does not get what the old one was refused.
                 let without = if plan.package.is_some() {
@@ -281,10 +333,15 @@ impl AppPage {
         Action::None
     }
 
-    fn finish(&mut self, answer: Result<Response, CallError>) {
+    fn finish(&mut self, answer: Result<Answer, CallError>) {
         self.busy = None;
         self.cancel = None;
         let checked = self.checked.take();
+        let answer = match answer {
+            Ok(Answer::Report(report)) => return self.ask(Question::Report(report)),
+            Ok(Answer::Service(response)) => Ok(*response),
+            Err(error) => Err(error),
+        };
         match answer {
             Ok(Response::AppPlan(plan)) => self.ask(Question::Approve(plan)),
             Ok(Response::AppChanged(aside)) => {
@@ -320,9 +377,37 @@ impl AppPage {
         if !self.kept.is_empty() {
             keys.push("[D] Delete data");
         }
-        keys.push("[Esc] Back");
-        keys.join("  ")
+        keys.push("\n[B] Build a package  [P] Check a package  [Esc] Back");
+        keys.join("  ").replace("  \n", "\n")
     }
+}
+
+/// Work on a package without the service, as `rusthost-engine package` does.
+async fn work<T: Send + 'static>(
+    limits: PackagesConfig,
+    progress: ProgressSink,
+    cancel: CancellationToken,
+    job: impl FnOnce(&PackagesConfig, &ProgressSink, &CancellationToken) -> Result<T, CallError>
+    + Send
+    + 'static,
+) -> Result<T, CallError> {
+    blocking(move || job(&limits, &progress, &cancel)).await
+}
+
+async fn check(
+    path: PathBuf,
+    limits: PackagesConfig,
+    progress: ProgressSink,
+    cancel: CancellationToken,
+) -> Result<String, CallError> {
+    let found = work(limits, progress, cancel, move |limits, progress, cancel| {
+        packages::inspect(&path, limits, progress, cancel)
+    });
+    Ok(match found.await? {
+        Ok(Inspected::App(package)) => format!("{}Valid.\n", app_text::package(&package)),
+        Ok(Inspected::Plugin(package)) => format!("{}Valid.\n", text::package(&package)),
+        Err(problems) => format!("This is not a valid package:\n{problems}\n"),
+    })
 }
 
 /// Ask for `action` with the password, and then for the action itself.
@@ -356,7 +441,12 @@ async fn answer(
 }
 
 /// Carry out a request of this page and show the answer.
-pub fn run(console: &ConsoleHandle, management: Option<&Management>, request: Request) {
+pub fn run(
+    console: &ConsoleHandle,
+    management: Option<&Management>,
+    limits: &PackagesConfig,
+    job: Job,
+) {
     let Some(management) = management.cloned() else {
         console.update(|state| {
             state.app.busy = None;
@@ -364,7 +454,7 @@ pub fn run(console: &ConsoleHandle, management: Option<&Management>, request: Re
         });
         return;
     };
-    let console = console.clone();
+    let (console, limits) = (console.clone(), limits.clone());
     tokio::spawn(async move {
         let cancel = console.update(|state| state.app.cancel.clone());
         let shown = console.clone();
@@ -378,7 +468,22 @@ pub fn run(console: &ConsoleHandle, management: Option<&Management>, request: Re
                 }
             });
         });
-        let answer = answer(&management, request, progress, cancel.unwrap_or_default()).await;
+        let cancel = cancel.unwrap_or_default();
+        let answer = match job {
+            Job::Ask(request) => answer(&management, request, progress, cancel)
+                .await
+                .map(|response| Answer::Service(Box::new(response))),
+            Job::Build(folder, out) => {
+                work(limits, progress, cancel, move |limits, progress, cancel| {
+                    packages::build(&folder, &out, limits, progress, cancel)
+                })
+                .await
+                .map(|built| Answer::Report(app_text::built(&built)))
+            }
+            Job::Check(path) => check(path, limits, progress, cancel)
+                .await
+                .map(Answer::Report),
+        };
         console.update(|state| state.app.finish(answer));
         load(&console, &management).await;
     });
@@ -417,6 +522,10 @@ pub fn render(page: &mut AppPage, size: (u16, u16)) -> String {
         (Question::Publish, _) => {
             body.push_str(app_text::PUBLISH_QUESTION);
             "[Y] Yes, make them public  [N] No".to_owned()
+        }
+        (Question::Report(report), _) => {
+            body.push_str(&text::printable(report));
+            "[Enter] Close  [↑↓/jk] Scroll".to_owned()
         }
         (Question::None, Some(view)) => {
             body.push_str(&text::printable(&app_text::view(view)));

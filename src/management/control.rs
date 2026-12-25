@@ -119,7 +119,7 @@ async fn answer(mut stream: LocalStream, token: String, management: Management) 
     let gone = cancel.clone();
     let work = async move {
         let event = match management.handle(request, progress, cancel).await {
-            Ok(response) => Event::Finished(response),
+            Ok(response) => Event::Finished(Box::new(response)),
             Err(error) => Event::Failed(error),
         };
         drop(sender.send(event).await);

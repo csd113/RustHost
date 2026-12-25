@@ -233,7 +233,7 @@ pub enum Response {
 #[serde(tag = "type", content = "data", rename_all = "kebab-case")]
 enum Event {
     Phase(Phase),
-    Finished(Response),
+    Finished(Box<Response>),
     Failed(CallError),
 }
 

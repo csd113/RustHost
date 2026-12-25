@@ -154,7 +154,7 @@ async fn ask(grant: &StreamGrant, request: &Request, progress: &ProgressSink) ->
             .map_err(lost("The answer could not be read"))?;
         match event {
             Some(Event::Phase(Phase { text, fraction })) => progress(text, fraction),
-            Some(Event::Finished(response)) => return Ok(response),
+            Some(Event::Finished(response)) => return Ok(*response),
             Some(Event::Failed(error)) => return Err(error),
             None => {
                 return Err(refuse(

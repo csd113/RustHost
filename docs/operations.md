@@ -109,7 +109,7 @@ rusthost-engine package build ./my-app --out ./dist
 rusthost-engine package inspect ./dist/my-app-1.0.0.rha
 ```
 
-The same folder always gives the same file. All problems are listed at once. Data, settings and secrets are not in that folder and never become part of a package, and a file that does not belong there is an error. `rusthost-pack sign` adds a signature, on a computer that is not the server: see [rusthost-package](../crates/rusthost-package/README.md#signing).
+The console's Application page builds (`B`) and checks (`P`) packages as well. The same folder always gives the same file. All problems are listed at once. Data, settings and secrets are not in that folder and never become part of a package, and a file that does not belong there is an error. `rusthost-pack sign` adds a signature, on a computer that is not the server: see [rusthost-package](../crates/rusthost-package/README.md#signing).
 
 ### Activation and operation
 
