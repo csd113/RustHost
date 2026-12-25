@@ -31,7 +31,9 @@ pub fn take(folder: &Path, rollback: &Path) -> io::Result<()> {
     }
     files::copy_private(&file(folder), &unfinished)?;
     fs::rename(&unfinished, &copy)?;
-    files::sync_parent(&copy)
+    #[cfg(unix)]
+    files::sync_parent(&copy)?;
+    Ok(())
 }
 
 /// Bring back the state from before. This can be repeated if it is interrupted.
@@ -52,6 +54,7 @@ pub fn restore(folder: &Path, rollback: &Path, had_database: bool) -> io::Result
         files::remove(&unfinished)?;
         files::copy_private(&copy, &unfinished)?;
         fs::rename(&unfinished, &database)?;
+        #[cfg(unix)]
         files::sync_parent(&database)?;
     }
     Ok(())

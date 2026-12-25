@@ -92,7 +92,9 @@ impl FileStore {
                     fs::remove_file(entry.path())?;
                 }
             }
-            files::sync_parent(&store.folder.join(INCOMING))
+            #[cfg(unix)]
+            files::sync_parent(&store.folder.join(INCOMING))?;
+            Ok(())
         };
         recover().map_err(failed("The stored files could not be prepared"))?;
         let used: i64 = link
@@ -205,9 +207,9 @@ impl FileStore {
         new.size = size;
         let target = new.incoming();
         // Its process may still have it open. A copy cannot change any more.
-        files::copy_private(path, &target)
-            .and_then(|()| make_read_only(&target))
-            .map_err(failed(not_taken))?;
+        files::copy_private(path, &target).map_err(failed(not_taken))?;
+        #[cfg(unix)]
+        make_read_only(&target).map_err(failed(not_taken))?;
         Ok(new)
     }
 
@@ -313,7 +315,10 @@ impl NewFile {
     /// Flush the content, before a row refers to it.
     pub async fn flush(self: &Arc<Self>) -> Result<()> {
         let path = self.incoming();
-        spawn_blocking(move || fs::File::open(path)?.sync_all())
+        // Windows flushes only what is open for writing. There it is not read-only.
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(cfg!(windows));
+        spawn_blocking(move || options.open(path)?.sync_all())
             .await
             .map_err(failed("A file could not be stored"))?
             .map_err(failed("A file could not be stored"))
@@ -373,25 +378,24 @@ impl Writer {
             .flush()
             .await
             .map_err(failed("An upload could not be written"))?;
-        let path = self.new.incoming();
-        spawn_blocking(move || make_read_only(&path))
-            .await
-            .map_err(failed("An upload could not be written"))?
-            .map_err(failed("An upload could not be written"))?;
+        #[cfg(unix)]
+        {
+            let path = self.new.incoming();
+            spawn_blocking(move || make_read_only(&path))
+                .await
+                .map_err(failed("An upload could not be written"))?
+                .map_err(failed("An upload could not be written"))?;
+        }
         Ok(self.new)
     }
 }
 
-/// The content never changes, and a job can use it without a copy.
+/// The content never changes, and a job can use it without a copy. On Windows
+/// a job gets a copy instead.
 #[cfg(unix)]
 fn make_read_only(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(path, fs::Permissions::from_mode(0o400))
-}
-
-#[cfg(not(unix))]
-const fn make_read_only(_path: &Path) -> io::Result<()> {
-    Ok(())
 }
 
 /// A plain `type/subtype`. Whatever else a browser claims is not recorded.

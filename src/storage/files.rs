@@ -216,18 +216,15 @@ pub fn remove(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
-    sync_parent(path)
+    #[cfg(unix)]
+    sync_parent(path)?;
+    Ok(())
 }
 
 /// Make a rename or a deletion in the folder of `path` durable.
+#[cfg(unix)]
 pub fn sync_parent(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        sync_dir(parent)?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+    path.parent().map_or(Ok(()), sync_dir)
 }
 
 // std has no portable directory flush on Windows. File contents are synced;
