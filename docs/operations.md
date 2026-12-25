@@ -200,6 +200,10 @@ Open `http://127.0.0.1:9080` on the computer that runs RustHost. The dashboard's
 
 ![Details and settings of a test plugin with an update available](images/admin-plugin-settings-dark.jpg)
 
+Before any plugin is installed:
+
+![The empty plugin lists and the offer to install the Arti plugin](images/admin-empty.jpg)
+
 On a narrow screen everything is in one column:
 
 <img src="images/admin-mobile.jpg" alt="The overview on a phone, light theme" width="280"> <img src="images/admin-mobile-dark.jpg" alt="Installed plugins on a phone, dark theme" width="280">

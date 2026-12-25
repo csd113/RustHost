@@ -116,7 +116,7 @@ footer { display: flex; align-items: center; justify-content: space-between; gap
 summary { cursor: pointer; padding: 0.625rem 1rem; font-weight: 500; border-radius: 0.5rem; }
 summary:hover { background: var(--hover); }
 details[open] > summary { border-radius: 0.5rem 0.5rem 0 0; }
-.panel > .inner { border-top: 1px solid var(--line); }
+.panel > * + .inner { border-top: 1px solid var(--line); }
 .plain > summary { padding-inline: 0; }
 .plain > summary:hover { background: none; text-decoration: underline; }
 .plain { margin-top: 0.5rem; }
