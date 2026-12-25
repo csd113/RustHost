@@ -187,6 +187,20 @@ impl Session {
                     .await?;
                 self.show(&response)
             }
+            Command::SetLogin(username) => {
+                let password =
+                    secret::read("the new password").map_err(|error| error.to_string())?;
+                if io::stdin().is_terminal()
+                    && secret::read("the new password again").map_err(|error| error.to_string())?
+                        != password
+                {
+                    return Err("the two passwords differ; nothing was changed".to_owned());
+                }
+                let response = self
+                    .ask_or_explain(Request::SetLogin { username, password })
+                    .await?;
+                self.show(&response)
+            }
             Command::SetSecret(id, name) => {
                 let value = Some(secret::read(&name).map_err(|error| error.to_string())?);
                 let response = self

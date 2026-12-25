@@ -13,13 +13,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 ///
 /// The permit and per-IP guard are intentionally kept together so all server
 /// listeners release their overload protections through the same drop path.
-pub(super) struct AdmissionGuard {
+pub struct AdmissionGuard {
     _permit: OwnedSemaphorePermit,
     _per_ip: PerIpGuard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AdmissionRejection {
+pub enum AdmissionRejection {
     GlobalLimit,
     PerIpLimit { limit: u32 },
 }
@@ -42,7 +42,7 @@ impl Drop for PerIpGuard {
     }
 }
 
-pub(super) fn admit_connection(
+pub fn admit_connection(
     semaphore: &Arc<Semaphore>,
     per_ip_map: &Arc<DashMap<IpAddr, Arc<AtomicU32>>>,
     addr: IpAddr,

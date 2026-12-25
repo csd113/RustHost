@@ -460,6 +460,13 @@ impl RateLimits {
         drop(counters);
         is_allowed
     }
+
+    /// Start counting anew, for one key or for all.
+    pub fn forget(&self, action: &str, key: Option<&str>) {
+        lock(&self.0).retain(|(counted, of), _| {
+            counted != action || key.is_some_and(|key| key != of.as_str())
+        });
+    }
 }
 
 /// Turns addresses into keys that mean nothing outside this run.

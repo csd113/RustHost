@@ -9,7 +9,8 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::{
     AppError, Result,
-    config::Config,
+    admin::{self, access::Access},
+    config::{Config, loader::Origins},
     console::{Console, ConsoleHandle},
     logging,
     management::{self, Management},
@@ -30,6 +31,8 @@ pub(super) struct Services {
     pub(super) console: Option<Console>,
     task_roles: HashMap<Id, ListenerRole>,
     plugins: Option<management::Running>,
+    /// Not one of `tasks`: hosting goes on without the administration page.
+    admin: Option<admin::Running>,
 }
 
 impl Services {
@@ -56,16 +59,34 @@ impl Services {
     }
 
     /// Called once the listeners are up: plugins never delay or stop them.
-    pub(super) fn start_plugins(&mut self, context: &ListenerContext) -> Management {
+    pub(super) fn start_plugins(
+        &mut self,
+        context: &ListenerContext,
+        access: std::sync::Arc<Access>,
+    ) -> Management {
         let running = management::Running::start(
             context.data_dir.clone(),
             std::sync::Arc::clone(&context.config),
             listeners::site_ingress(context),
             std::sync::Arc::clone(&context.gate),
+            access,
         );
         let management = running.management.clone();
         self.plugins = Some(running);
         management
+    }
+
+    /// The page of the operator, if the settings do not turn it off.
+    pub(super) fn start_admin(
+        &mut self,
+        context: &ListenerContext,
+        origins: Origins,
+        management: Management,
+        access: std::sync::Arc<Access>,
+    ) {
+        if context.config.admin.enabled {
+            self.admin = Some(admin::Running::start(context, origins, management, access));
+        }
     }
 
     async fn start_https(
@@ -73,7 +94,7 @@ impl Services {
         context: &ListenerContext,
         tls: tls::PreparedTls,
     ) -> Result<()> {
-        context.state.set_certificate(tls.cert_status);
+        context.state.set_certificate(tls.cert_status, tls.expires);
         let https = self
             .start_listener(context, ListenerRole::Https, Some(tls.acceptor))
             .await?;
@@ -215,7 +236,7 @@ impl Services {
         shutdown: &Shutdown,
         trigger: &watch::Sender<bool>,
     ) -> Result<()> {
-        shutdown.begin(trigger);
+        let started = shutdown.begin(trigger);
         runtime.set_ready(false);
         log::info!("Shutdown requested — stopping web server and background services...");
         console.show_shutdown();
@@ -225,7 +246,13 @@ impl Services {
                 plugins.stop(grace(config)).await;
             }
         };
-        let (mut result, ()) = tokio::join!(self.drain(runtime), stop_plugins);
+        let admin = self.admin.take();
+        let stop_admin = async {
+            if let Some(admin) = admin {
+                admin.stop(started, grace(config)).await;
+            }
+        };
+        let (mut result, (), ()) = tokio::join!(self.drain(runtime), stop_plugins, stop_admin);
         if let Some(console) = self.console.take() {
             result = result.and(console.close().await);
         }

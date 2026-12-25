@@ -9,7 +9,12 @@ use crate::{
 };
 
 /// Print what is actually bound once startup has finished.
-pub(super) fn announce(config: &Config, status: &RuntimeStatus, data_dir: &Path) {
+pub(super) fn announce(
+    config: &Config,
+    status: &RuntimeStatus,
+    data_dir: &Path,
+    admin: Option<&str>,
+) {
     let mut out = String::from("RustHost running\n");
     if let Some(bound) = status.http.bound_addr() {
         let _ = writeln!(
@@ -21,6 +26,9 @@ pub(super) fn announce(config: &Config, status: &RuntimeStatus, data_dir: &Path)
     }
     if let Some(bound) = status.https.bound_addr() {
         let _ = writeln!(out, " HTTPS: {}", address::https_url(bound));
+    }
+    if let Some(url) = admin {
+        let _ = writeln!(out, " Admin: {url}");
     }
     let _ = writeln!(
         out,

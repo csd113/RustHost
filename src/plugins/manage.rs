@@ -16,8 +16,8 @@ use super::{
     },
     fetch::Fetcher,
     install::{
-        Phase, Prepared, Wanted, blocking, candidates, dependency_views, installed, newest,
-        unless_cancelled,
+        Phase, Prepared, Wanted, blocking, candidates, compatible, dependency_views, installed,
+        newest, unless_cancelled,
     },
     monitor::{self, Usage},
     platform,
@@ -428,33 +428,30 @@ impl Manager {
         let entries = self.engine.entries();
         let sources = self.sources().clone();
         let offers = sources.offers();
-        let all = candidates(&offers);
         let mut available = Vec::new();
         for offer in &offers {
             for entry in &offer.catalogue.plugins {
-                let newest = all
-                    .iter()
-                    .filter(|candidate| {
-                        candidate.id == entry.id
-                            && candidate.publisher.as_ref() == Some(&offer.key)
-                            && candidate.version.pre.is_empty()
-                    })
-                    .max_by(|left, right| left.version.cmp(&right.version));
-                let notes = newest.and_then(|newest| {
-                    let releases = &entry.releases;
-                    releases
-                        .iter()
-                        .find(|release| release.version == newest.version)
-                });
+                let mut releases: Vec<_> = compatible(entry)
+                    .filter(|(release, _)| release.version.pre.is_empty())
+                    .collect();
+                releases.sort_by(|(left, _), (right, _)| right.version.cmp(&left.version));
+                let newest = releases.first();
                 available.push(AvailablePlugin {
                     id: entry.id.clone(),
                     name: plain_text(&entry.name),
                     summary: plain_text(&entry.summary),
                     source: offer.source.clone(),
                     trust: trust_label(&entry.id, Some(&offer.key), &sources),
-                    version: newest.map(|newest| newest.version.clone()),
-                    size: newest.map(|newest| newest.size),
-                    notes: notes.map_or_else(String::new, |release| plain_text(&release.notes)),
+                    publisher: offer.key.clone(),
+                    version: newest.map(|(release, _)| release.version.clone()),
+                    versions: releases
+                        .iter()
+                        .map(|(release, _)| release.version.clone())
+                        .collect(),
+                    target: newest.map(|(_, artifact)| artifact.target.clone()),
+                    size: newest.map(|(_, artifact)| artifact.size),
+                    notes: newest
+                        .map_or_else(String::new, |(release, _)| plain_text(&release.notes)),
                     installed: entries
                         .get(&entry.id)
                         .filter(|entry| entry.record.installed)
@@ -496,7 +493,16 @@ impl Manager {
                 path,
             })
             .collect();
-        Ok(Overview { plugins, found })
+        let kept = entries
+            .into_iter()
+            .filter(|(id, entry)| !entry.record.installed && self.engine.store.has_kept_data(id))
+            .map(|(id, _)| id)
+            .collect();
+        Ok(Overview {
+            plugins,
+            found,
+            kept,
+        })
     }
 
     fn view(

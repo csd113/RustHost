@@ -14,14 +14,16 @@ fn first(pem: &[u8]) -> Option<Certificate> {
     Certificate::from_der(&der).ok()
 }
 
+/// When the certificate stops being valid, or `None` if it cannot be read.
+pub(super) fn expires(pem: &[u8]) -> Option<SystemTime> {
+    let certificate = first(pem)?;
+    let validity = certificate.tbs_certificate().validity();
+    Some(validity.not_after.to_system_time())
+}
+
 /// Whole days until expiry, or `None` if it has expired or cannot be read.
 pub(super) fn remaining_days(pem: &[u8]) -> Option<u64> {
-    let not_after = first(pem)?
-        .tbs_certificate()
-        .validity()
-        .not_after
-        .to_system_time();
-    let remaining = not_after.duration_since(SystemTime::now()).ok()?;
+    let remaining = expires(pem)?.duration_since(SystemTime::now()).ok()?;
     Some(remaining.as_secs() / 86_400)
 }
 

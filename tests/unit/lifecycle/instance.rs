@@ -30,6 +30,8 @@ fn launch(
     config.server.port = http.try_into()?;
     config.logging.enabled = false;
     config.console.interactive = false;
+    // These tests run at the same time, and its port is the same for all.
+    config.admin.enabled = false;
     if let Some(https) = https {
         config.tls.enabled = true;
         config.tls.port = https.try_into()?;
@@ -38,6 +40,7 @@ fn launch(
         config: Arc::new(config),
         data_dir: site.data_dir().to_path_buf(),
         settings_path: None,
+        origins: crate::config::loader::Origins::default(),
         offer_tor: false,
     })
 }
@@ -81,6 +84,7 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
         config,
         data_dir,
         settings_path: _,
+        origins: _,
         offer_tor: _,
     } = launch(&dir, 1, None)?;
     let active = SiteSnapshot::prepare(&config, &data_dir)?;

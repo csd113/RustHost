@@ -245,12 +245,13 @@ pub fn sign(package: &str, key: &Key) -> TestResult {
 pub struct Scratch {
     folder: PathBuf,
     port: u16,
+    admin_port: u16,
     /// Extra certificate authority for downloads.
     authority: Option<PathBuf>,
 }
 
 impl Scratch {
-    /// `settings` is added to a `settings.toml` with a free port.
+    /// `settings` is added to a `settings.toml` with free ports.
     pub fn new(settings: &str) -> TestResult<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -258,11 +259,13 @@ impl Scratch {
         let scratch = Self {
             folder: std::env::temp_dir().join(name),
             port: free_port()?,
+            admin_port: free_port()?,
             authority: None,
         };
         let settings = format!(
-            "[server]\nport = {}\n[site]\n[logging]\n[console]\n[identity]\n{settings}",
-            scratch.port
+            "[server]\nport = {}\n[admin]\nport = {}\n[site]\n[logging]\n[console]\n[identity]\n\
+             {settings}",
+            scratch.port, scratch.admin_port
         );
         scratch.write("data/settings.toml", &settings)?;
         scratch.write("data/site/index.html", "a page")?;
@@ -276,6 +279,10 @@ impl Scratch {
 
     pub const fn port(&self) -> u16 {
         self.port
+    }
+
+    pub const fn admin_port(&self) -> u16 {
+        self.admin_port
     }
 
     pub fn path(&self, name: &str) -> String {

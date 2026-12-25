@@ -138,8 +138,8 @@ impl AppManifest {
             }
         }
         for (capability, is_used, reason) in [
-            (AppCapability::Database, schema.is_some(), "[database]"),
-            (AppCapability::Tasks, !tasks.is_empty(), "[[tasks]]"),
+            (AppCapability::Database, schema.is_some(), "a database"),
+            (AppCapability::Tasks, !tasks.is_empty(), "background tasks"),
         ] {
             let is_listed = capabilities
                 .iter()

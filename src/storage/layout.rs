@@ -91,6 +91,11 @@ pub fn app_data(data_dir: &Path, id: &str) -> PathBuf {
     data_dir.join("app-data").join(id)
 }
 
+/// The administrator account, and files uploaded on the administration page.
+pub fn admin(data_dir: &Path) -> PathBuf {
+    runtime_root(data_dir).join("admin")
+}
+
 pub fn app_log(data_dir: &Path) -> PathBuf {
     runtime_root(data_dir).join("logs/app.log")
 }

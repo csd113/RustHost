@@ -4,7 +4,7 @@ mod certificate;
 mod manual;
 mod self_signed;
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::SystemTime};
 
 use rustls::{
     ServerConfig,
@@ -27,6 +27,8 @@ const MAX_PEM_BYTES: u64 = 1024 * 1024;
 pub struct PreparedTls {
     pub acceptor: TlsAcceptor,
     pub cert_status: CertStatus,
+    /// When the certificate stops being valid, if it could be read.
+    pub expires: Option<SystemTime>,
     /// Host names and addresses the certificate is valid for.
     pub names: Vec<String>,
 }

@@ -1,6 +1,6 @@
 # Application and plugin platform specification
 
-> **Status: approved design. Checkpoint 1 ([#62](https://github.com/csd113/RustHost/issues/62)), the core part of checkpoint 2 ([#68](https://github.com/csd113/RustHost/issues/68)) and checkpoint 3 ([#58](https://github.com/csd113/RustHost/issues/58)) are implemented**: plugins and their packages, unpacked applications, the management of both from the command line and the terminal console, and Tor hosting through the Arti plugin. Application packages (`.rha`), the web console and official, signed plugin releases do not exist yet. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions, and what was amended or added since, are listed in [section 14](#14-approved-decisions).
+> **Status: approved design. Checkpoint 1 ([#62](https://github.com/csd113/RustHost/issues/62)), the core part of checkpoint 2 ([#68](https://github.com/csd113/RustHost/issues/68)) checkpoint 3 ([#58](https://github.com/csd113/RustHost/issues/58)) and the administration page ([#39](https://github.com/csd113/RustHost/issues/39)) without application packages are implemented**: plugins and their packages, unpacked applications, the management of both from the command line, the terminal console and the browser, and Tor hosting through the Arti plugin. Application packages (`.rha`) and official, signed plugin releases do not exist yet. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions, and what was amended or added since, are listed in [section 14](#14-approved-decisions).
 
 This document defines how RustHost packages and runs web applications (`.rha`), how it installs and supervises native plugins (`.rhp`), and the one contract that connects them. It covers [#58](https://github.com/csd113/RustHost/issues/58) (runtime), [#62](https://github.com/csd113/RustHost/issues/62) (plugins), [#64](https://github.com/csd113/RustHost/issues/64) (application packages), [#39](https://github.com/csd113/RustHost/issues/39) (administration) and [#68](https://github.com/csd113/RustHost/issues/68) (Arti).
 
@@ -191,7 +191,7 @@ rusthost-data/
   runtime/                         RustHost's own; safe to inspect, not to edit
     instance.lock
     control/                         operator control socket
-    admin/                           administrator password hash
+    admin/                           administrator password hash; uploads/, emptied at startup
     app/                             activation state, staging, rollback, cache
     plugins/                         staged packages, cached catalogues, trusted sources and keys
     jobs/<job-id>/                   in/ out/ work/; emptied at startup
@@ -1511,6 +1511,7 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | `07abd93` | Files that a plugin passes on are copied (9.4). `package.previous/` and `package.older/` during an update (10.4) |
 | `4bb0d41` | A persistent plugin reads `worker_threads` when it starts (8.5). A failed accept does not end the endpoint (9.5) |
 | `cf10314` | Tor hosting is a row in the list of actions (11.1) |
+| #39 | Status at the top. Files that the administration page received wait in `runtime/admin/uploads/` (3). The page is a client of the management service (11.1). It shows the controls for `.rha` packages switched off, because [#64](https://github.com/csd113/RustHost/issues/64) is open |
 | With the amendments | Core has an instance lock and rejects unknown options. Core reads packages with its own ZIP reader. The FFmpeg examples are gone |
 
 **Provisional defaults.** In use, not approved as final values.
@@ -1519,6 +1520,7 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | --- | --- |
 | `07abd93` | `[plugins] max_queued_jobs`: 50 for the whole instance, separate from an application's own limit (11.3) |
 | `4bb0d41` | `[server] response_idle_secs`: 60 s, from 5 to 3600, for visitors and for `site-ingress` (9.5) |
+| #39 | Administration page (11.5): port 9080, on by default. A session ends after 12 hours, or 60 minutes without use; at most 16 at a time. Ten attempts to sign in or to change the account within five minutes per address, or per /64 network with IPv6. 64 connections, 32 per address. Ten seconds for a request. At most three seconds of the shutdown time. An uploaded package is kept for ten minutes |
 
 **Pending.** The code behaves this way today. Each needs a decision, and none is owner policy yet.
 
@@ -1533,3 +1535,6 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | P7 | A4 | The names of the states `requested` and `awaiting-approval`, and whether `status` should warn more loudly about an unpacked application in a static site |
 | P8 | A5 | How an application declares a supported downgrade path. This would be a new manifest field. Also, whether core or the backup plugin takes the compatible backup |
 | P9 | A2 | An operator can add a custom source that uses an official key which is still unconfirmed for the official source, such as a mirror. Adding it with that key counts as the confirmation for this source, so new plugins install from it. Should the pending official change block that too? |
+| P10 | #39 | Which addresses may the administration page listen on, apart from loopback? Today: only a private one, that is RFC 1918, 100.64.0.0/10, link-local and unique local addresses, with a manual certificate and a changed sign-in. Public addresses, `0.0.0.0` and `::` are refused, and no setting overrides this. The approved text asks for explicit configuration and changed credentials, not for this list or for HTTPS (11.5) |
+| P11 | #39 | Are any rules wanted for the administrator's password? Today there are none, except that it has 1 to 1024 bytes and no line break, and that the password `admin` works on loopback only |
+| P12 | #39 | The page keeps the token of its session in the storage of the browser, so that a reload does not sign the operator out. The cookie, which no script can read, is needed as well. Is that wanted, or should a reload ask again? |

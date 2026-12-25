@@ -2,7 +2,53 @@
 
 use super::{Config, RESPONSE_IDLE_SECS};
 use crate::{AppError, Result, storage::layout::relative_path_problem};
-use std::path::Path;
+use hyper::http::uri::Authority;
+use serde::Serialize;
+use std::{collections::BTreeMap, path::Path};
+
+/// Where the value of a setting comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Origin {
+    Default,
+    File,
+    CommandLine,
+}
+
+/// The settings, such as `server.port`, that do not have their defaults because
+/// somebody named them. The same value as the default counts as well.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Origins(BTreeMap<String, Origin>);
+
+impl Origins {
+    fn read(raw: &str) -> Self {
+        let mut origins = Self::default();
+        // The same text was parsed before, so it is a table.
+        if let Ok(table) = raw.parse() {
+            origins.add("", &table);
+        }
+        origins
+    }
+
+    fn add(&mut self, prefix: &str, table: &toml::Table) {
+        for (key, value) in table {
+            let name = format!("{prefix}{key}");
+            if let toml::Value::Table(inner) = value {
+                self.add(&format!("{name}."), inner);
+            } else {
+                self.0.insert(name, Origin::File);
+            }
+        }
+    }
+
+    pub fn set_by_command_line(&mut self, setting: &str) {
+        self.0.insert(setting.to_owned(), Origin::CommandLine);
+    }
+
+    pub fn of(&self, setting: &str) -> Origin {
+        self.0.get(setting).copied().unwrap_or(Origin::Default)
+    }
+}
 
 /// Load and validate the configuration from `path`.
 ///
@@ -13,6 +59,14 @@ use std::path::Path;
 /// semantic validation.
 #[must_use = "the loaded Config must be used to start the server"]
 pub fn load(path: &Path) -> Result<Config> {
+    load_with_origins(path).map(|(config, _)| config)
+}
+
+/// Like [`load`], and also say where the values come from.
+///
+/// # Errors
+/// Fails as [`load`] does.
+pub fn load_with_origins(path: &Path) -> Result<(Config, Origins)> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| AppError::ConfigLoad(format!("Cannot read {}: {e}", path.display())))?;
 
@@ -20,7 +74,7 @@ pub fn load(path: &Path) -> Result<Config> {
         .map_err(|e| AppError::ConfigLoad(format!("{} is malformed: {e}", path.display())))?;
 
     validate(&config)?;
-    Ok(config)
+    Ok((config, Origins::read(&raw)))
 }
 
 fn check_relative(setting: &str, path: &str, errors: &mut Vec<String>) {
@@ -203,6 +257,16 @@ fn validate(cfg: &Config) -> Result<()> {
         errors.push("[tls] redirect_http requires [tls] enabled = true".into());
     }
     validate_plugins(cfg, &mut errors);
+    for host in &cfg.admin.hosts {
+        let is_host = host
+            .parse::<Authority>()
+            .is_ok_and(|host| !host.host().is_empty() && !host.as_str().contains(['@', '*']));
+        if !is_host {
+            errors.push(format!(
+                "[admin] hosts: '{host}' is not a host name, with or without a port"
+            ));
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {

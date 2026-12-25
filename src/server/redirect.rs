@@ -109,7 +109,7 @@ pub async fn serve(
     let allowed_hosts = Arc::new(allowed_hosts);
     let result = accept_connections(
         &listener,
-        role,
+        role.label(),
         &mut tasks,
         &mut shutdown,
         |mut stream, peer, tasks| {

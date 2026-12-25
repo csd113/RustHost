@@ -2,14 +2,19 @@
 //!
 //! Doctor creates nothing.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    net::{SocketAddr, TcpListener},
+    path::Path,
+};
 
 use super::{
-    network::push_certificate,
+    network::{self, push_certificate},
     report::{DoctorReport, Section},
 };
 use crate::{
     AppError,
+    admin::policy::Entrance,
     config::{self, Config},
     runtime::status::{ListenerStatus, RuntimeStatus},
     server::plan::ListenerPlan,
@@ -167,7 +172,41 @@ fn check_network(config: &Config, live: Option<&RuntimeStatus>) -> Section {
             probe_plan(&mut section, plan);
         }
     }
+    if config.admin.enabled {
+        check_admin(&mut section, config, live.is_some(), &claimed);
+    }
     section
+}
+
+fn check_admin(
+    section: &mut Section,
+    config: &Config,
+    is_running: bool,
+    claimed: &HashMap<SocketAddr, &str>,
+) {
+    let label = "Administration page";
+    let address = match Entrance::new(config) {
+        Ok(entrance) => entrance.address,
+        Err(problem) => {
+            section.warn(format!("{label} stays off: {problem}"));
+            return;
+        }
+    };
+    if let Some(other) = claimed.get(&address) {
+        section.warn(format!(
+            "{label} stays off: {other} is configured for {address} as well"
+        ));
+    } else if is_running {
+        match network::probe(address) {
+            Ok(()) => section.pass(format!("{label} accepts connections at {address}")),
+            Err(error) => section.warn(format!("{label} does not answer at {address}: {error}")),
+        }
+    } else {
+        match TcpListener::bind(address) {
+            Ok(_) => section.pass(format!("{label} address {address} is available")),
+            Err(error) => section.warn(format!("{label} cannot use {address}: {error}")),
+        }
+    }
 }
 
 fn report_listener(section: &mut Section, plan: &ListenerPlan, listener: &ListenerStatus) {

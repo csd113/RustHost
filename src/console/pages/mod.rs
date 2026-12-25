@@ -1,5 +1,6 @@
 //! The menu and its pages. Rendering formats state only; it does no I/O.
 
+pub mod admin;
 pub mod app;
 pub mod doctor;
 pub mod help;
@@ -24,11 +25,12 @@ pub enum Page {
     App,
     Tor,
     Plugins,
+    Admin,
     Help,
 }
 
 impl Page {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Home,
         Self::Logs,
         Self::Doctor,
@@ -38,6 +40,7 @@ impl Page {
         Self::App,
         Self::Tor,
         Self::Plugins,
+        Self::Admin,
         Self::Help,
     ];
 
@@ -52,6 +55,7 @@ impl Page {
             Self::App => "Application",
             Self::Tor => "Tor",
             Self::Plugins => "Plugins",
+            Self::Admin => "Administration",
             Self::Help => "Help",
         }
     }
@@ -67,6 +71,7 @@ impl Page {
             Self::App => "Approve, check or cancel the application in the site folder.",
             Self::Tor => "Publish the site as an onion service, with the optional Arti plugin.",
             Self::Plugins => "Install, update, configure and switch plugins.",
+            Self::Admin => "Find the administration page for your browser, or reset its sign-in.",
             Self::Help => "Find RustHost console help and command guidance.",
         }
     }

@@ -82,6 +82,13 @@ TOR HOSTING (needs the optional Arti plugin):
                                      sources, show what it may do, and install
     The plugin is then managed with the plugin commands above.
 
+ADMINISTRATION PAGE (http://127.0.0.1:9080 unless [admin] in settings.toml differs):
+    admin status                     Its address and the username
+    admin set-login <username>       Choose name and password, the latter from
+                                     standard input, and sign everybody out
+    admin reset-login                Return to admin / admin if you are locked
+                                     out. They work on this computer only
+
 SOURCES AND PACKAGES:
     source list
     source add <owner/repo|url> --key <public key> [--name <name>]

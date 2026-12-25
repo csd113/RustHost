@@ -187,12 +187,20 @@ fn check_programs(
 ) -> Result<(), Error> {
     for helper in &manifest.process.helpers {
         if !contents.contains(helper) {
-            problems.push("file-missing", helper.as_str(), "is named in the manifest");
+            problems.push(
+                "file-missing",
+                helper.as_str(),
+                "is named in the manifest, but is missing",
+            );
         }
     }
     let executable = manifest.process.executable.as_str();
     if !contents.contains(executable) {
-        problems.push("file-missing", executable, "is named in the manifest");
+        problems.push(
+            "file-missing",
+            executable,
+            "is named in the manifest, but is missing",
+        );
         return Ok(());
     }
     let header = contents.head(executable, target::HEADER_BYTES)?;

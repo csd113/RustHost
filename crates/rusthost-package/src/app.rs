@@ -97,12 +97,16 @@ impl AppFolder {
         ) {
             let name = format!("{PUBLIC}/{page}");
             if !files.contains_key(&name) {
-                problems.push("file-missing", name, "is named in [public]");
+                problems.push("file-missing", name, "is named in [public], but is missing");
             }
         }
         let mut read = |name: &str, max: u64| -> Result<Option<Vec<u8>>, Error> {
             if !files.contains_key(name) {
-                problems.push("file-missing", name, "is named in the manifest");
+                problems.push(
+                    "file-missing",
+                    name,
+                    "is named in the manifest, but is missing",
+                );
                 return Ok(None);
             }
             match read_file(root, name, max) {

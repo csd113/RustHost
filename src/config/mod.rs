@@ -4,7 +4,7 @@ pub mod loader;
 pub mod package;
 use log::LevelFilter;
 use rusthost_package::{container::ContainerLimits, units::parse_size};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::net::IpAddr;
 use std::num::NonZeroU16;
 
@@ -13,7 +13,7 @@ use std::num::NonZeroU16;
 ///
 /// Invalid values (for example `level = "verbose"`) are rejected during TOML
 /// parsing with a clear serde error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     Trace,
@@ -93,6 +93,12 @@ const fn default_server_port() -> NonZeroU16 {
         None => NonZeroU16::MIN,
     }
 }
+const fn default_admin_port() -> NonZeroU16 {
+    match NonZeroU16::new(9080) {
+        Some(v) => v,
+        None => NonZeroU16::MIN,
+    }
+}
 const fn default_bind() -> IpAddr {
     IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
 }
@@ -145,7 +151,7 @@ fn default_instance_name() -> String {
 /// Tighten once you know which external origins your site actually needs.
 ///
 /// `Referrer-Policy: no-referrer` is always sent regardless of this setting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CspLevel {
     /// No `Content-Security-Policy` header is sent. The browser applies its
@@ -190,7 +196,7 @@ impl CspLevel {
 ///
 /// All fields default to off/safe values so existing configs with no `[tls]`
 /// section continue to work identically (`TlsConfig::default()` → HTTP-only).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsConfig {
     #[serde(default)]
@@ -219,7 +225,7 @@ impl Default for TlsConfig {
 /// (`[tls.manual_cert]` in `settings.toml`).
 ///
 /// Both paths are resolved relative to the data directory at runtime.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManualCertConfig {
     pub cert_path: String,
@@ -235,7 +241,7 @@ pub struct ManualCertConfig {
 /// to = "/new-page"
 /// status = 301
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RedirectRule {
     /// Source URL path to match (exact match).
@@ -251,7 +257,7 @@ pub struct RedirectRule {
 /// of one plugin are in that plugin's own settings.
 ///
 /// The defaults are provisional until they have been measured.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PluginsConfig {
     /// Jobs that run at the same time, calls between plugins not counted.
@@ -295,8 +301,34 @@ impl PluginsConfig {
     }
 }
 
+/// The administration page (`[admin]` in `settings.toml`). It has a listener of
+/// its own and is never part of the site.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AdminConfig {
+    pub enabled: bool,
+    pub port: NonZeroU16,
+    /// Any other address than a loopback one needs what
+    /// [`crate::admin::policy`] asks for.
+    #[serde(deserialize_with = "deserialize_ip_addr")]
+    pub bind: IpAddr,
+    /// Further names in the address bar of the browser, with a port if it is
+    /// not [`Self::port`].
+    pub hosts: Vec<String>,
+}
+impl Default for AdminConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port: default_admin_port(),
+            bind: default_bind(),
+            hosts: Vec::new(),
+        }
+    }
+}
+
 /// Bounds for package files (`[packages]` in `settings.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct PackagesConfig {
     #[serde(rename = "max_plugin_size", deserialize_with = "deserialize_size")]
@@ -331,7 +363,7 @@ impl PackagesConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
@@ -351,9 +383,11 @@ pub struct Config {
     pub plugins: PluginsConfig,
     #[serde(default)]
     pub packages: PackagesConfig,
+    #[serde(default)]
+    pub admin: AdminConfig,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// Non-zero port number. `NonZeroU16` prevents port 0 at the type level:
@@ -408,7 +442,7 @@ pub struct ServerConfig {
     pub csp_level: CspLevel,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SiteConfig {
     #[serde(default = "default_site_directory")]
@@ -458,7 +492,7 @@ pub struct SiteConfig {
     pub error_503: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     #[serde(default = "default_true")]
@@ -473,7 +507,7 @@ pub struct LoggingConfig {
     pub file: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsoleConfig {
     #[serde(default = "default_true")]
@@ -486,7 +520,7 @@ pub struct ConsoleConfig {
     pub show_timestamps: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityConfig {
     #[serde(default = "default_instance_name")]
@@ -536,6 +570,7 @@ impl Default for Config {
             tls: TlsConfig::default(),
             plugins: PluginsConfig::default(),
             packages: PackagesConfig::default(),
+            admin: AdminConfig::default(),
         }
     }
 }

@@ -7,10 +7,10 @@ use rusthost_plugin::protocol::{ServiceState, Status};
 use serde_json::Value;
 
 use super::{
-    AvailablePlugin, CallAnswer, Change, DependencyView, Dependent, InstallResult, JobView,
-    Overview, PackageView, Plan, PlanItem, PluginDetails, PluginState, PluginView, Response,
-    SettingView, SourceCheck, SourceView, TorState, TorView, Usage, show_cpu, show_key,
-    show_memory,
+    AdminState, AdminView, AvailablePlugin, CallAnswer, Change, DependencyView, Dependent,
+    InstallResult, JobView, Overview, PackageView, Plan, PlanItem, PluginDetails, PluginState,
+    PluginView, Response, SettingView, SourceCheck, SourceView, TorState, TorView, Usage, show_cpu,
+    show_key, show_memory,
 };
 
 /// Of what a plugin reports about itself, for text interfaces.
@@ -57,6 +57,7 @@ pub fn response(response: &Response) -> String {
         Response::Usage(usage) => self::usage(usage),
         Response::Report(report) => report.clone(),
         Response::Tor(view) => tor_with_advice(view),
+        Response::Admin(view) => admin(view),
         Response::App(view) => super::app_text::view(view),
         Response::AppPlan(plan) => super::app_text::plan(plan),
     };
@@ -104,6 +105,38 @@ fn list(overview: &Overview) -> String {
                 line!(out, "    {problem}");
             }
         }
+    }
+    out
+}
+
+#[must_use]
+pub fn admin(view: &AdminView) -> String {
+    let mut out = String::new();
+    match (&view.state, &view.url) {
+        (_, Some(url)) => line!(out, "Administration page: {url}"),
+        (AdminState::Failed, _) => line!(out, "Administration page: not available"),
+        (AdminState::Starting, _) => line!(out, "Administration page: starting"),
+        _ => line!(
+            out,
+            "Administration page: off. RustHost does not run, or [admin] enabled = false."
+        ),
+    }
+    if let Some(problem) = &view.problem {
+        line!(out, "    {problem}");
+    }
+    match &view.username {
+        Some(username) => line!(out, "Username: {username}"),
+        None => line!(
+            out,
+            "The account cannot be read. Reset it: rusthost-engine admin reset-login"
+        ),
+    }
+    if view.factory_password {
+        line!(
+            out,
+            "The password is still the factory one, admin. It works on this computer only.\n\
+             A new one is recommended: rusthost-engine admin set-login <username>"
+        );
     }
     out
 }

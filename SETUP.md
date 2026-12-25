@@ -21,6 +21,7 @@ rusthost-data/
   plugins/<id>/          an optional plugin: package, settings, secrets, private state
   runtime/
     instance.lock        lets only one RustHost use this folder
+    admin/               the sign-in of the administration page, received files
     app/                 which application is active, and compiled code
     control/             how commands reach a running RustHost
     plugins/             sources and their keys, downloaded catalogues, unfinished installations
@@ -46,6 +47,7 @@ Edit the existing sections in the generated file. The snippets in this guide are
 | `[tls] enabled` | `false` | Start HTTPS |
 | `[logging] enabled` | `true` | Write runtime logs |
 | `[console] interactive` | `true` | Show the dashboard |
+| `[admin] port` | `9080` | Port of the [administration page](#manage-rusthost-in-the-browser) |
 
 For a single-page app, add `spa_routing = true` under `[site]`. Unknown routes then serve the index page. Optional `error_404` and `error_503` values name custom HTML files relative to the site folder.
 
@@ -61,6 +63,20 @@ favicon = "assets/site-icon.png"
 ```
 
 The path must stay inside the site folder. The file type decides the address: an `.ico`, `.png` or `.svg` favicon is served at `/favicon.ico`, `/favicon.png` or `/favicon.svg`.
+
+## Manage RustHost in the browser
+
+While RustHost runs with a data folder, open `http://127.0.0.1:9080` on the same computer and sign in. The first time, the username and the password are both `admin`. Choose others under **Account** at the end of the page.
+
+![The administration page with addresses, state, and charts of CPU and memory](docs/images/admin-overview.jpg)
+
+One page has everything: how the site is doing, the application, plugins, Tor hosting and the settings in effect. Your website does not change, and visitors cannot open this page.
+
+- **The server is somewhere else?** Leave the settings alone and connect through SSH: `ssh -L 9080:127.0.0.1:9080 you@server`. Then open the address above on your own computer.
+- **Forgot the password?** Run `./rusthost-engine admin reset-login` on the server. It returns to `admin` / `admin` and changes nothing else.
+- **The page does not open?** `./rusthost-engine admin status` says why. If another program uses the port, set another `port` under `[admin]` and restart.
+
+These commands need `--data-dir` if you started RustHost with it. More in the [operations reference](docs/operations.md#administration-page).
 
 ## Run without the dashboard
 
@@ -102,7 +118,7 @@ RustHost does not request or renew certificates. Get one with a separate certifi
 
 ## Publish the site over Tor
 
-This is optional and needs the Arti plugin, a separate program. The first start of the dashboard offers it: **Install Arti plugin to enable Tor hosting (recommended)**. Press `Y` to look for it or `N` to skip. Skipping contacts nobody, and the offer stays in the menu under Tor.
+This is optional and needs the Arti plugin, a separate program. The first start of the dashboard offers it: **Install Arti plugin to enable Tor hosting (recommended)**. Press `Y` to look for it or `N` to skip. Skipping contacts nobody, and the offer stays in the menu under Tor. The [administration page](#manage-rusthost-in-the-browser) has the same offer.
 
 There is no official release of the plugin yet, so `Y` currently ends with that explanation. With a signed catalogue from a publisher you trust, or a package file, you can install it already:
 

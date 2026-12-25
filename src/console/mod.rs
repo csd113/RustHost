@@ -283,8 +283,11 @@ impl Renderer {
                 self.metrics.snapshot(),
                 config,
                 data_dir,
-                state.tor.view.as_ref(),
-                state.app.view.as_ref(),
+                &dashboard::Views {
+                    tor: state.tor.view.as_ref(),
+                    app: state.app.view.as_ref(),
+                    admin: state.admin.view.as_ref(),
+                },
             ),
             Screen::Menu => pages::render_menu(state.selected_page()),
             Screen::Logs | Screen::Page(Page::Logs) => {
@@ -302,6 +305,7 @@ impl Renderer {
             Screen::Page(Page::App) => pages::app::render(&mut state.app, size),
             Screen::Page(Page::Tor) => pages::tor::render(&mut state, size),
             Screen::Page(Page::Plugins) => pages::plugins::render(&mut state.plugins, size),
+            Screen::Page(Page::Admin) => pages::admin::render(&state.admin),
             Screen::Page(Page::Help) => pages::help::render(&state.help),
         }
     }

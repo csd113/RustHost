@@ -63,7 +63,7 @@ pub fn collect(config: &Config, status: &RuntimeStatus, data_dir: &Path) -> Netw
 fn inspect(plan: &ListenerPlan, listener: &ListenerStatus, checks: &mut Section) -> ListenerRow {
     let label = plan.role.label();
     let (address, state, status) = match listener {
-        ListenerStatus::Listening(bound) => match probe(*bound, CONNECT_TIMEOUT) {
+        ListenerStatus::Listening(bound) => match probe(*bound) {
             Ok(()) => {
                 checks.pass(format!(
                     "{label} accepted a local TCP connection at {bound}"
@@ -106,8 +106,8 @@ fn inspect(plan: &ListenerPlan, listener: &ListenerStatus, checks: &mut Section)
 
 /// Open and close one TCP connection. Success proves only that the listener
 /// accepts; it says nothing about certificates or outside access.
-fn probe(bound: SocketAddr, timeout: Duration) -> std::io::Result<()> {
-    TcpStream::connect_timeout(&address::reachable(bound), timeout).map(drop)
+pub fn probe(bound: SocketAddr) -> std::io::Result<()> {
+    TcpStream::connect_timeout(&address::reachable(bound), CONNECT_TIMEOUT).map(drop)
 }
 
 /// Describe the certificate startup selects for this configuration.

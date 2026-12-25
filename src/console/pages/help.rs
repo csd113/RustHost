@@ -49,12 +49,15 @@ impl HelpTopic {
                 "rusthost-engine app status",
                 "rusthost-engine plugin list",
                 "rusthost-engine tor status",
+                "rusthost-engine admin status",
                 "rusthost-engine --help lists every command.",
             ],
             Self::NetworkAndHttps => &[
                 "Network shows what each listener is really bound to and a local connection check.",
                 "TLS disabled by settings is shown as disabled, not as a warning.",
                 "Redirect disabled by settings is shown as off.",
+                "The administration page has its own port, 9080 by default, on this computer only.",
+                "Use an SSH tunnel or a VPN to open it from elsewhere.",
             ],
             Self::SiteFiles => &[
                 "Site shows the active site and the files the next reload would use.",
@@ -71,6 +74,7 @@ impl HelpTopic {
                 "Run rusthost-engine doctor for preflight checks outside the TUI.",
                 "Doctor marks each check PASS, WARN, FAIL, or NOT RUN.",
                 "Check logs for startup, TLS, and file-serving errors.",
+                "Locked out of the administration page? Reset it under Administration.",
             ],
         }
     }

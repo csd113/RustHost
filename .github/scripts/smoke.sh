@@ -9,6 +9,7 @@ set -euo pipefail
 
 binary=$1
 port=18080
+admin_port=19080
 base=http://127.0.0.1:$port
 site=docs/fixtures/html_stress
 version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
@@ -101,6 +102,8 @@ echo "missing, version one" > "$data/site/404.html"
 cat > "$data/settings.toml" <<TOML
 [server]
 port = $port
+[admin]
+port = $admin_port
 [site]
 error_404 = "404.html"
 [logging]
@@ -120,6 +123,14 @@ curl --silent --head "$base/" | tr -d '\r' > "$work/head"
 grep -q ' 200' "$work/head" || fail "HEAD / did not succeed"
 grep -qi "^content-length: $(wc -c < "$site/index.html" | tr -d ' ')$" "$work/head" || fail "HEAD / has the wrong length"
 answers 404 "$work/404-one" /no-such-page || fail "the custom 404 page was not served"
+
+echo "Administration page"
+admin=http://127.0.0.1:$admin_port
+curl --silent --fail --max-time 5 --output "$work/admin" "$admin/" || fail "the administration page did not answer"
+grep -q "RustHost administration" "$work/admin" || fail "the administration page is not itself"
+[[ $(curl --silent --max-time 5 --output /dev/null --write-out "%{http_code}" "$admin/api/status") == 401 ]] ||
+  fail "the administration page answered without a sign-in"
+answers 404 "$work/404-one" /api/status || fail "the site serves the administration page"
 
 # These must fail, or the checks above prove nothing.
 answers 200 "$work/ready" /health && fail "the body check accepts a wrong body"

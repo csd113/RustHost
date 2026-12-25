@@ -113,6 +113,23 @@ http_port = 8080
 # cert_path = "runtime/tls/manual/fullchain.pem"
 # key_path = "runtime/tls/manual/privkey.pem"
 
+# ─── [admin] ──────────────────────────────────────────────────────────────────
+
+[admin]
+# The administration page, on a listener of its own. It is never part of the
+# site, HTTPS or Tor. Open it on this computer: http://127.0.0.1:9080
+enabled = true
+port = 9080
+
+# Keep this address and use an SSH tunnel or a VPN to manage a server from
+# elsewhere. An address in your private network is accepted only with
+# [tls.manual_cert] and after the sign-in was changed from admin / admin. A
+# public address, 0.0.0.0 and :: are refused.
+bind = "127.0.0.1"
+
+# Further host names in the address bar of your browser, such as "server.lan".
+hosts = []
+
 # ─── [plugins] ────────────────────────────────────────────────────────────────
 
 [plugins]

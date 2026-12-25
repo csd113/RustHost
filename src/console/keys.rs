@@ -72,6 +72,8 @@ pub enum Action {
     Manage(Request),
     /// The same for the page of the application.
     ManageApp(Request),
+    /// The same for the account of the administration page.
+    ManageAdmin(Request),
 }
 
 impl ConsoleState {
@@ -164,7 +166,13 @@ impl ConsoleState {
             Page::Network => self.network.is_none(),
             Page::Site => self.site.report.is_none(),
             Page::Settings => self.settings.favicon.is_none(),
-            Page::Home | Page::Logs | Page::App | Page::Tor | Page::Plugins | Page::Help => false,
+            Page::Home
+            | Page::Logs
+            | Page::App
+            | Page::Tor
+            | Page::Plugins
+            | Page::Admin
+            | Page::Help => false,
         };
         ReportRequest::for_page(page)
             .filter(|_| missing)
@@ -178,6 +186,9 @@ impl ConsoleState {
         }
         if page == Page::App {
             return self.app.handle_key(key);
+        }
+        if page == Page::Admin {
+            return self.admin.handle_key(key);
         }
         if page == Page::Tor {
             return self.handle_tor_key(key);

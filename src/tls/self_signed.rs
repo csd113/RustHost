@@ -36,6 +36,7 @@ pub(super) fn load_or_generate(data_dir: &Path) -> Result<PreparedTls> {
     Ok(PreparedTls {
         acceptor: acceptor_from_pem(&bundle, &bundle)?,
         cert_status: CertStatus::SelfSigned,
+        expires: certificate::expires(&bundle),
         names: certificate::names(&bundle),
     })
 }

@@ -82,7 +82,7 @@ pub async fn serve(
     let mut accepting_shutdown = context.shutdown.clone();
     let started = match accept_connections(
         &listener,
-        role,
+        role.label(),
         &mut connections,
         &mut accepting_shutdown,
         |stream, peer, tasks| {
@@ -257,9 +257,9 @@ pub(super) fn bind_failed(
     ServiceOutcome::Failed(message)
 }
 
-pub(super) async fn accept_connections(
+pub async fn accept_connections(
     listener: &TcpListener,
-    role: ListenerRole,
+    label: &str,
     tasks: &mut JoinSet<()>,
     shutdown: &mut Shutdown,
     mut spawn: impl FnMut(TcpStream, SocketAddr, &mut JoinSet<()>),
@@ -271,7 +271,7 @@ pub(super) async fn accept_connections(
             started = shutdown.wait() => return Ok(started),
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
                 if result.is_err() {
-                    log::warn!("{} connection task failed", role.label());
+                    log::warn!("{label} connection task failed");
                 }
             }
             result = listener.accept() => match result {
@@ -288,9 +288,9 @@ pub(super) async fn accept_connections(
                         return Err(error);
                     }
                     if is_fd_exhaustion(&error) {
-                        log::error!("{} accept error: file-descriptor limit reached: {error}", role.label());
+                        log::error!("{label} accept error: file-descriptor limit reached: {error}");
                     } else {
-                        log::debug!("{} transient accept error: {error}", role.label());
+                        log::debug!("{label} transient accept error: {error}");
                     }
                     tokio::select! {
                         started = shutdown.wait() => return Ok(started),

@@ -19,13 +19,13 @@ Use the setup guide for common tasks. This reference covers deployment behavior 
 | `-h`, `--help` | Print usage |
 | `-V`, `--version` | Print version, profile, commit, and target |
 
-The words `app`, `plugin`, `tor`, `source`, `package` and `job` start management commands; see [Applications](#applications), [Plugins](#plugins) and [Tor hosting](#tor-hosting).
+The words `app`, `plugin`, `tor`, `source`, `package`, `job` and `admin` start management commands; see [Applications](#applications), [Plugins](#plugins), [Tor hosting](#tor-hosting) and [Administration page](#administration-page).
 
 One-shot mode ignores managed settings (it warns if `--config` or `--data-dir` is also given), binds to `127.0.0.1`, enables directory listings, and disables file logging. It uses the resolved site's parent as its data root, so `runtime/` may be created there even though no settings file is written.
 
 ## Configuration reference
 
-Start with the generated `settings.toml`. The required top-level sections are `[server]`, `[site]`, `[logging]`, `[console]`, and `[identity]`; individual fields have defaults. `[tls]`, `[plugins]`, `[packages]` and `[[redirects]]` are optional. A file containing only server and site sections is incomplete.
+Start with the generated `settings.toml`. The required top-level sections are `[server]`, `[site]`, `[logging]`, `[console]`, and `[identity]`; individual fields have defaults. `[tls]`, `[admin]`, `[plugins]`, `[packages]` and `[[redirects]]` are optional. A file containing only server and site sections is incomplete.
 
 | Section | Settings |
 | --- | --- |
@@ -36,6 +36,7 @@ Start with the generated `settings.toml`. The required top-level sections are `[
 | `identity` | `instance_name` |
 | `tls` | `enabled`, `port`, `redirect_http`, `http_port`, `manual_cert` |
 | `tls.manual_cert` | `cert_path`, `key_path` |
+| `admin` | `enabled`, `port`, `bind`, `hosts` |
 | `plugins` | `max_active_jobs`, `max_queued_jobs`, `max_call_depth`, `max_nested_per_tree`, `max_calls_per_tree`, `max_nested_calls` |
 | `packages` | `max_plugin_size`, `max_unpacked_size`, `max_files`, `max_expansion` |
 
@@ -61,7 +62,7 @@ curl -i http://127.0.0.1:8080/ready
 
 `/health` returns `OK`; `/ready` returns `READY` after startup and active-directory checks succeed. Use the HTTPS endpoint when HTTP redirects are enabled. Readiness does not prove that the site is reachable from outside or that the certificate is trusted.
 
-The dashboard's Home, Logs, Doctor, Network, Site, Settings, Application, Tor, Plugins, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
+The dashboard's Home, Logs, Doctor, Network, Site, Settings, Application, Tor, Plugins, Administration, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
 
 The site does not depend on the terminal. If its window is paused, the dashboard waits and later shows the current state. If the terminal disappears on macOS or Linux, the dashboard closes and the server keeps running; stop it with SIGTERM, for example `kill <pid>`. On Windows, closing the console window ends RustHost. Use `--headless` for anything that should run in the background.
 
@@ -177,6 +178,50 @@ Forwarded client addresses are ignored. CSP defaults to `off`; `relaxed` permits
 
 Files support GET, HEAD, and OPTIONS. An application route also takes the methods it declares. Compression respects encoding negotiation; `.br` and `.gz` sidecars must match the selected encoding. Metadata ETags are not proof of byte identity: `If-Range` conservatively returns full content, and HEAD ignores ranges. Keep sidecars synchronized with their source files.
 
+
+## Administration page
+
+A page for your browser that shows the state of RustHost and manages the application, plugins, sources and Tor hosting. It does the same as the commands and the dashboard, through the same service, so you can mix them.
+
+Open `http://127.0.0.1:9080` on the computer that runs RustHost. The dashboard's Administration page and `admin status` show the address. The first username and password are both `admin`. They work only on this computer. Change them, because any program and user here could use them too.
+
+| Topic | Behavior |
+| --- | --- |
+| Separate from the site | It has its own port, connections, account and sessions. Neither the site, HTTPS nor Tor leads to it, and visitors' accounts of an application do not work here. If it cannot start, the site runs on and the page is tried again every 15 seconds; `admin status` names the reason |
+| Requests it answers | Only those that name this page as their host. Every change must also come from this page itself. Add further names under `[admin] hosts` if you open it by another name |
+| Sign-in | The password is stored as an Argon2id hash in `runtime/admin/`. After ten attempts within five minutes from one address, further ones are refused for a while. A session ends after 60 minutes without use, after 12 hours, and when RustHost stops. An open page counts as use |
+| Changing it | Under Account, or with `admin set-login <username>`, which reads the password from standard input. Both sign everybody else out |
+| Locked out | `admin reset-login` on that computer returns to `admin` / `admin`. It touches nothing else |
+| Charts | CPU and memory of the RustHost process during the last five minutes. They are kept in memory and measured only while somebody is signed in. Plugins are separate processes; watching one is off until you switch it on in its details |
+| Files | A plugin package that you drop on the page stays on this server, at most ten minutes, and is checked and reviewed like any other. The page cannot name or open other files of the server |
+| Not available yet | Installing, updating and removing application packages (`.rha`). The page shows these controls switched off |
+
+![Application packages switched off, and a plugin that failed, in the dark theme](images/admin-plugins-dark.jpg)
+
+![Details and settings of a test plugin with an update available](images/admin-plugin-settings-dark.jpg)
+
+On a narrow screen everything is in one column:
+
+<img src="images/admin-mobile.jpg" alt="The overview on a phone, light theme" width="280"> <img src="images/admin-mobile-dark.jpg" alt="Installed plugins on a phone, dark theme" width="280">
+
+### From another computer
+
+**Use an SSH tunnel or a VPN to the server and leave the settings as they are.** Run this on your own computer, then open `http://127.0.0.1:9080` there:
+
+```sh
+ssh -L 9080:127.0.0.1:9080 you@server
+```
+
+RustHost can also listen on an address of a private network, such as `192.168.1.10`. That needs all of this:
+
+1. A certificate for that address or name, under `[tls.manual_cert]`. The page is then available over HTTPS only.
+2. A sign-in other than `admin` / `admin`, set on the server before.
+3. `bind` under `[admin]`, and the name you use in `hosts` if it is not the address itself. Then restart.
+
+A private network protects the connection; it does not replace the sign-in. Public addresses, `0.0.0.0` and `::` are refused. RustHost never opens a firewall or router port. Do not put the page behind a public proxy.
+
+To switch the page off, set `enabled = false` under `[admin]` and restart.
+
 ## Resource limits
 
 | Resource | Limit / behavior |
@@ -194,6 +239,7 @@ Files support GET, HEAD, and OPTIONS. An application route also takes the method
 | Logs | Rotated at 100 MiB with five backups. If rotation or writing fails, lines are dropped, retried about once a second, and reported on standard error and in the console log view |
 | Access logs / display / key input | Bounded queues of 4,096 records / 1,000 messages / 64 keys |
 | Certificate and key files | At most 1 MiB each |
+| Administration page | 64 connections of its own, 32 per address; ten seconds for a request, and at most three seconds of the shutdown grace |
 | Plugin jobs | One per plugin and one per CPU core in total, at least two; others wait, at most 50 for all plugins together (`[plugins] max_queued_jobs`, at least 1), and further ones are refused. Ten minutes and 4 GiB of output per job |
 | Plugin requests | Two at a time per plugin, ten seconds each; never queued |
 | Calls between plugins | Four levels, four open at once and 64 in total for one first call |
@@ -202,7 +248,7 @@ Files support GET, HEAD, and OPTIONS. An application route also takes the method
 
 ## Persistence and backup
 
-Stop the instance and back up the whole data directory. Treat everything in `runtime/tls/` as secret. `plugins/<id>/secrets.toml` and `plugins/<id>/state/` are secret as well. So is all of `app-data/`. An application's database consists of up to three files that belong together, which is one more reason to stop RustHost first.
+Stop the instance and back up the whole data directory. Treat everything in `runtime/tls/` as secret. `plugins/<id>/secrets.toml` and `plugins/<id>/state/` are secret as well. So are `runtime/admin/` and all of `app-data/`. An application's database consists of up to three files that belong together, which is one more reason to stop RustHost first.
 
 Development TLS stores the certificate and key together in `runtime/tls/dev/self-signed.pem`. Renewal retains `self-signed.previous.pem`. A missing or malformed certificate bundle without a valid recovery pair requires operator repair; it is not silently replaced.
 

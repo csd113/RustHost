@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     console::{
         ConsoleHandle,
-        pages::{Page, app, plugins},
+        pages::{Page, admin, app, plugins},
         state::{ConsoleState, Screen},
         ui,
         viewport::Viewport,
@@ -68,6 +68,10 @@ pub async fn follow(console: &ConsoleHandle, management: &Management) {
     loop {
         let screen = console.update(|state| state.screen);
         let is_home = matches!(screen, Screen::Dashboard | Screen::Page(Page::Home));
+        // First, because it does not wait for the plugins.
+        if is_home || screen == Screen::Page(Page::Admin) {
+            admin::load(console, management).await;
+        }
         if is_home || screen == Screen::Page(Page::Tor) {
             load(console, management).await;
         }

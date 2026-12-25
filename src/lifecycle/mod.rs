@@ -22,7 +22,7 @@ use std::{
 
 use crate::{
     AppError, Result,
-    config::{self, Config},
+    config::{self, Config, loader::Origins},
     logging,
     storage::instance_lock::{self, InstanceLock},
 };
@@ -85,12 +85,16 @@ fn managed_launch(args: &CliArgs) -> Result<(Launch, InstanceLock)> {
     if !exists {
         first_run::set_up(&data_dir, &settings_path, args.headless)?;
     }
-    let mut config = config::loader::load(&settings_path)?;
-    config.console.interactive &= !args.headless;
+    let (mut config, mut origins) = config::loader::load_with_origins(&settings_path)?;
+    if args.headless {
+        config.console.interactive = false;
+        origins.set_by_command_line("console.interactive");
+    }
     let launch = Launch {
         config: Arc::new(config),
         data_dir,
         settings_path: Some(settings_path),
+        origins,
         offer_tor: !exists && !has_tor,
     };
     Ok((launch, lock))
@@ -107,11 +111,13 @@ fn one_shot_launch(dir: &Path, args: &CliArgs) -> Result<Launch> {
     config.site.directory = site_dir;
     config.site.enable_directory_listing = true;
     config.logging.enabled = false;
+    config.admin.enabled = false;
     config.console.interactive = !args.headless;
     Ok(Launch {
         config: Arc::new(config),
         data_dir,
         settings_path: None,
+        origins: Origins::default(),
         offer_tor: false,
     })
 }

@@ -10,7 +10,7 @@ pub mod client;
 mod control;
 pub mod text;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{ops::ControlFlow, path::PathBuf, sync::Arc, time::Duration};
 
 use rusthost_package::{id::PackageId, signature::PublisherKey};
 use serde::{Deserialize, Serialize};
@@ -21,10 +21,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub use crate::admin::access::{AdminState, AdminView};
 pub use crate::app::views::{
     AppPlan, AppSummary, AppView, PlannedCapability, PlannedPlugin, PlannedRoute, SiteState,
 };
-pub use crate::config::package::{SettingChange, SettingView};
+pub use crate::config::package::{Input, SettingChange, SettingView};
 pub use crate::plugins::{
     CallAnswer, ProgressSink,
     failure::CallError,
@@ -42,6 +43,7 @@ pub use crate::plugins::{
     },
 };
 use crate::{
+    admin::access::Access,
     app::activate::{Gate, Host},
     config::Config,
     plugins::{
@@ -123,6 +125,16 @@ pub enum Request {
     Report(PackageId),
     /// How Tor hosting is doing. The other actions apply to its plugin.
     Tor,
+    /// How the administration page can be reached. This and the next two work
+    /// even if the plugins cannot be loaded.
+    Admin,
+    /// Choose name and password, and end every session.
+    SetLogin {
+        username: String,
+        password: String,
+    },
+    /// Return to the factory account, which works on this computer only.
+    ResetLogin,
     /// What the site serves, and the application if there is one.
     App,
     /// Close the site and check the application that is unpacked in it.
@@ -173,6 +185,7 @@ pub enum Response {
     Usage(Usage),
     Report(String),
     Tor(TorView),
+    Admin(AdminView),
     App(AppView),
     AppPlan(Box<AppPlan>),
 }
@@ -197,6 +210,8 @@ type Opened = Option<Result<Arc<Manager>>>;
 /// A handle to the service. Cheap to clone.
 #[derive(Clone)]
 pub struct Management {
+    /// The account of the administration page. It needs no plugin.
+    access: Arc<Access>,
     manager: watch::Receiver<Opened>,
 }
 
@@ -211,6 +226,29 @@ impl Management {
             .unwrap_or_else(|| Err(refuse(code::UNAVAILABLE, "RustHost is stopping")))
     }
 
+    /// Where the administration page answers, once it does or cannot.
+    pub(crate) async fn admin_url(&self) -> Option<String> {
+        self.access.settle().await;
+        self.access.view().url
+    }
+
+    /// The account is not part of the manager, so that a problem with plugins
+    /// locks nobody out.
+    async fn handle_admin(&self, request: Request) -> ControlFlow<Result<Response>, Request> {
+        let done = |()| Response::Done;
+        let access = Arc::clone(&self.access);
+        ControlFlow::Break(match request {
+            Request::Admin => Ok(Response::Admin(access.view())),
+            Request::SetLogin { username, password } => {
+                finish(async move { access.set(username, password).await })
+                    .await
+                    .map(done)
+            }
+            Request::ResetLogin => finish(async move { access.reset().await }).await.map(done),
+            request => return ControlFlow::Continue(request),
+        })
+    }
+
     /// Do what `request` asks. A change that has begun is finished even if the
     /// caller stops waiting. `cancel` ends a call, a download and the preparation
     /// of an installation, which change nothing that is installed.
@@ -223,11 +261,23 @@ impl Management {
         progress: ProgressSink,
         cancel: CancellationToken,
     ) -> Result<Response> {
+        let request = match self.handle_admin(request).await {
+            ControlFlow::Break(answer) => return answer,
+            ControlFlow::Continue(request) => request,
+        };
         let manager = self.manager().await?;
-        tokio::spawn(async move { handle(&manager, request, progress, cancel).await })
-            .await
-            .map_err(failed("The action stopped unexpectedly"))?
+        finish(async move { handle(&manager, request, progress, cancel).await }).await
     }
+}
+
+/// Finish `change` even if the caller stops waiting. A file and what is in
+/// memory would differ otherwise.
+pub(crate) async fn finish<T: Send + 'static>(
+    change: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(change)
+        .await
+        .map_err(failed("The action stopped unexpectedly"))?
 }
 
 /// The application may depend on what an action did to a plugin.
@@ -294,6 +344,16 @@ async fn handle_app(app: &Arc<Host>, request: Request) -> Result<Response> {
     }
 }
 
+async fn call(
+    manager: &Manager,
+    request: CallRequest,
+    progress: ProgressSink,
+    cancel: CancellationToken,
+) -> Result<Response> {
+    let answer = manager.engine.call(request, progress, cancel).await;
+    answer.map(Response::Answer)
+}
+
 async fn answer(
     manager: &Arc<Manager>,
     request: Request,
@@ -305,9 +365,8 @@ async fn answer(
     match request {
         Request::Plugins => {
             let manager = Arc::clone(manager);
-            spawn_blocking(move || manager.overview())
+            blocking(move || manager.overview())
                 .await
-                .map_err(failed("The plugins could not be listed"))?
                 .map(Response::Overview)
         }
         Request::Plugin(id) => manager
@@ -344,20 +403,12 @@ async fn answer(
         Request::SetSecret { id, name, value } => {
             manager.set_secret(&id, &name, value).await.map(saved)
         }
-        Request::Call(request) => manager
-            .engine
-            .call(request, progress, cancel)
-            .await
-            .map(Response::Answer),
+        Request::Call(request) => call(manager, request, progress, cancel).await,
         Request::Jobs => Ok(Response::Jobs(manager.engine.jobs.views())),
         Request::CancelJob(id) => manager.engine.jobs.cancel(id).map(done),
         Request::RetryJob(id) => {
             let request = manager.engine.jobs.request(id)?;
-            manager
-                .engine
-                .call(request, progress, cancel)
-                .await
-                .map(Response::Answer)
+            call(manager, request, progress, cancel).await
         }
         Request::Sources => Ok(Response::Sources(manager.source_views())),
         Request::AddSource {
@@ -383,6 +434,13 @@ async fn answer(
             let manager = Arc::clone(manager);
             blocking(move || manager.tor()).await.map(Response::Tor)
         }
+        // Answered before, without the manager.
+        Request::Admin
+        | Request::SetLogin {
+            username: _,
+            password: _,
+        }
+        | Request::ResetLogin => Err(refuse(code::UNAVAILABLE, "the account is not available")),
         Request::App
         | Request::PreviewApp
         | Request::ApproveApp {
@@ -412,7 +470,13 @@ pub struct Running {
 impl Running {
     /// Load and start the plugins in the background, so that the public site
     /// never waits for them. A failure disables plugins and nothing else.
-    pub fn start(data_dir: PathBuf, config: Arc<Config>, ingress: SiteIngress, gate: Gate) -> Self {
+    pub fn start(
+        data_dir: PathBuf,
+        config: Arc<Config>,
+        ingress: SiteIngress,
+        gate: Gate,
+        access: Arc<Access>,
+    ) -> Self {
         let (opened, manager) = watch::channel(None);
         let environment = Environment {
             data_dir: data_dir.clone(),
@@ -438,6 +502,7 @@ impl Running {
             opened.closed().await;
         });
         let management = Management {
+            access,
             manager: manager.clone(),
         };
         Self {

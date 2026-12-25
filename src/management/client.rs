@@ -13,6 +13,7 @@ use super::{
     open,
 };
 use crate::{
+    admin::access::Access,
     config::{self, Config},
     plugins::{
         engine::Environment,
@@ -65,11 +66,15 @@ impl Client {
                     run_services: false,
                 };
                 let gate = crate::app::activate::gate(data_dir);
-                let manager = open(environment, gate).await?;
-                manager.engine.start_enabled();
-                let (_, manager) = watch::channel(Some(Ok(manager)));
+                let access = Arc::new(Access::open(data_dir)?);
+                // An error is the answer to every action that needs plugins.
+                let opened = open(environment, gate).await;
+                if let Ok(manager) = &opened {
+                    manager.engine.start_enabled();
+                }
+                let (_, manager) = watch::channel(Some(opened));
                 return Ok(Self {
-                    mode: Mode::Direct(Management { manager }),
+                    mode: Mode::Direct(Management { access, manager }),
                     _lock: Some(lock),
                 });
             }

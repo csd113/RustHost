@@ -129,6 +129,7 @@ There are no advisory exceptions. The weekly Dependency Audit reports two result
 | `src/logging/` | Application and access logs, rotation and recovery |
 | `src/diagnostics/` | Doctor and the reports the console shows |
 | `src/console/` | Dashboard, pages, keys and scrolling |
+| `src/admin/` | The administration page: listener, account, requests, and the page itself in `web/`, plain files that are built into the program |
 | `src/app/` | Applications: activation, the WebAssembly runtime, database, files, sessions, jobs and tasks |
 | `src/plugins/` | Installed packages, sources, dependencies, processes, and the broker for calls and jobs |
 | `src/management/` | The one service behind every interface, its control socket and client |
@@ -143,7 +144,7 @@ There are no advisory exceptions. The weekly Dependency Audit reports two result
 
 Core never knows an operation of a plugin. Everything the broker checks comes from the manifest and schemas of the installed package. The [platform specification](docs/architecture/application-and-plugin-platform.md) is the contract for packages, the protocol and management.
 
-Dependencies point one way. `lifecycle` starts services; services publish to `runtime`; `diagnostics` and `console` read it. `storage::layout` names the paths RustHost manages itself, and `server::plan` is the only place that decides which addresses to try. The library exists for `rusthost-engine` and is not a stable API.
+Dependencies point one way. `lifecycle` starts services; services publish to `runtime`; `diagnostics` and `console` read it. `storage::layout` names the paths RustHost manages itself, and `server::plan` is the only place that decides which addresses to try. `console`, `cli` and `admin` change things only through `management`. The library exists for `rusthost-engine` and is not a stable API.
 
 ### Data formats and migrations
 

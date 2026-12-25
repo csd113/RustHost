@@ -3,6 +3,7 @@
 //!
 //! Keys, packages, sites and folders are made for each test and removed again.
 
+mod admin;
 mod apps;
 #[cfg(unix)]
 mod console;
@@ -128,7 +129,7 @@ fn an_unknown_operation_works_and_only_as_declared() -> TestResult {
     let settings = ["plugin", "settings", "thing", "--set"];
     scratch.refused(
         &[&settings[..], &["greeting="]].concat(),
-        "greeting the value must have at least 1 characters [settings-invalid]",
+        "greeting must have at least 1 characters [settings-invalid]",
     )?;
     scratch.ok(&[&settings[..], &["greeting=good day"]].concat())?;
     scratch.ok(&["plugin", "disable", "thing"])?;

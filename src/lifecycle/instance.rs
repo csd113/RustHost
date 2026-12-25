@@ -10,8 +10,9 @@ use tokio_util::sync::CancellationToken;
 use super::{headless, reload::SiteReloads, services::Services};
 use crate::{
     AppError, Result,
+    admin::access::Access,
     app::{Mode, ModeWatch, activate, sessions::VisitorKeys},
-    config::Config,
+    config::{Config, loader::Origins},
     console::{
         self, ConsoleHandle,
         keys::{Action, KeyEvent},
@@ -39,6 +40,8 @@ pub(super) struct Launch {
     pub(super) data_dir: PathBuf,
     /// Absent for `--serve`, which has no settings file.
     pub(super) settings_path: Option<PathBuf>,
+    /// Which settings do not have their defaults.
+    pub(super) origins: Origins,
     /// Whether the console begins with the offer of Tor hosting.
     pub(super) offer_tor: bool,
 }
@@ -100,6 +103,7 @@ async fn operate(
         config,
         data_dir,
         settings_path,
+        origins,
         offer_tor,
     } = launch;
     let has_plugins = settings_path.is_some();
@@ -138,7 +142,14 @@ async fn operate(
         config,
     };
     services.start(&context).await?;
-    let management = has_plugins.then(|| services.start_plugins(&context));
+    let management = if has_plugins {
+        let access = open_access(context.data_dir.clone()).await?;
+        let management = services.start_plugins(&context, Arc::clone(&access));
+        services.start_admin(&context, origins, management.clone(), access);
+        Some(management)
+    } else {
+        None
+    };
     let keys = if context.config.console.interactive {
         if offer_tor {
             console.update(ConsoleState::offer_tor);
@@ -151,7 +162,16 @@ async fn operate(
     };
     runtime.set_ready(true);
     if keys.is_none() {
-        headless::announce(&context.config, &runtime.snapshot(), &context.data_dir);
+        let admin = match &management {
+            Some(management) => management.admin_url().await,
+            None => None,
+        };
+        headless::announce(
+            &context.config,
+            &runtime.snapshot(),
+            &context.data_dir,
+            admin.as_deref(),
+        );
     }
     if context.config.server.open_browser_on_start {
         open_local_site(runtime);
@@ -181,6 +201,14 @@ async fn operate(
 pub(super) fn connection_limit(config: &Config) -> Result<usize> {
     usize::try_from(config.server.max_connections)
         .map_err(|error| AppError::ConfigLoad(format!("invalid [server] max_connections: {error}")))
+}
+
+async fn open_access(data_dir: PathBuf) -> Result<Arc<Access>> {
+    tokio::task::spawn_blocking(move || Access::open(&data_dir))
+        .await
+        .map_err(|error| AppError::ServerStartup(format!("the account task failed: {error}")))?
+        .map(Arc::new)
+        .map_err(|error| AppError::ServerStartup(error.message))
 }
 
 async fn prepare_site(config: Arc<Config>, data_dir: PathBuf) -> Result<Arc<SiteSnapshot>> {
@@ -249,6 +277,9 @@ impl EventLoop<'_> {
             Action::ReloadSite => self.reloads.request(),
             Action::OpenBrowser => open_local_site(self.runtime),
             Action::Collect(request) => self.reports.request(request),
+            Action::ManageAdmin(request) => {
+                pages::admin::run(self.console, self.management.as_ref(), request);
+            }
             Action::ManageApp(request) => {
                 pages::app::run(self.console, self.management.as_ref(), request);
             }

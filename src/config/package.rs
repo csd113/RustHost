@@ -96,6 +96,16 @@ pub struct SettingProblem {
     pub missing: bool,
 }
 
+/// Which control fits a setting. `accepts` says it in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Input {
+    Text,
+    Number,
+    Switch,
+    Choice(Vec<String>),
+}
+
 /// One row of a settings page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingView {
@@ -109,6 +119,7 @@ pub struct SettingView {
     /// Set by the operator, not a default.
     pub changed: bool,
     pub secret: bool,
+    pub input: Input,
     /// Accepted form, such as `integer, 1 to 100`.
     pub accepts: String,
     /// Takes effect after a restart, not with the next job.
@@ -282,6 +293,11 @@ impl<L: LimitName> SettingsFile<L> {
                 }
             } else if let Some(value) = set {
                 if let Err(messages) = schema.check(&to_json(value)) {
+                    // The report names the setting in place of "the value".
+                    let messages: Vec<_> = messages
+                        .iter()
+                        .map(|message| message.strip_prefix("the value ").unwrap_or(message))
+                        .collect();
                     report(name.to_owned(), messages.join("; "));
                 }
             } else if required.contains(name) && schema.default.is_none() {
@@ -398,6 +414,10 @@ impl<L: LimitName> SettingsFile<L> {
                 default: Some(unit.display(bounds.default)),
                 changed: self.limits.contains_key(&limit),
                 secret: false,
+                input: match unit {
+                    Unit::Count => Input::Number,
+                    Unit::Milliseconds | Unit::Bytes => Input::Text,
+                },
                 accepts: range(
                     "",
                     bounds.min.map(|min| unit.display(min)),
@@ -437,15 +457,21 @@ impl<L: LimitName> SettingsFile<L> {
                 .or_else(|| default.clone())
                 .unwrap_or_default()
         };
-        let accepts = if schema.choices.is_empty() {
-            range(
+        let (accepts, input) = if schema.choices.is_empty() {
+            let accepts = range(
                 schema.kind.label(),
                 schema.minimum.as_ref().map(ToString::to_string),
                 schema.maximum.as_ref().map(ToString::to_string),
-            )
+            );
+            let input = match schema.kind {
+                Kind::Integer | Kind::Number => Input::Number,
+                Kind::Boolean => Input::Switch,
+                Kind::String | Kind::Array | Kind::Object => Input::Text,
+            };
+            (accepts, input)
         } else {
             let choices: Vec<String> = schema.choices.iter().map(show).collect();
-            choices.join(", ")
+            (choices.join(", "), Input::Choice(choices))
         };
         SettingView {
             key: name.to_owned(),
@@ -456,6 +482,7 @@ impl<L: LimitName> SettingsFile<L> {
             default,
             changed,
             secret,
+            input,
             accepts,
             needs_restart: schema.hints.apply == Apply::Restart,
             problem,

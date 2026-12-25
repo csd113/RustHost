@@ -4,7 +4,7 @@
 // the wire and in listener supervision.
 #![deny(clippy::arithmetic_side_effects, clippy::let_underscore_must_use)]
 
-mod admission;
+pub mod admission;
 mod fallback;
 pub mod handler;
 pub mod listeners;

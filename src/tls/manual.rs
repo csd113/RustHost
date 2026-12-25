@@ -31,6 +31,7 @@ pub(super) fn load(config: &ManualCertConfig, data_dir: &Path) -> Result<Prepare
     Ok(PreparedTls {
         acceptor: acceptor_from_pem(&cert, &key)?,
         cert_status: CertStatus::Manual,
+        expires: certificate::expires(&cert),
         names: certificate::names(&cert),
     })
 }

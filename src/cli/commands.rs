@@ -1,4 +1,4 @@
-//! `app`, `plugin`, `tor`, `source`, `package` and `job`: words to actions.
+//! `admin`, `app`, `plugin`, `tor`, `source`, `package` and `job`: words to actions.
 //!
 //! Unknown words and options are refused, never ignored.
 
@@ -43,6 +43,8 @@ pub enum Command {
         publish_files: bool,
     },
     SetAppSecret(String),
+    /// Name of the administrator. The password is read from standard input.
+    SetLogin(String),
 }
 
 /// Choices for an installation or update.
@@ -66,7 +68,7 @@ pub struct Parsed {
 pub fn is_command(word: &str) -> bool {
     matches!(
         word,
-        "app" | "plugin" | "tor" | "source" | "package" | "job"
+        "admin" | "app" | "plugin" | "tor" | "source" | "package" | "job"
     )
 }
 
@@ -309,6 +311,7 @@ fn command(words: &mut Words) -> Result<Command, ArgError> {
         "plugin usage" => Request::Usage(words.id()?),
         "plugin report" => Request::Report(words.id()?),
         _ if name.starts_with("app ") => return app(words),
+        _ if name.starts_with("admin ") => return admin(words),
         "tor status" => Request::Tor,
         "tor install" => return install_tor(words).map(Command::Install),
         "source list" => Request::Sources,
@@ -346,6 +349,20 @@ fn command(words: &mut Words) -> Result<Command, ArgError> {
         _ => return Err(unknown(&format!("unrecognised command '{name}'"))),
     };
     Ok(Command::Ask(request))
+}
+
+fn admin(words: &mut Words) -> Result<Command, ArgError> {
+    match words.name.as_str() {
+        "admin status" => Ok(Command::Ask(Request::Admin)),
+        "admin set-login" => words.next("a username").map(Command::SetLogin),
+        "admin reset-login" => {
+            let question = "Return to username admin and password admin, and sign everybody out? \
+                            They work on this computer only."
+                .to_owned();
+            Ok(Command::Confirm(Request::ResetLogin, question))
+        }
+        name => Err(unknown(&format!("unrecognised command '{name}'"))),
+    }
 }
 
 fn app(words: &mut Words) -> Result<Command, ArgError> {

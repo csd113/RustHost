@@ -220,6 +220,8 @@ pub struct FoundPackage {
 pub struct Overview {
     pub plugins: Vec<PluginView>,
     pub found: Vec<FoundPackage>,
+    /// Removed plugins whose settings, secrets or state are still there.
+    pub kept: Vec<PackageId>,
 }
 
 /// A plugin in a downloaded catalogue.
@@ -230,8 +232,13 @@ pub struct AvailablePlugin {
     pub summary: String,
     pub source: String,
     pub trust: String,
+    pub publisher: PublisherKey,
     /// The newest version for this computer, if there is one.
     pub version: Option<Version>,
+    /// Every version for this computer, newest first.
+    pub versions: Vec<Version>,
+    /// What the newest one was built for.
+    pub target: Option<String>,
     pub size: Option<u64>,
     pub notes: String,
     pub installed: Option<Version>,

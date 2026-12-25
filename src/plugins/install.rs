@@ -197,7 +197,7 @@ fn judge(
 }
 
 /// Packages in a catalogue that run on this computer, best build first.
-fn compatible(entry: &CatalogueEntry) -> impl Iterator<Item = (&Release, &Artifact)> {
+pub fn compatible(entry: &CatalogueEntry) -> impl Iterator<Item = (&Release, &Artifact)> {
     let targets = platform::targets();
     entry.releases.iter().filter_map(move |release| {
         let artifact = targets.iter().find_map(|target| {

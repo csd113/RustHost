@@ -6,7 +6,7 @@ use super::ui;
 use crate::{
     config::Config,
     logging,
-    management::{AppView, SiteState, TorState, TorView, text},
+    management::{AdminView, AppView, SiteState, TorState, TorView, text},
     runtime::{
         address,
         metrics::{MetricsSnapshot, format_bytes, format_uptime},
@@ -15,15 +15,22 @@ use crate::{
     storage::{display::display_path, layout},
 };
 
+/// What the management service last answered, if it did.
+pub struct Views<'a> {
+    pub tor: Option<&'a TorView>,
+    pub app: Option<&'a AppView>,
+    pub admin: Option<&'a AdminView>,
+}
+
 pub fn render_dashboard(
     message: Option<&str>,
     status: &RuntimeStatus,
     metrics: MetricsSnapshot,
     config: &Config,
     data_dir: &Path,
-    tor: Option<&TorView>,
-    app: Option<&AppView>,
+    views: &Views<'_>,
 ) -> String {
+    let Views { tor, app, admin } = *views;
     let mut out = String::with_capacity(1_024);
     ui::push_header(&mut out, &config.identity.instance_name);
     out.push_str("\r\n");
@@ -52,6 +59,17 @@ pub fn render_dashboard(
     {
         let url = ui::green(&format!("http://{address}"));
         let _ = writeln!(out, " Tor : {url}\r");
+    }
+    if let Some(admin) = admin {
+        let shown = match (&admin.url, &admin.problem) {
+            (Some(url), _) if admin.factory_password => {
+                format!("{url} {}", ui::yellow("(sign-in is still admin / admin)"))
+            }
+            (Some(url), _) => url.clone(),
+            (None, Some(_)) => ui::red("not available, see Administration in the menu"),
+            (None, None) => ui::dim("off"),
+        };
+        let _ = writeln!(out, " Admin : {shown}\r");
     }
     out.push_str("\r\n");
     // ── Site ─────────────────────────────────────────────────────────────────

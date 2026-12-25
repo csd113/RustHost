@@ -7,6 +7,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    time::SystemTime,
 };
 
 use super::address;
@@ -76,6 +77,8 @@ pub struct RuntimeStatus {
     pub http: ListenerStatus,
     pub https: ListenerStatus,
     pub certificate: CertStatus,
+    /// When that certificate stops being valid, if it could be read.
+    pub certificate_expires: Option<SystemTime>,
     pub site: Option<ActiveSite>,
 }
 
@@ -88,6 +91,7 @@ impl Default for RuntimeStatus {
             http: ListenerStatus::Inactive,
             https: ListenerStatus::Inactive,
             certificate: CertStatus::Unknown,
+            certificate_expires: None,
             site: None,
         }
     }
@@ -150,8 +154,10 @@ impl RuntimeState {
         self.write().ready = ready;
     }
 
-    pub fn set_certificate(&self, certificate: CertStatus) {
-        self.write().certificate = certificate;
+    pub fn set_certificate(&self, certificate: CertStatus, expires: Option<SystemTime>) {
+        let mut status = self.write();
+        status.certificate = certificate;
+        status.certificate_expires = expires;
     }
 
     pub fn set_site(&self, site: ActiveSite) {
