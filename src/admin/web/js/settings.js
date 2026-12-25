@@ -9,6 +9,7 @@ let lastId = 0;
 export class SettingsForm {
   constructor(target, scope) {
     this.scope = scope;
+    this.fields = [];
     this.line = h("div", { class: "activity" });
     this.body = h("div", {});
     this.after = h("div", { class: "activity" });
@@ -20,11 +21,33 @@ export class SettingsForm {
     return this.scope.id ? { id: this.scope.id, ...more } : more;
   }
 
-  async load() {
-    if (!this.body.childNodes.length) this.body.replaceChildren(h("p", { class: "quiet" }, "Loading settings…"));
+  // Whoever opens the form tries again after a failure.
+  open() {
+    if (!this.isLoaded) this.load();
+  }
+
+  // What was typed and not saved stays, except in the `settled` fields.
+  load(settled = []) {
+    this.loading ??= this.fetch(settled).finally(() => { this.loading = null; });
+    return this.loading;
+  }
+
+  async fetch(settled) {
+    if (!this.isLoaded) this.body.replaceChildren(h("p", { class: "quiet" }, "Loading settings…"));
     const settings = await this.activity.run("Loading settings", this.scope.load, this.scope.id);
-    if (settings === undefined) this.body.replaceChildren();
-    else this.show(settings);
+    if (settings !== undefined) {
+      const typed = this.changes().filter((field) => !settled.includes(field.key));
+      this.show(settings);
+      for (const { key, value } of typed) this.fields.find((field) => field.key === key)?.write(value);
+      this.isLoaded = true;
+    } else if (!this.isLoaded) {
+      this.body.replaceChildren();
+    }
+  }
+
+  // Fields whose value is not the saved one.
+  changes() {
+    return this.fields.map((field) => ({ ...field, value: field.read() })).filter((field) => field.value !== field.old);
   }
 
   show(settings) {
@@ -57,20 +80,20 @@ export class SettingsForm {
     const describe = { "data-key": setting.key, "aria-describedby": problem ? `${help} ${id}-problem` : help, "aria-invalid": problem ? "true" : null };
     if (setting.secret) return this.secretField(setting, id, hints, describe, problem);
     let input;
-    let read;
+    let read = () => input.value;
+    let write = (value) => { input.value = value; };
     if (setting.input === "switch") {
       input = h("input", { type: "checkbox", id, role: "switch", checked: setting.value === "true", ...describe });
       read = () => String(input.checked);
+      write = (value) => { input.checked = value === "true"; };
     } else if (setting.input.choice) {
       const choices = setting.input.choice.includes(setting.value) ? setting.input.choice : [setting.value, ...setting.input.choice];
       input = h("select", { id, ...describe }, choices.map((choice) => h("option", { value: choice }, choice || "Choose")));
       input.value = setting.value;
-      read = () => input.value;
     } else {
       input = h("input", { id, type: "text", inputmode: setting.input === "number" ? "decimal" : null, value: setting.value, spellcheck: "false", autocomplete: "off", ...describe });
-      read = () => input.value;
     }
-    this.fields.push({ key: setting.key, old: setting.input === "switch" ? String(setting.value === "true") : setting.value, read });
+    this.fields.push({ key: setting.key, old: setting.input === "switch" ? String(setting.value === "true") : setting.value, read, write });
     const labelled = setting.input === "switch"
       ? h("label", { class: "switch", for: id }, input, label(setting))
       : [h("label", { for: id }, label(setting)), h("div", { class: "with-unit" }, input, setting.unit && h("span", { class: "quiet" }, setting.unit))];
@@ -81,10 +104,10 @@ export class SettingsForm {
 
   secretField(setting, id, hints, describe, problem) {
     const input = h("input", { id, type: "password", autocomplete: "new-password", placeholder: setting.changed ? "Set. Type a new value to replace it" : "Not set", ...describe });
-    const save = async (value) => {
+    const save = (value) => this.activity.only(async () => {
       const saved = await this.activity.run("Saving", this.scope.secret, this.data({ name: setting.key, value }));
       if (saved !== undefined) await this.saved(saved);
-    };
+    });
     const submit = button(setting.changed ? "Replace" : "Set", () => (input.value ? save(input.value) : input.focus()));
     submit.dataset.key = `set ${setting.key}`;
     return h("div", { class: "field" },
@@ -99,11 +122,8 @@ export class SettingsForm {
   }
 
   save() {
-    const changes = this.fields
-      .map((field) => ({ ...field, value: field.read() }))
-      .filter((field) => field.value !== field.old)
-      .map((field) => ({ set: { key: field.key, value: field.value } }));
-    if (!changes.length) {
+    const changes = this.changes().map((field) => ({ set: { key: field.key, value: field.value } }));
+    if (!changes.length && !this.activity.isBusy) {
       this.activity.show("good", "Nothing was changed.");
       return;
     }
@@ -114,13 +134,18 @@ export class SettingsForm {
     if (await confirm("Reset all settings?", "Every setting and limit returns to its default. Secrets stay.", "Reset all")) this.change(["reset-all"]);
   }
 
-  async change(changes) {
-    const saved = await this.activity.run("Saving settings", this.scope.change, this.data({ changes, check_only: false }));
-    if (saved !== undefined) await this.saved(saved);
+  change(changes) {
+    return this.activity.only(async () => {
+      const settled = changes.includes("reset-all") ? this.fields.map((field) => field.key) : changes.map((change) => (change.set ?? change.reset).key);
+      const saved = await this.activity.run("Saving settings", this.scope.change, this.data({ changes, check_only: false }));
+      if (saved !== undefined) await this.saved(saved, settled);
+    });
   }
 
-  async saved(saved) {
-    await this.load();
+  async saved(saved, settled) {
+    // An answer from before this change is of no use.
+    await this.loading;
+    await this.load(settled);
     this.after.replaceChildren();
     if (saved?.restart_needed && this.scope.restart) {
       this.after.replaceChildren(notice("warning", "Saved. Some values take effect after a restart.", button("Restart now", async () => {

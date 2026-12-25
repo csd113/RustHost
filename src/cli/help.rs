@@ -87,7 +87,8 @@ ADMINISTRATION PAGE (http://127.0.0.1:9080 unless [admin] in settings.toml diffe
     admin set-login <username>       Choose name and password, the latter from
                                      standard input, and sign everybody out
     admin reset-login                Return to admin / admin if you are locked
-                                     out. They work on this computer only
+                                     out. They work at 127.0.0.1 only: with
+                                     another [admin] bind, use set-login
 
 SOURCES AND PACKAGES:
     source list

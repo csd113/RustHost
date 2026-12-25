@@ -3,8 +3,12 @@ use std::{
     net::{IpAddr, Ipv4Addr},
 };
 
-use super::{Access, FACTORY, FILE, LOCAL_ONLY, TOO_MANY_ATTEMPTS, WRONG_LOGIN};
-use crate::{plugins::failure::code, storage::layout, test_support::TestSite};
+use super::{Access, Check, FACTORY, FILE, LOCAL_ONLY, TOO_MANY_ATTEMPTS, WRONG_LOGIN, now};
+use crate::{
+    plugins::{failure::code, plugin::lock},
+    storage::layout,
+    test_support::TestSite,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -36,7 +40,7 @@ async fn a_chosen_sign_in_replaces_the_factory_one_everywhere() -> TestResult {
     let refused = sign_in(&access, ELSEWHERE, FACTORY, FACTORY).await;
     assert_eq!(refused, Err(LOCAL_ONLY.to_owned()));
     let other_browser = sign_in(&access, HERE, FACTORY, FACTORY).await?;
-    assert!(access.session(&other_browser).is_some());
+    assert_ne!(access.check(&other_browser, None), Check::SignedOut);
 
     let changed = access
         .change(
@@ -47,8 +51,8 @@ async fn a_chosen_sign_in_replaces_the_factory_one_everywhere() -> TestResult {
         )
         .await
         .map_err(|error| error.message)?;
-    assert!(access.session(&other_browser).is_none());
-    assert!(access.session(&changed.cookie).is_some());
+    assert_eq!(access.check(&other_browser, None), Check::SignedOut);
+    assert_ne!(access.check(&changed.cookie, None), Check::SignedOut);
     let old = sign_in(&access, HERE, FACTORY, FACTORY).await;
     assert_eq!(old, Err(WRONG_LOGIN.to_owned()));
     assert!(sign_in(&access, ELSEWHERE, "owner", PASSWORD).await.is_ok());
@@ -72,7 +76,7 @@ async fn a_chosen_sign_in_replaces_the_factory_one_everywhere() -> TestResult {
     assert!(text.contains("$argon2id$") && !text.contains(PASSWORD));
     // After a restart the sign-in stays and the sessions are gone.
     let restarted = open(&site)?;
-    assert!(restarted.session(&changed.cookie).is_none());
+    assert_eq!(restarted.check(&changed.cookie, None), Check::SignedOut);
     assert!(sign_in(&restarted, HERE, "owner", PASSWORD).await.is_ok());
 
     // A damaged file must not bring the factory password back.
@@ -113,5 +117,40 @@ async fn guessing_ends_for_one_address_and_not_for_others() -> TestResult {
     assert!(sign_in(&access, HERE, "owner", PASSWORD).await.is_ok());
     let right = sign_in(&access, ELSEWHERE, "owner", PASSWORD).await;
     assert_eq!(right, Err(TOO_MANY_ATTEMPTS.to_owned()));
+    Ok(())
+}
+
+/// Detects a program that keeps a session alive with the cookie alone, which
+/// browsers send to every server of this computer.
+#[tokio::test]
+async fn only_cookie_and_token_together_prolong_a_session() -> TestResult {
+    let site = TestSite::new()?;
+    let access = open(&site)?;
+    let login = access.sign_in(HERE, FACTORY, FACTORY.to_owned()).await;
+    let new = login.map_err(|error| error.message)?;
+    let before = now().saturating_sub(super::MAX_IDLE_SECS / 2);
+    let used = |set: Option<u64>| {
+        lock(&access.state)
+            .sessions
+            .values_mut()
+            .map(|session| {
+                session.used = set.unwrap_or(session.used);
+                session.used
+            })
+            .next()
+    };
+    for session in lock(&access.state).sessions.values_mut() {
+        session.created = before;
+    }
+    used(Some(before));
+    for token in [None, Some(""), Some("guess"), Some(new.cookie.as_str())] {
+        assert_eq!(access.check(&new.cookie, token), Check::WrongToken);
+        assert_eq!(used(None), Some(before));
+    }
+    let token = Some(new.form_token.as_str());
+    assert_eq!(access.check(&new.cookie, token), Check::Valid);
+    assert!(used(None) > Some(before));
+    used(Some(now().saturating_sub(super::MAX_IDLE_SECS)));
+    assert_eq!(access.check(&new.cookie, token), Check::SignedOut);
     Ok(())
 }

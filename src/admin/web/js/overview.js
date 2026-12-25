@@ -1,6 +1,6 @@
 // What the instance is doing: facts, charts, storage and jobs.
 
-import { Activity, button, byId, bytes, changed, count, date, draw, duration, facts, h, icon, run, state, svg } from "./core.js";
+import { Activity, button, byId, bytes, changed, count, date, draw, duration, facts, h, icon, quoted, run, state, svg } from "./core.js";
 
 const WINDOW = 300;
 const WIDTH = 440;
@@ -196,7 +196,8 @@ const SHOWN_JOBS = 20;
 const jobRows = new Map();
 
 function drawJobs(reading) {
-  const jobs = [...(reading?.value ?? [])].reverse();
+  // The newest come first.
+  const jobs = reading?.value ?? [];
   const shown = jobs.slice(0, SHOWN_JOBS);
   for (const id of jobRows.keys()) if (!shown.some((job) => job.id === id)) jobRows.delete(id);
   for (const job of shown) {
@@ -206,7 +207,7 @@ function drawJobs(reading) {
   const number = (state) => jobs.filter((job) => job.state === state).length;
   draw(byId("jobs-summary"), [number("running"), number("queued"), jobs.length, age(reading), !reading?.value], () => {
     if (!reading?.value) return h("p", { class: "quiet" }, reading?.problem ?? "Not known yet.");
-    if (!jobs.length) return h("p", { class: "quiet" }, "No jobs. Work that an application gives to a plugin shows up here with its progress.");
+    if (!jobs.length) return h("p", { class: "quiet" }, "No jobs. What you start with rusthost-engine plugin call shows up here with its progress. Work that an application gives to a plugin is not listed.");
     const older = jobs.length - shown.length;
     return h("p", { class: "quiet" }, [
       `${number("running")} running, ${number("queued")} waiting.`,
@@ -226,21 +227,21 @@ class JobRow {
     this.sub = h("p", { class: "sub numbers" });
     this.error = h("p", { class: "sub" });
     this.state = h("span", {});
-    this.cancel = button("Cancel", async () => {
+    this.cancel = button("Cancel", () => activity.only(async () => {
       await activity.run("Cancelling", "cancel-job", id);
       changed();
-    }, null, `job ${id}`);
-    this.again = button("Run again", async () => {
+    }), null, `job ${id}`);
+    this.again = button("Run again", () => activity.only(async () => {
       // The new job has a row of its own, also for its progress and its end.
       let isStarted = false;
       activity.clear();
       try {
         await run("retry-job", id, ({ phase }) => { isStarted ||= Boolean(phase); });
       } catch (error) {
-        if (!isStarted) activity.show("error", error.message);
+        if (!isStarted && error.code !== "signed-out") activity.show("error", error.message);
       }
       changed();
-    }, null, `job ${id}`);
+    }), null, `job ${id}`);
     this.bar = h("progress", { max: 1, "aria-label": `Progress of job ${id}` });
     this.node = h("div", { class: "row" },
       h("div", { class: "row-head flat" },
@@ -253,7 +254,7 @@ class JobRow {
     const isMeasured = typeof job.fraction === "number";
     const isOpen = job.state === "queued" || job.state === "running";
     this.name.textContent = job.operation;
-    this.sub.textContent = [`Job ${this.id}`, job.stage, isMeasured && `${Math.floor(job.fraction * 100)}%`, duration(job.seconds)].filter(Boolean).join(", ");
+    this.sub.textContent = [`Job ${this.id}`, job.stage && quoted(job.stage), isMeasured && `${Math.floor(job.fraction * 100)}%`, duration(job.seconds)].filter(Boolean).join(", ");
     this.error.textContent = job.error?.message ?? "";
     this.state.replaceChildren(state(...(JOB_STATES[job.state] ?? ["", job.state])));
     this.cancel.hidden = !isOpen;

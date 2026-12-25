@@ -162,7 +162,9 @@ export class Refusal extends Error {
 // Only this page can read its storage. Without storage the token lasts until a
 // reload.
 const TOKEN = "rusthost-token";
-const session = { token: null, onSignedOut: () => {} };
+// `era` counts sign-ins and sign-outs. What was asked in an earlier one does not
+// count any more. `change` is a new username or password on its way.
+const session = { token: null, era: 0, change: null, onSignedOut: () => {} };
 
 function storedToken() {
   try {
@@ -184,11 +186,15 @@ function keepToken(token) {
 
 export const onSignedOut = (listener) => { session.onSignedOut = listener; };
 
+const READ_TIMEOUT = 10000;
+const WRITE_TIMEOUT = 30000;
+
 async function fetchOnce(path, body) {
   const headers = {};
   if (session.token) headers["X-RustHost-Token"] = session.token;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let response;
+  let text;
   try {
     response = await fetch(path, {
       method: body === undefined ? "GET" : "POST",
@@ -196,11 +202,13 @@ async function fetchOnce(path, body) {
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: "same-origin",
       cache: "no-store",
+      signal: AbortSignal.timeout(body === undefined ? READ_TIMEOUT : WRITE_TIMEOUT),
     });
+    text = await response.text();
   } catch {
     throw new Refusal({ code: "offline", message: "RustHost does not answer." });
   }
-  return read(response.status, await response.text());
+  return read(response.status, text);
 }
 
 function read(status, text) {
@@ -214,23 +222,35 @@ function read(status, text) {
   return answer;
 }
 
+const pause = (milliseconds) => new Promise((done) => setTimeout(done, milliseconds));
+
+const signedOut = () => new Refusal({ code: "signed-out", message: "You were signed out meanwhile." });
+
 export async function ask(path, body) {
+  const { era, token } = session;
+  if (!token) throw signedOut();
+  let answer = null;
+  let problem = null;
   try {
-    return await fetchOnce(path, body);
+    answer = await fetchOnce(path, body);
   } catch (error) {
-    // Another tab may have signed in again since.
-    const other = storedToken();
-    if (error.code === "foreign-request" && other && other !== session.token) {
-      session.token = other;
-      return ask(path, body);
-    }
-    if (error.code === "signed-out" || error.code === "foreign-request") {
-      keepToken(null);
-      session.onSignedOut();
-      throw new Refusal({ code: "signed-out", message: error.message });
-    }
-    throw error;
+    problem = error;
   }
+  if (era !== session.era) throw signedOut();
+  if (!problem) return answer;
+  if (problem.code !== "signed-out" && problem.code !== "foreign-request") throw problem;
+  // The server refused this before it did anything. The sign-in may have been
+  // changed since, by this tab or by another one that is about to say so.
+  if (path !== ACCOUNT) await session.change;
+  if (session.token === token && storedToken() === token) await pause(300);
+  if (era !== session.era) throw signedOut();
+  const other = storedToken();
+  if (session.token === token && other && other !== token) session.token = other;
+  if (session.token !== token) return ask(path, body);
+  if (!other || other === token) keepToken(null);
+  session.era += 1;
+  session.onSignedOut();
+  throw signedOut();
 }
 
 // Whether an earlier sign-in still counts.
@@ -249,20 +269,41 @@ export async function findSession() {
 
 export async function signIn(username, password) {
   session.token = null;
-  keepToken((await fetchOnce("/api/sign-in", { username, password })).token);
+  const { token } = await fetchOnce("/api/sign-in", { username, password });
+  session.era += 1;
+  keepToken(token);
 }
 
+const ACCOUNT = "/api/account";
+
 export async function changeAccount(change) {
-  keepToken((await ask("/api/account", change)).token);
+  const work = (async () => keepToken((await ask(ACCOUNT, change)).token))();
+  session.change = work.catch(() => {});
+  try {
+    await work;
+  } finally {
+    session.change = null;
+  }
 }
 
 export async function signOut() {
   await ask("/api/sign-out", {});
   keepToken(null);
+  session.era += 1;
 }
 
 // `XMLHttpRequest`, because `fetch` does not say how much was sent.
-export function upload(file, onprogress) {
+export async function upload(file, onprogress) {
+  // Any request finds out whether the sign-in still counts. A file is sent only
+  // once: if its answer is lost, nobody knows whether it arrived.
+  await ask("/api/settings");
+  const { era } = session;
+  const id = await send(file, onprogress);
+  if (era !== session.era) throw signedOut();
+  return id;
+}
+
+function send(file, onprogress) {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open("POST", "/api/uploads");
@@ -281,15 +322,107 @@ export function upload(file, onprogress) {
   });
 }
 
-const pause = (milliseconds) => new Promise((done) => setTimeout(done, milliseconds));
+// Which actions this tab watches. After a reload, or if the connection was lost
+// for long, `operations.js` finds the others in the status.
+const UNFINISHED = "rusthost-unfinished";
+export const operations = {
+  watched: new Set(),
+  // Started here, and the end is not known yet.
+  unfinished: new Set(),
+  // The end was shown.
+  done: new Set(),
+  // How many starts have not been answered.
+  starting: 0,
+  // The latest one in a status, and the latest before an unanswered start.
+  latest: 0,
+  unsure: Infinity,
+};
+
+function keepUnfinished() {
+  try {
+    sessionStorage.setItem(UNFINISHED, JSON.stringify([...operations.unfinished]));
+  } catch {
+    // It is kept in memory only.
+  }
+}
+
+export function forgetOperations() {
+  operations.watched.clear();
+  operations.unfinished.clear();
+  operations.done.clear();
+  operations.latest = 0;
+  operations.unsure = Infinity;
+  keepUnfinished();
+}
+
+export function findOperations() {
+  try {
+    for (const id of JSON.parse(sessionStorage.getItem(UNFINISHED)) ?? []) operations.unfinished.add(id);
+  } catch {
+    // None are known.
+  }
+}
+
+// These change nothing, so nobody has to know whether one had begun.
+const LOOKS = ["plugin", "available", "settings", "sources", "usage", "report", "app-settings"];
+const MAX_LOST = 120000;
+const MAX_PAUSE = 10000;
 
 // Do an action and return its result. `onstate` hears about each phase.
-export async function run(type, data, onstate = () => {}) {
-  let operation = await ask("/api/actions", data === undefined ? { type } : { type, data });
-  while (!operation.is_finished) {
-    onstate(operation);
-    await pause(500);
-    operation = await ask(`/api/operations/${operation.id}`);
+export async function run(type, data, onstate) {
+  let operation;
+  operations.starting += 1;
+  try {
+    operation = await ask("/api/actions", data === undefined ? { type } : { type, data });
+  } catch (error) {
+    if (error.code !== "offline" || LOOKS.includes(type)) throw error;
+    // It is never sent again by itself: it may have begun.
+    operations.unsure = Math.min(operations.unsure, operations.latest);
+    throw new Refusal({ code: "unsure", message: "RustHost did not answer. It may have begun with this nevertheless. Look at the current state before you try again." });
+  } finally {
+    operations.starting -= 1;
+  }
+  return follow(operation, onstate);
+}
+
+// Wait for the end of an action that has begun. A lost connection does not end
+// it, so only the question is repeated.
+export async function follow(operation, onstate = () => {}) {
+  const { id, lane } = operation;
+  const { era } = session;
+  operations.watched.add(id);
+  if (!operation.is_finished && (lane === "change" || lane === "job")) {
+    operations.unfinished.add(id);
+    keepUnfinished();
+  }
+  let isKnown = true;
+  try {
+    let lost = null;
+    let wait = 500;
+    while (!operation.is_finished) {
+      onstate(lost ? { ...operation, phase: "No connection. Trying again", lane: null, fraction: null, can_cancel: false } : operation);
+      await pause(wait);
+      try {
+        operation = await ask(`/api/operations/${id}`);
+        lost = null;
+        wait = 500;
+      } catch (error) {
+        isKnown = error.code !== "offline" && error.code !== "signed-out";
+        lost ??= Date.now();
+        if (error.code !== "offline") throw error;
+        if (Date.now() - lost > MAX_LOST) throw new Refusal({ code: "offline", message: "The connection was lost for too long. This page shows how it ended as soon as RustHost answers." });
+        isKnown = true;
+        wait = Math.min(wait * 2, MAX_PAUSE);
+      }
+    }
+  } finally {
+    if (era === session.era) {
+      operations.watched.delete(id);
+      if (isKnown) {
+        operations.done.add(id);
+        if (operations.unfinished.delete(id)) keepUnfinished();
+      }
+    }
   }
   if (operation.error) throw new Refusal(operation.error);
   return operation.result;
@@ -300,6 +433,21 @@ export class Activity {
   constructor(target) {
     this.target = target;
     target.setAttribute("role", "status");
+  }
+
+  // Everything that uses this line happens one after another. A second click
+  // starts nothing and returns `undefined`.
+  async only(work) {
+    if (this.isBusy) {
+      this.reveal();
+      return undefined;
+    }
+    this.isBusy = true;
+    try {
+      return await work();
+    } finally {
+      this.isBusy = false;
+    }
   }
 
   clear() {
@@ -316,9 +464,10 @@ export class Activity {
     this.reveal();
   }
 
-  progress(title, { phase, fraction, id, can_cancel: canCancel } = {}) {
+  progress(title, { phase, fraction, id, lane, can_cancel: canCancel } = {}) {
     const measured = typeof fraction === "number";
-    const text = phase ?? title;
+    // The phases of a job are words of its plugin.
+    const text = phase ? (lane === "job" ? `${title}: ${quoted(phase)}` : phase) : title;
     const percent = measured ? ` ${Math.floor(fraction * 100)}%` : "…";
     if (!this.line?.isConnected) {
       this.label = h("span", {});
@@ -357,9 +506,18 @@ export class Activity {
 
 // Dialogs
 
+let lastDialog = Promise.resolve();
+
 // Show `content` with buttons until one is chosen. Resolves to its value, or to
-// `null` if the dialog was closed.
+// `null` if the dialog was closed. There is one dialog, so others wait for it.
 export function openDialog(title, content, buttons) {
+  const { era } = session;
+  const shown = lastDialog.then(() => (era === session.era ? showDialog(title, content, buttons) : null));
+  lastDialog = shown.catch(() => {});
+  return shown;
+}
+
+function showDialog(title, content, buttons) {
   const dialog = byId("dialog");
   const { promise, resolve } = Promise.withResolvers?.() ?? withResolvers();
   const heading = h("h2", { id: "dialog-title", tabindex: "-1" }, title);

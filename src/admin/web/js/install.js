@@ -18,9 +18,14 @@ const change = (item) => {
 const list = (items) => h("ul", { class: "items" }, items);
 const point = (text, sub) => h("li", {}, text, sub && h("span", { class: "sub" }, sub));
 
+export const install = (activity, type, data) => activity.only(() => proceed(activity, type, data));
+
+const discard = (plan) => run("discard", { plan }).catch(() => {});
+
 // Prepare, let the operator decide, and install. `activity` shows the progress.
-export async function install(activity, type, data) {
+export async function proceed(activity, type, data) {
   let extra = {};
+  let replaced = null;
   for (;;) {
     let prepared;
     try {
@@ -39,15 +44,19 @@ export async function install(activity, type, data) {
       }
       extra = { ...extra, trust_key: key };
       continue;
+    } finally {
+      // Not before: an uploaded file goes with its last plan.
+      if (replaced) discard(replaced);
+      replaced = null;
     }
     if (!prepared) return;
     const answer = await review(prepared, Boolean(data && type !== "prepare-tor"), extra.with ?? []);
     if (!answer) {
-      run("discard", { plan: prepared.plan.id }).catch(() => {});
+      discard(prepared.plan.id);
       return;
     }
     if (answer.again) {
-      run("discard", { plan: prepared.plan.id }).catch(() => {});
+      replaced = prepared.plan.id;
       extra = { ...extra, with: answer.again };
       continue;
     }
@@ -141,8 +150,9 @@ function review({ plan, consents }, canAdd, chosen) {
     isNew && h("label", { class: "check" }, enable, h("span", {}, "Switch it on after installing")),
     many && h("p", { class: "quiet" }, `${count(plan.items.length, "package", "packages")}, ${bytes(plan.items.reduce((sum, item) => sum + item.size, 0))} on disk together.`),
   ].filter(Boolean);
-  const wanted = () => [...added].filter(([, box]) => box.checked).map(([id]) => id);
-  const hasNewWish = () => wanted().some((id) => !planned.has(id));
+  // Those chosen before are part of the plan and have no box any more.
+  const wanted = () => [...chosen.filter((id) => !added.has(id)), ...[...added].filter(([, box]) => box.checked).map(([id]) => id)];
+  const hasNewWish = () => [...added].some(([, box]) => box.checked);
   const hint = h("p", { class: "quiet", role: "status" });
   for (const box of added.values()) {
     box.addEventListener("change", () => { hint.textContent = hasNewWish() ? "Use “Add the chosen plugins” to review them too." : ""; });

@@ -226,6 +226,10 @@ impl Management {
             .unwrap_or_else(|| Err(refuse(code::UNAVAILABLE, "RustHost is stopping")))
     }
 
+    pub(crate) fn access(&self) -> Arc<Access> {
+        Arc::clone(&self.access)
+    }
+
     /// Where the administration page answers, once it does or cannot.
     pub(crate) async fn admin_url(&self) -> Option<String> {
         self.access.settle().await;

@@ -1,7 +1,7 @@
 // Installed plugins, what the sources offer, files and the sources themselves.
 
 import { Activity, button, buttons, busy, byId, bytes, changed, confirm, count, date, draw, duration, facts, h, icon, notice, onChange, openDialog, quoted, replace, run, sentence, state, UNCHECKED, upload } from "./core.js";
-import { install } from "./install.js";
+import { install, proceed } from "./install.js";
 import { age } from "./overview.js";
 import { SettingsForm } from "./settings.js";
 
@@ -23,7 +23,7 @@ const STATES = {
 const OWN_WORDS = ["idle", "starting", "running", "stopping"];
 const MAX_REPORTED = 12;
 
-const latest = { app: null, available: null, sources: null };
+const latest = { app: null, available: null, sources: null, installed: null };
 
 const list = (items) => h("ul", { class: "items" }, items);
 const point = (text, sub) => h("li", {}, text, sub && h("span", { class: "sub" }, sub));
@@ -67,7 +67,16 @@ class Row {
   toggle() {
     this.body.hidden = !this.body.hidden;
     this.head.setAttribute("aria-expanded", String(!this.body.hidden));
-    if (!this.body.hidden) this.load();
+    if (this.body.hidden) return;
+    this.load();
+    if (this.usage?.open) this.showUsage();
+  }
+
+  // Somebody signed in again. What is shown can have changed since.
+  renew() {
+    this.key = null;
+    if (this.form?.isLoaded) this.form.load();
+    if (this.usage?.open && !this.body.hidden) this.showUsage();
   }
 
   act(title, type, data = this.id, expected = []) {
@@ -94,24 +103,25 @@ class Row {
   }
 
   async switchTo(isOn) {
-    if (isOn) {
-      await this.act("Switching on", "enable");
-    } else {
-      await this.stop("disable", "Switch off", "Its settings, secrets and state are kept. Switch it on again at any time.");
-    }
-    // Shows what really happened.
+    const isDone = await this.activity.only(() => (isOn
+      ? this.act("Switching on", "enable")
+      : this.stop("disable", "Switch off", "Its settings, secrets and state are kept. Switch it on again at any time.")));
+    // Enabling answers with `null`. The next status shows what really happened.
+    if (isDone === undefined || isDone === false) this.box.checked = this.view.enabled;
     this.key = null;
     changed();
   }
 
+  restart() {
+    return this.activity.only(async () => {
+      if ((await this.act("Restarting", "restart")) !== undefined) this.activity.show("good", "Restarted.");
+      changed();
+    });
+  }
+
   async stop(type, word, note) {
-    let details;
-    try {
-      details = await run("plugin", this.id);
-    } catch (error) {
-      this.activity.show("error", error.message);
-      return false;
-    }
+    const details = await this.act("Looking for what uses it", "plugin");
+    if (!details) return false;
     const users = this.users(details);
     if (type === "remove" || users.length) {
       const isSure = await confirm(`${word}: ${this.view.name}?`, [
@@ -129,11 +139,14 @@ class Row {
     }
   }
 
-  async remove() {
-    if (await this.stop("remove", "Remove", "The program is deleted. Its settings, secrets and state stay, and are used again if you install it later. You can delete them separately.")) {
-      activity.show("good", `${this.view.name} was removed. Its settings and state were kept.`);
-    }
-    changed();
+  remove() {
+    return this.activity.only(async () => {
+      if (await this.stop("remove", "Remove", "The program is deleted. Its settings, secrets and state stay, and are used again if you install it later. You can delete them separately.")) {
+        // The line of this plugin goes with it. The common one can be in use.
+        await activity.only(() => activity.show("good", `${this.view.name} was removed. Its settings and state were kept.`));
+      }
+      changed();
+    });
   }
 
   // Parts keep their elements, so that open forms survive a refresh.
@@ -144,12 +157,12 @@ class Row {
       const settings = h("details", {
         class: "plain",
         ontoggle: (event) => {
-          if (event.target !== event.currentTarget || !event.target.open || this.form) return;
-          this.form = new SettingsForm(this.parts.settings, {
+          if (event.target !== event.currentTarget || !event.target.open) return;
+          this.form ??= new SettingsForm(this.parts.settings, {
             id: this.id, load: "settings", change: "change-settings", secret: "set-secret",
-            restart: async () => { await this.act("Restarting", "restart"); changed(); },
+            restart: () => this.restart(),
           });
-          this.form.load();
+          this.form.open();
         },
       }, h("summary", {}, "Settings and limits"), this.parts.settings);
       const usage = h("details", {
@@ -177,10 +190,7 @@ class Row {
       ],
       buttons(
         plugin.update && button(`Review update to ${plugin.update}`, () => get(plugin.update), "primary"),
-        plugin.enabled && button("Restart", async () => {
-          if ((await this.act("Restarting", "restart")) !== undefined) this.activity.show("good", "Restarted.");
-          changed();
-        }),
+        plugin.enabled && button("Restart", () => this.restart()),
         button("Remove", () => this.remove(), "danger")),
       facts([
         ["Runs", details.lifecycle === "persistent" ? "All the time" : "Only for a job", details.restarts > 0 && h("span", { class: "quiet" }, `${count(details.restarts, "restart", "restarts")} after failures lately. After 5 within 10 minutes it stays stopped until you restart it.`)],
@@ -206,14 +216,24 @@ class Row {
     ].flat();
   }
 
+  // The switch shows only what the server confirmed.
+  async monitor(isOn) {
+    await this.activity.only(async () => {
+      if ((await this.act("Saving", "monitor", { id: this.id, enabled: isOn })) !== undefined) {
+        this.view.monitored = isOn;
+        return;
+      }
+      // The answer can be lost after the change was made.
+      const details = await run("plugin", this.id).catch(() => null);
+      if (details) this.view.monitored = details.plugin.monitored;
+    });
+    this.showUsage();
+    changed();
+  }
+
   async showUsage() {
     const target = this.parts.usage;
-    const box = h("input", { type: "checkbox", role: "switch", checked: this.view.monitored, onchange: async () => {
-      await this.act("Saving", "monitor", { id: this.id, enabled: box.checked });
-      this.view.monitored = box.checked;
-      this.showUsage();
-      changed();
-    } });
+    const box = h("input", { type: "checkbox", role: "switch", checked: this.view.monitored, onchange: () => this.monitor(box.checked) });
     box.dataset.key = "monitor";
     const values = h("div", {});
     replace(target,
@@ -232,20 +252,23 @@ class Row {
           ["Memory", `${memory(usage.current.memory)} now, ${memory(usage.peak.memory)} at most`],
           ["Measured for", usage.seconds ? duration(usage.seconds) : "No values yet"],
         ], true));
+        return true;
       } catch (error) {
         values.replaceChildren(h("p", { class: "quiet" }, error.message));
+        return error.code !== "signed-out";
       }
     };
-    await show();
-    clearInterval(this.timer);
-    this.timer = setInterval(() => {
-      if (!target.contains(values) || !values.isConnected || !this.usage.open || this.body.hidden) clearInterval(this.timer);
-      else if (!document.hidden) show();
-    }, 2000);
+    // The next question waits for the last answer. Another panel has taken the
+    // place of this one if `values` is gone.
+    const repeat = async () => {
+      if (!values.isConnected || !this.usage.open || this.body.hidden) return;
+      if (document.hidden || (await show())) setTimeout(repeat, 2000);
+    };
+    await repeat();
   }
 
   async report() {
-    const text = await this.act("Writing the report", "report");
+    const text = await this.activity.only(() => this.act("Writing the report", "report"));
     if (typeof text !== "string") return;
     const field = h("textarea", { id: "report", rows: 16, value: text, spellcheck: "false" });
     const result = h("p", { class: "quiet", role: "status" });
@@ -280,7 +303,7 @@ function report({ state: label, message, data }) {
   const fields = Object.entries(data && typeof data === "object" ? data : {});
   return [
     h("p", {}, label, message && `: ${quoted(message)}`),
-    ...fields.slice(0, MAX_REPORTED).map(([name, value]) => h("p", { class: "quiet" }, `${name}: ${quoted(typeof value === "string" ? value : JSON.stringify(value))}`)),
+    ...fields.slice(0, MAX_REPORTED).map(([name, value]) => h("p", { class: "quiet" }, `${quoted(name)}: ${quoted(typeof value === "string" ? value : JSON.stringify(value))}`)),
     fields.length > MAX_REPORTED && h("p", { class: "quiet" }, "And more, with rusthost-engine plugin show."),
   ].filter(Boolean);
 }
@@ -332,11 +355,11 @@ function drawInstalled(reading) {
       file.id && button("Review and install", () => install(activity, "prepare-found", { name: file.name }), null, file.id))))],
     kept.length > 0 && [h("h3", {}, "Data of removed plugins"), h("div", { class: "panel" }, kept.map((id) => simpleRow(
       id, "Settings, secrets or state are kept for a later installation",
-      button("Delete data", async () => {
+      button("Delete data", () => activity.only(async () => {
         if (!(await confirm(`Delete the data of ${id}?`, "Its settings, secrets and state are deleted. This cannot be undone.", "Delete data", "danger"))) return;
         if ((await activity.run("Deleting data", "delete-data", id)) !== undefined) activity.show("good", `The data of ${id} was deleted.`);
         changed();
-      }, "danger", id))))],
+      }), "danger", id))))],
   ].flat());
 }
 
@@ -400,7 +423,6 @@ async function checkUpdates() {
 // Files
 
 async function installFile(file) {
-  if (!file) return;
   if (!file.name.toLowerCase().endsWith(".rhp")) {
     activity.show("error", "Choose a RustHost plugin package. Its name ends in .rhp.");
     return;
@@ -408,18 +430,21 @@ async function installFile(file) {
   activity.progress("Receiving the file", { fraction: 0 });
   try {
     const id = await upload(file, (fraction) => activity.progress("Receiving the file", { fraction }));
-    await install(activity, "prepare-upload", { upload: id });
+    await proceed(activity, "prepare-upload", { upload: id });
   } catch (error) {
-    activity.show("error", error.message);
+    activity.clear();
+    if (error.code !== "signed-out") activity.show("error", error.message);
   }
 }
+
+const takeFile = (file) => file && activity.only(() => installFile(file));
 
 function setUpFiles() {
   const drop = byId("plugin-drop");
   const input = byId("plugin-file");
   byId("plugin-choose").addEventListener("click", () => input.click());
   input.addEventListener("change", () => {
-    installFile(input.files[0]);
+    takeFile(input.files[0]);
     input.value = "";
   });
   const over = (isOver) => (event) => {
@@ -430,7 +455,7 @@ function setUpFiles() {
   drop.addEventListener("dragleave", over(false));
   drop.addEventListener("drop", (event) => {
     over(false)(event);
-    installFile(event.dataTransfer.files[0]);
+    takeFile(event.dataTransfer.files[0]);
   });
   // A file dropped beside the field must not replace the page.
   for (const type of ["dragover", "drop"]) document.addEventListener(type, (event) => event.preventDefault());
@@ -443,12 +468,12 @@ const sourcesActivity = new Activity(byId("sources-activity"));
 function drawSources() {
   const { sources } = latest;
   if (!sources) return;
-  const act = (title, type, data, done) => async () => {
+  const act = (title, type, data, done) => () => sourcesActivity.only(async () => {
     if ((await sourcesActivity.run(title, type, data)) !== undefined) {
       await refresh();
       sourcesActivity.show("good", done);
     }
-  };
+  });
   draw(byId("sources-list"), sources, () => sources.sources.map((source, index) => sourceRow(source, sources.keys[index], act)));
 }
 
@@ -492,24 +517,36 @@ function addSource() {
   const [location, locationField] = input("source-location", "Address", "owner/repo on GitHub, or the https:// address of a catalogue.json.");
   const [key, keyField] = input("source-key", "Public key of the publisher", "Get it from the publisher directly and compare all characters.");
   const [name, nameField] = input("source-name", "Name", "Optional. The address is used if it is empty.", false);
+  const add = async () => {
+    const isSure = await confirm("Trust this source?", ["Plugins are programs that run on this server. RustHost will accept everything from this source that is signed with this key:", h("code", {}, key.value.trim())], "Trust and add");
+    if (!isSure) return;
+    const added = await sourcesActivity.run("Adding the source", "add-source", { name: name.value.trim() || null, location: location.value.trim(), key: key.value.trim() });
+    if (added === undefined) return;
+    for (const field of [location, key, name]) field.value = "";
+    form.open = false;
+    await refresh();
+    sourcesActivity.show("good", "The source was added. Check for plugin updates to see what it offers.");
+  };
+  const submit = (event) => {
+    event.preventDefault();
+    sourcesActivity.only(add);
+  };
   const form = h("details", { class: "plain" }, h("summary", {}, "Add a source"),
-    h("form", { class: "fields", onsubmit: async (event) => {
-      event.preventDefault();
-      const isSure = await confirm("Trust this source?", ["Plugins are programs that run on this server. RustHost will accept everything from this source that is signed with this key:", h("code", {}, key.value.trim())], "Trust and add");
-      if (!isSure) return;
-      const added = await sourcesActivity.run("Adding the source", "add-source", { name: name.value.trim() || null, location: location.value.trim(), key: key.value.trim() });
-      if (added === undefined) return;
-      for (const field of [location, key, name]) field.value = "";
-      form.open = false;
-      await refresh();
-      sourcesActivity.show("good", "The source was added. Check for plugin updates to see what it offers.");
-    } }, locationField, keyField, nameField, h("div", { class: "buttons" }, h("button", { type: "submit", class: "primary" }, "Add source"))));
+    h("form", { class: "fields", onsubmit: submit }, locationField, keyField, nameField,
+      h("div", { class: "buttons" }, h("button", { type: "submit", class: "primary" }, "Add source"))));
   return form;
 }
 
+let refreshes = 0;
+
 async function refresh() {
+  refreshes += 1;
+  const mine = refreshes;
   try {
-    [latest.available, latest.sources] = await Promise.all([run("available"), run("sources")]);
+    const [available, sources] = await Promise.all([run("available"), run("sources")]);
+    // A later one knows more.
+    if (mine !== refreshes) return;
+    Object.assign(latest, { available, sources });
     drawAvailable();
     drawSources();
     for (const row of rows.values()) if (row.details && !row.body.hidden) row.show(row.details);
@@ -519,16 +556,26 @@ async function refresh() {
   }
 }
 
+export function renew() {
+  Object.assign(latest, { app: null, available: null, sources: null, installed: null });
+  for (const row of rows.values()) row.renew();
+  refresh();
+}
+
 export function update(status) {
   latest.app = status.app?.value;
   drawInstalled(status.plugins);
+  // The command line can install and remove as well.
+  const plugins = status.plugins?.value?.plugins;
+  if (!plugins) return;
+  const installed = plugins.map((plugin) => `${plugin.id} ${plugin.version}`).join();
+  if (latest.installed !== null && latest.installed !== installed) refresh();
+  latest.installed = installed;
 }
 
 export function start() {
-  byId("check-updates").addEventListener("click", (event) => busy(event.currentTarget, checkUpdates));
+  byId("check-updates").addEventListener("click", (event) => busy(event.currentTarget, () => activity.only(checkUpdates)));
   setUpFiles();
   byId("add-source").append(addSource());
   onChange(refresh);
 }
-
-export { refresh };

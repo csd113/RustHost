@@ -127,7 +127,7 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
         runtime: &runtime,
         keys: Some(received),
         reloads,
-        reports: ReportJobs::new(&context, None),
+        reports: ReportJobs::new(&context, None, None),
         site,
         management: None,
         mode: mode.subscribe(),

@@ -41,8 +41,10 @@ impl Browser {
     fn send(&self, method: &str, path: &str, kind: &str, body: &[u8]) -> TestResult<Answer> {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port))?;
         stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        // In one piece, as a refusal can arrive before a body that comes later.
+        let mut request = Vec::new();
         write!(
-            stream,
+            request,
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nCookie: {}\r\n\
              X-RustHost-Token: {}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n",
@@ -52,7 +54,8 @@ impl Browser {
             self.token,
             body.len()
         )?;
-        stream.write_all(body)?;
+        request.extend_from_slice(body);
+        stream.write_all(&request)?;
         let mut answer = String::new();
         stream.read_to_string(&mut answer)?;
         let (head, body) = answer.split_once("\r\n\r\n").ok_or("no answer")?;
@@ -139,7 +142,8 @@ fn only_its_own_page_with_a_session_gets_answers() -> TestResult {
 
     // Another port of this host can add a cookie that browsers send first.
     let own = browser.cookie.clone();
-    browser.cookie = format!("rusthost_admin=other; {own}");
+    let (name, _) = own.split_once('=').ok_or("no cookie")?;
+    browser.cookie = format!("{name}=other; {own}");
     assert_eq!(browser.get("/api/status")?.status, 200);
     browser.cookie = own;
 
@@ -192,8 +196,141 @@ fn only_its_own_page_with_a_session_gets_answers() -> TestResult {
     Ok(())
 }
 
-/// Detects an upload that skips the checks of other installations, and a page
-/// that depends on the plugin manager or on the site.
+/// Detects two instances on one computer that sign each other out: a browser
+/// keeps one set of cookies for all of its ports.
+#[test]
+fn two_instances_have_sessions_of_their_own() -> TestResult {
+    let scratches = [Scratch::new("")?, Scratch::new("")?];
+    let [one, other] = &scratches;
+    let _instances = [Instance::start(one)?, Instance::start(other)?];
+    let mut browsers = Vec::new();
+    for scratch in &scratches {
+        scratch.wait_for(&["admin", "status"], |view| {
+            view.text("/data/state") == "listening"
+        })?;
+        let mut browser = Browser::new(scratch);
+        browser.sign_in()?;
+        browsers.push(browser);
+    }
+    let jar: Vec<String> = browsers
+        .iter()
+        .map(|browser| browser.cookie.clone())
+        .collect();
+    let names: Vec<_> = jar.iter().map(|cookie| cookie.split('=').next()).collect();
+    assert_ne!(names.first(), names.last());
+    for browser in &mut browsers {
+        browser.cookie = jar.join("; ");
+        assert_eq!(browser.get("/api/status")?.status, 200);
+    }
+    let [first, second] = &browsers[..] else {
+        return Err("two browsers".into());
+    };
+    // The cookie of the other one is of no use here.
+    let crossed = Browser {
+        port: first.port,
+        host: first.host.clone(),
+        origin: first.origin.clone(),
+        cookie: jar.join("; "),
+        token: second.token.clone(),
+    };
+    assert_eq!(crossed.get("/api/status")?.status, 403);
+    let ended = first.post("/api/sign-out", &json!({}))?;
+    let cleared = ended.head.lines().find_map(|line| {
+        let cookie = line.strip_prefix("set-cookie: ")?;
+        cookie
+            .contains("Max-Age=0")
+            .then(|| cookie.split('=').next())
+    });
+    assert_eq!(cleared.as_ref(), names.first());
+    assert_eq!(first.get("/api/status")?.status, 401);
+    assert_eq!(second.get("/api/status")?.status, 200);
+    Ok(())
+}
+
+/// Detects a setting that the page shows with another value than the saved one,
+/// a job that a second click runs twice, and a running job that keeps the page
+/// from showing or stopping it.
+#[test]
+fn settings_are_exact_and_a_long_job_can_be_seen_and_stopped() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let package = Package::new("thing", "1.0.0", &["work"]).longest_greeting(500);
+    let package = scratch.build(&package)?;
+    let _instance = Instance::start(&scratch)?;
+    scratch.ok(&crate::install_all(&[&package]))?;
+    scratch.wait_for(&["admin", "status"], |view| {
+        view.text("/data/state") == "listening"
+    })?;
+    let mut browser = Browser::new(&scratch);
+    browser.sign_in()?;
+
+    let home = std::env::home_dir().ok_or("no home folder")?;
+    let home = home.display();
+    for value in [
+        format!("{home}/media"),
+        format!("{home}2/media"),
+        scratch.path("data/site"),
+    ] {
+        let change = json!({ "type": "change-settings", "data": {
+            "id": "thing", "check_only": false,
+            "changes": [{ "set": { "key": "greeting", "value": value } }],
+        } });
+        let saved = browser.act(&change)?;
+        assert_eq!(saved.pointer("/error"), Some(&Value::Null), "{saved}");
+        let settings = browser.act(&json!({ "type": "settings", "data": "thing" }))?;
+        let shown = settings
+            .list("/result")
+            .into_iter()
+            .find(|setting| setting.text("/key") == "greeting")
+            .ok_or("no setting")?;
+        assert_eq!(shown.text("/value"), value);
+        assert_eq!(shown.text("/default"), "hello");
+    }
+
+    let running = || {
+        let jobs = scratch.wait_for(&["job", "list"], |jobs| {
+            jobs.list("/data")
+                .iter()
+                .any(|job| job.text("/state") == "running")
+        })?;
+        let jobs = jobs.list("/data");
+        let job = jobs.iter().find(|job| job.text("/state") == "running");
+        TestResult::Ok(job.and_then(|job| job.pointer("/id")).cloned())
+    };
+    let cancel = |job: &Option<Value>| browser.act(&json!({ "type": "cancel-job", "data": job }));
+    let call = scratch.spawn(&["plugin", "call", "thing.work", "--args", "{\"count\":3000}"])?;
+    let first = running()?;
+    cancel(&first)?;
+    call.wait_with_output()?;
+
+    let retry = json!({ "type": "retry-job", "data": first });
+    let started = browser.post("/api/actions", &retry)?.body;
+    assert_eq!(started.pointer("/is_finished"), Some(&json!(false)));
+    let second = running()?;
+    assert_ne!(second, first);
+    assert_eq!(browser.post("/api/actions", &retry)?.status, 400);
+    let status = browser.get("/api/status")?.body;
+    let found = status.list("/operations");
+    let ids: Vec<_> = found
+        .iter()
+        .filter(|known| known.pointer("/is_finished") == Some(&json!(false)))
+        .map(|known| known.pointer("/id"))
+        .collect();
+    assert_eq!(ids, [started.pointer("/id")]);
+    cancel(&second)?;
+    let id = started.text("/id");
+    let mut ended = browser.get(&format!("/api/operations/{id}"))?.body;
+    while ended.pointer("/is_finished") == Some(&json!(false)) {
+        std::thread::sleep(Duration::from_millis(100));
+        ended = browser.get(&format!("/api/operations/{id}"))?.body;
+    }
+    assert_eq!(ended.text("/error/code"), "cancelled");
+    assert_eq!(scratch.json(&["job", "list"])?.list("/data").len(), 2);
+    Ok(())
+}
+
+/// Detects an upload that skips the checks of other installations, that cannot
+/// be reviewed again after a refused installation, or that stays on the disk
+/// after a successful one.
 #[test]
 fn a_file_from_the_browser_is_reviewed_like_any_other() -> TestResult {
     let scratch = Scratch::new("")?;
@@ -240,6 +377,10 @@ fn a_file_from_the_browser_is_reviewed_like_any_other() -> TestResult {
         installed.pointer("/result/0/enabled"),
         Some(&json!(true)),
         "{installed}"
+    );
+    assert_eq!(
+        fs::read_dir(scratch.path("data/runtime/admin/uploads"))?.count(),
+        0
     );
 
     let damaged = browser.send("POST", "/api/uploads", kind, b"not a package")?;

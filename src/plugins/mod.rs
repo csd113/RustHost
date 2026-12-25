@@ -5,6 +5,7 @@
 //! | [`store`] | Files of each plugin |
 //! | [`sources`], [`fetch`] | Catalogues, publisher keys and downloads |
 //! | [`resolve`], [`install`] | What to install, and activating it safely |
+//! | [`found`] | Showing the packages that wait in the plugins folder |
 //! | [`process`], [`service`], [`plugin`] | Running processes |
 //! | [`calls`], [`scheduler`], [`tree`], [`job_files`] | Checking and running calls |
 //! | [`engine`] | All of the above for one data directory |
@@ -17,6 +18,7 @@ pub mod endpoint;
 pub mod engine;
 pub mod failure;
 mod fetch;
+mod found;
 pub mod install;
 pub mod job_files;
 pub mod jobs;

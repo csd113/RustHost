@@ -15,8 +15,8 @@ pub struct Entrance {
     pub address: SocketAddr,
     /// Other computers can connect.
     pub is_remote: bool,
-    /// Hosts with their port, in lower case.
-    hosts: Vec<String>,
+    /// Names in lower case, each with its port.
+    hosts: Vec<(String, u16)>,
 }
 
 /// Networks that the internet does not route to, those of common VPNs included.
@@ -32,20 +32,24 @@ fn is_private(address: IpAddr) -> bool {
     }
 }
 
-/// `host` as a browser sends it for a page at `scheme`.
-fn normal(host: &str, port: u16, scheme: &str) -> Option<String> {
-    let authority: Authority = host.parse().ok()?;
-    if authority.as_str().contains('@') {
-        return None;
-    }
-    let port = authority.port_u16().unwrap_or(port);
-    let name = authority.host().trim_end_matches('.').to_ascii_lowercase();
-    let is_default = matches!((scheme, port), ("http", 80) | ("https", 443));
-    Some(if is_default {
-        name
-    } else {
-        format!("{name}:{port}")
-    })
+/// The name and port in `text`, if it is nothing but a host with an optional
+/// port. Names count without the dot that may end them.
+fn name_and_port(text: &str, default: u16) -> Option<(String, u16)> {
+    let authority: Authority = text.parse().ok()?;
+    let host = authority.host();
+    // Fails for a user name, which would come first.
+    let port = match authority.as_str().strip_prefix(host)? {
+        "" => default,
+        port => {
+            let digits = port.strip_prefix(':')?;
+            if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse().ok()?
+        }
+    };
+    let name = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    (!name.is_empty()).then_some((name, port))
 }
 
 impl Entrance {
@@ -84,7 +88,7 @@ impl Entrance {
         names.extend(admin.hosts.iter().cloned());
         entrance.hosts = names
             .iter()
-            .filter_map(|name| normal(name, admin.port.get(), entrance.scheme()))
+            .filter_map(|name| name_and_port(name, admin.port.get()))
             .collect();
         Ok(entrance)
     }
@@ -94,19 +98,22 @@ impl Entrance {
         if self.is_remote { "https" } else { "http" }
     }
 
-    /// Whether the request names this page and nothing else. Another name could
-    /// belong to a website that points to this computer. Forwarded names do not
-    /// count.
-    pub fn accepts_host(&self, headers: &HeaderMap) -> bool {
+    /// The port in `text` if it names this page as browsers do.
+    fn own_port(&self, text: &str) -> Option<u16> {
+        let default = if self.is_remote { 443 } else { 80 };
+        let host = name_and_port(text, default)?;
+        self.hosts.contains(&host).then_some(host.1)
+    }
+
+    /// The port at which the browser reached this page, if the request names
+    /// this page and nothing else. Another name could belong to a website that
+    /// points to this computer. Forwarded names do not count.
+    pub fn accepted_port(&self, headers: &HeaderMap) -> Option<u16> {
         let mut hosts = headers.get_all(header::HOST).iter();
         let (Some(host), None) = (hosts.next(), hosts.next()) else {
-            return false;
+            return None;
         };
-        let default = if self.is_remote { 443 } else { 80 };
-        host.to_str()
-            .ok()
-            .and_then(|host| normal(host, default, self.scheme()))
-            .is_some_and(|host| self.hosts.contains(&host))
+        self.own_port(host.to_str().ok()?)
     }
 
     /// Whether the request was sent by this page, scheme and port included.
@@ -119,7 +126,7 @@ impl Entrance {
             .to_str()
             .ok()
             .and_then(|origin| origin.strip_prefix(self.scheme())?.strip_prefix("://"))
-            .is_some_and(|host| self.hosts.iter().any(|own| own == host))
+            .is_some_and(|host| self.own_port(host).is_some())
     }
 }
 

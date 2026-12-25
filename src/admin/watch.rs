@@ -3,20 +3,28 @@
 //! Each reading is taken by a task of its own and kept with its age. Every
 //! viewer gets the same copy, so another open page causes no work, and a
 //! reading that hangs delays nothing but itself. Nothing is read while nobody
-//! is signed in.
+//! is signed in. A change makes only those readings late that it concerns, and
+//! what is slow to read is never read more often than its interval.
 
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use serde::Serialize;
 use serde_json::{Value, json};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-use tokio::{sync::watch, task::JoinSet, time::sleep};
+use tokio::{
+    sync::Notify,
+    task::JoinSet,
+    time::{Instant as Clock, sleep, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{access::Access, actions::describe};
@@ -34,6 +42,9 @@ const VIEW_INTERVAL: Duration = Duration::from_secs(2);
 const PLUGINS_INTERVAL: Duration = Duration::from_secs(10);
 const STORAGE_INTERVAL: Duration = Duration::from_secs(60);
 const IDLE_CHECK: Duration = Duration::from_secs(2);
+/// How long the first look at the folders waits to hear which application runs.
+const MAX_ORDER_WAIT: Duration = Duration::from_secs(10);
+const ORDER_CHECK: Duration = Duration::from_millis(100);
 /// A folder with more entries is reported as "at least".
 const MAX_COUNTED: usize = 100_000;
 
@@ -81,11 +92,18 @@ impl Topic {
     }
 }
 
+/// Several calls before the next look count as one.
+#[derive(Default)]
+struct Bell {
+    notify: Notify,
+    /// The reading is out of date, however young it is.
+    is_late: AtomicBool,
+}
+
 pub struct Watch {
     samples: Mutex<VecDeque<Sample>>,
     readings: Mutex<BTreeMap<Topic, Reading>>,
-    /// Counts reasons to look again at once.
-    wanted: watch::Sender<u64>,
+    bells: BTreeMap<Topic, Bell>,
 }
 
 impl Watch {
@@ -93,14 +111,26 @@ impl Watch {
         Self {
             samples: Mutex::default(),
             readings: Mutex::default(),
-            wanted: watch::Sender::new(0),
+            bells: Topic::ALL
+                .into_iter()
+                .map(|topic| (topic, Bell::default()))
+                .collect(),
         }
     }
 
-    /// Something changed or somebody came: read everything again soon.
-    pub fn refresh(&self) {
-        self.wanted
-            .send_modify(|count| *count = count.wrapping_add(1));
+    /// Somebody came: read soon what is older than its interval.
+    pub fn wake(&self) {
+        for bell in self.bells.values() {
+            bell.notify.notify_one();
+        }
+    }
+
+    /// Something changed: read these again soon.
+    pub fn refresh(&self, topics: &[Topic]) {
+        for bell in topics.iter().filter_map(|topic| self.bells.get(topic)) {
+            bell.is_late.store(true, Ordering::Release);
+            bell.notify.notify_one();
+        }
     }
 
     /// Age in seconds, CPU and memory, oldest first.
@@ -150,6 +180,18 @@ impl Watch {
         readings.insert(topic, reading);
     }
 
+    /// Wait until `topic` was read once, but not for ever.
+    async fn first(&self, topic: Topic) {
+        let read = async {
+            while !lock(&self.readings).contains_key(&topic) {
+                sleep(ORDER_CHECK).await;
+            }
+        };
+        if timeout(MAX_ORDER_WAIT, read).await.is_err() {
+            log::debug!("The folders are measured without the application");
+        }
+    }
+
     /// Start one task for each reading. They end with `tasks`.
     pub fn start(
         self: &Arc<Self>,
@@ -177,15 +219,16 @@ impl Watch {
                         .map_err(|error| error.message)
                 }
             };
-            tasks.spawn(Arc::clone(self).follow(topic, interval, Arc::clone(access), ask));
+            tasks.spawn(Arc::clone(self).follow(topic, interval, in_use(access), ask));
         }
         let (watch, data_dir) = (Arc::clone(self), data_dir.to_owned());
         let measure = move || {
-            let app = watch
-                .value(Topic::App)
-                .and_then(|view| view.pointer("/app/id")?.as_str().map(str::to_owned));
-            let data_dir = data_dir.clone();
+            let (watch, data_dir) = (Arc::clone(&watch), data_dir.clone());
             async move {
+                watch.first(Topic::App).await;
+                let app = watch
+                    .value(Topic::App)
+                    .and_then(|view| view.pointer("/app/id")?.as_str().map(str::to_owned));
                 blocking(move || Ok(storage(&data_dir, app.as_deref())))
                     .await
                     .map_err(|error| error.message)
@@ -194,7 +237,7 @@ impl Watch {
         tasks.spawn(Arc::clone(self).follow(
             Topic::Storage,
             STORAGE_INTERVAL,
-            Arc::clone(access),
+            in_use(access),
             measure,
         ));
     }
@@ -203,28 +246,31 @@ impl Watch {
         self: Arc<Self>,
         topic: Topic,
         interval: Duration,
-        access: Arc<Access>,
+        is_in_use: impl Fn() -> bool + Send,
         read: impl Fn() -> F + Send,
     ) where
         F: Future<Output = Result<Value, String>> + Send,
     {
-        let mut wanted = self.wanted.subscribe();
+        let Some(bell) = self.bells.get(&topic) else {
+            return;
+        };
+        let mut last: Option<Clock> = None;
         loop {
-            wanted.mark_unchanged();
-            let pause = if access.is_in_use() {
+            let age = last.map(|last| last.elapsed());
+            let wait = age.map_or(Duration::ZERO, |age| interval.saturating_sub(age));
+            let pause = if !is_in_use() {
+                IDLE_CHECK
+            } else if bell.is_late.swap(false, Ordering::AcqRel) || wait.is_zero() {
                 let outcome = read().await;
                 self.keep(topic, outcome);
+                last = Some(Clock::now());
                 interval
             } else {
-                IDLE_CHECK
+                wait
             };
             tokio::select! {
                 () = sleep(pause) => {}
-                changed = wanted.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                }
+                () = bell.notify.notified() => {}
             }
         }
     }
@@ -281,6 +327,11 @@ impl Watch {
     }
 }
 
+fn in_use(access: &Arc<Access>) -> impl Fn() -> bool + Send + use<> {
+    let access = Arc::clone(access);
+    move || access.is_in_use()
+}
+
 /// Bytes of the files below `folder`, and whether all of them were counted.
 fn size_of(folder: &Path) -> Option<(u64, bool)> {
     let mut waiting: Vec<PathBuf> = vec![folder.to_owned()];
@@ -329,3 +380,7 @@ fn storage(data_dir: &Path, app: Option<&str>) -> Value {
         "plugins": size(layout::plugins(data_dir)),
     })
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/admin/watch.rs"]
+mod tests;

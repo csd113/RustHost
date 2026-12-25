@@ -106,6 +106,15 @@ pub struct SignedIn {
     pub form_token: String,
 }
 
+/// What a cookie and a token are worth together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Valid,
+    /// There is such a session, but the request does not know its token.
+    WrongToken,
+    SignedOut,
+}
+
 /// How the page can be reached, for every interface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminView {
@@ -155,7 +164,7 @@ fn session_key(cookie: &str) -> String {
 }
 
 /// Compare hashes, so that the time says nothing about the text.
-pub fn is_same(left: &str, right: &str) -> bool {
+fn is_same(left: &str, right: &str) -> bool {
     sha256(left.as_bytes()) == sha256(right.as_bytes())
 }
 
@@ -185,7 +194,7 @@ fn read(folder: &Path) -> Login {
             // The reason could quote the file.
             log::error!(
                 "The administrator account cannot be read. Nobody can sign in until it is \
-                 reset: rusthost-engine admin reset-login"
+                 replaced: rusthost-engine admin set-login <username>"
             );
             Login::Unreadable
         }
@@ -223,6 +232,10 @@ impl Access {
 
     pub fn set_listener(&self, status: ListenerStatus, is_https: bool) {
         self.listener.send_replace((status, is_https));
+    }
+
+    pub fn listener(&self) -> ListenerStatus {
+        self.listener.borrow().0.clone()
     }
 
     /// Wait until the listener has started or failed, but not for long.
@@ -303,8 +316,8 @@ impl Access {
             }
             Login::Unreadable => Err(refuse(
                 code::UNAVAILABLE,
-                "the administrator account cannot be read; on this computer, run \
-                 rusthost-engine admin reset-login",
+                "the administrator account cannot be read; on the computer that runs RustHost, \
+                 run rusthost-engine admin set-login <username>",
             )),
         }
     }
@@ -328,7 +341,8 @@ impl Access {
         if login.has_factory_password() && !is_local(peer) {
             return Err(refuse(
                 LOCAL_ONLY,
-                "the first sign-in works only on the computer that runs RustHost",
+                "the password admin works only at 127.0.0.1 on the computer that runs RustHost; \
+                 choose another there: rusthost-engine admin set-login <username>",
             ));
         }
         // Always check the password, so that the time does not tell which was wrong.
@@ -349,17 +363,22 @@ impl Access {
         Ok(session)
     }
 
-    /// The token of a valid session, which counts as used from now.
-    pub fn session(&self, cookie: &str) -> Option<String> {
+    /// Whether `cookie` and `token` belong to one session that still counts.
+    /// Only then does it count as used from now: other servers of this computer
+    /// can see the cookie, and must not be able to prolong the session.
+    pub fn check(&self, cookie: &str, token: Option<&str>) -> Check {
         let (key, now) = (session_key(cookie), now());
         let mut state = lock(&self.state);
         state.sessions.retain(|_, session| session.is_valid(now));
-        let token = state.sessions.get_mut(&key).map(|session| {
-            session.used = now;
-            session.form_token.clone()
-        });
+        let Some(session) = state.sessions.get_mut(&key) else {
+            return Check::SignedOut;
+        };
+        if !token.is_some_and(|token| is_same(token, &session.form_token)) {
+            return Check::WrongToken;
+        }
+        session.used = now;
         drop(state);
-        token
+        Check::Valid
     }
 
     pub fn sign_out(&self, cookie: &str) {

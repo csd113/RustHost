@@ -7,6 +7,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use tokio::time::Instant;
+
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
@@ -15,7 +17,7 @@ use rusthost_package::plugin::EXTENSION;
 use crate::{
     plugins::{
         endpoint::random_name,
-        failure::{CONFLICT, NOT_FOUND, PACKAGE_INVALID, Result, failed, refuse},
+        failure::{CONFLICT, CallError, NOT_FOUND, PACKAGE_INVALID, Result, failed, refuse},
         install::blocking,
         plugin::lock,
     },
@@ -26,35 +28,76 @@ use crate::{
 const MAX_AGE: Duration = Duration::from_mins(10);
 const MAX_KEPT: usize = 4;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often old files are looked for.
+const CLEANING: Duration = Duration::from_secs(30);
+/// An installation can be prepared again with another choice.
+const MAX_PLANS: usize = 4;
 
 pub struct Uploads {
     folder: PathBuf,
     max_bytes: u64,
-    /// Names of complete files, oldest first.
-    complete: Mutex<Vec<String>>,
+    /// Every file that may be there, oldest first.
+    known: Mutex<Vec<Upload>>,
     /// One at a time, so that a disk cannot be filled in parallel.
     receiving: tokio::sync::Mutex<()>,
 }
 
-/// Deleted when dropped, unless it was completed.
-struct Unfinished(Option<PathBuf>);
+struct Upload {
+    id: String,
+    /// Both, because a computer can sleep and its clock can be set.
+    since: (Instant, SystemTime),
+    /// How many receive or read it now.
+    users: usize,
+    /// Prepared installations that came from it.
+    plans: Vec<String>,
+    /// Nobody can ask for it any more. It stays here until it is deleted.
+    is_unwanted: bool,
+}
 
-impl Drop for Unfinished {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take()
-            && files::remove(&path).is_err()
-        {
-            log::debug!("An unfinished upload is deleted later");
-        }
+impl Upload {
+    fn is_old(&self) -> bool {
+        let (since, clock) = self.since;
+        let by_clock = SystemTime::now().duration_since(clock).unwrap_or_default();
+        since.elapsed().max(by_clock) > MAX_AGE
     }
 }
 
-fn is_old(path: &Path) -> bool {
-    let modified = path.metadata().and_then(|metadata| metadata.modified());
-    modified
-        .ok()
-        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-        .is_some_and(|age| age > MAX_AGE)
+/// Keeps the file as long as somebody works with it.
+pub struct InUse<'a> {
+    uploads: &'a Uploads,
+    id: String,
+}
+
+impl InUse<'_> {
+    pub fn path(&self) -> PathBuf {
+        self.uploads.path(&self.id)
+    }
+
+    /// Keep it for `plan`, so that another choice can be made.
+    pub fn keep_for(&self, plan: &str) {
+        self.uploads.change(&self.id, |upload| {
+            if upload.plans.len() >= MAX_PLANS {
+                upload.plans.remove(0);
+            }
+            upload.plans.push(plan.to_owned());
+        });
+    }
+
+    /// All of it has arrived. Its age counts from now.
+    fn complete(&self) {
+        self.uploads.change(&self.id, |upload| {
+            upload.since = (Instant::now(), SystemTime::now());
+            upload.is_unwanted = false;
+        });
+    }
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        self.uploads.change(&self.id, |upload| {
+            upload.users = upload.users.saturating_sub(1);
+        });
+    }
 }
 
 impl Uploads {
@@ -62,14 +105,20 @@ impl Uploads {
         Self {
             folder: layout::admin(data_dir).join("uploads"),
             max_bytes,
-            complete: Mutex::default(),
+            known: Mutex::default(),
             receiving: tokio::sync::Mutex::default(),
+        }
+    }
+
+    fn change(&self, id: &str, change: impl FnOnce(&mut Upload)) {
+        if let Some(upload) = lock(&self.known).iter_mut().find(|known| known.id == id) {
+            change(upload);
         }
     }
 
     /// Delete what an earlier run left. Blocking.
     pub fn clear(&self) {
-        lock(&self.complete).clear();
+        lock(&self.known).clear();
         match std::fs::remove_dir_all(&self.folder) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 log::warn!("Old uploads could not be deleted: {error}");
@@ -82,13 +131,7 @@ impl Uploads {
     ///
     /// # Errors
     /// Refuses more bytes than a package may have, and a body that stops.
-    pub async fn receive(&self, mut body: Incoming) -> Result<String> {
-        let too_large = || {
-            refuse(
-                PACKAGE_INVALID,
-                "the file is larger than a plugin package may be ([packages] max_plugin_size)",
-            )
-        };
+    pub async fn receive(&self, body: Incoming) -> Result<String> {
         if hyper::body::Body::size_hint(&body).lower() > self.max_bytes {
             return Err(too_large());
         }
@@ -96,10 +139,36 @@ impl Uploads {
             .receiving
             .try_lock()
             .map_err(|_busy| refuse(CONFLICT, "another file is being received"))?;
-        let id = random_name(8).map_err(failed("The file could not be received"))?;
-        let path = self.folder.join(format!("{id}.{EXTENSION}"));
         self.make_room().await?;
-        let (folder, target) = (self.folder.clone(), path.clone());
+        let receipt = self.expect()?;
+        let received = self.write(body, &receipt.path()).await;
+        if received.is_ok() {
+            receipt.complete();
+        }
+        let id = receipt.id.clone();
+        drop(receipt);
+        if received.is_err() {
+            self.clean().await;
+        }
+        received.map(|()| id)
+    }
+
+    /// A new name. Unless its file is completed, it is deleted with the next
+    /// cleaning.
+    fn expect(&self) -> Result<InUse<'_>> {
+        let id = random_name(8).map_err(failed("The file could not be received"))?;
+        lock(&self.known).push(Upload {
+            id: id.clone(),
+            since: (Instant::now(), SystemTime::now()),
+            users: 1,
+            plans: Vec::new(),
+            is_unwanted: true,
+        });
+        Ok(InUse { uploads: self, id })
+    }
+
+    async fn write(&self, mut body: Incoming, path: &Path) -> Result<()> {
+        let (folder, target) = (self.folder.clone(), path.to_owned());
         let mut file = blocking(move || {
             files::create_dir_all(&folder)
                 .and_then(|()| restrict_to_owner(&folder))
@@ -107,7 +176,6 @@ impl Uploads {
                 .map_err(failed("The file could not be saved"))
         })
         .await?;
-        let mut unfinished = Unfinished(Some(path));
         let mut left = self.max_bytes;
         loop {
             let frame = tokio::time::timeout(FRAME_TIMEOUT, body.frame())
@@ -129,20 +197,25 @@ impl Uploads {
             file.sync_all()
                 .map_err(failed("The file could not be saved"))
         })
-        .await?;
-        unfinished.0 = None;
-        lock(&self.complete).push(id.clone());
-        Ok(id)
+        .await
     }
 
-    /// The file of an upload that is still there.
+    /// The file of an upload that is still there. It stays while the answer is
+    /// kept.
     ///
     /// # Errors
     /// Fails for a name that was not given out, or that is too old.
-    pub fn find(&self, id: &str) -> Result<PathBuf> {
-        let path = self.path(id);
-        if lock(&self.complete).iter().any(|known| known == id) && !is_old(&path) {
-            return Ok(path);
+    pub fn open(&self, id: &str) -> Result<InUse<'_>> {
+        let is_there = lock(&self.known)
+            .iter_mut()
+            .find(|known| known.id == id && !known.is_unwanted && !known.is_old())
+            .map(|upload| upload.users = upload.users.saturating_add(1))
+            .is_some();
+        if is_there {
+            return Ok(InUse {
+                uploads: self,
+                id: id.to_owned(),
+            });
         }
         Err(refuse(
             NOT_FOUND,
@@ -150,31 +223,105 @@ impl Uploads {
         ))
     }
 
+    /// `plan` was thrown away. Delete its file, unless another plan still
+    /// belongs to it.
+    pub async fn forget_plan(&self, plan: &str) {
+        self.end_plan(plan, |upload| upload.plans.retain(|known| known != plan))
+            .await;
+    }
+
+    /// `plan` was installed. Its file has done its work, whatever else was
+    /// prepared from it.
+    pub async fn forget_installed(&self, plan: &str) {
+        self.end_plan(plan, |upload| upload.plans.clear()).await;
+    }
+
+    async fn end_plan(&self, plan: &str, end: impl Fn(&mut Upload)) {
+        for upload in lock(&self.known).iter_mut() {
+            if upload.plans.iter().any(|known| known == plan) {
+                end(upload);
+                upload.is_unwanted |= upload.plans.is_empty() && upload.users == 0;
+            }
+        }
+        self.clean().await;
+    }
+
+    /// Delete old files for as long as the page runs.
+    pub async fn keep_clean(&self) {
+        loop {
+            tokio::time::sleep(CLEANING).await;
+            self.clean().await;
+        }
+    }
+
     fn path(&self, id: &str) -> PathBuf {
         self.folder.join(format!("{id}.{EXTENSION}"))
     }
 
-    /// Forget old files, and the oldest if there are too many. A file that is
-    /// still open on Windows is deleted the next time `RustHost` starts.
+    /// Delete the files that nobody wants or that are too old. One that cannot
+    /// be deleted now, such as an open one on Windows, is tried again the next
+    /// time.
+    async fn clean(&self) {
+        let mut unwanted = Vec::new();
+        for upload in lock(&self.known).iter_mut() {
+            if upload.users == 0 && (upload.is_unwanted || upload.is_old()) {
+                upload.is_unwanted = true;
+                unwanted.push((upload.id.clone(), self.path(&upload.id)));
+            }
+        }
+        if unwanted.is_empty() {
+            return;
+        }
+        let deleted = blocking(move || {
+            unwanted.retain(|(_, path)| {
+                let removed = files::remove(path);
+                if let Err(error) = &removed {
+                    log::debug!("An old upload is deleted later: {}", error.kind());
+                }
+                removed.is_ok()
+            });
+            Ok(unwanted)
+        });
+        if let Ok(deleted) = deleted.await {
+            lock(&self.known).retain(|known| !deleted.iter().any(|(id, _)| *id == known.id));
+        }
+    }
+
+    /// Delete the oldest file if there are too many, but none that is read.
     async fn make_room(&self) -> Result<()> {
-        let known = lock(&self.complete).clone();
-        let extra = known.len().saturating_sub(MAX_KEPT.saturating_sub(1));
-        let paths: Vec<PathBuf> = known.iter().map(|id| self.path(id)).collect();
-        let kept = blocking(move || {
-            let mut kept = Vec::new();
-            for (index, (id, path)) in known.into_iter().zip(paths).enumerate() {
-                if index >= extra && !is_old(&path) {
-                    kept.push(id);
-                } else if files::remove(&path).is_err() {
-                    log::debug!("An old upload is deleted later");
+        self.clean().await;
+        let mut extra = lock(&self.known)
+            .len()
+            .saturating_sub(MAX_KEPT.saturating_sub(1));
+        if extra == 0 {
+            return Ok(());
+        }
+        // Those that wait for a decision last.
+        for has_plan in [false, true] {
+            for upload in lock(&self.known).iter_mut() {
+                let is_free = upload.users == 0 && !upload.is_unwanted;
+                if extra > 0 && is_free && upload.plans.is_empty() != has_plan {
+                    upload.is_unwanted = true;
+                    extra = extra.saturating_sub(1);
                 }
             }
-            Ok(kept)
-        })
-        .await?;
-        *lock(&self.complete) = kept;
-        Ok(())
+        }
+        self.clean().await;
+        if lock(&self.known).len() < MAX_KEPT {
+            return Ok(());
+        }
+        Err(refuse(
+            CONFLICT,
+            "earlier files are still in use; try again in a moment",
+        ))
     }
+}
+
+fn too_large() -> CallError {
+    refuse(
+        PACKAGE_INVALID,
+        "the file is larger than a plugin package may be ([packages] max_plugin_size)",
+    )
 }
 
 async fn append(mut file: std::fs::File, bytes: Bytes) -> Result<std::fs::File> {
@@ -185,3 +332,7 @@ async fn append(mut file: std::fs::File, bytes: Bytes) -> Result<std::fs::File> 
     })
     .await
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/admin/uploads.rs"]
+mod tests;

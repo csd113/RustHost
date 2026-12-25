@@ -191,9 +191,11 @@ Open `http://127.0.0.1:9080` on the computer that runs RustHost. The dashboard's
 | Requests it answers | Only those that name this page as their host. Every change must also come from this page itself. Add further names under `[admin] hosts` if you open it by another name |
 | Sign-in | The password is stored as an Argon2id hash in `runtime/admin/`. After ten attempts within five minutes from one address, further ones are refused for a while. A session ends after 60 minutes without use, after 12 hours, and when RustHost stops. An open page counts as use |
 | Changing it | Under Account, or with `admin set-login <username>`, which reads the password from standard input. Both sign everybody else out |
-| Locked out | `admin reset-login` on that computer returns to `admin` / `admin`. It touches nothing else |
+| Locked out | Run `admin set-login <username>` on that computer. `admin reset-login` returns to `admin` / `admin` instead, and touches nothing else. Those work only if `[admin] bind` is a loopback address such as `127.0.0.1`. With any other `bind`, nobody can sign in after a reset, not even on that computer, and the page does not start again after a restart. To get back in, run `admin set-login <username>`, or set `bind = "127.0.0.1"` and restart |
+| Several instances | Each uses its own `port`, and you can be signed in to all of them in one browser. Browsers send cookies to every port of a computer, so the page also needs a second secret that only its own address can read |
+| Lost connection | An action that has begun goes on. The page asks again for about two minutes, and after a reload it finds what still runs or what ended within the last ten minutes. It never sends an action or a file a second time by itself |
 | Charts | CPU and memory of the RustHost process during the last five minutes. They are kept in memory and measured only while somebody is signed in. Plugins are separate processes; watching one is off until you switch it on in its details |
-| Files | A plugin package that you drop on the page stays on this server, at most ten minutes, and is checked and reviewed like any other. The page cannot name or open other files of the server |
+| Files | A plugin package that you drop on the page stays on this server, and is checked and reviewed like any other. It is deleted when it was installed or when you cancel, and otherwise after ten minutes. The page cannot name or open other files of the server |
 | Not available yet | Installing, updating and removing application packages (`.rha`). The page shows these controls switched off |
 
 ![Application packages switched off, and a plugin that failed, in the dark theme](images/admin-plugins-dark.jpg)
@@ -218,8 +220,8 @@ ssh -L 9080:127.0.0.1:9080 you@server
 
 RustHost can also listen on an address of a private network, such as `192.168.1.10`. That needs all of this:
 
-1. A certificate for that address or name, under `[tls.manual_cert]`. The page is then available over HTTPS only.
-2. A sign-in other than `admin` / `admin`, set on the server before.
+1. A certificate for that address or name, under `[tls.manual_cert]`, and `enabled = true` under `[tls]`. The page is then available over HTTPS only.
+2. A password other than `admin`, set on the server before: `rusthost-engine admin set-login <username>`.
 3. `bind` under `[admin]`, and the name you use in `hosts` if it is not the address itself. Then restart.
 
 A private network protects the connection; it does not replace the sign-in. Public addresses, `0.0.0.0` and `::` are refused. RustHost never opens a firewall or router port. Do not put the page behind a public proxy.
@@ -243,7 +245,7 @@ To switch the page off, set `enabled = false` under `[admin]` and restart.
 | Logs | Rotated at 100 MiB with five backups. If rotation or writing fails, lines are dropped, retried about once a second, and reported on standard error and in the console log view |
 | Access logs / display / key input | Bounded queues of 4,096 records / 1,000 messages / 64 keys |
 | Certificate and key files | At most 1 MiB each |
-| Administration page | 64 connections of its own, 32 per address; ten seconds for a request, and at most three seconds of the shutdown grace |
+| Administration page | 64 connections of its own, 32 per address; 20 seconds for the head of a request, ten for its JSON body, 30 without a byte of an uploaded file, 60 without a request on an open connection, and at most three seconds of the shutdown grace |
 | Plugin jobs | One per plugin and one per CPU core in total, at least two; others wait, at most 50 for all plugins together (`[plugins] max_queued_jobs`, at least 1), and further ones are refused. Ten minutes and 4 GiB of output per job |
 | Plugin requests | Two at a time per plugin, ten seconds each; never queued |
 | Calls between plugins | Four levels, four open at once and 64 in total for one first call |

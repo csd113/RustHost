@@ -4,6 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use super::pages::Page;
 use crate::{
+    admin::access::Access,
     config::Config,
     diagnostics::{doctor, network, report::DoctorReport, site},
     runtime::{single_flight::SingleFlight, status::RuntimeState},
@@ -52,15 +53,22 @@ struct Sources {
     runtime: RuntimeState,
     data_dir: PathBuf,
     settings_path: Option<PathBuf>,
+    /// Knows whether the administration page listens.
+    admin: Option<Arc<Access>>,
 }
 
 impl ReportJobs {
-    pub fn new(context: &ListenerContext, settings_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        context: &ListenerContext,
+        settings_path: Option<PathBuf>,
+        admin: Option<Arc<Access>>,
+    ) -> Self {
         let sources = Sources {
             config: Arc::clone(&context.config),
             runtime: context.state.clone(),
             data_dir: context.data_dir.clone(),
             settings_path,
+            admin,
         };
         Self(SingleFlight::new(move |request| sources.collect(request)))
     }
@@ -85,12 +93,18 @@ impl Sources {
         let status = self.runtime.snapshot();
         let (config, data_dir) = (self.config.as_ref(), self.data_dir.as_path());
         match request {
-            ReportRequest::Doctor => Report::Doctor(doctor::run_live(
-                config,
-                &status,
-                data_dir,
-                self.settings_path.as_deref(),
-            )),
+            ReportRequest::Doctor => {
+                let admin = self.admin.as_ref().map(|access| access.listener());
+                Report::Doctor(doctor::run_live(
+                    config,
+                    doctor::Live {
+                        status: &status,
+                        admin: admin.as_ref(),
+                    },
+                    data_dir,
+                    self.settings_path.as_deref(),
+                ))
+            }
             ReportRequest::Network => Report::Network(network::collect(config, &status, data_dir)),
             ReportRequest::Site => Report::Site(site::collect(config, &status, data_dir)),
             ReportRequest::Settings => Report::Settings {

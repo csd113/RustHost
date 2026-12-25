@@ -187,7 +187,11 @@ async fn operate(
                 SiteSnapshot::prepare(&config, &data_dir)
             })
         },
-        reports: ReportJobs::new(&context, settings_path),
+        reports: ReportJobs::new(
+            &context,
+            settings_path,
+            management.as_ref().map(Management::access),
+        ),
         management,
         site: site_tx,
         mode: gate.subscribe(),

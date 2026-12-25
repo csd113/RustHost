@@ -1,7 +1,8 @@
 // Signing in, keeping the page current, the account and the theme.
 
 import * as application from "./application.js";
-import { ask, busy, byId, changeAccount, changed, draw, duration, findSession, h, notice, onChange, onSignedOut, sentence, signIn, signOut } from "./core.js";
+import { ask, busy, byId, changeAccount, changed, draw, duration, findOperations, findSession, forgetOperations, h, notice, onChange, onSignedOut, sentence, signIn, signOut } from "./core.js";
+import * as operations from "./operations.js";
 import * as overview from "./overview.js";
 import * as plugins from "./plugins.js";
 import { drawConfiguration } from "./settings.js";
@@ -10,9 +11,12 @@ const INTERVAL = 2000;
 
 let timer = null;
 let isOpen = false;
-let lastAnswer = null;
-let settings = null;
 let round = 0;
+
+// What was learned since the sign-in. RustHost can have been started again with
+// other settings before the next one.
+const nothingKnown = () => ({ lastAnswer: null, status: null, settings: null, isAsking: false });
+let known = nothingKnown();
 
 function show(view) {
   byId("loading").hidden = true;
@@ -32,11 +36,10 @@ function drawHealth(status, isLost) {
   health.className = `state ${kind}`;
 }
 
-let shownStatus = null;
-
 function drawStatus(status) {
-  shownStatus = status;
+  known.status = status;
   drawHealth(status, false);
+  operations.update(status.operations);
   overview.update(status);
   application.update(status);
   plugins.update(status);
@@ -49,23 +52,22 @@ function drawStatus(status) {
   if (!name.dataset.touched && document.activeElement !== name) name.value = status.account.username ?? "";
 }
 
-let isAsking = false;
-
 async function drawSettings() {
-  if (settings) {
-    drawConfiguration(settings, shownStatus.account);
+  const mine = known;
+  if (mine.settings) {
+    drawConfiguration(mine.settings, mine.status.account);
     return;
   }
-  if (isAsking) return;
-  isAsking = true;
+  if (mine.isAsking) return;
+  mine.isAsking = true;
   try {
-    settings = await ask("/api/settings");
-    drawConfiguration(settings, shownStatus.account);
+    mine.settings = await ask("/api/settings");
+    if (mine === known) drawConfiguration(mine.settings, mine.status.account);
   } catch (error) {
     // The next status asks again.
-    for (const id of ["access", "settings-body"]) draw(byId(id), error.message, () => h("p", { class: "quiet" }, sentence(error.message)));
+    if (mine === known) for (const id of ["access", "settings-body"]) draw(byId(id), error.message, () => h("p", { class: "quiet" }, sentence(error.message)));
   }
-  isAsking = false;
+  mine.isAsking = false;
 }
 
 async function poll() {
@@ -75,12 +77,12 @@ async function poll() {
   try {
     const status = await ask("/api/status");
     if (mine !== round || !isOpen) return;
-    lastAnswer = Date.now();
+    known.lastAnswer = Date.now();
     byId("offline").hidden = true;
     drawStatus(status);
   } catch (error) {
     if (mine !== round || error.code === "signed-out" || !isOpen) return;
-    const seconds = lastAnswer ? (Date.now() - lastAnswer) / 1000 : null;
+    const seconds = known.lastAnswer ? (Date.now() - known.lastAnswer) / 1000 : null;
     const offline = byId("offline");
     offline.hidden = false;
     draw(offline, error.message, () => [
@@ -89,23 +91,29 @@ async function poll() {
     ]);
     // Outside the alert, which would be read aloud again each time.
     byId("offline-age").textContent = seconds === null ? "" : `What you see is ${duration(seconds)} old.`;
-    if (shownStatus) drawHealth(shownStatus, true);
+    if (known.status) drawHealth(known.status, true);
   }
   if (!document.hidden) timer = setTimeout(poll, INTERVAL);
 }
 
 function open() {
   isOpen = true;
+  known = nothingKnown();
   show("page");
   poll();
-  plugins.refresh();
+  operations.renew();
+  application.renew();
+  plugins.renew();
 }
 
 function close(message) {
   isOpen = false;
+  known = nothingKnown();
   round += 1;
   clearTimeout(timer);
   byId("dialog").close();
+  // Other things that were typed are still there after the next sign-in.
+  for (const input of byId("page").querySelectorAll("input[type=password]")) input.value = "";
   show("sign-in");
   const problem = byId("sign-in-problem");
   problem.hidden = !message;
@@ -120,6 +128,7 @@ function setUpSignIn() {
     problem.hidden = true;
     try {
       await signIn(byId("name").value, byId("password").value);
+      forgetOperations();
       form.reset();
       open();
       byId("overview-title").focus({ preventScroll: true });
@@ -204,4 +213,11 @@ onChange(() => setTimeout(poll, 250));
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && isOpen) poll();
 });
-findSession().then((isSignedIn) => (isSignedIn ? open() : close()), (error) => close(error.message));
+findSession().then((isSignedIn) => {
+  if (!isSignedIn) {
+    close();
+    return;
+  }
+  findOperations();
+  open();
+}, (error) => close(error.message));

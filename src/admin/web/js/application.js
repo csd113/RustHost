@@ -23,7 +23,9 @@ const MEANING = {
 
 const list = (items) => h("ul", { class: "items" }, items.map(([text, sub]) => h("li", {}, text, sub && h("span", { class: "sub" }, sub))));
 
-async function preview(isStatic) {
+const preview = (isStatic) => activity.only(() => check(isStatic));
+
+async function check(isStatic) {
   if (isStatic && !(await confirm("Check the application?", "This closes the site first: visitors get an error page (503) until you approve the application or return to static files. Private files are no longer served from this moment.", "Close the site and check"))) return;
   const checked = await activity.run("Checking the application", "preview-app");
   changed();
@@ -67,6 +69,11 @@ async function approve({ plan, permissions }) {
   changed();
 }
 
+const reload = () => activity.only(async () => {
+  if ((await activity.run("Reloading the application", "reload-app")) !== undefined) activity.show("good", "Reloaded.");
+  changed();
+});
+
 async function returnToStatic() {
   if (!(await confirm("Return to static files?", "The application stops, and the site folder is served as plain files. Its data is kept.", "Return to static files"))) return;
   try {
@@ -102,13 +109,17 @@ function drawApplication(reading) {
         isStatic && !view.has_manifest && h("p", { class: "quiet" }, "To run an application instead, unpack it in the site folder. It starts only after you have seen what it may do and approved it."),
         buttons(
           (!isStatic || view.has_manifest) && button(view.state === "active" ? "Check it again" : "Check and approve", () => preview(isStatic), view.state === "active" ? null : "primary"),
-          !isStatic && button("Reload", async () => {
-            if ((await activity.run("Reloading the application", "reload-app")) !== undefined) activity.show("good", "Reloaded.");
-            changed();
-          }),
-          !isStatic && button("Return to static files", returnToStatic, "danger"))),
+          !isStatic && button("Reload", reload),
+          !isStatic && button("Return to static files", () => activity.only(returnToStatic), "danger"))),
     ];
   });
+}
+
+let form = null;
+
+// Somebody signed in again. Settings can have changed since.
+export function renew() {
+  if (form?.isLoaded) form.load();
 }
 
 // Apart from the rest, which changes with every job, because people type here.
@@ -117,13 +128,13 @@ function drawSettings(view) {
   draw(byId("application-settings"), app ? [app.id, app.version] : null, () => {
     if (!app) return null;
     const target = h("div", {});
-    let form = null;
+    form = null;
     return h("details", {
       class: "panel",
       ontoggle: (event) => {
-        if (event.target !== event.currentTarget || !event.target.open || form) return;
-        form = new SettingsForm(target, { load: "app-settings", change: "change-app-settings", secret: "set-app-secret" });
-        form.load();
+        if (event.target !== event.currentTarget || !event.target.open) return;
+        form ??= new SettingsForm(target, { load: "app-settings", change: "change-app-settings", secret: "set-app-secret" });
+        form.open();
       },
     }, h("summary", {}, "Settings and limits of the application"), h("div", { class: "inner" }, target));
   });
@@ -149,15 +160,15 @@ function drawTor(reading) {
     if (!view) return h("p", { class: "quiet" }, reading?.problem ?? "Not known yet.");
     if (view.state === "not-installed") return offer();
     const [kind, label] = TOR_STATES[view.state] ?? ["", view.state];
-    const act = (title, type, data) => async () => {
+    const act = (title, type, data) => () => torActivity.only(async () => {
       await torActivity.run(title, type, data);
       changed();
-    };
+    });
     const box = h("input", { type: "checkbox", role: "switch", checked: view.enabled, onchange: async () => {
       const isOn = box.checked;
-      const isDone = isOn
+      const isDone = await torActivity.only(async () => (isOn
         ? (await torActivity.run("Switching Tor hosting on", "enable", view.plugin)) !== undefined
-        : await switchTorOff(view.plugin);
+        : switchTorOff(view.plugin)));
       if (!isDone) box.checked = !isOn;
       changed();
     } });

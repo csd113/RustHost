@@ -63,8 +63,12 @@ fn only_its_own_names_and_port_count() -> TestResult {
         "[::1]:9080",
         "LocalHost:9080",
         "server.home:9080",
+        "server.home.:9080",
     ] {
-        assert!(local.accepts_host(&headers(header::HOST, host)?), "{host}");
+        assert!(
+            local.accepted_port(&headers(header::HOST, host)?).is_some(),
+            "{host}"
+        );
     }
     for host in [
         "localhost",
@@ -72,19 +76,39 @@ fn only_its_own_names_and_port_count() -> TestResult {
         "evil.example:9080",
         "localhost:9080.evil.example",
         "me@localhost:9080",
+        "localhost..:9080",
+        "localhost:9080/path",
+        "localhost:",
+        "localhost:99999",
+        ".:9080",
         "",
     ] {
-        assert!(!local.accepts_host(&headers(header::HOST, host)?), "{host}");
+        assert!(
+            local.accepted_port(&headers(header::HOST, host)?).is_none(),
+            "{host}"
+        );
     }
     let mut forwarded = headers(header::HOST, "evil.example:9080")?;
     forwarded.insert(
         "x-forwarded-host",
         HeaderValue::from_static("localhost:9080"),
     );
-    assert!(!local.accepts_host(&forwarded));
+    assert!(local.accepted_port(&forwarded).is_none());
 
-    assert!(local.accepts_origin(&headers(header::ORIGIN, "http://localhost:9080")?));
+    // A browser keeps the dot at the end of a name in both headers.
+    for origin in ["http://localhost:9080", "http://server.home.:9080"] {
+        assert!(
+            local.accepts_origin(&headers(header::ORIGIN, origin)?),
+            "{origin}"
+        );
+    }
     for origin in [
+        "http://me@localhost:9080",
+        "http://localhost:9080/",
+        "http://localhost:9080/path",
+        "http://localhost:9080, http://evil.example",
+        "http://localhost.evil.example:9080",
+        "http:localhost:9080",
         "http://localhost:8080",
         "http://localhost",
         "https://localhost:9080",
@@ -101,6 +125,10 @@ fn only_its_own_names_and_port_count() -> TestResult {
     let remote = entrance("192.168.1.5", true)?;
     assert!(remote.accepts_origin(&headers(header::ORIGIN, "https://192.168.1.5:9080")?));
     assert!(!remote.accepts_origin(&headers(header::ORIGIN, "http://192.168.1.5:9080")?));
-    assert!(!remote.accepts_host(&headers(header::HOST, "localhost:9080")?));
+    assert!(
+        remote
+            .accepted_port(&headers(header::HOST, "localhost:9080")?)
+            .is_none()
+    );
     Ok(())
 }

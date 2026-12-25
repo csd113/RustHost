@@ -1520,7 +1520,7 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | --- | --- |
 | `07abd93` | `[plugins] max_queued_jobs`: 50 for the whole instance, separate from an application's own limit (11.3) |
 | `4bb0d41` | `[server] response_idle_secs`: 60 s, from 5 to 3600, for visitors and for `site-ingress` (9.5) |
-| #39 | Administration page (11.5): port 9080, on by default. A session ends after 12 hours, or 60 minutes without use; at most 16 at a time. Ten attempts to sign in or to change the account within five minutes per address, or per /64 network with IPv6. 64 connections, 32 per address. Ten seconds for a request. At most three seconds of the shutdown time. An uploaded package is kept for ten minutes |
+| #39 | Administration page (11.5): port 9080, on by default. A session ends after 12 hours, or 60 minutes without use; at most 16 at a time. Ten attempts to sign in or to change the account within five minutes per address, or per /64 network with IPv6. 64 connections, 32 per address. Twenty seconds for the head of a request, ten for a JSON body, 30 between two parts of an uploaded file, and a minute for the next request on an open connection. At most three seconds of the shutdown time. An uploaded package is kept for ten minutes at most, and deleted when it was installed or its review was cancelled |
 
 **Pending.** The code behaves this way today. Each needs a decision, and none is owner policy yet.
 

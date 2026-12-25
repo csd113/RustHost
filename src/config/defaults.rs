@@ -123,8 +123,9 @@ port = 9080
 
 # Keep this address and use an SSH tunnel or a VPN to manage a server from
 # elsewhere. An address in your private network is accepted only with
-# [tls.manual_cert] and after the sign-in was changed from admin / admin. A
-# public address, 0.0.0.0 and :: are refused.
+# [tls] enabled = true, [tls.manual_cert], and another password than admin:
+# rusthost-engine admin set-login <username>. A public address, 0.0.0.0 and ::
+# are refused.
 bind = "127.0.0.1"
 
 # Further host names in the address bar of your browser, such as "server.lan".

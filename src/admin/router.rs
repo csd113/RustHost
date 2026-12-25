@@ -18,8 +18,9 @@ use serde_json::{Value, json};
 
 use super::{
     Admin,
-    access::{SIGNED_OUT, SignedIn, TOO_MANY_ATTEMPTS, WRONG_LOGIN},
-    actions::{Action, hide_folders},
+    access::{Check, SIGNED_OUT, SignedIn, TOO_MANY_ATTEMPTS, WRONG_LOGIN},
+    actions::Action,
+    operations::Operation,
     policy::Entrance,
     status,
 };
@@ -34,16 +35,12 @@ const JSON_TIMEOUT: Duration = Duration::from_secs(10);
 const TOKEN: HeaderName = HeaderName::from_static("x-rusthost-token");
 const FOREIGN: &str = "foreign-request";
 
-// The names start with what visitors' cookies of an application may not use, as
-// cookies do not belong to one port.
-const COOKIE: &str = "rusthost_admin";
-const HTTPS_COOKIE: &str = "__Host-rusthost_admin";
-
 const PAGE: &str = include_str!("web/index.html");
 const STYLE: &str = include_str!("web/style.css");
-const SCRIPTS: [(&str, &str); 7] = [
+const SCRIPTS: [(&str, &str); 8] = [
     ("/js/main.js", include_str!("web/js/main.js")),
     ("/js/core.js", include_str!("web/js/core.js")),
+    ("/js/operations.js", include_str!("web/js/operations.js")),
     ("/js/overview.js", include_str!("web/js/overview.js")),
     ("/js/application.js", include_str!("web/js/application.js")),
     ("/js/settings.js", include_str!("web/js/settings.js")),
@@ -76,6 +73,53 @@ struct NewLogin {
     password: Option<String>,
 }
 
+/// The name of the session cookie, and whether it needs HTTPS.
+struct Cookie {
+    name: String,
+    is_secure: bool,
+}
+
+impl Cookie {
+    /// Browsers send a cookie to every port of its host. The port in the name
+    /// keeps two instances from replacing each other's session. It does not
+    /// keep the cookie from other servers: the token of the session does that.
+    ///
+    /// The name starts with what visitors' cookies of an application may not
+    /// use. A plain HTTP page exists on loopback only.
+    fn new(entrance: &Entrance, port: u16) -> Self {
+        let prefix = if entrance.is_remote { "__Host-" } else { "" };
+        Self {
+            name: format!("{prefix}rusthost_admin_{port}"),
+            is_secure: entrance.is_remote,
+        }
+    }
+
+    /// Another server on this host can add cookies of the same name, so there
+    /// may be several. Only one of them is a session.
+    fn values<'a>(&self, headers: &'a HeaderMap) -> impl Iterator<Item = &'a str> {
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .filter(|(name, _)| *name == self.name)
+            .map(|(_, value)| value)
+    }
+
+    /// It ends with the browser.
+    fn set(&self, response: &mut Response<Body>, value: &str, extra: &str) -> Result<()> {
+        let Self { name, is_secure } = self;
+        let secure = if *is_secure { "; Secure" } else { "" };
+        let cookie = format!("{name}={value}; Path=/; HttpOnly; SameSite=Strict{secure}{extra}");
+        let cookie = cookie
+            .parse()
+            .map_err(failed("The session could not be sent"))?;
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+        Ok(())
+    }
+}
+
 /// Answer one request.
 pub async fn answer(
     admin: &Arc<Admin>,
@@ -83,8 +127,8 @@ pub async fn answer(
     peer: IpAddr,
     request: Request<Incoming>,
 ) -> Response<Body> {
-    let mut response = if is_ours(entrance, &request) {
-        route(admin, entrance, peer, request)
+    let mut response = if let Some(port) = own_port(entrance, &request) {
+        route(admin, entrance, &Cookie::new(entrance, port), peer, request)
             .await
             .unwrap_or_else(|error| failure(admin, &error))
     } else {
@@ -116,14 +160,19 @@ pub async fn answer(
     response
 }
 
-/// Requests for a proxy name their target twice; this is none.
-fn is_ours(entrance: &Entrance, request: &Request<Incoming>) -> bool {
-    request.uri().authority().is_none() && entrance.accepts_host(request.headers())
+/// The port the browser uses, if the request is for this page. Requests for a
+/// proxy name their target twice; this is none.
+fn own_port(entrance: &Entrance, request: &Request<Incoming>) -> Option<u16> {
+    if request.uri().authority().is_some() {
+        return None;
+    }
+    entrance.accepted_port(request.headers())
 }
 
 async fn route(
     admin: &Arc<Admin>,
     entrance: &Entrance,
+    cookie: &Cookie,
     peer: IpAddr,
     request: Request<Incoming>,
 ) -> Result<Response<Body>> {
@@ -131,8 +180,8 @@ async fn route(
     if matches!(*request.method(), Method::GET | Method::HEAD) {
         return match path.as_str() {
             path if path.starts_with("/api/") => {
-                session(admin, entrance, request.headers())?;
-                read(admin, path).map(|value| json_response(admin, value))
+                session(admin, cookie, request.headers())?;
+                read(admin, path)
             }
             path => file(path).ok_or_else(not_found),
         };
@@ -150,18 +199,18 @@ async fn route(
     if path == "/api/sign-in" {
         let SignIn { username, password } = read_json(request).await?;
         let signed_in = admin.access.sign_in(peer, &username, password).await?;
-        admin.watch.refresh();
-        return with_cookie(admin, entrance, &signed_in);
+        admin.watch.wake();
+        return with_cookie(admin, cookie, &signed_in);
     }
     let headers = request.headers().clone();
-    let cookie = session(admin, entrance, &headers)?;
+    let own = session(admin, cookie, &headers)?;
     // The session may have ended while a body arrived.
-    let is_signed_in = || session(admin, entrance, &headers).map(drop);
+    let is_signed_in = || session(admin, cookie, &headers).map(drop);
     match path.as_str() {
         "/api/sign-out" => {
-            admin.access.sign_out(&cookie);
+            admin.access.sign_out(&own);
             let mut response = json_response(admin, Value::Null);
-            set_cookie(&mut response, entrance, "", "; Max-Age=0")?;
+            cookie.set(&mut response, "", "; Max-Age=0")?;
             Ok(response)
         }
         "/api/account" => {
@@ -174,14 +223,14 @@ async fn route(
             let access = Arc::clone(&admin.access);
             let change = async move { access.change(peer, current, username, password).await };
             let signed_in = finish(change).await?;
-            with_cookie(admin, entrance, &signed_in)
+            with_cookie(admin, cookie, &signed_in)
         }
         "/api/actions" => {
             let action: Action = read_json(request).await?;
             is_signed_in()?;
             let operation = admin.start(action)?;
             operation.settle().await;
-            Ok(json_response(admin, to_value(operation.state(true))?))
+            show(admin, &operation)
         }
         "/api/uploads" => {
             let id = admin.uploads.receive(request.into_body()).await?;
@@ -198,21 +247,33 @@ async fn route(
     }
 }
 
-fn read(admin: &Admin, path: &str) -> Result<Value> {
+fn read(admin: &Admin, path: &str) -> Result<Response<Body>> {
     match path {
-        "/api/status" => Ok(status::status(admin)),
-        "/api/settings" => Ok(status::settings(&admin.config, &admin.origins)),
+        "/api/status" => Ok(json_response(admin, status::status(admin))),
+        "/api/settings" => {
+            let settings = status::settings(&admin.config, &admin.origins);
+            Ok(json_response(admin, settings))
+        }
         path => {
             let id = path
                 .strip_prefix("/api/operations/")
                 .ok_or_else(not_found)?;
-            to_value(admin.operations.find(number(id)?)?.state(true))
+            show(admin, admin.operations.find(number(id)?)?.as_ref())
         }
     }
 }
 
-fn to_value(value: impl serde::Serialize) -> Result<Value> {
-    serde_json::to_value(value).map_err(failed("The answer cannot be shown"))
+/// How an operation is doing, with its result.
+fn show(admin: &Admin, operation: &Operation) -> Result<Response<Body>> {
+    let mut state =
+        serde_json::to_value(operation.state()).map_err(failed("The answer cannot be shown"))?;
+    admin.folders.hide(&mut state);
+    // The result had its folders hidden when it was finished, except in the
+    // settings, which have to arrive as they are.
+    if let (Some(state), Some(result)) = (state.as_object_mut(), operation.result()) {
+        state.insert("result".to_owned(), result);
+    }
+    Ok(json(&state))
 }
 
 fn number(text: &str) -> Result<u64> {
@@ -223,74 +284,28 @@ fn not_found() -> CallError {
     refuse(NOT_FOUND, "there is nothing at this address")
 }
 
-/// The cookie of a request that belongs to a session. A request that changes
-/// something needs the session's token as well.
-fn session(admin: &Admin, entrance: &Entrance, headers: &HeaderMap) -> Result<String> {
-    let (cookie, token) = cookies(entrance, headers)
-        .find_map(|cookie| Some((cookie, admin.access.session(cookie)?)))
-        .ok_or_else(|| refuse(SIGNED_OUT, "sign in first"))?;
-    // Browsers send the cookie to every port of this host, so other servers may
-    // see it. The token stays in the storage of this page, and other sites cannot
-    // send this header without permission, which is never given.
-    let sent = headers.get(TOKEN).and_then(|value| value.to_str().ok());
-    if sent.is_some_and(|sent| super::access::is_same(sent, &token)) {
-        Ok(cookie.to_owned())
-    } else {
-        Err(refuse(FOREIGN, "this request has no valid token"))
+/// The cookie of a request that belongs to a session and has its token.
+///
+/// Browsers send the cookie to every port of this host, so other servers may
+/// see it. The token stays in the storage of this page, and other sites cannot
+/// send this header without permission, which is never given.
+fn session(admin: &Admin, cookie: &Cookie, headers: &HeaderMap) -> Result<String> {
+    let token = headers.get(TOKEN).and_then(|value| value.to_str().ok());
+    let mut refused = refuse(SIGNED_OUT, "sign in first");
+    for value in cookie.values(headers) {
+        match admin.access.check(value, token) {
+            Check::Valid => return Ok(value.to_owned()),
+            Check::WrongToken => refused = refuse(FOREIGN, "this request has no valid token"),
+            Check::SignedOut => {}
+        }
     }
+    Err(refused)
 }
 
-/// A page on another port of this host can add cookies of the same name, so
-/// there may be several. Only one of them is a session.
-fn cookies<'a>(
-    entrance: &Entrance,
-    headers: &'a HeaderMap,
-) -> impl Iterator<Item = &'a str> + use<'a> {
-    let wanted = cookie_name(entrance);
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-        .filter(move |(name, _)| *name == wanted)
-        .map(|(_, value)| value)
-}
-
-/// A plain HTTP page exists on loopback only.
-const fn cookie_name(entrance: &Entrance) -> &'static str {
-    if entrance.is_remote {
-        HTTPS_COOKIE
-    } else {
-        COOKIE
-    }
-}
-
-fn with_cookie(
-    admin: &Arc<Admin>,
-    entrance: &Entrance,
-    signed_in: &SignedIn,
-) -> Result<Response<Body>> {
+fn with_cookie(admin: &Admin, cookie: &Cookie, signed_in: &SignedIn) -> Result<Response<Body>> {
     let mut response = json_response(admin, json!({ "token": signed_in.form_token }));
-    set_cookie(&mut response, entrance, &signed_in.cookie, "")?;
+    cookie.set(&mut response, &signed_in.cookie, "")?;
     Ok(response)
-}
-
-/// It ends with the browser.
-fn set_cookie(
-    response: &mut Response<Body>,
-    entrance: &Entrance,
-    value: &str,
-    extra: &str,
-) -> Result<()> {
-    let name = cookie_name(entrance);
-    let secure = if entrance.is_remote { "; Secure" } else { "" };
-    let cookie = format!("{name}={value}; Path=/; HttpOnly; SameSite=Strict{secure}{extra}");
-    let cookie = cookie
-        .parse()
-        .map_err(failed("The session could not be sent"))?;
-    response.headers_mut().insert(header::SET_COOKIE, cookie);
-    Ok(())
 }
 
 async fn read_json<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T> {
@@ -326,7 +341,11 @@ fn failure(admin: &Admin, error: &CallError) -> Response<Body> {
 }
 
 fn json_response(admin: &Admin, mut value: Value) -> Response<Body> {
-    hide_folders(&mut value, &admin.folders);
+    admin.folders.hide(&mut value);
+    json(&value)
+}
+
+fn json(value: &Value) -> Response<Body> {
     text(StatusCode::OK, "application/json", value.to_string())
 }
 

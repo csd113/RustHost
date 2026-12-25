@@ -9,6 +9,7 @@
 pub mod access;
 mod actions;
 mod connection;
+mod folders;
 mod operations;
 pub mod policy;
 mod router;
@@ -30,6 +31,7 @@ use tokio_rustls::TlsAcceptor;
 use self::{
     access::Access,
     actions::Action,
+    folders::Folders,
     operations::{Operation, Operations},
     policy::Entrance,
     uploads::Uploads,
@@ -72,21 +74,28 @@ struct Admin {
     uploads: Uploads,
     operations: Operations,
     watch: Arc<Watch>,
-    /// Folders of this computer, and what to call them instead.
-    folders: Vec<(String, &'static str)>,
+    folders: Folders,
 }
 
 impl Admin {
     /// Begin an action. It goes on whether or not anybody waits for it.
     fn start(self: &Arc<Self>, action: Action) -> Result<Arc<Operation>> {
-        let (title, can_cancel) = action.title();
-        let operation = self.operations.start(title, can_cancel)?;
+        let (about, affected) = action.about();
+        let shows_settings = action.shows_settings();
+        let operation = self.operations.start(about)?;
         let (admin, running) = (Arc::clone(self), Arc::clone(&operation));
         tokio::spawn(async move {
-            let outcome = action
+            let mut outcome = action
                 .run(&admin.management, &admin.uploads, &running)
                 .await;
-            admin.watch.refresh();
+            if let Ok(value) = &mut outcome {
+                if shows_settings {
+                    admin.folders.hide_in_settings(value);
+                } else {
+                    admin.folders.hide(value);
+                }
+            }
+            admin.watch.refresh(affected);
             running.finish(outcome);
         });
         Ok(operation)
@@ -108,10 +117,7 @@ impl Running {
         access: Arc<Access>,
     ) -> Self {
         let data_dir = context.data_dir.clone();
-        let mut folders = vec![(data_dir.display().to_string(), "rusthost-data")];
-        if let Some(home) = std::env::home_dir().filter(|home| home.parent().is_some()) {
-            folders.push((home.display().to_string(), "~"));
-        }
+        let home = std::env::home_dir().filter(|home| home.parent().is_some());
         let admin = Arc::new(Admin {
             access: Arc::clone(&access),
             management,
@@ -122,7 +128,7 @@ impl Running {
             uploads: Uploads::new(&data_dir, context.config.packages.plugin_size),
             operations: Operations::default(),
             watch: Arc::new(Watch::new()),
-            folders,
+            folders: Folders::new(&data_dir, home.as_deref()),
         });
         access.set_listener(ListenerStatus::Starting, false);
         Self {
@@ -160,6 +166,8 @@ async fn run(admin: Arc<Admin>, data_dir: PathBuf, mut shutdown: Shutdown) {
     admin
         .watch
         .start(&admin.access, &admin.management, &data_dir, &mut watching);
+    let cleaning = Arc::clone(&admin);
+    watching.spawn(async move { cleaning.uploads.keep_clean().await });
     let mut last_problem = String::new();
     loop {
         let Err(problem) = listen(&admin, &data_dir, &mut shutdown).await else {
@@ -189,8 +197,9 @@ async fn listen(
     let entrance = Entrance::new(&admin.config)?;
     if entrance.is_remote && admin.access.has_factory_password() {
         return Err(
-            "other computers may connect only after the sign-in was changed: run \
-             rusthost-engine admin set-login"
+            "other computers may connect only after the password admin was replaced: run \
+             rusthost-engine admin set-login <username>, or set bind = \"127.0.0.1\" in [admin] \
+             and restart"
                 .to_owned(),
         );
     }

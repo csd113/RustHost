@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::{
-    network::{self, push_certificate},
+    network::push_certificate,
     report::{DoctorReport, Section},
 };
 use crate::{
@@ -44,10 +44,18 @@ pub fn run_offline(data_dir: &Path, settings_path: &Path) -> DoctorReport {
     DoctorReport::new(data_dir, Some(settings_path), sections)
 }
 
+/// What a running instance knows about its own listeners.
+#[derive(Clone, Copy)]
+pub struct Live<'a> {
+    pub status: &'a RuntimeStatus,
+    /// `None` if this instance has no administration page.
+    pub admin: Option<&'a ListenerStatus>,
+}
+
 /// Check the running configuration.
 pub fn run_live(
     config: &Config,
-    status: &RuntimeStatus,
+    live: Live<'_>,
     data_dir: &Path,
     settings_path: Option<&Path>,
 ) -> DoctorReport {
@@ -57,11 +65,11 @@ pub fn run_live(
         |path| format!("settings.toml was loaded from {}", path.display()),
     ));
     let mut sections = vec![section];
-    sections.extend(common_sections(config, Some(status), data_dir));
+    sections.extend(common_sections(config, Some(live), data_dir));
     DoctorReport::new(data_dir, settings_path, sections)
 }
 
-fn common_sections(config: &Config, live: Option<&RuntimeStatus>, data_dir: &Path) -> [Section; 5] {
+fn common_sections(config: &Config, live: Option<Live<'_>>, data_dir: &Path) -> [Section; 5] {
     [
         check_paths(config, data_dir),
         check_network(config, live),
@@ -155,7 +163,7 @@ fn check_paths(config: &Config, data_dir: &Path) -> Section {
     section
 }
 
-fn check_network(config: &Config, live: Option<&RuntimeStatus>) -> Section {
+fn check_network(config: &Config, live: Option<Live<'_>>) -> Section {
     let mut section = Section::new("Network");
     let plans = ListenerPlan::for_config(config);
     let mut claimed = HashMap::new();
@@ -166,25 +174,43 @@ fn check_network(config: &Config, live: Option<&RuntimeStatus>) -> Section {
                 "{label} and {other} are both configured for {}",
                 plan.requested
             ));
-        } else if let Some(status) = live {
-            report_listener(&mut section, plan, status.listener(plan.role));
+        } else if let Some(live) = live {
+            report_listener(&mut section, plan, live.status.listener(plan.role));
         } else {
             probe_plan(&mut section, plan);
         }
     }
-    if config.admin.enabled {
-        check_admin(&mut section, config, live.is_some(), &claimed);
+    match live {
+        _ if !config.admin.enabled => {}
+        Some(live) => report_admin(&mut section, live.admin),
+        None => check_admin(&mut section, config, &claimed),
     }
     section
 }
 
-fn check_admin(
-    section: &mut Section,
-    config: &Config,
-    is_running: bool,
-    claimed: &HashMap<SocketAddr, &str>,
-) {
-    let label = "Administration page";
+const ADMIN: &str = "Administration page";
+
+/// A connection would prove only that some program answers at the address.
+fn report_admin(section: &mut Section, listener: Option<&ListenerStatus>) {
+    match listener {
+        Some(ListenerStatus::Listening(bound)) => {
+            section.pass(format!("{ADMIN} is listening on {bound}"));
+        }
+        Some(ListenerStatus::Failed(reason)) => {
+            section.warn(format!("{ADMIN} is not available: {reason}"));
+        }
+        Some(
+            ListenerStatus::Inactive
+            | ListenerStatus::Starting
+            | ListenerStatus::Draining
+            | ListenerStatus::Stopped,
+        ) => section.warn(format!("{ADMIN} is not listening")),
+        None => section.not_run(format!("{ADMIN} is not part of this instance")),
+    }
+}
+
+fn check_admin(section: &mut Section, config: &Config, claimed: &HashMap<SocketAddr, &str>) {
+    let label = ADMIN;
     let address = match Entrance::new(config) {
         Ok(entrance) => entrance.address,
         Err(problem) => {
@@ -196,11 +222,6 @@ fn check_admin(
         section.warn(format!(
             "{label} stays off: {other} is configured for {address} as well"
         ));
-    } else if is_running {
-        match network::probe(address) {
-            Ok(()) => section.pass(format!("{label} accepts connections at {address}")),
-            Err(error) => section.warn(format!("{label} does not answer at {address}: {error}")),
-        }
     } else {
         match TcpListener::bind(address) {
             Ok(_) => section.pass(format!("{label} address {address} is available")),
@@ -336,3 +357,7 @@ fn check_creatable(section: &mut Section, label: &str, path: &Path) {
         )),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/diagnostics/doctor.rs"]
+mod tests;

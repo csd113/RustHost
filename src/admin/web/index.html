@@ -32,13 +32,14 @@
     <input id="password" name="password" type="password" autocomplete="current-password" required>
     <button type="submit" class="primary">Sign in</button>
     <p class="quiet">First time? The username and the password are both <strong>admin</strong>. They work only on the computer that runs RustHost.</p>
-    <p class="quiet">Locked out? Run <code>rusthost-engine admin reset-login</code> on that computer.</p>
+    <p class="quiet">Locked out? Run <code>rusthost-engine admin set-login &lt;username&gt;</code> on that computer and type a new password.</p>
   </form>
 
   <div id="page" hidden>
     <h1 class="visually-hidden">RustHost administration</h1>
     <div id="offline" hidden></div>
     <ul id="warnings" class="warnings" aria-label="Needs attention" hidden></ul>
+    <div id="operations" class="warnings"></div>
 
     <section aria-labelledby="overview-title" id="overview">
       <h2 id="overview-title" tabindex="-1">Overview</h2>

@@ -158,7 +158,7 @@ pub fn status(admin: &Admin) -> Value {
         })),
         "site_url": status.local_url(),
         "process": admin.watch.samples(),
-        "operations": admin.operations.running(),
+        "operations": admin.operations.lasting(),
         "warnings": warnings,
         "account": account,
     });

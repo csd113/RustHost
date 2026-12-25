@@ -15,6 +15,7 @@ use super::{
         refuse,
     },
     fetch::Fetcher,
+    found::Found,
     install::{
         Phase, Prepared, Wanted, blocking, candidates, compatible, dependency_views, installed,
         newest, unless_cancelled,
@@ -26,8 +27,8 @@ use super::{
     store::Approvals,
     tor::{self, TorView},
     views::{
-        AvailablePlugin, Dependent, FoundPackage, OperationView, Overview, PackageView,
-        PluginDetails, PluginView, SourceCheck, plain_text, trust_label,
+        AvailablePlugin, Dependent, OperationView, Overview, PackageView, PluginDetails,
+        PluginView, SourceCheck, plain_text, trust_label,
     },
 };
 use crate::{
@@ -42,6 +43,7 @@ pub struct Manager {
     pub changes: tokio::sync::Mutex<()>,
     pub prepared: Mutex<Vec<Prepared>>,
     fetcher: OnceLock<Fetcher>,
+    found: Found,
 }
 
 impl Manager {
@@ -52,6 +54,7 @@ impl Manager {
             changes: tokio::sync::Mutex::new(()),
             prepared: Mutex::default(),
             fetcher: OnceLock::new(),
+            found: Found::default(),
         })
     }
 
@@ -481,18 +484,11 @@ impl Manager {
             .collect();
         drop(sources);
         let limits = self.engine.store.limits();
-        let found = self
-            .engine
-            .store
-            .found()?
-            .into_iter()
-            .map(|path| FoundPackage {
-                package: PluginPackage::open(&path, limits)
-                    .map(|package| (package.manifest.id, package.manifest.version))
-                    .map_err(|error| invalid_package(error).message),
-                path,
-            })
-            .collect();
+        let found = self.found.look(self.engine.store.found()?, |path| {
+            PluginPackage::open(path, limits)
+                .map(|package| (package.manifest.id, package.manifest.version))
+                .map_err(|error| invalid_package(error).message)
+        });
         let kept = entries
             .into_iter()
             .filter(|(id, entry)| !entry.record.installed && self.engine.store.has_kept_data(id))

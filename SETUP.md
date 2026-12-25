@@ -73,7 +73,7 @@ While RustHost runs with a data folder, open `http://127.0.0.1:9080` on the same
 One page has everything: how the site is doing, the application, plugins, Tor hosting and the settings in effect. Your website does not change, and visitors cannot open this page.
 
 - **The server is somewhere else?** Leave the settings alone and connect through SSH: `ssh -L 9080:127.0.0.1:9080 you@server`. Then open the address above on your own computer.
-- **Forgot the password?** Run `./rusthost-engine admin reset-login` on the server. It returns to `admin` / `admin` and changes nothing else.
+- **Forgot the password?** Run `./rusthost-engine admin set-login <username>` on the server and type a new password. If the page has its usual address `127.0.0.1`, `./rusthost-engine admin reset-login` works too: it returns to `admin` / `admin`, which nobody can use at another address.
 - **The page does not open?** `./rusthost-engine admin status` says why. If another program uses the port, set another `port` under `[admin]` and restart.
 
 These commands need `--data-dir` if you started RustHost with it. More in the [operations reference](docs/operations.md#administration-page).

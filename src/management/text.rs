@@ -128,7 +128,7 @@ pub fn admin(view: &AdminView) -> String {
         Some(username) => line!(out, "Username: {username}"),
         None => line!(
             out,
-            "The account cannot be read. Reset it: rusthost-engine admin reset-login"
+            "The account cannot be read. Replace it: rusthost-engine admin set-login <username>"
         ),
     }
     if view.factory_password {

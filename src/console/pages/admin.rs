@@ -80,7 +80,9 @@ pub fn render(page: &AdminPage) -> String {
         _ if page.is_asking => {
             out.push_str(
                 "Return to username admin and password admin, and sign everybody out?\r\n\
-                 They work on this computer only.\r\n",
+                 They work at 127.0.0.1 on this computer only. If [admin] bind is another\r\n\
+                 address, nobody can sign in until you choose others:\r\n    \
+                 rusthost-engine admin set-login <username>\r\n",
             );
             "[Y] Yes, reset the sign-in  [N] No"
         }

@@ -10,7 +10,11 @@ use rusthost_package::{Version, id::PackageId, signature::PublisherKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{operations::Operation, uploads::Uploads};
+use super::{
+    operations::{About, Lane, Operation},
+    uploads::Uploads,
+    watch::Topic,
+};
 use crate::{
     management::{
         CommitRequest, Management, Overview, PlanItem, PrepareRequest, Request, Response,
@@ -25,6 +29,22 @@ pub struct WantedPlugin {
     id: PackageId,
     version: Option<Version>,
     source: Option<String>,
+}
+
+impl From<WantedPlugin> for Wanted {
+    fn from(
+        WantedPlugin {
+            id,
+            version,
+            source,
+        }: WantedPlugin,
+    ) -> Self {
+        Self::Plugin {
+            id,
+            version,
+            source,
+        }
+    }
 }
 
 /// It has no `Debug` form because it can carry a secret.
@@ -143,12 +163,23 @@ enum Work {
         with: BTreeSet<PackageId>,
         trust_key: Option<PublisherKey>,
     },
+    /// Keep the file until it has been read.
+    PrepareUpload {
+        upload: String,
+        with: BTreeSet<PackageId>,
+        trust_key: Option<PublisherKey>,
+    },
 }
 
+/// What a plugin, a source or its settings can change.
+const PLUGINS: &[Topic] = &[Topic::Plugins, Topic::App, Topic::Tor];
+
 impl Action {
-    /// What to call it while it runs, and whether it can be stopped without
-    /// having changed anything.
-    pub const fn title(&self) -> (&'static str, bool) {
+    /// What to call it while it runs, and which readings are out of date
+    /// afterwards, whether or not it worked.
+    pub fn about(&self) -> (About, &'static [Topic]) {
+        let read = || (About::new("Loading", Lane::Read), &[][..]);
+        let change = |title| About::new(title, Lane::Change);
         match self {
             Self::Plugin(_)
             | Self::Available
@@ -156,11 +187,11 @@ impl Action {
             | Self::Sources
             | Self::Usage(_)
             | Self::Report(_)
-            | Self::AppSettings => ("Loading", false),
+            | Self::AppSettings => read(),
             Self::PreparePlugins {
                 wanted: _,
                 with: _,
-                refresh: _,
+                refresh: false,
             }
             | Self::PrepareUpload {
                 upload: _,
@@ -171,63 +202,87 @@ impl Action {
                 name: _,
                 with: _,
                 trust_key: _,
+            } => (change("Checking packages").cancellable(), &[]),
+            // These ask the sources first.
+            Self::PreparePlugins {
+                wanted: _,
+                with: _,
+                refresh: true,
             }
-            | Self::PrepareTor => ("Checking packages", true),
-            Self::Commit(_) => ("Installing", false),
-            Self::Discard { plan: _ } => ("Discarding", false),
-            Self::Enable(_) => ("Enabling", false),
-            Self::Disable {
-                id: _,
-                confirmed: _,
-            } => ("Disabling", false),
-            Self::Restart(_) => ("Restarting", false),
-            Self::Remove {
-                id: _,
-                confirmed: _,
-            } => ("Removing", false),
-            Self::DeleteData(_) => ("Deleting data", false),
+            | Self::PrepareTor => (change("Checking packages").cancellable(), PLUGINS),
+            Self::Commit(_) => (change("Installing"), PLUGINS),
+            Self::Discard { plan: _ } => (About::new("Discarding", Lane::Control), &[]),
+            Self::Enable(id) => (change("Enabling").of(id), PLUGINS),
+            Self::Disable { id, confirmed: _ } => (change("Disabling").of(id), PLUGINS),
+            Self::Restart(id) => (change("Restarting").of(id), PLUGINS),
+            Self::Remove { id, confirmed: _ } => (change("Removing").of(id), PLUGINS),
+            Self::DeleteData(id) => (change("Deleting data").of(id), PLUGINS),
             Self::ChangeSettings {
-                id: _,
+                id,
                 changes: _,
-                check_only: _,
-            }
-            | Self::SetSecret {
-                id: _,
+                check_only,
+            } => (
+                change("Saving settings").of(id),
+                if *check_only { &[] } else { PLUGINS },
+            ),
+            Self::SetSecret {
+                id,
                 name: _,
                 value: _,
-            }
-            | Self::ChangeAppSettings {
+            } => (change("Saving a secret").of(id), PLUGINS),
+            Self::Monitor { id, enabled: _ } => (change("Saving").of(id), &[Topic::Plugins]),
+            Self::ChangeAppSettings {
                 changes: _,
-                check_only: _,
-            }
-            | Self::SetAppSecret { name: _, value: _ }
-            | Self::Monitor { id: _, enabled: _ }
-            | Self::AddSource {
+                check_only,
+            } => (
+                change("Saving settings").of(&"the application"),
+                if *check_only { &[] } else { &[Topic::App] },
+            ),
+            Self::SetAppSecret { name: _, value: _ } => (
+                change("Saving a secret").of(&"the application"),
+                &[Topic::App],
+            ),
+            Self::AddSource {
                 name: _,
                 location: _,
                 key: _,
-            }
-            | Self::RemoveSource(_)
-            | Self::ChangeSourceKey {
-                name: _,
+            } => (change("Adding a source"), PLUGINS),
+            Self::RemoveSource(name) => (change("Removing the source").of(name), PLUGINS),
+            Self::ChangeSourceKey {
+                name,
                 old: _,
                 key: _,
-            }
-            | Self::RevokeKey(_) => ("Saving", false),
-            Self::CancelJob(_) => ("Cancelling the job", false),
-            Self::RetryJob(_) => ("Running the job again", true),
-            Self::CheckUpdates => ("Checking for plugin updates", true),
-            Self::PreviewApp => ("Checking the application", false),
+            } => (change("Changing the key").of(name), PLUGINS),
+            Self::RevokeKey(_) => (change("Revoking a key"), PLUGINS),
+            Self::CancelJob(id) => (
+                About::new("Cancelling", Lane::Control).of(&format!("job {id}")),
+                &[Topic::Jobs],
+            ),
+            Self::RetryJob(id) => (
+                About::new("Running again", Lane::Job)
+                    .of(&format!("job {id}"))
+                    .cancellable(),
+                &[Topic::Jobs],
+            ),
+            Self::CheckUpdates => (change("Checking for plugin updates").cancellable(), PLUGINS),
+            Self::PreviewApp => (change("Checking the application"), &[Topic::App]),
             Self::ApproveApp {
                 plan: _,
                 without: _,
-            } => ("Activating the application", false),
-            Self::CancelApp { publish_files: _ } => ("Returning to static hosting", false),
-            Self::ReloadApp => ("Reloading the application", false),
+            } => (change("Activating the application"), &[Topic::App]),
+            Self::CancelApp { publish_files: _ } => {
+                (change("Returning to static hosting"), &[Topic::App])
+            }
+            Self::ReloadApp => (change("Reloading the application"), &[Topic::App]),
         }
     }
 
-    fn work(self, uploads: &Uploads) -> Result<Work> {
+    /// Whether the answer has values that the operator edits.
+    pub const fn shows_settings(&self) -> bool {
+        matches!(self, Self::Settings(_) | Self::AppSettings)
+    }
+
+    fn work(self) -> Result<Work> {
         let request = match self {
             Self::Plugin(id) => Request::Plugin(id),
             Self::Available => Request::Available,
@@ -240,35 +295,23 @@ impl Action {
                 wanted,
                 with,
                 refresh,
-            } => {
-                let wanted = wanted.into_iter().map(
-                    |WantedPlugin {
-                         id,
-                         version,
-                         source,
-                     }| Wanted::Plugin {
-                        id,
-                        version,
-                        source,
-                    },
-                );
-                Request::Prepare(PrepareRequest {
-                    wanted: wanted.collect(),
-                    with,
-                    refresh,
-                    trust_key: None,
-                })
-            }
+            } => Request::Prepare(PrepareRequest {
+                wanted: wanted.into_iter().map(Wanted::from).collect(),
+                with,
+                refresh,
+                trust_key: None,
+            }),
             Self::PrepareUpload {
                 upload,
                 with,
                 trust_key,
-            } => Request::Prepare(PrepareRequest {
-                wanted: vec![Wanted::File(uploads.find(&upload)?)],
-                with,
-                refresh: false,
-                trust_key,
-            }),
+            } => {
+                return Ok(Work::PrepareUpload {
+                    upload,
+                    with,
+                    trust_key,
+                });
+            }
             Self::PrepareFound {
                 name,
                 with,
@@ -346,8 +389,43 @@ impl Action {
             let progress = Arc::new(move |text, fraction| reporting.report(text, fraction));
             management.handle(request, progress, asking.cancel.clone())
         };
-        let response = match self.work(uploads)? {
+        let prepare = |path, with, trust_key| {
+            ask(Request::Prepare(PrepareRequest {
+                wanted: vec![Wanted::File(path)],
+                with,
+                refresh: false,
+                trust_key,
+            }))
+        };
+        let response = match self.work()? {
+            Work::Ask(Request::Commit(request)) => {
+                let plan = request.plan.clone();
+                let response = ask(Request::Commit(request)).await?;
+                if let Response::Installed(results) = &response
+                    && results.iter().all(|result| result.error.is_none())
+                {
+                    uploads.forget_installed(&plan).await;
+                }
+                response
+            }
+            Work::Ask(Request::Discard { plan }) => {
+                let response = ask(Request::Discard { plan: plan.clone() }).await?;
+                uploads.forget_plan(&plan).await;
+                response
+            }
             Work::Ask(request) => ask(request).await?,
+            Work::PrepareUpload {
+                upload,
+                with,
+                trust_key,
+            } => {
+                let file = uploads.open(&upload)?;
+                let response = prepare(file.path(), with, trust_key).await?;
+                if let Response::Plan(plan) = &response {
+                    file.keep_for(&plan.id);
+                }
+                response
+            }
             Work::PrepareFound {
                 name,
                 with,
@@ -365,13 +443,7 @@ impl Action {
                     .into_iter()
                     .find(|found| found_name(&found.path) == name)
                     .ok_or_else(gone)?;
-                ask(Request::Prepare(PrepareRequest {
-                    wanted: vec![Wanted::File(package.path)],
-                    with,
-                    refresh: false,
-                    trust_key,
-                }))
-                .await?
+                prepare(package.path, with, trust_key).await?
             }
             Work::CheckSources => Response::Checked(check_sources(ask, operation).await?),
         };
@@ -475,29 +547,4 @@ pub fn describe(response: Response) -> Result<Value> {
             .map_or(Value::Null, Value::take),
     };
     Ok(value)
-}
-
-/// Replace the folders of this computer in every text of `value`. Messages of
-/// the system can name them.
-pub fn hide_folders(value: &mut Value, folders: &[(String, &str)]) {
-    match value {
-        Value::String(text) => {
-            for (folder, name) in folders {
-                if text.contains(folder.as_str()) {
-                    *text = text.replace(folder.as_str(), name);
-                }
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                hide_folders(value, folders);
-            }
-        }
-        Value::Object(values) => {
-            for (_, value) in values.iter_mut() {
-                hide_folders(value, folders);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
 }
