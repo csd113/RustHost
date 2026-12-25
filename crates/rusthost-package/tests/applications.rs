@@ -7,11 +7,12 @@ use std::{
     fs,
     io::{Cursor, Write as _},
     path::{Path, PathBuf},
+    process::Command,
     sync::atomic::{AtomicU32, Ordering},
 };
 
 use rusthost_package::{
-    app::{AppFolder, AppPackage, build_app, edits},
+    app::{AppFolder, AppPackage, Edits, build_app, edits},
     container::{
         ContainerLimits, Work,
         sums::{Sums, sha256},
@@ -263,8 +264,7 @@ fn a_package_is_built_from_the_application_alone() -> TestResult {
     let app = AppFolder::open(&unpacked, &ContainerLimits::APP)?;
     assert_eq!(app.module.as_deref(), Some(b"module".as_slice()));
     let digest = first.package.digest();
-    assert_eq!(edits(&unpacked, &digest)?, edits(&unpacked, &digest)?);
-    assert_eq!(edits(&unpacked, &digest)?.changed, Vec::<PathBuf>::new());
+    assert_eq!(edits(&unpacked, &digest)?, Edits::default());
     folder.write("unpacked/public/index.html", "edited")?;
     folder.write("unpacked/assets/new", "added")?;
     fs::remove_file(unpacked.join("handlers/app.wasm"))?;
@@ -347,6 +347,51 @@ fn package_with(more: &[(&str, &[u8])]) -> Files {
     }
     files.push(("package.sums".to_owned(), sums.render().into_bytes()));
     files
+}
+
+/// Detects a valid package that counts as changed after it was unpacked, because
+/// it lists files that systems also leave in folders, and a change of those that
+/// nobody notices.
+#[test]
+fn listed_clutter_is_part_of_the_package() -> TestResult {
+    let folder = Folder::new()?;
+    let listed = ["public/Thumbs.db", "assets/desktop.ini"];
+    let files = package_with(&listed.map(|name| (name, b"shipped".as_slice())));
+    folder.write("third-party.rha", archive(&files, None)?)?;
+    let package = open(&folder.0.join("third-party.rha"))?;
+    let unpacked = folder.0.join("unpacked");
+    package.unpack(&unpacked, &mut Work::unwatched())?;
+    folder.write("unpacked/assets/Thumbs.db", "left by a system")?;
+    let digest = package.digest();
+    assert_eq!(edits(&unpacked, &digest)?, Edits::default());
+    folder.write("unpacked/public/Thumbs.db", "changed")?;
+    fs::remove_file(unpacked.join("assets/desktop.ini"))?;
+    let found = edits(&unpacked, &digest)?;
+    assert_eq!(found.changed, [PathBuf::from("public/Thumbs.db")]);
+    assert_eq!(found.missing, ["assets/desktop.ini"]);
+    Ok(())
+}
+
+/// Detects a package with a damaged signature that is described like one that
+/// nobody signed.
+#[test]
+fn a_damaged_signature_is_not_shown_as_none() -> TestResult {
+    let folder = Folder::new()?;
+    let mut files = package_with(&[]);
+    for (name, shown) in [("a.rha", "none"), ("b.rha", "cannot be read")] {
+        folder.write(name, archive(&files, None)?)?;
+        let path = folder.0.join(name);
+        let output = Command::new(env!("CARGO_BIN_EXE_rusthost-pack"))
+            .arg("inspect")
+            .arg(&path)
+            .output()?;
+        let text = String::from_utf8(output.stdout)?;
+        let line = text.lines().find(|line| line.starts_with("Signature: "));
+        assert!(line.is_some_and(|line| line.contains(shown)), "{text}");
+        assert_eq!(open(&path)?.is_signed(), name == "b.rha");
+        files.push(("package.sums.minisig".to_owned(), b"damaged".to_vec()));
+    }
+    Ok(())
 }
 
 /// Detects a hostile or damaged file that gets past the check, whatever it

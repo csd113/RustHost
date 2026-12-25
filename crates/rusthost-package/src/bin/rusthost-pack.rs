@@ -145,11 +145,12 @@ fn inspect(arguments: &[String]) -> Result<(), Failure> {
     }
 }
 
-fn show_signature(claimed: Option<String>) -> String {
-    claimed.map_or_else(
-        || "none".to_owned(),
-        |id| format!("claims key ID {id}, not checked here"),
-    )
+fn show_signature(is_signed: bool, claimed: Option<String>) -> String {
+    match claimed {
+        Some(id) => format!("claims key ID {id}, not checked here"),
+        None if is_signed => "damaged: it cannot be read, so the package is refused".to_owned(),
+        None => "none".to_owned(),
+    }
 }
 
 fn inspect_app(package: &AppPackage) -> Result<(), Failure> {
@@ -162,7 +163,7 @@ fn inspect_app(package: &AppPackage) -> Result<(), Failure> {
         manifest.description.as_deref().unwrap_or("An application"),
         format_size(package.size()),
         package.digest(),
-        show_signature(package.claimed_key_id()),
+        show_signature(package.is_signed(), package.claimed_key_id()),
     ))
 }
 
@@ -177,7 +178,7 @@ fn inspect_plugin(package: &PluginPackage) -> Result<(), Failure> {
         manifest.target,
         format_size(package.size()),
         package.digest(),
-        show_signature(package.claimed_key_id()),
+        show_signature(package.is_signed(), package.claimed_key_id()),
     ))?;
     for operation in &manifest.operations {
         print(&format!(

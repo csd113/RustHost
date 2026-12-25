@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use super::{
-    AppPlan, AppView, ChangeKind, KeptData, PlannedPackage, SetAside, SiteState,
+    AppPlan, AppSummary, AppView, ChangeKind, KeptData, PlannedPackage, SetAside, SiteState,
     packages::{AppPackageView, BuiltPackage},
     show_key,
     text::{printable, size_text},
@@ -25,6 +25,25 @@ The site folder still holds an application. Its handlers, migrations and assets
 become ordinary public files that every visitor can download.
 Move the application out of the folder first if anything in it is private.
 Make all of these files public?";
+
+/// For a package that only lacks settings.
+pub const WAITS_FOR_SETTINGS: &str = "\
+The package waits, and the site is as before. Set what is missing, and approve it
+within ten minutes:
+    rusthost-engine app settings --set <key>=<value>
+    rusthost-engine app secret <name>
+    rusthost-engine app approve";
+
+/// Why an installed package is not cancelled.
+#[must_use]
+pub fn needs_removal(app: &AppSummary) -> Option<String> {
+    app.package.as_ref()?;
+    Some(format!(
+        "{0} was installed from a package, so it is not cancelled but removed. That needs the \
+         administrator password and keeps its data:\n    rusthost-engine app remove {0}",
+        app.id
+    ))
+}
 
 #[must_use]
 pub fn view(view: &AppView) -> String {

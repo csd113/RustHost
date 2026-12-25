@@ -43,11 +43,21 @@ impl Host {
         let Some(app) = app else {
             return Err(refuse(NOT_FOUND, format!("{id} is not installed")));
         };
+        // Before anything is stopped.
+        let host = Arc::clone(self);
+        blocking(move || host.recover()).await?;
         self.close(DRAIN).await;
         let host = Arc::clone(self);
         let removed = blocking(move || host.remove_code(&app)).await;
         let aside = match removed {
             Ok(aside) => aside,
+            // It is removed, and only the cleanup is left. The site stays closed
+            // until that has worked.
+            Err(error) if matches!(self.records.load(), Ok(None)) => {
+                *lock(&self.shown) = None;
+                self.fail(&error, None);
+                return Err(error);
+            }
             Err(error) => return Err(self.resume_previous(error).await),
         };
         *lock(&self.shown) = None;
@@ -96,7 +106,8 @@ impl Host {
         let _changes = self.changes.lock().await;
         let (host, id) = (Arc::clone(self), id.clone());
         blocking(move || {
-            host.recover()?;
+            // The cleanup of a completed change needs nothing of this data.
+            host.settle()?;
             let record = host.records.load()?;
             if record
                 .and_then(|record| record.app)

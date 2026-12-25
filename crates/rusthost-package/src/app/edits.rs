@@ -68,10 +68,13 @@ pub fn edits(root: &Path, digest: &str) -> io::Result<Edits> {
                 .map(|part| part.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            if matches!(name.as_str(), SUMS | SIGNATURE) || is_clutter(&name) {
+            let listed = sums.get(&name);
+            // A package may ship a file with a name that is clutter elsewhere.
+            if matches!(name.as_str(), SUMS | SIGNATURE) || (listed.is_none() && is_clutter(&name))
+            {
                 continue;
             }
-            let is_same = match sums.get(&name) {
+            let is_same = match listed {
                 Some(expected) if kind.is_file() => digest_of(&entry.path())? == expected,
                 _ => false,
             };

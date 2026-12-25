@@ -84,7 +84,8 @@ function drawApplication(reading) {
         buttons(
           (!isStatic || view.has_manifest) && button(view.state === "active" ? "Check it again" : "Check and approve", () => preview(isStatic), view.state === "active" ? null : "primary"),
           !isStatic && button("Reload", reload),
-          !isStatic && button("Return to static files", () => activity.only(returnToStatic), "danger"))),
+          // An installed package leaves only by its removal, below.
+          !isStatic && !app?.package && button("Return to static files", () => activity.only(returnToStatic), "danger"))),
     ];
   });
 }

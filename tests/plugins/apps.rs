@@ -2,7 +2,10 @@
 //! `wasm32-wasip2` target, which the ordinary toolchain does not have, so they
 //! run only on request. `CONTRIBUTING.md` has the commands.
 
+mod approval;
 mod lifecycle;
+#[cfg(unix)]
+mod recovery;
 
 use std::{
     fs,

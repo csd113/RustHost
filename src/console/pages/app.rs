@@ -128,13 +128,17 @@ impl AppPage {
         }
         let state = self.view.as_ref().map(|view| view.state);
         let is_installed = matches!(state, Some(SiteState::Active | SiteState::Unavailable));
+        let is_package = self.view.as_ref().is_some_and(is_from_package);
         match (key, state) {
             (KeyEvent::Char('a'), Some(_)) => return Some(self.start(Request::PreviewApp)),
             (KeyEvent::Char('c'), Some(SiteState::AwaitingApproval)) => {
                 let publish_files = false;
                 return Some(self.start(Request::CancelApp { publish_files }));
             }
-            (KeyEvent::Char('c'), Some(state)) if !state.is_static() => self.ask(Question::Cancel),
+            // An installed package leaves only by its removal.
+            (KeyEvent::Char('c'), Some(state)) if !state.is_static() && !is_package => {
+                self.ask(Question::Cancel);
+            }
             (KeyEvent::Reload, Some(state)) if !state.is_static() => {
                 return Some(self.start(Request::ReloadApp));
             }
@@ -369,6 +373,9 @@ impl AppPage {
             SiteState::Static => "[A] Close the site and check its application",
             SiteState::AwaitingApproval => "[A] Show and approve it  [C] Discard it",
             SiteState::Requested => "[A] Check and approve  [C] Return to a static site",
+            SiteState::Active | SiteState::Unavailable if is_from_package(view) => {
+                "[U] Update  [G] Downgrade  [X] Remove  [A] Check and approve  [R] Reload"
+            }
             SiteState::Active | SiteState::Unavailable => {
                 "[U] Update  [G] Downgrade  [X] Remove  [A] Check and approve\n\
                  [R] Reload  [C] Return to a static site"
@@ -380,6 +387,10 @@ impl AppPage {
         keys.push("\n[B] Build a package  [P] Check a package  [Esc] Back");
         keys.join("  ").replace("  \n", "\n")
     }
+}
+
+fn is_from_package(view: &AppView) -> bool {
+    view.app.as_ref().is_some_and(|app| app.package.is_some())
 }
 
 /// Work on a package without the service, as `rusthost-engine package` does.

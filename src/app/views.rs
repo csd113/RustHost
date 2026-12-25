@@ -172,6 +172,20 @@ impl AppPlan {
             .map(|item| item.id.to_string());
         capabilities.chain(plugins)
     }
+
+    /// Whether a new application lacks nothing but settings and secrets. They
+    /// can be set while its package waits.
+    #[must_use]
+    pub fn waits_for_settings(&self) -> bool {
+        let is_new = self
+            .package
+            .as_ref()
+            .is_some_and(|package| package.kind == ChangeKind::Install);
+        let mut plugins = self.plugins.iter();
+        is_new
+            && !self.problems.is_empty()
+            && !plugins.any(|need| need.required && need.problem.is_some())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

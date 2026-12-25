@@ -27,7 +27,7 @@ use crate::{
         failure::{Result, failed},
         install::Phase,
         manage,
-        views::{PackageView, plain_text},
+        views::{PackageView, plain_text, signature_text},
     },
 };
 
@@ -270,10 +270,7 @@ pub fn inspect(
                 digest: Some(package.digest()),
                 size: package.size(),
                 files: package.file_count(),
-                signature: package.claimed_key_id().map_or_else(
-                    || "none".to_owned(),
-                    |key| format!("by key ID {key}; checked when you install it"),
-                ),
+                signature: signature_text(package.is_signed(), package.claimed_key_id()),
                 ..describe(&package.manifest)
             },
             check_handler(package.module.as_deref(), &package.manifest),

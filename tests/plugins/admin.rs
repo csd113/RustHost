@@ -265,6 +265,14 @@ fn packages_go_through_review_and_a_fresh_password() -> TestResult {
     browser.act(&approve)?;
     assert_eq!(instance.get("/")?, "the pages");
 
+    // Only its removal ends it, and nothing makes its private files public.
+    for publish_files in [false, true] {
+        let cancel = json!({ "type": "cancel-app", "data": { "publish_files": publish_files } });
+        assert_eq!(browser.act(&cancel)?.text("/error/code"), "not-approved");
+    }
+    assert_eq!(instance.get("/")?, "the pages");
+    assert!(instance.get("/app.toml").is_err());
+
     let remove = |browser: &Browser, approval: &str| {
         browser.post(
             "/api/actions",

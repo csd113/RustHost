@@ -28,7 +28,7 @@ use super::{
     tor::{self, TorView},
     views::{
         AvailablePlugin, Dependent, OperationView, Overview, PackageView, PluginDetails,
-        PluginView, SourceCheck, plain_text, trust_label,
+        PluginView, SourceCheck, plain_text, signature_text, trust_label,
     },
 };
 use crate::{
@@ -607,10 +607,7 @@ pub fn inspect(
         target: manifest.target.clone(),
         digest: package.digest(),
         size: package.size(),
-        signature: package.claimed_key_id().map_or_else(
-            || "none".to_owned(),
-            |key| format!("by key ID {key}; checked when you install it"),
-        ),
+        signature: signature_text(package.is_signed(), package.claimed_key_id()),
         lifecycle: manifest.process.lifecycle,
         operations: manifest
             .operations

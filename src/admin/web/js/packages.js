@@ -70,7 +70,7 @@ export async function review(shown, { plan, permissions, publisher }, approved) 
     // A new application can still get the settings that it lacks. A package in
     // the site folder waits there anyway.
     if (item && isBlocked && item.kind === "install") {
-      shown.show("warning", "It waits for you. Solve what the review says, such as missing settings below, and review it again.");
+      shown.show("warning", "It waits for you. Solve what the review says, such as missing settings above, and review it again.");
     } else if (item && !plan.waits) {
       discard(plan.plan);
     }

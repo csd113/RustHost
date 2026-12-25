@@ -15,7 +15,7 @@ use std::{path::Path, time::Duration};
 const PLACEHOLDER: &str = "RustHost";
 
 /// Build a package of files only. Its page says which one it is.
-fn pages(scratch: &Scratch, id: &str, version: &str) -> TestResult<String> {
+pub fn pages(scratch: &Scratch, id: &str, version: &str) -> TestResult<String> {
     let folder = format!("source-{id}-{version}");
     scratch.write(
         &format!("{folder}/app.toml"),
@@ -30,7 +30,7 @@ fn pages(scratch: &Scratch, id: &str, version: &str) -> TestResult<String> {
 }
 
 /// Build the Notes example as `version`, with more files.
-fn notes(scratch: &Scratch, version: &str, more: &[(&str, &str)]) -> TestResult<String> {
+pub fn notes(scratch: &Scratch, version: &str, more: &[(&str, &str)]) -> TestResult<String> {
     let folder = format!("source-notes-{version}");
     copy_folder(
         Path::new("examples/notes/app"),
@@ -56,30 +56,30 @@ fn notes(scratch: &Scratch, version: &str, more: &[(&str, &str)]) -> TestResult<
     build(scratch, &folder)
 }
 
-fn build(scratch: &Scratch, folder: &str) -> TestResult<String> {
+pub fn build(scratch: &Scratch, folder: &str) -> TestResult<String> {
     let built = scratch.json(&["package", "build", folder, "--out", "packages"])?;
     let file = built.text("/file");
     scratch.ok(&["package", "validate", &file])?;
     Ok(scratch.path(&file))
 }
 
-fn empty_site() -> TestResult<Scratch> {
+pub fn empty_site() -> TestResult<Scratch> {
     let scratch = Scratch::new("")?;
     fs::remove_file(scratch.path("data/site/index.html"))?;
     Ok(scratch)
 }
 
-fn install<'a>(action: &'a str, file: &'a str) -> [&'a str; 4] {
+pub fn install<'a>(action: &'a str, file: &'a str) -> [&'a str; 4] {
     ["app", action, file, "--yes"]
 }
 
-fn state(scratch: &Scratch) -> TestResult<(String, String)> {
+pub fn state(scratch: &Scratch) -> TestResult<(String, String)> {
     let status = scratch.json(&["app", "status"])?;
     Ok((status.text("/data/state"), status.text("/data/app/version")))
 }
 
 /// Nothing of an unfinished change is left.
-fn is_tidy(scratch: &Scratch) -> TestResult<bool> {
+pub fn is_tidy(scratch: &Scratch) -> TestResult<bool> {
     Ok(names(&scratch.path("data/runtime/app/staging"))?.is_empty()
         && !Path::new(&scratch.path("data/runtime/app/rollback")).exists()
         && !Path::new(&scratch.path("data/runtime/app/journal.toml")).exists())
@@ -350,7 +350,7 @@ fn removal_and_deletion_need_the_password_each_time() -> TestResult {
 }
 
 /// Somebody with an account, a note, a photo and a changed setting.
-fn with_content(scratch: &Scratch) -> TestResult<Visitor> {
+pub fn with_content(scratch: &Scratch) -> TestResult<Visitor> {
     let mut ann = Visitor::new(scratch);
     ann.post("/account", "name=ann&password=correct+horse")?;
     ann.upload("/notes", "remember this", "a photo")?;
@@ -359,7 +359,7 @@ fn with_content(scratch: &Scratch) -> TestResult<Visitor> {
     Ok(ann)
 }
 
-fn has_content(scratch: &Scratch, ann: &mut Visitor) -> TestResult {
+pub fn has_content(scratch: &Scratch, ann: &mut Visitor) -> TestResult {
     wait_for_page(ann, "/notes/1", "remember this")?;
     assert_eq!(ann.get("/notes/1/file")?.body, "a photo");
     let settings = scratch.json(&["app", "settings"])?;
@@ -370,8 +370,16 @@ fn has_content(scratch: &Scratch, ann: &mut Visitor) -> TestResult {
     Ok(())
 }
 
+/// The account and all of its content, not only the session from before.
+pub fn signs_in_again(scratch: &Scratch) -> TestResult {
+    let mut ann = Visitor::new(scratch);
+    let form = "name=ann&password=correct+horse";
+    assert_eq!(ann.post("/session", form)?.status, 303);
+    has_content(scratch, &mut ann)
+}
+
 /// What the application, its record and its database say of the version.
-fn versions(scratch: &Scratch) -> TestResult<(String, String, u32)> {
+pub fn versions(scratch: &Scratch) -> TestResult<(String, String, u32)> {
     let manifest = scratch.read("data/site/app.toml")?;
     let line = |text: &str| {
         text.lines()
@@ -386,7 +394,7 @@ fn versions(scratch: &Scratch) -> TestResult<(String, String, u32)> {
     ))
 }
 
-fn applied(scratch: &Scratch) -> TestResult<u32> {
+pub fn applied(scratch: &Scratch) -> TestResult<u32> {
     let database = Connection::open_with_flags(
         scratch.path("data/app-data/notes/database.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -456,6 +464,8 @@ fn versions_change_with_their_data() -> TestResult {
         refused?;
         assert_eq!(versions(&scratch)?, before);
         has_content(&scratch, &mut ann)?;
+        signs_in_again(&scratch)?;
+        assert!(is_tidy(&scratch)?);
     }
     scratch.ok(&["app", "update", &third, "--with", "thing", "--yes"])?;
     assert_eq!(
@@ -517,15 +527,27 @@ fn a_crash_after_the_migration_undoes_the_update() -> TestResult {
         }
         instance.stop()?;
         update.wait()?;
-        let (code, record, schema) = versions(&scratch)?;
-        if code != before.0 || record != before.1 {
+        let exists = |name: &str| Path::new(&scratch.path(name)).exists();
+        let has_journal = exists("data/runtime/app/journal.toml");
+        // The engine was faster, and had begun to replace the code: the old one is
+        // in the rollback folder, and the new one is not in place yet,
+        if !exists("data/site") && exists("data/runtime/app/rollback/site") {
+            assert!(has_journal);
             continue;
         }
+        let (code, record, schema) = versions(&scratch)?;
         assert_eq!(schema, 2, "the migration was committed");
-        assert!(Path::new(&scratch.path("data/runtime/app/journal.toml")).exists());
+        // or it is, with or without its record.
+        if code == "0.2.0" {
+            assert!(record == code || (record == before.1 && has_journal));
+            continue;
+        }
+        assert_eq!((&code, &record), (&before.0, &before.1));
+        assert!(has_journal);
 
         let instance = Instance::start(&scratch)?;
         has_content(&scratch, &mut ann)?;
+        signs_in_again(&scratch)?;
         assert_eq!(versions(&scratch)?, before);
         assert_eq!(state(&scratch)?, ("active".to_owned(), "0.1.0".to_owned()));
         assert!(is_tidy(&scratch)?);

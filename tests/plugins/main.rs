@@ -19,7 +19,8 @@ use rusthost_package::container::sums::sha256;
 
 use rusthost::management::{Consent, Request};
 use support::{
-    Field as _, Instance, Key, Operator, Package, Scratch, TestResult, catalogue_host, names, sign,
+    Field as _, Instance, Key, Operator, Package, Scratch, TestResult, catalogue_host, copy_folder,
+    names, sign,
 };
 
 const UNSIGNED: [&str; 2] = ["--yes", "--trust-unverified"];
@@ -57,6 +58,27 @@ fn a_refusal_counts_only_for_its_own_reason() -> TestResult {
     assert!(scratch.refused(&["plugin", "list"], "No plugins").is_err());
     scratch.refused(&set, "[not-installed]")?;
     scratch.refused(&call, "[not-installed]")?;
+    Ok(())
+}
+
+/// Detects a damaged signature that is shown like a missing one.
+#[test]
+fn a_damaged_signature_is_not_shown_as_none() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let file = scratch.build(&Package::new("thing", "0.1.0", &["bops"]))?;
+    let signature = |package: &str| -> TestResult<String> {
+        let shown = scratch.json(&["package", "inspect", package])?;
+        Ok(shown.text("/signature"))
+    };
+    assert_eq!(signature(&file)?, "none");
+    scratch.ok(&install_all(&[&file]))?;
+    let copy = scratch.path("copy");
+    copy_folder(
+        Path::new(&scratch.path("data/plugins/thing/package")),
+        Path::new(&copy),
+    )?;
+    scratch.write("copy/package.sums.minisig", "not a signature")?;
+    assert!(signature(&copy)?.contains("cannot be read"));
     Ok(())
 }
 

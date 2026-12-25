@@ -57,8 +57,8 @@ APPLICATION (one for each site; without one the site is static):
     app approve                      Approve the package that waits in the site
            [--without <name>]        folder, or the application unpacked there,
                                      for which the site is closed meanwhile
-    app cancel [--publish-files]     Discard a package that waits, or stop the
-                                     application and serve its folder as files
+    app cancel [--publish-files]     Discard a package that waits, or serve the
+                                     folder of an unpacked application as files
     app settings                     Show its settings and limits
            [--set <key>=<value>] [--reset <key>] [--reset-all] [--check]
     app secret <name> [--clear]      Set a secret from standard input

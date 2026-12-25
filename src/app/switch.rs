@@ -2,7 +2,11 @@
 //! and back after a failure or a crash.
 //!
 //! Replacing `runtime/app/deployment.toml` is the commit point. Everything
-//! before it can be undone, also at the next start.
+//! before it can be undone, also at the next start. Nothing after it is: if the
+//! cleanup fails, the journal stays, and whatever would change the record is
+//! refused until the cleanup has worked. See [`Records::save`].
+//!
+//! [`Records::save`]: super::record::Records::save
 
 use std::{
     path::{Path, PathBuf},
@@ -124,18 +128,16 @@ impl Host {
         *lock(&self.problem) = Some(error.message.clone());
         self.gate.send_replace(Mode::Closed);
         let save = || {
-            let deployment = self.records.load();
             if let Some(journal) = self.records.journal()?
                 && journal.site.is_none()
-                && matches!(&deployment, Ok(found) if journal.is_committed(found.as_ref()))
+                && self.records.is_committed(&journal)?
             {
-                // That activation succeeded. With another record, it would be
-                // undone later, with everything stored since.
+                // That activation succeeded, and nothing of it is left to do.
                 self.records.clear_journal()?;
             }
             let app = match approved {
                 Some(app) => Some(app),
-                None => deployment?.and_then(|deployment| deployment.app),
+                None => self.records.load()?.and_then(|deployment| deployment.app),
             };
             let Some(app) = app else {
                 return Ok(());
@@ -154,8 +156,9 @@ impl Host {
     /// From a checked application to a running one. Blocking.
     fn start(&self, ready: Ready) -> Result<(Started, Option<SetAside>)> {
         // An undo that failed left the only copy of the data in the rollback
-        // folder, which the next steps would replace.
-        self.recover()?;
+        // folder, which the next steps would replace. A completed change whose
+        // cleanup fails does not keep its application from running.
+        self.settle()?;
         let mut approved = ready.approved.clone();
         approved.schema = u32::try_from(ready.folder.migrations.len()).unwrap_or(u32::MAX);
         let new = Deployment {
@@ -163,27 +166,43 @@ impl Host {
             app: Some(approved),
         };
         let mut journal = None;
-        let result = self.change(ready, &new, &mut journal).and_then(|started| {
+        let result = self.change(ready, &new, &mut journal);
+        let Some(journal) = journal else {
+            let started = result?;
             // A damaged record is replaced as well.
             let is_saved = || matches!(self.records.load(), Ok(Some(found)) if found == new);
             if !is_saved()
                 && let Err(error) = self.records.save(&new)
                 // It is in place, although the system could not promise that it
-                // lasts. Undoing the rest would contradict it.
+                // lasts.
                 && !is_saved()
             {
                 return Err(error);
             }
-            Ok(started)
-        });
-        match (result, journal) {
-            (result, None) => result.map(|started| (started, None)),
-            (Ok(started), Some(journal)) => Ok((started, self.finish_or_warn(&journal))),
-            (Err(error), Some(journal)) => {
+            return Ok((started, None));
+        };
+        let result = result.and_then(|started| self.commit(&journal).map(|()| started));
+        match result {
+            Ok(started) => Ok((started, self.finish_or_warn(&journal))),
+            Err(error) => {
                 self.undo(&journal)?;
                 Err(error)
             }
         }
+    }
+
+    /// Make the change in `journal` final. After an error it is not, or nobody
+    /// can tell: see [`Self::undo`].
+    fn commit(&self, journal: &Journal) -> Result<()> {
+        self.records.commit(journal).or_else(|error| {
+            // It can be in place, although the system could not promise that it
+            // lasts. Undoing the rest would contradict it.
+            if matches!(self.records.is_committed(journal), Ok(true)) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
     }
 
     /// Everything before the commit point. `journal` is set as soon as something
@@ -298,6 +317,11 @@ impl Host {
         if folder.module.is_none() {
             return Ok(0);
         }
+        self.new_migrations(folder, data)
+    }
+
+    /// Like [`Self::check_database`], also for a version without a handler.
+    pub(super) fn new_migrations(&self, folder: &AppFolder, data: &AppData) -> Result<usize> {
         let exists = database::file(&data.folder)
             .try_exists()
             .map_err(failed("The database could not be found"))?;
@@ -344,15 +368,24 @@ impl Host {
     }
 
     /// The change is recorded, so what could undo it can go. The operator's own
-    /// files are moved first.
+    /// files are moved first. After an error or a crash, this can be repeated:
+    /// it goes on with the files that are left.
     fn finish(&self, journal: &Journal) -> Result<Option<SetAside>> {
         let mut aside = None;
         if let Some(step) = &journal.site {
             let files = self
                 .with_places(|places| places.set_aside(step))
-                .map_err(failed(
-                    "Files of the operator could not be moved out of runtime/app/rollback",
-                ))?;
+                .map_err(|error| {
+                    refuse(
+                        code::UNAVAILABLE,
+                        format!(
+                            "the last change of the application is complete, but files of yours \
+                             in runtime/app/rollback could not be moved to runtime/app/removed: \
+                             {error}. Nothing else can be changed until RustHost can read and \
+                             move them"
+                        ),
+                    )
+                })?;
             if !files.is_empty() {
                 let folder = format!("runtime/app/removed/{}", step.aside);
                 log::warn!("Files that were added or changed by hand are now in {folder}");
@@ -374,7 +407,17 @@ impl Host {
     }
 
     /// Bring back the database and the code from before a change.
+    ///
+    /// # Errors
+    /// Fails for a change that was committed, and if the record does not tell.
+    /// The journal then stays for the next attempt.
     fn undo(&self, journal: &Journal) -> Result<()> {
+        if self.records.is_committed(journal)? {
+            return Err(refuse(
+                code::INTERNAL,
+                "a completed change of the application cannot be undone",
+            ));
+        }
         if let Some(step) = &journal.data {
             let data = self.data(&step.id);
             if let Some(had_database) = step.had_database {
@@ -394,17 +437,35 @@ impl Host {
         remove_dir(&self.rollback()).map_err(failed("The rollback copy could not be deleted"))
     }
 
-    /// Complete or undo what a crash interrupted.
-    pub(super) fn recover(&self) -> Result<()> {
+    /// Complete or undo what a crash interrupted. Returns why the cleanup of a
+    /// completed change failed again, which an application can live with.
+    pub(super) fn settle(&self) -> Result<Option<CallError>> {
         let Some(journal) = self.records.journal()? else {
-            return Ok(());
+            return Ok(None);
         };
-        if journal.is_committed(self.records.load()?.as_ref()) {
-            self.finish_or_warn(&journal);
-            return Ok(());
+        if self.records.is_committed(&journal)? {
+            if let Err(error) = self.finish(&journal) {
+                log::error!("{}", error.message);
+                return Ok(Some(error));
+            }
+        } else {
+            log::warn!("An interrupted change of the application is undone");
+            self.undo(&journal)?;
         }
-        log::warn!("An interrupted change of the application is undone");
-        self.undo(&journal)
+        if self.records.is_static() {
+            // Closed until now, because the journal said that something is left.
+            *lock(&self.problem) = None;
+            self.gate.send_replace(Mode::Static);
+        }
+        Ok(None)
+    }
+
+    /// Like [`Self::settle`], for whatever changes the record afterwards.
+    ///
+    /// # Errors
+    /// Fails as long as anything of the last change is left.
+    pub(super) fn recover(&self) -> Result<()> {
+        self.settle()?.map_or(Ok(()), Err)
     }
 
     /// Take the code of `app` out of `site/` and put the placeholder there. The
@@ -427,13 +488,13 @@ impl Host {
         let removed = self
             .with_places(|places| places.replace(&code, &step))
             .map_err(failed("The site folder could not be replaced"))
-            .and_then(|()| self.records.clear());
+            .and_then(|()| self.commit(&journal));
         match removed {
-            Err(error) if !matches!(self.records.load(), Ok(None)) => {
+            Ok(()) => self.finish(&journal),
+            Err(error) => {
                 self.undo(&journal)?;
                 Err(error)
             }
-            _ => self.finish(&journal),
         }
     }
 }

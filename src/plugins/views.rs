@@ -290,6 +290,15 @@ pub fn trust_label(id: &PackageId, publisher: Option<&PublisherKey>, sources: &S
     }
 }
 
+/// What a package says about its signature. Nobody has checked it.
+pub fn signature_text(is_signed: bool, key: Option<String>) -> String {
+    match key {
+        Some(key) => format!("by key ID {key}; checked when you install it"),
+        None if is_signed => "damaged: it cannot be read, so the package is refused".to_owned(),
+        None => "none".to_owned(),
+    }
+}
+
 /// Release notes are shown on terminals, so they must not control them.
 pub fn plain_text(text: &str) -> String {
     text.chars()

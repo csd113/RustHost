@@ -110,7 +110,7 @@ Versions were checked on 2026-12-24. Exact pins are chosen when each checkpoint 
 | WASM engine | **Wasmtime**, current LTS line (48.x) | See 2.1 |
 | Application ABI | **WebAssembly Component Model**, with a RustHost-owned WIT package | Typed, language-neutral, no hand-written pointer ABI |
 | Handler target for Rust authors | `wasm32-wasip2` | Stock `cargo build` emits a component; no extra packaging tool |
-| Container | ZIP. Core reads and writes it with its own strict code in `rusthost-package`. The `zip` crate only makes test archives | Standard; opens in any archive tool. A general reader accepts more than 4.1 allows |
+| Container | ZIP. Core reads it with its own strict reader in `rusthost-package`; the `zip` crate, with only a deflate backend, writes it in `rusthost-pack`. The code writes it differently today: see P13 | Standard; opens in any archive tool. A general reader accepts more than 4.1 allows |
 | Hashing | SHA-256, via the `ring` already used by core | No new dependency |
 | Signatures | **minisign**, Ed25519 prehashed; `minisign-verify` in core | Documented format, standard signing tool, small verifier with no dependencies. Core never signs |
 | Plugin control channel | Length-prefixed JSON over the child's stdin and stdout | Portable, private, closes when either side dies |
@@ -608,7 +608,7 @@ Activation is one of two deliberate actions:
 
 An `app.toml` in a static site causes a note in the console and in `status`: the site is served as it is, including that file, and this is how to activate an application. It changes neither the mode nor the served folder. The note and the documentation recommend to activate an application before anything secret is in its folder, because a folder in a static site is public.
 
-Cancelling a request, or removing an application, returns to static hosting. Both are explicit. If `site/` still holds an unpacked application, RustHost warns that its handlers, migrations and assets become ordinary public files, and asks again.
+Cancelling a request, or removing an application, returns to static hosting. Both are explicit. An application that was installed from a package is not cancelled, only removed (7.5). If `site/` still holds an unpacked application, RustHost warns that its handlers, migrations and assets become ordinary public files, and asks again.
 
 The placeholder check compares against `PLACEHOLDER_HTML` in [`first_run.rs`](../../src/lifecycle/first_run.rs). Operating-system clutter such as `.DS_Store` does not count as content.
 
@@ -623,6 +623,8 @@ All three entry points call one installer:
 Steps: copy to staging, validate, check compatibility and dependencies, preview, approve, create or adopt `app-data/<app-id>/`, run migrations, activate.
 
 A static package placed in the folder by the operator activates without a prompt, because it requests nothing. A dynamic package waits in `awaiting-approval`. The placeholder keeps being served, and a headless start prints what is requested and the exact command to approve it. Plugins are never downloaded automatically.
+
+A new package that lacks nothing but required settings or secrets can stay staged while the operator sets them. The preview is then made again from the checked copy. The approval counts for the package and for the plugin versions that the preview showed; if one of them has changed, a new preview is needed.
 
 The installer works on a copy, so the original `.rha` is untouched if anything fails. Before a folder-dropped package replaces `site/`, the original moves from `site/` to `runtime/app/imported/`. If activation then fails, it moves back.
 
@@ -668,7 +670,7 @@ There is no override. Going back to an older version is a different action, desc
 
 If a step before 9 fails, RustHost undoes the change and resumes the old version. At startup, before serving, it does the same if it finds a journal:
 
-- `deployment.toml` already holds the **new** state from the journal: finish step 10.
+- `deployment.toml` already holds the **new** state from the journal: finish step 10. If that fails, for example because a file cannot be read, the journal and the files stay, and the change is never undone. An active application keeps running. Everything that would change the record is refused, before anything is stopped, until step 10 has worked.
 - Otherwise, undo. If the database copy exists under its final name, delete `database.sqlite`, `-wal` and `-shm`, then restore the copy. If `rollback/site` exists, put it back as `site/`. Discard the new code.
 
 Undo can be repeated safely if it is interrupted. If the journal says there was no earlier database, undo deletes the one just created. If there was one but no finished copy, migrations had not started and the database is left alone.
@@ -1519,7 +1521,7 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | `4bb0d41` | A persistent plugin reads `worker_threads` when it starts (8.5). A failed accept does not end the endpoint (9.5) |
 | `cf10314` | Tor hosting is a row in the list of actions (11.1) |
 | #39 | Status at the top. Files that the administration page received wait in `runtime/admin/uploads/` (3). The page is a client of the management service (11.1). It shows the controls for `.rha` packages switched off, because [#64](https://github.com/csd113/RustHost/issues/64) is open |
-| #64 | Status at the top. The list of application commands (11.1). Core also writes ZIP archives itself (2.1). The administration page has working controls for `.rha` packages, which the row of #39 still calls switched off |
+| #64 | Status at the top. The list of application commands (11.1). A strict writer in `rusthost-package`, shared by the engine and `rusthost-pack`, makes every archive; the `zip` crate only makes test archives (P13). An installed package ends only by its removal, and cancelling is for a package that waits or an unpacked application (7.1). If the cleanup of a completed change fails, nothing else can be changed until it works (7.4). A new package that only lacks settings or secrets waits for them, and an approval counts only for the plugins that the preview showed (7.2). The administration page has working controls for `.rha` packages, which the row of #39 still calls switched off |
 | With the amendments | Core has an instance lock and rejects unknown options. Core reads packages with its own ZIP reader. The FFmpeg examples are gone |
 
 **Provisional defaults.** In use, not approved as final values.
@@ -1529,7 +1531,7 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | `07abd93` | `[plugins] max_queued_jobs`: 50 for the whole instance, separate from an application's own limit (11.3) |
 | `4bb0d41` | `[server] response_idle_secs`: 60 s, from 5 to 3600, for visitors and for `site-ingress` (9.5) |
 | #39 | Administration page (11.5): port 9080, on by default. A session ends after 12 hours, or 60 minutes without use; at most 16 at a time. Ten attempts to sign in or to change the account within five minutes per address, or per /64 network with IPv6. 64 connections, 32 per address. Twenty seconds for the head of a request, ten for a JSON body, 30 between two parts of an uploaded file, and a minute for the next request on an open connection. At most three seconds of the shutdown time. An uploaded package is kept for ten minutes at most, and deleted when it was installed or its review was cancelled |
-| #64 | `[packages] max_app_size`: 512 MiB, the value of 4.1. `[packages] build_folders`: the folders from which the administration page may build (11.2), none by default. A package that it built is kept for ten minutes |
+| #64 | `[packages] max_app_size`: 512 MiB, the value of 4.1. `[packages] build_folders`: the folders from which the administration page may build (11.2), none by default. A package that it built is kept for ten minutes. The password, entered again for a removal or a deletion (7.5), allows that one action for two minutes; at most 16 such approvals exist at a time |
 
 **Pending.** The code behaves this way today. Each needs a decision, and none is owner policy yet.
 
@@ -1547,3 +1549,4 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | P10 | #39 | Which addresses may the administration page listen on, apart from loopback? Today: only a private one, that is RFC 1918, 100.64.0.0/10, link-local and unique local addresses, with a manual certificate and a changed sign-in. Public addresses, `0.0.0.0` and `::` are refused, and no setting overrides this. The approved text asks for explicit configuration and changed credentials, not for this list or for HTTPS (11.5) |
 | P11 | #39 | Are any rules wanted for the administrator's password? Today there are none, except that it has 1 to 1024 bytes and no line break, and that the password `admin` works on loopback only |
 | P12 | #39 | The page keeps the token of its session in the storage of the browser, so that a reload does not sign the operator out. The cookie, which no script can read, is needed as well. Is that wanted, or should a reload ask again? |
+| P13 | #64 | Section 2 says that the `zip` crate writes packages in `rusthost-pack`. Since #64 also asks for a builder in the engine, both use one strict writer in `rusthost-package` instead, and `zip` is only a test dependency. Is that the wanted choice, or should the `zip` crate write packages? |

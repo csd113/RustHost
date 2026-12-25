@@ -10,8 +10,8 @@ use std::{
 use rusthost::{
     lifecycle::{CliArgs, resolve_config_paths},
     management::{
-        AppPackageRequest, AppPlan, CallError, ChangeKind, CommitRequest, Consent, Plan,
-        ProgressSink, Protected, Request, Response, Wanted, app_text,
+        AppPackageRequest, AppPlan, CONFLICT, CallError, ChangeKind, CommitRequest, Consent, Plan,
+        ProgressSink, Protected, Request, Response, SiteState, Wanted, app_text,
         client::{self, Client},
         packages::{self, Inspected, PackagesConfig},
         text,
@@ -354,12 +354,19 @@ impl Session {
     async fn install_app(&self, request: AppPackageRequest, optional: Optional) -> Outcome {
         let plan = self.app_plan(Request::PrepareApp(request)).await?;
         let id = plan.plan.clone();
+        let stays = self.can_wait(&plan);
         let outcome = self.approve_app(plan, optional).await;
-        if outcome.is_err() {
+        if outcome.is_err() && !stays {
             // The unpacked files are also deleted later without this.
             drop(self.ask(Request::DiscardApp { plan: id }).await);
         }
         outcome
+    }
+
+    /// Whether the settings that a package lacks can be added. Without an instance,
+    /// nothing outlives this command.
+    fn can_wait(&self, plan: &AppPlan) -> bool {
+        self.client.is_remote() && plan.waits_for_settings()
     }
 
     async fn approve_app(&self, plan: AppPlan, optional: Optional) -> Outcome {
@@ -371,7 +378,13 @@ impl Session {
              See: rusthost-engine app status"
         };
         if !plan.problems.is_empty() {
-            return Err(waiting.to_owned());
+            return Err(if self.can_wait(&plan) {
+                app_text::WAITS_FOR_SETTINGS.to_owned()
+            } else if plan.waits_for_settings() {
+                format!("{waiting} Start RustHost first: only then a package can wait for them.")
+            } else {
+                waiting.to_owned()
+            });
         }
         let Optional { mut without, with } = optional;
         // A new version does not get what the old one was refused.
@@ -476,6 +489,20 @@ impl Session {
     }
 
     async fn cancel_app(&self, mut publish_files: bool) -> Outcome {
+        let Response::App(view) = self.ask_or_explain(Request::App).await? else {
+            return Err("RustHost gave an unexpected answer".to_owned());
+        };
+        if let Some(reason) = view.app.as_ref().and_then(app_text::needs_removal) {
+            return Err(reason);
+        }
+        if view.state == SiteState::AwaitingApproval {
+            self.confirm("Discard the package that waits?")?;
+            let publish_files = false;
+            let response = self
+                .ask_or_explain(Request::CancelApp { publish_files })
+                .await?;
+            return self.show(&response);
+        }
         self.confirm(app_text::CANCEL_QUESTION)?;
         // Not covered by --yes: it makes private files public.
         if !publish_files && !self.yes && io::stdin().is_terminal() {
@@ -485,7 +512,7 @@ impl Session {
         let request = Request::CancelApp { publish_files };
         let response = self.ask(request).await.map_err(|error| {
             let mut message = describe(&error);
-            if !publish_files {
+            if !publish_files && error.code == CONFLICT {
                 message.push_str("\nAdd --publish-files if they may become public.");
             }
             message

@@ -20,7 +20,7 @@ use rusthost_package::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    plugins::failure::{Result, failed},
+    plugins::failure::{Result, code, failed, refuse},
     storage::{files, layout, private_dir::restrict_to_owner},
 };
 
@@ -226,8 +226,9 @@ pub struct Dropped {
 }
 
 impl Journal {
-    /// Whether the change had reached its commit point.
-    pub fn is_committed(&self, record: Option<&Deployment>) -> bool {
+    /// Whether the change had reached its commit point. Only
+    /// [`Records::commit`] changes the answer: see [`Records::save`].
+    fn is_committed(&self, record: Option<&Deployment>) -> bool {
         match (&self.new, record) {
             (None, None) => true,
             // Only the commit writes an application whose code is replaced. That
@@ -293,14 +294,54 @@ impl Records {
         self.read(RECORD)
     }
 
-    /// Replacing this file is the commit point of an activation.
+    /// Write a record outside of a journaled change.
+    ///
+    /// # Errors
+    /// Refuses one that would change what the journal says. A completed change
+    /// would look interrupted, and the next start would undo it, together with
+    /// everything stored since.
     pub fn save(&self, deployment: &Deployment) -> Result<()> {
+        self.check_journal(Some(deployment))?;
         self.write(RECORD, deployment)
     }
 
     /// Return to static hosting.
+    ///
+    /// # Errors
+    /// Refuses that for the same reason as [`Self::save`].
     pub fn clear(&self) -> Result<()> {
+        self.check_journal(None)?;
         self.remove(RECORD)
+    }
+
+    fn check_journal(&self, next: Option<&Deployment>) -> Result<()> {
+        let Some(journal) = self.journal()? else {
+            return Ok(());
+        };
+        if self.is_committed(&journal)? == journal.is_committed(next) {
+            return Ok(());
+        }
+        Err(refuse(
+            code::UNAVAILABLE,
+            "the last change of the application is not finished; the log says why",
+        ))
+    }
+
+    /// The commit point of the change in `journal`, which was saved before.
+    /// Until this has replaced or deleted the record, the change can be undone.
+    /// Afterwards it never is.
+    pub fn commit(&self, journal: &Journal) -> Result<()> {
+        let new = journal.new.as_ref();
+        new.map_or_else(|| self.remove(RECORD), |new| self.write(RECORD, new))
+    }
+
+    /// Whether [`Self::commit`] has happened.
+    ///
+    /// # Errors
+    /// Fails if the record cannot be read. The change is then neither finished
+    /// nor undone.
+    pub fn is_committed(&self, journal: &Journal) -> Result<bool> {
+        Ok(journal.is_committed(self.load()?.as_ref()))
     }
 
     pub fn journal(&self) -> Result<Option<Journal>> {

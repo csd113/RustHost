@@ -13,7 +13,7 @@ use std::{
 
 use rusthost_package::{
     Error as PackageError,
-    app::{AppFolder, AppPackage, edits},
+    app::{AppFolder, AppPackage, Edits, edits},
     container::Work,
     signature::PublisherKey,
 };
@@ -183,16 +183,56 @@ impl Host {
         drop(lock(&self.shown).take_if(|shown| shown.package.is_some() && shown.plan.plan == plan));
     }
 
-    /// The plan of a package that waits in a site without an application.
-    pub(super) fn waiting_plan(&self) -> Option<AppPlan> {
+    /// Delete whatever package waits, and say whether there was one.
+    pub(super) fn discard_waiting(&self) -> bool {
+        self.discard_old();
+        let waiting = lock(&self.shown).take_if(|shown| shown.package.is_some());
+        waiting.is_some()
+    }
+
+    /// The package that waits in a site without an application, described as it
+    /// is now: what it lacked may be there. The plan keeps its name only if
+    /// nothing but its problems is different, so nobody approves something else
+    /// than was shown.
+    ///
+    /// # Errors
+    /// A package that was changed or is not trusted any more is deleted.
+    pub(super) fn waiting_plan(&self) -> Result<Option<AppPlan>> {
         self.discard_old();
         if !self.records.is_static() {
-            return None;
+            return Ok(None);
         }
-        lock(&self.shown)
-            .as_ref()
-            .filter(|shown| shown.package.is_some())
-            .map(|shown| shown.plan.clone())
+        let waiting = lock(&self.shown).as_ref().and_then(|shown| {
+            let package = shown.package.as_ref()?;
+            Some((package.staged.clone(), package.from.clone()))
+        });
+        let Some((staged, from)) = waiting else {
+            return Ok(None);
+        };
+        let checked = self
+            .check_staged(&staged, &from)
+            .and_then(|()| AppFolder::open(&staged.code, &self.limits()).map_err(invalid_package));
+        if checked.is_err() {
+            self.discard_waiting();
+        }
+        let mut now = self.describe(&checked?, None)?;
+        let mut current = lock(&self.shown);
+        let Some(shown) = current.as_mut().filter(|shown| shown.package.is_some()) else {
+            return Ok(None);
+        };
+        // Saved settings alone are no data of an earlier installation.
+        now.plan.keeps_data = shown.plan.keeps_data;
+        now.plan.package.clone_from(&shown.plan.package);
+        let name = std::mem::replace(&mut now.plan.plan, shown.plan.plan.clone());
+        shown.plan.problems.clone_from(&now.plan.problems);
+        if now.plan != shown.plan || now.plugins != shown.plugins {
+            now.plan.plan = name;
+        }
+        shown.plan = now.plan;
+        shown.plugins = now.plugins;
+        let plan = shown.plan.clone();
+        drop(current);
+        Ok(Some(plan))
     }
 
     /// The application whose settings are changed before its first approval.
@@ -225,6 +265,7 @@ impl Host {
         let _changes = self.changes.lock().await;
         let (host, cancel) = (Arc::clone(self), cancel.clone());
         blocking(move || {
+            host.recover()?;
             let dropped = host.dropped_name(&request)?;
             host.stage(&request, dropped, &phase, &cancel)
         })
@@ -342,9 +383,15 @@ impl Host {
         let folder = AppFolder::open(&staged.code, &limits).map_err(invalid_package)?;
         phase("Checking the handler".to_owned(), None);
         drop(self.compile(&folder)?);
-        let migrations = self
-            .check_database(&folder, &data)
-            .map_err(|error| explain_schema(request.kind, error))?;
+        let migrations = match &before {
+            // A version without a handler does not open the database. The rule
+            // of the same schema is for it, too.
+            Some(before) if request.kind == ChangeKind::Downgrade && before.schema > 0 => {
+                self.new_migrations(&folder, &data)
+            }
+            _ => self.check_database(&folder, &data),
+        }
+        .map_err(|error| explain_schema(request.kind, error))?;
         if request.kind == ChangeKind::Downgrade && migrations > 0 {
             return Err(refuse(
                 code::INCOMPATIBLE,
@@ -355,7 +402,7 @@ impl Host {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let mut plan = self.plan_of(&folder, before.as_ref())?;
+        let mut shown = self.describe(&folder, before.as_ref())?;
         let mut planned = PlannedPackage {
             kind: request.kind,
             digest: package.digest(),
@@ -371,27 +418,24 @@ impl Host {
         };
         if let Some(before) = &before {
             self.compare(&mut planned, &folder, before)?;
-        } else if plan.keeps_data {
+        } else if shown.plan.keeps_data {
             planned.warnings.push(
                 "Data of an earlier installation of this application is used again".to_owned(),
             );
         }
-        plan.package = Some(planned);
-        let from = FromPackage {
-            digest: package.digest(),
-            publisher: signer.key,
-        };
-        *lock(&self.shown) = Some(Shown::of_package(
-            plan.clone(),
-            Declaration::of(&folder.manifest),
-            Prepared {
-                created: Instant::now(),
-                staged,
-                from,
-                kind: request.kind,
-                basis,
+        shown.plan.package = Some(planned);
+        shown.package = Some(Prepared {
+            created: Instant::now(),
+            staged,
+            from: FromPackage {
+                digest: package.digest(),
+                publisher: signer.key,
             },
-        ));
+            kind: request.kind,
+            basis,
+        });
+        let plan = shown.plan.clone();
+        *lock(&self.shown) = Some(shown);
         Ok(plan)
     }
 
@@ -638,7 +682,13 @@ impl Host {
                 return Err(out_of_date());
             }
         }
-        if let Some(key) = &package.from.publisher
+        self.check_staged(&package.staged, &package.from)
+    }
+
+    /// Whether the unpacked files are those of the package, and its publisher is
+    /// still trusted.
+    fn check_staged(&self, staged: &Staged, from: &FromPackage) -> Result<()> {
+        if let Some(key) = &from.publisher
             && lock(&self.engine.sources).is_revoked(key)
         {
             return Err(refuse(
@@ -646,9 +696,9 @@ impl Host {
                 "the key that signed this package was revoked",
             ));
         }
-        let found = edits(&package.staged.code, &package.from.digest)
+        let found = edits(&staged.code, &from.digest)
             .map_err(failed("The unpacked package could not be read"))?;
-        if found == rusthost_package::app::Edits::default() {
+        if found == Edits::default() {
             Ok(())
         } else {
             Err(refuse(

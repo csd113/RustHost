@@ -33,7 +33,7 @@ pub use crate::app::{
 pub use crate::config::package::{Input, SettingChange, SettingView};
 pub use crate::plugins::{
     CallAnswer, ProgressSink,
-    failure::CallError,
+    failure::{CONFLICT, CallError},
     install::{CommitRequest, Consent, PrepareRequest, Wanted},
     jobs::{CallRequest, InputFile, JobState, JobView},
     monitor::{Usage, show_cpu, show_memory},

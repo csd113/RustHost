@@ -110,7 +110,7 @@ Wasmtime is used without its default features. Follow its long-term releases, 48
 
 There are no advisory exceptions. The weekly Dependency Audit reports two results: `Active dependencies (cargo-deny)` covers what RustHost builds, and `Full lockfile (cargo-audit)` also covers optional crates that are never compiled.
 
-`process-wrap` is pinned to 11.0.0 because 11.1.0 uses other Windows bindings than `sysinfo`, which would build both. The `zip` crate only writes archives, in `rusthost-pack`. The server reads them with its own strict reader, so that the bytes it checks are the bytes it unpacks.
+`process-wrap` is pinned to 11.0.0 because 11.1.0 uses other Windows bindings than `sysinfo`, which would build both. The `zip` crate only makes archives for tests. `rusthost-package` writes and reads packages with its own strict code, so that the bytes the server checks are the bytes it unpacks.
 
 `rustls` is pinned to 0.23.47 because later releases deprecate the ring provider that `src/tls/` selects.
 
