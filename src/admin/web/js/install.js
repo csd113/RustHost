@@ -24,8 +24,13 @@ export async function install(activity, type, data) {
   for (;;) {
     let prepared;
     try {
-      prepared = await activity.run("Checking packages", type, data && { ...data, ...extra }, ["not-trusted"]);
+      prepared = await activity.run("Checking packages", type, data && { ...data, ...extra }, ["not-trusted", "not-found"]);
     } catch (error) {
+      if (error.code === "not-found") {
+        const isCurrent = /is the newest version known/.test(error.message);
+        activity.show(isCurrent ? "good" : "error", error.message);
+        return;
+      }
       const canName = (type === "prepare-upload" || type === "prepare-found") && /unknown publisher/.test(error.message);
       const key = canName ? await askForKey(error.message) : null;
       if (!key) {
