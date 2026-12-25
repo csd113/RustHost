@@ -309,8 +309,8 @@ impl Store {
     pub fn finish_swap(&self, id: &PackageId, worked: impl FnOnce(&str) -> bool) {
         let folder = self.folder(id);
         let previous = folder.join(PREVIOUS);
-        let keep = if previous.exists() {
-            match PluginPackage::open(&previous, &self.limits) {
+        let keep = previous.exists()
+            && match PluginPackage::open(&previous, &self.limits) {
                 Ok(package) => worked(&package.digest()),
                 Err(PackageError::Invalid(_)) => false,
                 Err(PackageError::Io(error)) => {
@@ -319,10 +319,7 @@ impl Store {
                     log::warn!("Plugin {id}: the previous version could not be read: {error}");
                     return;
                 }
-            }
-        } else {
-            false
-        };
+            };
         let settled = if keep {
             remove_dir(&folder.join(OLDER))
         } else {

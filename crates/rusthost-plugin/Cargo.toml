@@ -2,7 +2,7 @@
 name = "rusthost-plugin"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 description = "RustHost plugin protocol messages and the Rust SDK for writing plugins"
 license = "MIT"
 repository = "https://github.com/csd113/RustHost"

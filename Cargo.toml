@@ -2,8 +2,8 @@
 name = "rusthost"
 version = "1.2.1"
 edition = "2024"
-# Requires Rust 1.100.1+.
-rust-version = "1.100.1"
+# Requires Rust 1.101.0+.
+rust-version = "1.101.0"
 description = "Self-hosted website engine in one program: static sites, with optional plugins"
 license = "MIT"
 repository = "https://github.com/csd113/RustHost"

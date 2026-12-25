@@ -28,7 +28,7 @@ impl RestartBudget {
         Some(FIRST_DELAY.saturating_mul(2_u32.saturating_pow(doublings)))
     }
 
-    pub fn count(&self) -> usize {
+    pub const fn count(&self) -> usize {
         self.failures.len()
     }
 }

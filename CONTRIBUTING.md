@@ -13,7 +13,7 @@ git switch rusthost-engine-alpha-1
 cargo build --locked --release
 ```
 
-The binary is `target/release/rusthost-engine` (`rusthost-engine.exe` on Windows). The checkout's `rust-toolchain.toml` selects Rust **1.100.1**, also the minimum compiler in `Cargo.toml`. CI uses only that pin. No global rustup default change is needed.
+The binary is `target/release/rusthost-engine` (`rusthost-engine.exe` on Windows). The checkout's `rust-toolchain.toml` selects Rust **1.101.0**, also the minimum compiler in `Cargo.toml`. CI uses only that pin. No global rustup default change is needed.
 
 For a local development run with the retained sample site:
 

@@ -5,7 +5,7 @@
 name = "probe"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101.0"
 description = "Misbehaves on purpose in the tests of RustHost"
 license = "MIT"
 repository = "https://github.com/csd113/RustHost"
