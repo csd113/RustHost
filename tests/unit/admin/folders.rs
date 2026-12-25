@@ -7,7 +7,6 @@ use super::Folders;
 /// Detects a setting that reaches the operator with another value than the
 /// saved one, a similar name that is cut, and a message that shows where the
 /// data of this computer is.
-#[cfg(unix)]
 #[test]
 fn messages_lose_folders_and_settings_stay_as_they_are() {
     let folders = Folders::new(
@@ -32,6 +31,22 @@ fn messages_lose_folders_and_settings_stay_as_they_are() {
         assert_eq!(value, json!({ "error": [shown] }));
     }
 
+    let folders = Folders::new(
+        Path::new(r"C:\Users\pi\data"),
+        Some(Path::new(r"C:\Users\pi")),
+    );
+    let mut value = json!([
+        r"C:\Users\pi\data\site",
+        r"C:\Users\pi\a",
+        r"C:\Users\pi2\a"
+    ]);
+    folders.hide(&mut value);
+    assert_eq!(
+        value,
+        json!([r"rusthost-data\site", r"~\a", r"C:\Users\pi2\a"])
+    );
+
+    let folders = Folders::new(Path::new("/home/pi/data"), Some(Path::new("/home/pi")));
     let setting = |problem: &str| {
         json!([{
             "key": "media", "value": "/home/pi/media", "default": "/home/pi2/media",
