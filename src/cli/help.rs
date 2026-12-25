@@ -40,11 +40,25 @@ ONE-SHOT SERVING (settings.toml, --config and --data-dir are not used):
                         Example: {bin} --serve ./docs --port 3000
     --port     <n>      Port for --serve mode (default: 8080)
 
-APPLICATION (unpacked in the site folder; without one the site is static):
+APPLICATION (one for each site; without one the site is static):
     app status                       What the site serves, and any problem
-    app approve                      Close the site, show what its application may
-           [--without <name>]        do, then start it if you agree
-    app cancel [--publish-files]     Stop it and return to a static site
+    app install <file.rha>           Show what a package may do, then install it
+           [--without <name>]        into an empty site
+           [--trust-key <key>]
+    app update <file.rha>            Replace the application by a newer version.
+           [--with <name>]           What you declined before stays declined,
+           [--without <name>]        unless you name it with --with
+    app downgrade <file.rha>         Go back to an older version, at your risk
+    app remove <id>                  Take its code away and keep its data. Asks
+                                     for the administrator password
+    app kept-data                    What removed applications left behind
+    app delete-data <id>             Delete that for good. Asks for the ID and
+                                     the administrator password
+    app approve                      Approve the package that waits in the site
+           [--without <name>]        folder, or the application unpacked there,
+                                     for which the site is closed meanwhile
+    app cancel [--publish-files]     Discard a package that waits, or stop the
+                                     application and serve its folder as files
     app settings                     Show its settings and limits
            [--set <key>=<value>] [--reset <key>] [--reset-all] [--check]
     app secret <name> [--clear]      Set a secret from standard input
@@ -97,7 +111,11 @@ SOURCES AND PACKAGES:
     source change-key <name> --key <public key>
                                      Show the old and new key, then accept it
     source revoke-key <public key>
-    package inspect <file>           Check a package file and describe it
+    package build <folder>           Pack the application in a folder as an .rha
+           [--out <folder>]          file. It has to be compiled already
+    package inspect <file|folder>    Check a package file, or the folder of an
+                                     application, and describe it
+    package validate <file|folder>   The same
 
     Commands accept --config and --data-dir, --yes to skip questions and
     --json for machine-readable output.

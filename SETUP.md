@@ -141,15 +141,25 @@ Your site needs no other change: the plugin publishes the files that RustHost se
 
 ## Run an application
 
-A site can also be a program that answers requests, with a database, sign-in and uploads. It is a folder with an `app.toml`, compiled to WebAssembly by its author. The [notes example](examples/notes/README.md) has all commands from source to running site.
+A site can also be a program that answers requests, with a database, sign-in and uploads. It comes as one file that ends in `.rha`, compiled by its author. The [notes example](examples/notes/README.md) has all commands from source to running site.
 
-The folder goes into `site/`, without the starter page `index.html`. Nothing in it runs until you say so:
+Your site folder must still be empty, apart from the starter page. Drop the file on the [administration page](#manage-rusthost-in-the-browser), or run:
+
+```sh
+./rusthost-engine app install ./notes-0.1.0.rha
+```
+
+RustHost shows who made it, what it may do and which plugins it uses, and asks. Until you agree, your site stays as it is. Later versions go in with `app update`. `app remove` takes the application away and keeps its data. More in the [operations reference](docs/operations.md#packages).
+
+### From a folder
+
+You can also put the application's files into `site/` yourself, without the starter page `index.html`. Nothing there runs until you say so:
 
 ```sh
 ./rusthost-engine app approve
 ```
 
-This shows who made it, what it may do and which plugins it uses, and asks. **Until then the folder is an ordinary static site, and every file in it is public.** Approve it before you start RustHost, or before you put anything secret there. More in the [operations reference](docs/operations.md#applications).
+**Until then the folder is an ordinary static site, and every file in it is public.** Approve it before you start RustHost, or before you put anything secret there. More in the [operations reference](docs/operations.md#applications).
 
 ## Troubleshoot
 

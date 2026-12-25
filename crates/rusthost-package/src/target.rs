@@ -79,3 +79,31 @@ fn detect(header: &[u8]) -> Option<(&'static str, &'static str)> {
     }
     None
 }
+
+/// Whether a file of `size` bytes that starts with `header` is a program for
+/// some operating system, whatever its processor.
+pub fn is_program(header: &[u8], size: u64) -> bool {
+    match header.get(..4) {
+        Some(
+            b"\x7fELF" | b"\xfe\xed\xfa\xce" | b"\xfe\xed\xfa\xcf" | b"\xce\xfa\xed\xfe"
+            | b"\xcf\xfa\xed\xfe" | b"\xca\xfe\xba\xbf",
+        ) => return true,
+        // Java classes begin like a program for several processors. Their
+        // version, at least 45, is where a program has a small number of parts.
+        Some(b"\xca\xfe\xba\xbe") => {
+            return matches!(header.get(4..8), Some([0, 0, 0, parts]) if *parts < 45);
+        }
+        _ => {}
+    }
+    if !header.starts_with(b"MZ") {
+        return false;
+    }
+    let Some(start) = u32_at(header, 0x3c) else {
+        return false;
+    };
+    usize::try_from(start)
+        .ok()
+        .and_then(|start| header.get(start..)?.get(..4))
+        // Text has no such offset inside a file of this size.
+        .map_or_else(|| u64::from(start) < size, |found| found == b"PE\0\0")
+}

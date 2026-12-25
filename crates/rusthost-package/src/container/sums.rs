@@ -100,7 +100,10 @@ impl Sums {
 
     /// Accept only the text [`Self::render`] writes, so one set of files has
     /// exactly one digest.
-    pub(super) fn parse(bytes: &[u8]) -> Result<Self, Problems> {
+    ///
+    /// # Errors
+    /// Fails for any other text.
+    pub fn parse(bytes: &[u8]) -> Result<Self, Problems> {
         let invalid = |message: &str| Problems::one("sums-invalid", SUMS, message);
         let text = str::from_utf8(bytes).map_err(|_error| invalid("must be plain text"))?;
         let mut sums = Self::default();

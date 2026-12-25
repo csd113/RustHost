@@ -1,0 +1,461 @@
+//! Replacing what runs: the steps from a checked application to a running one,
+//! and back after a failure or a crash.
+//!
+//! Replacing `runtime/app/deployment.toml` is the commit point. Everything
+//! before it can be undone, also at the next start.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use rusthost_package::app::AppFolder;
+
+use super::{
+    App, Mode, Parts, Started,
+    activate::{Host, Ready},
+    data::AppData,
+    database::{self, Link, migrations, snapshot},
+    limits::AppLimit,
+    record::{Approved, DataStep, Deployment, Journal, OldCode, SiteStep, State},
+    site_folder::{self, Places},
+    views::SetAside,
+};
+use crate::{
+    config::package::Effective,
+    plugins::{
+        endpoint::random_name,
+        failure::{CONFLICT, CallError, Result, code, failed, refuse},
+        install::blocking,
+        plugin::lock,
+        remove_dir,
+    },
+    storage::{files, free_space, layout, private_dir::restrict_to_owner},
+};
+
+/// How long open requests may finish before a changed application replaces the
+/// running one. Provisional.
+pub(super) const DRAIN: Duration = Duration::from_secs(5);
+
+impl Host {
+    fn runtime(&self) -> PathBuf {
+        layout::app_runtime(self.data_dir())
+    }
+
+    fn rollback(&self) -> PathBuf {
+        self.runtime().join("rollback")
+    }
+
+    /// Call `work` with the folders that code moves between.
+    fn with_places<T>(&self, work: impl FnOnce(&Places<'_>) -> T) -> T {
+        work(&Places {
+            site: &self.site_root(),
+            runtime: &self.runtime(),
+        })
+    }
+
+    /// Replace whatever runs, and return the operator's files that were in the
+    /// old code. After a failure, an application whose code was replaced runs
+    /// as before; another one is unavailable.
+    pub(super) async fn switch(self: &Arc<Self>, ready: Ready) -> Result<Option<SetAside>> {
+        self.close(DRAIN).await;
+        let host = Arc::clone(self);
+        let is_replaced = ready.staged.is_some();
+        let approved = ready.approved.clone();
+        let started = blocking(move || {
+            let started = host.start(ready);
+            started.inspect_err(|error| {
+                if !is_replaced {
+                    host.fail(error, Some(approved));
+                }
+            })
+        });
+        let ((app, waiting), aside) = match started.await {
+            Err(error) if is_replaced => return Err(self.resume_previous(error).await),
+            started => started?,
+        };
+        if self.is_stopping.load(Ordering::SeqCst) {
+            // The next start of RustHost starts it again.
+            app.stop(Duration::ZERO).await;
+            return Ok(aside);
+        }
+        *lock(&self.problem) = None;
+        self.gate.send_replace(Mode::Active(Arc::clone(&app)));
+        if self.engine.environment.run_services {
+            app.run(waiting);
+        }
+        log::info!("The application is active");
+        Ok(aside)
+    }
+
+    /// After a failed replacement: serve what was there before.
+    pub(super) async fn resume_previous(self: &Arc<Self>, mut error: CallError) -> CallError {
+        log::error!("The change of the application failed: {}", error.message);
+        let outcome = if self.records.is_static() {
+            self.gate.send_replace(Mode::Static);
+            "the site is as before"
+        } else {
+            // Not another replacement, so this does not go on forever.
+            match Box::pin(self.start_approved()).await {
+                Ok(()) => "the previous version runs again",
+                Err(problem) => {
+                    self.fail(&problem, None);
+                    "the previous version could not be started again; the status says why"
+                }
+            }
+        };
+        error.message = format!("{}; {outcome}", error.message);
+        error
+    }
+
+    /// Refuse visitors and stop the application, if one runs.
+    pub(super) async fn close(&self, patience: Duration) {
+        let before = self.gate.send_replace(Mode::Closed);
+        if let Mode::Active(app) = before {
+            app.stop(patience).await;
+        }
+    }
+
+    /// Remember that it does not run. The next start tries again with what was
+    /// `approved` now, or before.
+    pub(super) fn fail(&self, error: &CallError, approved: Option<Approved>) {
+        log::error!("The application is unavailable: {}", error.message);
+        *lock(&self.problem) = Some(error.message.clone());
+        self.gate.send_replace(Mode::Closed);
+        let save = || {
+            let deployment = self.records.load();
+            if let Some(journal) = self.records.journal()?
+                && journal.site.is_none()
+                && matches!(&deployment, Ok(found) if journal.is_committed(found.as_ref()))
+            {
+                // That activation succeeded. With another record, it would be
+                // undone later, with everything stored since.
+                self.records.clear_journal()?;
+            }
+            let app = match approved {
+                Some(app) => Some(app),
+                None => deployment?.and_then(|deployment| deployment.app),
+            };
+            let Some(app) = app else {
+                return Ok(());
+            };
+            self.records.save(&Deployment {
+                state: State::Unavailable,
+                app: Some(app),
+            })
+        };
+        let saved: Result<()> = save();
+        if let Err(error) = saved {
+            log::error!("{}", error.message);
+        }
+    }
+
+    /// From a checked application to a running one. Blocking.
+    fn start(&self, ready: Ready) -> Result<(Started, Option<SetAside>)> {
+        // An undo that failed left the only copy of the data in the rollback
+        // folder, which the next steps would replace.
+        self.recover()?;
+        let mut approved = ready.approved.clone();
+        approved.schema = u32::try_from(ready.folder.migrations.len()).unwrap_or(u32::MAX);
+        let new = Deployment {
+            state: State::Active,
+            app: Some(approved),
+        };
+        let mut journal = None;
+        let result = self.change(ready, &new, &mut journal).and_then(|started| {
+            // A damaged record is replaced as well.
+            let is_saved = || matches!(self.records.load(), Ok(Some(found)) if found == new);
+            if !is_saved()
+                && let Err(error) = self.records.save(&new)
+                // It is in place, although the system could not promise that it
+                // lasts. Undoing the rest would contradict it.
+                && !is_saved()
+            {
+                return Err(error);
+            }
+            Ok(started)
+        });
+        match (result, journal) {
+            (result, None) => result.map(|started| (started, None)),
+            (Ok(started), Some(journal)) => Ok((started, self.finish_or_warn(&journal))),
+            (Err(error), Some(journal)) => {
+                self.undo(&journal)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Everything before the commit point. `journal` is set as soon as something
+    /// has to be undone after a failure.
+    fn change(
+        &self,
+        ready: Ready,
+        new: &Deployment,
+        journal: &mut Option<Journal>,
+    ) -> Result<Started> {
+        let Ready {
+            mut folder,
+            approved: _,
+            mut site,
+            values,
+            program,
+            staged,
+        } = ready;
+        let approved = new
+            .app
+            .clone()
+            .ok_or_else(|| refuse(code::INTERNAL, "there is nothing to start"))?;
+        let data = self.data(&approved.id);
+        let mut link = None;
+        let had_database = if program.is_some() {
+            let exists = database::file(&data.folder)
+                .try_exists()
+                .map_err(failed("The database could not be found"))?;
+            if exists {
+                let open = open_database(&data, &values)?;
+                let pending = migrations::pending(&open, &folder.migrations).map_err(unusable)?;
+                // Dropping the only connection closes the database cleanly.
+                link = pending.is_empty().then_some(open);
+            }
+            link.is_none().then_some(exists)
+        } else {
+            None
+        };
+        if had_database.is_some() || staged.is_some() {
+            if staged.is_none() {
+                // Not active in between, so that a crash cannot look like success.
+                self.records.save(&Deployment {
+                    state: State::Unavailable,
+                    app: new.app.clone(),
+                })?;
+            }
+            let entry = Journal {
+                data: Some(DataStep {
+                    id: approved.id.clone(),
+                    owner: data.owner()?,
+                    had_database,
+                }),
+                site: staged.as_ref().map(|staged| staged.step.clone()),
+                new: Some(new.clone()),
+            };
+            self.begin(&entry)?;
+            *journal = Some(entry);
+        }
+        data.claim(&approved.version, approved.publisher())?;
+        if let Some(exists) = had_database {
+            if exists {
+                snapshot::take(&data.folder, &self.rollback()).map_err(failed(
+                    "The database could not be copied before its migration",
+                ))?;
+            }
+            let open = open_database(&data, &values)?;
+            let pending = migrations::pending(&open, &folder.migrations).map_err(unusable)?;
+            migrations::apply(&open, pending).map_err(unusable)?;
+            link = Some(open);
+        }
+        if let Some(staged) = &staged {
+            self.with_places(|places| places.replace(&staged.code, &staged.step))
+                .map_err(failed("The site folder could not be replaced"))?;
+            folder = folder.moved_to(&self.site_root());
+            site = self.snapshot_site(&folder)?;
+        }
+        let parts = Parts {
+            approved,
+            folder,
+            site,
+            values,
+            plugins: Arc::clone(&self.engine),
+            handler: program.zip(link),
+        };
+        App::start(parts, &data.folder)
+    }
+
+    /// Prepare the rollback folder and write the journal.
+    fn begin(&self, journal: &Journal) -> Result<()> {
+        if self.records.journal()?.is_some() {
+            return Err(refuse(
+                CONFLICT,
+                "files of the operator from the last change are still in runtime/app/rollback, \
+                 and could not be moved to runtime/app/removed; the log says why",
+            ));
+        }
+        let rollback = self.rollback();
+        remove_dir(&rollback)
+            .and_then(|()| files::create_dir_all(&rollback))
+            .and_then(|()| restrict_to_owner(&rollback))
+            .map_err(failed("The rollback folder could not be prepared"))?;
+        self.records.save_journal(journal)
+    }
+
+    /// Whether the database of `id` can be used with these migrations. Nothing
+    /// is changed. Returns how many of them are new.
+    ///
+    /// # Errors
+    /// Fails for a newer or different database, and if there is no room for the
+    /// copy that a migration needs.
+    pub(super) fn check_database(&self, folder: &AppFolder, data: &AppData) -> Result<usize> {
+        if folder.module.is_none() {
+            return Ok(0);
+        }
+        let exists = database::file(&data.folder)
+            .try_exists()
+            .map_err(failed("The database could not be found"))?;
+        if !exists {
+            return Ok(folder.migrations.len());
+        }
+        let link = database::open_writer(&data.folder, AppLimit::MaxDatabase.default())?;
+        let count = migrations::pending(&link, &folder.migrations)
+            .map_err(unusable)?
+            .len();
+        drop(link);
+        if count > 0 {
+            self.check_space(&data.folder)?;
+        }
+        Ok(count)
+    }
+
+    /// Whether the copy of the database for the rollback has room. It can still
+    /// fail if the disk is not known, or fills up meanwhile.
+    fn check_space(&self, folder: &Path) -> Result<()> {
+        let needed = std::fs::metadata(database::file(folder))
+            .map_err(failed("The database could not be read"))?
+            .len();
+        self.check_room(needed, "a migration first copies the database, which needs")
+    }
+
+    /// Whether `needed` bytes fit on the disk of `runtime/`.
+    pub(super) fn check_room(&self, needed: u64, what: &str) -> Result<()> {
+        const MIB: u64 = 1024 * 1024;
+        let runtime = self.runtime();
+        // The folder may not exist yet.
+        let folder = runtime.ancestors().find(|folder| folder.is_dir());
+        match folder.and_then(free_space::available) {
+            Some(free) if free < needed => Err(refuse(
+                code::LIMIT_EXCEEDED,
+                format!(
+                    "{what} {} MiB, but the disk has only {} MiB free; nothing was changed",
+                    needed.div_ceil(MIB),
+                    free / MIB
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The change is recorded, so what could undo it can go. The operator's own
+    /// files are moved first.
+    fn finish(&self, journal: &Journal) -> Result<Option<SetAside>> {
+        let mut aside = None;
+        if let Some(step) = &journal.site {
+            let files = self
+                .with_places(|places| places.set_aside(step))
+                .map_err(failed(
+                    "Files of the operator could not be moved out of runtime/app/rollback",
+                ))?;
+            if !files.is_empty() {
+                let folder = format!("runtime/app/removed/{}", step.aside);
+                log::warn!("Files that were added or changed by hand are now in {folder}");
+                aside = Some(SetAside { folder, files });
+            }
+        }
+        self.records.clear_journal()?;
+        if let Err(error) = remove_dir(&self.rollback()) {
+            log::warn!("The rollback copy could not be deleted: {error}");
+        }
+        Ok(aside)
+    }
+
+    fn finish_or_warn(&self, journal: &Journal) -> Option<SetAside> {
+        self.finish(journal).unwrap_or_else(|error| {
+            log::error!("{}", error.message);
+            None
+        })
+    }
+
+    /// Bring back the database and the code from before a change.
+    fn undo(&self, journal: &Journal) -> Result<()> {
+        if let Some(step) = &journal.data {
+            let data = self.data(&step.id);
+            if let Some(had_database) = step.had_database {
+                snapshot::restore(&data.folder, &self.rollback(), had_database)
+                    .map_err(failed("The database from before could not be restored"))?;
+            }
+            // Code that was not replaced still wants this folder.
+            if journal.site.is_some() && data.folder.is_dir() {
+                data.restore_owner(step.owner.as_deref())?;
+            }
+        }
+        if let Some(step) = &journal.site {
+            self.with_places(|places| places.restore(step))
+                .map_err(failed("The site folder from before could not be restored"))?;
+        }
+        self.records.clear_journal()?;
+        remove_dir(&self.rollback()).map_err(failed("The rollback copy could not be deleted"))
+    }
+
+    /// Complete or undo what a crash interrupted.
+    pub(super) fn recover(&self) -> Result<()> {
+        let Some(journal) = self.records.journal()? else {
+            return Ok(());
+        };
+        if journal.is_committed(self.records.load()?.as_ref()) {
+            self.finish_or_warn(&journal);
+            return Ok(());
+        }
+        log::warn!("An interrupted change of the application is undone");
+        self.undo(&journal)
+    }
+
+    /// Take the code of `app` out of `site/` and put the placeholder there. The
+    /// application is stopped. Blocking.
+    pub(super) fn remove_code(&self, app: &Approved) -> Result<Option<SetAside>> {
+        self.recover()?;
+        let staging = self.staging_folder()?;
+        let code = staging.path().join("site");
+        site_folder::check_movable(&self.site_root(), staging.path())
+            .map_err(|problem| refuse(code::UNAVAILABLE, problem))?;
+        site_folder::create_placeholder(&code)
+            .map_err(failed("The placeholder page could not be written"))?;
+        let step = site_step(Some(app))?;
+        let journal = Journal {
+            data: None,
+            site: Some(step.clone()),
+            new: None,
+        };
+        self.begin(&journal)?;
+        let removed = self
+            .with_places(|places| places.replace(&code, &step))
+            .map_err(failed("The site folder could not be replaced"))
+            .and_then(|()| self.records.clear());
+        match removed {
+            Err(error) if !matches!(self.records.load(), Ok(None)) => {
+                self.undo(&journal)?;
+                Err(error)
+            }
+            _ => self.finish(&journal),
+        }
+    }
+}
+
+/// How the old code in `site/` will be treated when it is replaced.
+pub(super) fn site_step(before: Option<&Approved>) -> Result<SiteStep> {
+    let name = random_name(4).map_err(failed("The change could not be named"))?;
+    let app = before.map_or_else(
+        || "site".to_owned(),
+        |app| format!("{}-{}", app.id, app.version),
+    );
+    Ok(SiteStep {
+        old: OldCode::of(before),
+        aside: format!("{app}-{name}"),
+        dropped: None,
+    })
+}
+
+fn unusable(problem: String) -> CallError {
+    refuse(code::UNAVAILABLE, problem)
+}
+
+fn open_database(data: &AppData, values: &Effective<AppLimit>) -> Result<Link> {
+    database::open_writer(&data.folder, values.limit(AppLimit::MaxDatabase))
+}

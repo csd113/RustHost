@@ -18,10 +18,11 @@ workspace = true
 [features]
 # Manifests, identifiers, units and schemas are always available.
 default = []
-# Reading, checking and unpacking package files and catalogues.
+# Reading, checking and unpacking package files and catalogues, and building
+# unsigned application packages.
 container = ["dep:flate2", "dep:minisign-verify", "dep:ring"]
-# Building and signing. The RustHost server never enables this.
-pack = ["container", "dep:minisign", "dep:time", "dep:zip"]
+# Building plugins and signing. The RustHost server never enables this.
+pack = ["container", "dep:minisign", "dep:time"]
 
 [[bin]]
 name = "rusthost-pack"
@@ -39,12 +40,10 @@ serde_json      = "1.0.157"
 thiserror       = "2.0.21"
 time            = { version = "0.3.55", optional = true, features = ["formatting"] }
 toml            = "1.2.3"
-# Writes archives. The server reads them with its own strict reader, so that the
-# bytes it checks are the bytes it unpacks.
-zip             = { version = "9.10.1", optional = true, default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 minisign = "0.11.0"
+# Writes the archives that must be refused.
 zip      = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [[test]]
@@ -53,4 +52,4 @@ required-features = ["pack"]
 
 [[test]]
 name = "applications"
-required-features = ["container"]
+required-features = ["pack"]

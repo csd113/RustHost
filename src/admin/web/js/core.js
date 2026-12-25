@@ -303,20 +303,20 @@ export async function signOut() {
 }
 
 // `XMLHttpRequest`, because `fetch` does not say how much was sent.
-export async function upload(file, onprogress) {
+export async function upload(file, onprogress, path = "/api/uploads") {
   // Any request finds out whether the sign-in still counts. A file is sent only
   // once: if its answer is lost, nobody knows whether it arrived.
   await ask("/api/settings");
   const { era } = session;
-  const id = await send(file, onprogress);
+  const id = await send(file, onprogress, path);
   if (era !== session.era) throw signedOut();
   return id;
 }
 
-function send(file, onprogress) {
+function send(file, onprogress, path) {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
-    request.open("POST", "/api/uploads");
+    request.open("POST", path);
     request.setRequestHeader("X-RustHost-Token", session.token);
     request.setRequestHeader("Content-Type", "application/octet-stream");
     request.upload.onprogress = (event) => event.lengthComputable && onprogress(event.loaded / event.total);
@@ -330,6 +330,31 @@ function send(file, onprogress) {
     };
     request.send(file);
   });
+}
+
+// A file that was built on the server, as a `Blob`. It comes in parts, so that no
+// answer is large and the progress is real.
+export async function download(id, size, onprogress) {
+  const { era } = session;
+  const parts = [];
+  let received = 0;
+  while (received < size) {
+    let response;
+    try {
+      response = await fetch(`/api/downloads/${id}/${parts.length}`, { headers: { "X-RustHost-Token": session.token }, credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(WRITE_TIMEOUT) });
+      if (!response.ok) read(response.status, await response.text());
+      parts.push(await response.blob());
+    } catch (error) {
+      if (error instanceof Refusal) throw error;
+      throw new Refusal({ code: "offline", message: "The file did not arrive completely. Try again." });
+    }
+    if (era !== session.era) throw signedOut();
+    const { size: more } = parts.at(-1);
+    if (more === 0) throw new Refusal({ code: "unreadable", message: "The file is shorter than expected. Build it again." });
+    received += more;
+    onprogress(received / size);
+  }
+  return new Blob(parts, { type: "application/octet-stream" });
 }
 
 // Which actions this tab watches. After a reload, or if the connection was lost
@@ -374,7 +399,7 @@ export function findOperations() {
 }
 
 // These change nothing, so nobody has to know whether one had begun.
-const LOOKS = ["plugin", "available", "settings", "sources", "usage", "report", "app-settings"];
+const LOOKS = ["plugin", "available", "settings", "sources", "usage", "report", "app-settings", "kept-app-data", "build-folders", "inspect-folder", "inspect-upload", "build-app"];
 const MAX_LOST = 120000;
 const MAX_PAUSE = 10000;
 
@@ -545,6 +570,12 @@ function showDialog(title, content, buttons) {
     }
     return node;
   }));
+  // As in a form. A button that is not ready ignores it.
+  body.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || !event.target.matches("input:not([type=checkbox])")) return;
+    event.preventDefault();
+    foot.lastElementChild.click();
+  });
   dialog.replaceChildren(body, foot);
   // The event of an earlier dialog can arrive after this one has opened.
   const closed = () => {

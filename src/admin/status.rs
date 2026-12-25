@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Admin, access::AdminView, watch::Topic};
 use crate::{
+    app::views::MISSING_FOLDER,
     config::{Config, loader::Origins},
     runtime::{
         address,
@@ -77,10 +78,21 @@ fn warnings(admin: &Admin, status: &RuntimeStatus, account: &AdminView) -> Vec<V
         .and_then(Value::as_str);
     let problem = app.as_ref().and_then(|app| app.get("problem"));
     match app_state {
-        Some("static") if problem.is_some_and(Value::is_string) => warnings.push(warning(
-            "error",
+        Some("static" | "empty") => match problem.and_then(Value::as_str) {
+            Some(MISSING_FOLDER) => warnings.push(warning(
+                "error",
+                "application",
+                "The site folder is missing. Visitors get an error page (503).",
+            )),
+            // A package that could not be installed. The site is as before.
+            Some(problem) => warnings.push(warning("warning", "application", problem)),
+            None => {}
+        },
+        Some("awaiting-approval") => warnings.push(warning(
+            "warning",
             "application",
-            "The site folder is missing. Visitors get an error page (503).",
+            "An application package waits for your approval. The site is as before until you \
+             decide.",
         )),
         Some("unavailable") => warnings.push(warning(
             "error",
@@ -202,6 +214,13 @@ fn add_rows(prefix: &str, values: &Map<String, Value>, origins: &Origins, rows: 
                 "key": name,
                 "value": entries.len(),
                 "unit": "rules",
+                "origin": origins.of(&name),
+            })),
+            // They name folders of this computer.
+            Value::Array(entries) if name == "packages.build_folders" => rows.push(json!({
+                "key": name,
+                "value": entries.len(),
+                "unit": "folders",
                 "origin": origins.of(&name),
             })),
             value => rows.push(json!({

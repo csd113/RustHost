@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::Path};
 use crate::{
     MAX_MANIFEST_BYTES,
     container::{
-        ContainerLimits, Contents,
+        ContainerLimits, Contents, Work,
         sums::{SIGNATURE, SUMS},
     },
     manifest::{PLUGIN_MANIFEST, PluginManifest},
@@ -71,7 +71,7 @@ impl PluginPackage {
         };
         let schemas = read_schemas(&contents, &manifest, &mut problems)?;
         check_programs(&contents, &manifest, &mut problems)?;
-        match contents.verify() {
+        match contents.verify(&mut Work::unwatched()) {
             Err(Error::Invalid(found)) => problems.append(found),
             verified => verified?,
         }
@@ -134,7 +134,7 @@ impl PluginPackage {
     /// # Errors
     /// Fails on any difference from `package.sums` or any I/O error.
     pub fn unpack(&self, folder: &Path) -> Result<(), Error> {
-        self.contents.unpack(folder)?;
+        self.contents.unpack(folder, &mut Work::unwatched())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;

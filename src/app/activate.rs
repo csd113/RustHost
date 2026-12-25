@@ -1,7 +1,6 @@
-//! Previewing, approving, starting, recovering and cancelling an application.
-//!
-//! Replacing `runtime/app/deployment.toml` is the commit point. Everything that
-//! changes the database before it can be undone, also after a crash.
+//! Previewing, approving, resuming and cancelling an application, and its
+//! settings. [`super::switch`] replaces what runs, and [`super::install`] adds
+//! packages.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,7 +13,6 @@ use std::{
 };
 
 use rusthost_package::{
-    Error as PackageError, Version,
     app::AppFolder,
     container::ContainerLimits,
     id::PackageId,
@@ -22,17 +20,20 @@ use rusthost_package::{
     signature::PublisherKey,
 };
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use super::{
-    App, Mode, Parts, Started, budget,
+    App, Mode, budget,
     data::AppData,
-    database::{self, Link, migrations, snapshot},
+    install::{Prepared, Staged},
     limits::AppLimit,
-    record::{Approved, Declaration, Deployment, Journal, PluginGrant, Records, State},
+    record::{Approved, Declaration, Deployment, PluginGrant, Records, State},
     runtime::Program,
+    site_folder::{self, Content},
+    switch::DRAIN,
     views::{
-        AppPlan, AppSummary, AppView, PlannedCapability, PlannedPlugin, PlannedRoute, PlannedTask,
-        SiteState,
+        AppPlan, AppSummary, AppView, MISSING_FOLDER, PlannedCapability, PlannedPlugin,
+        PlannedRoute, PlannedTask, SetAside, SiteState,
     },
 };
 use crate::{
@@ -41,21 +42,15 @@ use crate::{
         endpoint::random_name,
         engine::Engine,
         failure::{
-            CONFLICT, CallError, NOT_FOUND, Result, SETTINGS_INVALID, code, failed,
-            invalid_package, refuse,
+            CONFLICT, NOT_FOUND, Result, SETTINGS_INVALID, code, failed, invalid_package, refuse,
         },
-        install::blocking,
+        install::{Phase, blocking},
         plugin::lock,
-        remove_dir,
         views::{Dependent, plain_text, trust_label},
     },
     site::SiteSnapshot,
-    storage::{files, free_space, layout, private_dir::restrict_to_owner},
+    storage::layout,
 };
-
-/// How long open requests may finish before a changed application replaces the
-/// running one. Provisional.
-const DRAIN: Duration = Duration::from_secs(5);
 
 /// Decides what the listeners serve.
 pub type Gate = Arc<watch::Sender<Mode>>;
@@ -71,32 +66,48 @@ pub fn gate(data_dir: &Path) -> Gate {
 }
 
 /// What the operator was shown.
-struct Shown {
-    plan: String,
-    id: PackageId,
-    version: Version,
+pub(super) struct Shown {
+    pub(super) plan: AppPlan,
     declaration: Declaration,
+    /// `None` for the application that is unpacked in `site/`.
+    pub(super) package: Option<Prepared>,
+}
+
+impl Shown {
+    pub(super) const fn of_package(
+        plan: AppPlan,
+        declaration: Declaration,
+        package: Prepared,
+    ) -> Self {
+        Self {
+            plan,
+            declaration,
+            package: Some(package),
+        }
+    }
 }
 
 /// A checked application that only has to be switched on.
-struct Ready {
-    folder: AppFolder,
-    approved: Approved,
-    site: Arc<SiteSnapshot>,
-    values: Effective<AppLimit>,
-    program: Option<Program>,
+pub(super) struct Ready {
+    pub(super) folder: AppFolder,
+    pub(super) approved: Approved,
+    pub(super) site: Arc<SiteSnapshot>,
+    pub(super) values: Effective<AppLimit>,
+    pub(super) program: Option<Program>,
+    /// New code that takes the place of `site/`.
+    pub(super) staged: Option<Staged>,
 }
 
 /// Everything around the one application of this instance.
 pub struct Host {
-    engine: Arc<Engine>,
-    records: Records,
-    gate: Gate,
-    shown: Mutex<Option<Shown>>,
-    problem: Mutex<Option<String>>,
+    pub(super) engine: Arc<Engine>,
+    pub(super) records: Records,
+    pub(super) gate: Gate,
+    pub(super) shown: Mutex<Option<Shown>>,
+    pub(super) problem: Mutex<Option<String>>,
     /// Held by everything that changes the state.
-    changes: tokio::sync::Mutex<()>,
-    is_stopping: AtomicBool,
+    pub(super) changes: tokio::sync::Mutex<()>,
+    pub(super) is_stopping: AtomicBool,
 }
 
 impl Host {
@@ -112,20 +123,16 @@ impl Host {
         }
     }
 
-    fn data_dir(&self) -> &Path {
+    pub(super) fn data_dir(&self) -> &Path {
         &self.engine.environment.data_dir
     }
 
-    fn site_root(&self) -> PathBuf {
+    pub(super) fn site_root(&self) -> PathBuf {
         layout::site_root(self.data_dir(), &self.engine.environment.config)
     }
 
-    fn data(&self, id: &PackageId) -> AppData {
+    pub(super) fn data(&self, id: &PackageId) -> AppData {
         AppData::new(self.data_dir(), id)
-    }
-
-    fn rollback(&self) -> PathBuf {
-        layout::app_runtime(self.data_dir()).join("rollback")
     }
 
     fn active(&self) -> Option<Arc<App>> {
@@ -136,19 +143,16 @@ impl Host {
     }
 
     /// Read and check the application in `site/`. Blocking.
-    fn inspect(&self) -> Result<AppFolder> {
-        let limits = ContainerLimits {
-            compressed: ContainerLimits::APP.compressed,
-            ..self.engine.environment.config.packages.plugin_limits()
-        };
-        AppFolder::open(&self.site_root(), &limits).map_err(|error| match error {
-            PackageError::Invalid(_) => invalid_package(error),
-            PackageError::Io(error) => failed("The application could not be read")(error),
-        })
+    pub(super) fn inspect(&self) -> Result<AppFolder> {
+        AppFolder::open(&self.site_root(), &self.limits()).map_err(invalid_package)
+    }
+
+    pub(super) fn limits(&self) -> ContainerLimits {
+        self.engine.environment.config.packages.app_limits()
     }
 
     /// The operator's record. Fails if the site is static.
-    fn deployment(&self) -> Result<Deployment> {
+    pub(super) fn deployment(&self) -> Result<Deployment> {
         self.records.load()?.ok_or_else(|| {
             refuse(
                 NOT_FOUND,
@@ -159,11 +163,36 @@ impl Host {
 
     // Preview and approval
 
-    /// Close the site and show what the application in it asks for.
-    pub async fn preview(self: &Arc<Self>) -> Result<AppPlan> {
+    /// Show what an application asks for: the package that waits in a site
+    /// without one, or else the application that is unpacked in the site, which
+    /// is closed for that.
+    pub async fn preview(
+        self: &Arc<Self>,
+        phase: Phase,
+        cancel: &CancellationToken,
+    ) -> Result<AppPlan> {
         let _changes = self.changes.lock().await;
-        let host = Arc::clone(self);
-        blocking(move || host.make_plan()).await
+        let (host, cancel) = (Arc::clone(self), cancel.clone());
+        blocking(move || {
+            if let Some(plan) = host.waiting_plan() {
+                return Ok(plan);
+            }
+            if host.records.is_static() && host.packages_in_site()?.is_some() {
+                return host.prepare_dropped(&phase, &cancel);
+            }
+            host.make_plan()
+        })
+        .await
+    }
+
+    /// The names of the packages in a site that holds nothing else.
+    pub(super) fn packages_in_site(&self) -> Result<Option<Vec<String>>> {
+        let content = site_folder::content(&self.site_root())
+            .map_err(failed("The site folder could not be read"))?;
+        Ok(match content {
+            Content::Packages(names) => Some(names),
+            Content::Empty | Content::Other => None,
+        })
     }
 
     fn make_plan(&self) -> Result<AppPlan> {
@@ -186,11 +215,26 @@ impl Host {
         }
         self.recover()?;
         let folder = self.inspect()?;
+        let before = self.records.load()?.and_then(|record| record.app);
+        let before = before.filter(|app| app.id == folder.manifest.id);
+        // The code of a package can be approved again where it is.
+        let publisher = before.as_ref().and_then(Approved::publisher);
+        self.data(&folder.manifest.id).check_owner(publisher)?;
+        let plan = self.plan_of(&folder, before.as_ref())?;
+        *lock(&self.shown) = Some(Shown {
+            plan: plan.clone(),
+            declaration: Declaration::of(&folder.manifest),
+            package: None,
+        });
+        Ok(plan)
+    }
+
+    /// Describe an application. `before` is the installed one that it replaces.
+    pub(super) fn plan_of(&self, folder: &AppFolder, before: Option<&Approved>) -> Result<AppPlan> {
         let manifest = &folder.manifest;
         let data = self.data(&manifest.id);
-        data.check_owner()?;
         let mut problems = Vec::new();
-        let settings = data.settings()?.problems(&folder, &data.secrets()?);
+        let settings = data.settings()?.problems(folder, &data.secrets()?);
         problems.extend(
             settings
                 .iter()
@@ -199,7 +243,13 @@ impl Host {
         let plugins: Vec<PlannedPlugin> = manifest
             .plugins
             .iter()
-            .map(|need| self.planned_plugin(need))
+            .map(|need| PlannedPlugin {
+                declined: before.is_some_and(|before| {
+                    before.declaration.plugins.contains_key(&need.id)
+                        && !before.plugins.contains_key(&need.id)
+                }),
+                ..self.planned_plugin(need)
+            })
             .collect();
         problems.extend(
             plugins
@@ -210,7 +260,7 @@ impl Host {
                     Some(format!("plugin {}: {problem}", need.id))
                 }),
         );
-        let plan = AppPlan {
+        Ok(AppPlan {
             plan: random_name(8).map_err(failed("The preview could not be named"))?,
             id: manifest.id.clone(),
             name: plain_text(&manifest.name),
@@ -225,6 +275,13 @@ impl Host {
                     capability: request.capability,
                     required: request.required,
                     reason: plain_text(&request.reason),
+                    declined: before.is_some_and(|before| {
+                        before
+                            .declaration
+                            .capabilities
+                            .contains(&request.capability)
+                            && !before.capabilities.contains(&request.capability)
+                    }),
                 })
                 .collect(),
             plugins,
@@ -249,14 +306,8 @@ impl Host {
             schema: manifest.schema.unwrap_or(0),
             keeps_data: data.exists(),
             problems,
-        };
-        *lock(&self.shown) = Some(Shown {
-            plan: plan.plan.clone(),
-            id: manifest.id.clone(),
-            version: manifest.version.clone(),
-            declaration: Declaration::of(manifest),
-        });
-        Ok(plan)
+            package: None,
+        })
     }
 
     fn planned_plugin(&self, need: &PluginDependency) -> PlannedPlugin {
@@ -279,6 +330,7 @@ impl Host {
             needs: need.version.to_string(),
             required: need.required,
             reason: plain_text(&need.reason),
+            declined: false,
             operations: operations.collect(),
             trust: entry.as_ref().map(|entry| {
                 let publisher = entry.record.publisher.as_ref();
@@ -309,26 +361,45 @@ impl Host {
     }
 
     /// Approve what the preview `plan` showed, except the optional items named
-    /// in `without`, and start the application.
-    pub async fn approve(self: &Arc<Self>, plan: &str, without: &[String]) -> Result<()> {
+    /// in `without`, and start the application. Returns the operator's files
+    /// that were in the code from before.
+    pub async fn approve(
+        self: &Arc<Self>,
+        plan: &str,
+        without: &[String],
+        phase: Phase,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SetAside>> {
         let _changes = self.changes.lock().await;
-        let shown = lock(&self.shown)
-            .take_if(|shown| shown.plan == plan)
+        self.discard_old();
+        let mut shown = lock(&self.shown)
+            .take_if(|shown| shown.plan.plan == plan)
             .ok_or_else(|| refuse(CONFLICT, "this preview is out of date; ask for a new one"))?;
         let without: BTreeSet<String> = without.iter().cloned().collect();
+        if let Some(package) = shown.package.take() {
+            return self
+                .approve_package(shown, package, without, &phase, cancel)
+                .await;
+        }
+        phase("Checking the application".to_owned(), None);
         let host = Arc::clone(self);
         let (folder, approved) = blocking(move || {
             let folder = host.inspect()?;
-            let approved = host.approval(&folder, &shown, &without)?;
+            let mut approved = host.approval(&folder, &shown, &without)?;
+            let before = host.records.load()?.and_then(|record| record.app);
+            approved.package = before
+                .filter(|before| before.id == approved.id)
+                .and_then(|before| before.package);
             Ok((folder, approved))
         })
         .await?;
         // Whatever fails up to here leaves everything as it was.
         let ready = self.prepare(folder, approved).await?;
+        phase("Starting the application".to_owned(), None);
         self.switch(ready).await
     }
 
-    fn approval(
+    pub(super) fn approval(
         &self,
         folder: &AppFolder,
         shown: &Shown,
@@ -336,8 +407,8 @@ impl Host {
     ) -> Result<Approved> {
         let manifest = &folder.manifest;
         let declaration = Declaration::of(manifest);
-        if manifest.id != shown.id
-            || manifest.version != shown.version
+        if manifest.id != shown.plan.id
+            || manifest.version != shown.plan.version
             || declaration != shown.declaration
         {
             return Err(refuse(
@@ -382,6 +453,7 @@ impl Host {
             id: manifest.id.clone(),
             version: manifest.version.clone(),
             schema: 0,
+            package: None,
             capabilities,
             plugins,
             declaration,
@@ -429,7 +501,7 @@ impl Host {
         Ok(())
     }
 
-    fn snapshot_site(&self, folder: &AppFolder) -> Result<Arc<SiteSnapshot>> {
+    pub(super) fn snapshot_site(&self, folder: &AppFolder) -> Result<Arc<SiteSnapshot>> {
         SiteSnapshot::of_app(
             &folder.public_root(),
             &folder.manifest.public,
@@ -438,25 +510,48 @@ impl Host {
         .map_err(failed("The public files cannot be used"))
     }
 
-    /// Check everything that can be checked without changing anything.
-    async fn prepare(self: &Arc<Self>, folder: AppFolder, approved: Approved) -> Result<Ready> {
+    /// Check everything that can be checked without changing anything. The data
+    /// folder has to belong to the publisher of the approved application, unless
+    /// [`super::install`] has looked at it.
+    pub(super) async fn prepare(
+        self: &Arc<Self>,
+        folder: AppFolder,
+        approved: Approved,
+    ) -> Result<Ready> {
+        self.prepare_with(folder, approved, None).await
+    }
+
+    pub(super) async fn prepare_with(
+        self: &Arc<Self>,
+        folder: AppFolder,
+        approved: Approved,
+        staged: Option<Staged>,
+    ) -> Result<Ready> {
         let host = Arc::clone(self);
         let ready = blocking(move || {
             host.check_approval(&folder, &approved)?;
-            let values = host.data(&approved.id).values(&folder)?;
+            let data = host.data(&approved.id);
+            if staged.is_none() {
+                data.check_owner(approved.publisher())?;
+            }
+            let values = data.values(&folder)?;
             let site = host.snapshot_site(&folder)?;
-            let cache = layout::app_runtime(host.data_dir()).join("cache");
-            let program = folder
-                .module
-                .as_ref()
-                .map(|module| Program::compile(module, !folder.manifest.tasks.is_empty(), &cache))
-                .transpose()?;
+            let program = host.compile(&folder)?;
+            // Before the running version is stopped.
+            match host.check_database(&folder, &data) {
+                // Unpacked code was changed where it is, so its old version
+                // cannot go on: the activation finds this again and closes the
+                // site.
+                Err(error) if staged.is_none() && error.code == code::UNAVAILABLE => {}
+                checked => drop(checked?),
+            }
             Ok(Ready {
                 folder,
                 approved,
                 site,
                 values,
                 program,
+                staged,
             })
         })
         .await?;
@@ -474,241 +569,27 @@ impl Host {
         Ok(ready)
     }
 
-    /// Replace whatever runs. A failure leaves the application unavailable.
-    async fn switch(self: &Arc<Self>, ready: Ready) -> Result<()> {
-        self.close(DRAIN).await;
-        let host = Arc::clone(self);
-        let approved = ready.approved.clone();
-        let started = blocking(move || {
-            let started = host.start(ready);
-            started.inspect_err(|error| host.fail(error, Some(approved)))
-        });
-        let (app, waiting) = started.await?;
-        if self.is_stopping.load(Ordering::SeqCst) {
-            // The next start of RustHost starts it again.
-            app.stop(Duration::ZERO).await;
-            return Ok(());
-        }
-        *lock(&self.problem) = None;
-        self.gate.send_replace(Mode::Active(Arc::clone(&app)));
-        if self.engine.environment.run_services {
-            app.run(waiting);
-        }
-        log::info!("The application is active");
-        Ok(())
+    /// Compile the handler and check what it imports and exports. No code of it
+    /// runs.
+    pub(super) fn compile(&self, folder: &AppFolder) -> Result<Option<Program>> {
+        let cache = layout::app_runtime(self.data_dir()).join("cache");
+        let has_tasks = !folder.manifest.tasks.is_empty();
+        let module = folder.module.as_ref();
+        module
+            .map(|module| Program::compile(module, has_tasks, Some(&cache)))
+            .transpose()
     }
 
-    /// Refuse visitors and stop the application, if one runs.
-    async fn close(&self, patience: Duration) {
-        let before = self.gate.send_replace(Mode::Closed);
-        if let Mode::Active(app) = before {
-            app.stop(patience).await;
-        }
-    }
-
-    /// Remember that it does not run. The next start tries again with what was
-    /// `approved` now, or before.
-    fn fail(&self, error: &CallError, approved: Option<Approved>) {
-        log::error!("The application is unavailable: {}", error.message);
-        *lock(&self.problem) = Some(error.message.clone());
-        self.gate.send_replace(Mode::Closed);
-        let save = || {
-            let deployment = self.records.load();
-            if let Some(journal) = self.records.journal()?
-                && matches!(&deployment, Ok(Some(found)) if *found == journal.new)
-            {
-                // That activation succeeded. With another record, it would be
-                // undone later, with everything stored since.
-                self.records.clear_journal()?;
-            }
-            let app = match approved {
-                Some(app) => Some(app),
-                None => deployment?.and_then(|deployment| deployment.app),
-            };
-            let Some(app) = app else {
-                return Ok(());
-            };
-            self.records.save(&Deployment {
-                state: State::Unavailable,
-                app: Some(app),
-            })
-        };
-        let saved: Result<()> = save();
-        if let Err(error) = saved {
-            log::error!("{}", error.message);
-        }
-    }
-
-    /// From a checked application to a running one. Blocking.
-    fn start(&self, ready: Ready) -> Result<Started> {
-        let Ready {
-            folder,
-            mut approved,
-            site,
-            values,
-            program,
-        } = ready;
-        // An undo that failed left the only copy of the data in the rollback
-        // folder, which the next steps would replace.
-        self.recover()?;
-        let data = self.data(&approved.id);
-        data.claim(&approved.version)?;
-        approved.schema = u32::try_from(folder.migrations.len()).unwrap_or(u32::MAX);
-        let new = Deployment {
-            state: State::Active,
-            app: Some(approved.clone()),
-        };
-        let mut journal = None;
-        let result = self
-            .open_database(
-                &folder,
-                &data,
-                &values,
-                &new,
-                program.is_some(),
-                &mut journal,
-            )
-            .and_then(|link| {
-                let parts = Parts {
-                    approved,
-                    folder,
-                    site,
-                    values,
-                    plugins: Arc::clone(&self.engine),
-                    handler: program.zip(link),
-                };
-                App::start(parts, &data.folder)
-            })
-            .and_then(|started| {
-                // A damaged record is replaced as well.
-                if !matches!(self.records.load(), Ok(Some(found)) if found == new) {
-                    self.records.save(&new)?;
-                }
-                Ok(started)
-            });
-        match (&result, &journal) {
-            (_, None) => {}
-            (Ok(_), Some(_)) => self.finish(),
-            (Err(_), Some(journal)) => self.undo(journal)?,
-        }
-        result
-    }
-
-    /// Open the database and apply what is new. `journal` is set as soon as
-    /// something has to be undone after a failure.
-    fn open_database(
-        &self,
-        folder: &AppFolder,
-        data: &AppData,
-        values: &Effective<AppLimit>,
-        new: &Deployment,
-        has_handler: bool,
-        journal: &mut Option<Journal>,
-    ) -> Result<Option<Link>> {
-        if !has_handler {
-            return Ok(None);
-        }
-        let open = || database::open_writer(&data.folder, values.limit(AppLimit::MaxDatabase));
-        let unusable = |problem: String| refuse(code::UNAVAILABLE, problem);
-        let had_database = database::file(&data.folder)
-            .try_exists()
-            .map_err(failed("The database could not be found"))?;
-        if had_database {
-            let link = open()?;
-            let pending = migrations::pending(&link, &folder.migrations).map_err(unusable)?;
-            if pending.is_empty() {
-                return Ok(Some(link));
-            }
-            // Dropping the only connection closes the database cleanly.
-            drop(link);
-            self.check_space(&data.folder)?;
-        }
-        // Not active in between, so that a crash cannot look like success.
-        self.records.save(&Deployment {
-            state: State::Unavailable,
-            app: new.app.clone(),
-        })?;
-        let rollback = self.rollback();
-        remove_dir(&rollback)
-            .and_then(|()| files::create_dir_all(&rollback))
-            .and_then(|()| restrict_to_owner(&rollback))
-            .map_err(failed("The rollback folder could not be prepared"))?;
-        let entry = journal.insert(Journal {
-            had_database,
-            new: new.clone(),
-        });
-        self.records.save_journal(entry)?;
-        if had_database {
-            snapshot::take(&data.folder, &rollback).map_err(failed(
-                "The database could not be copied before its migration",
-            ))?;
-        }
-        let link = open()?;
-        let pending = migrations::pending(&link, &folder.migrations).map_err(unusable)?;
-        migrations::apply(&link, pending).map_err(unusable)?;
-        Ok(Some(link))
-    }
-
-    /// Whether the copy of the database for the rollback has room. It can still
-    /// fail if the disk is not known, or fills up meanwhile.
-    fn check_space(&self, folder: &Path) -> Result<()> {
-        const MIB: u64 = 1024 * 1024;
-        let needed = std::fs::metadata(database::file(folder))
-            .map_err(failed("The database could not be read"))?
-            .len();
-        let rollback = self.rollback();
-        match rollback.parent().and_then(free_space::available) {
-            Some(free) if free < needed => Err(refuse(
-                code::LIMIT_EXCEEDED,
-                format!(
-                    "a migration first copies the database, which needs {} MiB, but the disk has \
-                     only {} MiB free; the database was not changed",
-                    needed.div_ceil(MIB),
-                    free / MIB
-                ),
-            )),
-            _ => Ok(()),
-        }
-    }
-
-    /// The activation is recorded, so what could undo it can go.
-    fn finish(&self) {
-        let done = self.records.clear_journal().and_then(|()| {
-            remove_dir(&self.rollback()).map_err(failed("The rollback copy could not be deleted"))
-        });
-        if let Err(error) = done {
-            log::warn!("{}", error.message);
-        }
-    }
-
-    /// Bring back the database from before an activation.
-    fn undo(&self, journal: &Journal) -> Result<()> {
-        if let Some(app) = &journal.new.app {
-            let folder = self.data(&app.id).folder;
-            snapshot::restore(&folder, &self.rollback(), journal.had_database)
-                .map_err(failed("The database from before could not be restored"))?;
-        }
-        self.records.clear_journal()?;
-        remove_dir(&self.rollback()).map_err(failed("The rollback copy could not be deleted"))
-    }
-
-    /// Complete or undo what a crash interrupted.
-    fn recover(&self) -> Result<()> {
-        let Some(journal) = self.records.journal()? else {
-            return Ok(());
-        };
-        if self.records.load()?.as_ref() == Some(&journal.new) {
-            self.finish();
-            return Ok(());
-        }
-        log::warn!("An interrupted activation is undone");
-        self.undo(&journal)
-    }
-
-    /// Start what was approved. Called once, after the plugins were loaded.
+    /// Start what was approved, or install a package that was dropped into an
+    /// empty site. Called once, after the plugins were loaded.
     pub async fn resume(self: &Arc<Self>) {
         let _changes = self.changes.lock().await;
-        if self.records.is_static() || self.active().is_some() {
+        self.clean_up().await;
+        if self.records.is_static() {
+            self.take_dropped().await;
+            return;
+        }
+        if self.active().is_some() {
             return;
         }
         if let Err(error) = self.start_approved().await {
@@ -716,29 +597,46 @@ impl Host {
         }
     }
 
-    async fn start_approved(self: &Arc<Self>) -> Result<()> {
+    pub(super) async fn start_approved(self: &Arc<Self>) -> Result<()> {
+        enum Found {
+            /// An interrupted installation was undone, or a removal completed.
+            Static,
+            Requested,
+            App(Box<(AppFolder, Approved)>),
+        }
         let host = Arc::clone(self);
         let found = blocking(move || {
             host.recover()?;
-            // A journal alone can remain if the site became static.
             let Some(deployment) = host.records.load()? else {
-                return Err(refuse(
-                    code::UNAVAILABLE,
-                    "the record of the application is missing",
-                ));
+                return if host.records.is_static() {
+                    Ok(Found::Static)
+                } else {
+                    Err(refuse(
+                        code::UNAVAILABLE,
+                        "the last change of the application is not complete; the log says why",
+                    ))
+                };
             };
             let Some(approved) = deployment.app else {
-                return Ok(None);
+                return Ok(Found::Requested);
             };
-            host.inspect().map(|folder| Some((folder, approved)))
+            host.inspect()
+                .map(|folder| Found::App(Box::new((folder, approved))))
         })
         .await?;
-        let Some((folder, approved)) = found else {
-            log::warn!("The site is closed: its application waits for approval");
-            return Ok(());
+        let (folder, approved) = match found {
+            Found::Static => {
+                self.gate.send_replace(Mode::Static);
+                return Ok(());
+            }
+            Found::Requested => {
+                log::warn!("The site is closed: its application waits for approval");
+                return Ok(());
+            }
+            Found::App(found) => *found,
         };
         let ready = self.prepare(folder, approved).await?;
-        self.switch(ready).await
+        self.switch(ready).await.map(drop)
     }
 
     /// Look at the folder, the settings and the plugins again. Only changed
@@ -790,6 +688,10 @@ impl Host {
     pub async fn cancel(self: &Arc<Self>, publish_files: bool) -> Result<()> {
         let _changes = self.changes.lock().await;
         if self.records.is_static() {
+            if let Some(plan) = self.waiting_plan() {
+                self.discard(&plan.plan);
+                return Ok(());
+            }
             return Err(refuse(NOT_FOUND, "this site is static already"));
         }
         let private = private_parts(&self.site_root());
@@ -835,16 +737,29 @@ impl Host {
 
     /// Blocking.
     pub fn view(&self) -> AppView {
+        self.discard_old();
         let root = self.site_root();
+        let mut problem = lock(&self.problem).clone();
         if self.records.is_static() {
+            let is_waiting = lock(&self.shown)
+                .as_ref()
+                .is_some_and(|shown| shown.package.is_some());
+            let state = match site_folder::content(&root) {
+                _ if is_waiting => SiteState::AwaitingApproval,
+                Ok(Content::Empty | Content::Packages(_)) => SiteState::Empty,
+                Ok(Content::Other) | Err(_) => SiteState::Static,
+            };
+            if !root.is_dir() {
+                problem = Some(MISSING_FOLDER.to_owned());
+            }
             return AppView {
-                state: SiteState::Static,
+                state,
                 app: None,
-                problem: (!root.is_dir()).then(|| "the site folder is missing".to_owned()),
+                problem,
                 manifest_in_site: has_manifest(&root).then(|| root.join(APP_MANIFEST)),
+                packages_in_site: site_folder::packages(&root).unwrap_or_default(),
             };
         }
-        let mut problem = lock(&self.problem).clone();
         let deployment = self.records.load().unwrap_or_else(|error| {
             problem.get_or_insert(error.message);
             None
@@ -873,9 +788,15 @@ impl Host {
                     plugins: app.plugins.into_keys().collect(),
                     schema: app.schema,
                     jobs: active.map_or(0, |app| app.jobs.count()),
+                    publisher: app
+                        .package
+                        .as_ref()
+                        .and_then(|package| package.publisher.clone()),
+                    package: app.package.map(|package| package.digest),
                 }),
             problem: problem.filter(|_| state != SiteState::Active),
             manifest_in_site: None,
+            packages_in_site: Vec::new(),
         }
     }
 
@@ -897,8 +818,12 @@ impl Host {
 
     /// The application whose settings can be changed: also before its approval,
     /// which may need some of them.
-    fn configured(&self) -> Result<(AppFolder, AppData)> {
+    fn configured(&self) -> Result<(AppFolder, AppData, Option<PublisherKey>)> {
+        if let Some(waiting) = self.waiting_package()? {
+            return Ok(waiting);
+        }
         let approved = self.deployment()?.app;
+        let publisher = approved.as_ref().and_then(Approved::publisher).cloned();
         let folder = self.inspect()?;
         if let Some(approved) = approved
             && approved.id != folder.manifest.id
@@ -909,13 +834,13 @@ impl Host {
             ));
         }
         let data = self.data(&folder.manifest.id);
-        data.check_owner()?;
-        Ok((folder, data))
+        data.check_owner(publisher.as_ref())?;
+        Ok((folder, data, publisher))
     }
 
     /// Blocking.
     pub fn settings(&self) -> Result<Vec<SettingView>> {
-        let (folder, data) = self.configured()?;
+        let (folder, data, _) = self.configured()?;
         Ok(data.settings()?.views(&folder, &data.secrets()?))
     }
 
@@ -928,7 +853,7 @@ impl Host {
         let _changes = self.changes.lock().await;
         let host = Arc::clone(self);
         blocking(move || {
-            let (folder, data) = host.configured()?;
+            let (folder, data, publisher) = host.configured()?;
             // A damaged file can still be reset as a whole.
             let resets = matches!(changes.first(), Some(SettingChange::ResetAll));
             let mut settings = match data.settings() {
@@ -953,7 +878,7 @@ impl Host {
             if check_only {
                 return Ok(());
             }
-            data.claim(&folder.manifest.version)?;
+            data.claim(&folder.manifest.version, publisher.as_ref())?;
             data.save_settings(&folder, &settings)
         })
         .await?;
@@ -968,7 +893,7 @@ impl Host {
         let _changes = self.changes.lock().await;
         let host = Arc::clone(self);
         blocking(move || {
-            let (folder, data) = host.configured()?;
+            let (folder, data, publisher) = host.configured()?;
             if !is_secret(&folder, &name) {
                 return Err(refuse(
                     SETTINGS_INVALID,
@@ -983,7 +908,7 @@ impl Host {
                 Some(value) => drop(secrets.insert(name, value)),
                 None => drop(secrets.remove(&name)),
             }
-            data.claim(&folder.manifest.version)?;
+            data.claim(&folder.manifest.version, publisher.as_ref())?;
             data.save_secrets(&secrets)
         })
         .await?;
@@ -1001,7 +926,7 @@ impl Host {
 
 /// Whether the folder has a manifest with exactly this name, also where the
 /// filesystem ignores the case.
-fn has_manifest(root: &Path) -> bool {
+pub(super) fn has_manifest(root: &Path) -> bool {
     std::fs::read_dir(root).is_ok_and(|entries| {
         entries
             .flatten()

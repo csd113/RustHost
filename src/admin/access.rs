@@ -10,10 +10,10 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use rusthost_package::container::sums::sha256;
+use rusthost_package::{container::sums::sha256, id::PackageId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -48,6 +48,27 @@ const MAX_AGE_SECS: u64 = 12 * 60 * 60;
 const MAX_IDLE_SECS: u64 = 60 * 60;
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_SESSIONS: usize = 16;
+/// How long a confirmed password allows the one action it was given for.
+const APPROVAL_AGE: Duration = Duration::from_mins(2);
+const MAX_APPROVALS: usize = 16;
+
+/// An action that needs the password again, also from somebody who is signed in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "app", rename_all = "kebab-case")]
+pub enum Protected {
+    RemoveApp(PackageId),
+    DeleteAppData(PackageId),
+}
+
+/// The password was given for one action, once.
+struct Approval {
+    /// Hash of the token.
+    key: String,
+    action: Protected,
+    /// The session that asked. `None` on this computer itself.
+    session: Option<String>,
+    created: Instant,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,6 +119,7 @@ struct State {
     generation: u64,
     /// By hash of the cookie.
     sessions: HashMap<String, Session>,
+    approvals: Vec<Approval>,
 }
 
 /// A new session. It has no `Debug` form.
@@ -163,6 +185,10 @@ fn session_key(cookie: &str) -> String {
     sha256(format!("admin:{cookie}").as_bytes())
 }
 
+fn approval_key(token: &str) -> String {
+    sha256(format!("approval:{token}").as_bytes())
+}
+
 /// Compare hashes, so that the time says nothing about the text.
 fn is_same(left: &str, right: &str) -> bool {
     sha256(left.as_bytes()) == sha256(right.as_bytes())
@@ -220,6 +246,7 @@ impl Access {
                 login: read(&folder),
                 generation: 0,
                 sessions: HashMap::new(),
+                approvals: Vec::new(),
             }),
             folder,
             passwords: Passwords::default(),
@@ -290,8 +317,8 @@ impl Access {
     }
 
     /// Count an attempt, successful or not.
-    fn count_attempt(&self, peer: IpAddr) -> Result<()> {
-        let key = self.addresses.key(Some(peer));
+    fn count_attempt(&self, peer: Option<IpAddr>) -> Result<()> {
+        let key = self.addresses.key(peer);
         if self
             .attempts
             .allow(ATTEMPT, key, MAX_ATTEMPTS, ATTEMPT_WINDOW)
@@ -333,7 +360,7 @@ impl Access {
         username: &str,
         password: String,
     ) -> Result<SignedIn> {
-        self.count_attempt(peer)?;
+        self.count_attempt(Some(peer))?;
         let (login, generation) = {
             let state = lock(&self.state);
             (state.login.clone(), state.generation)
@@ -382,7 +409,93 @@ impl Access {
     }
 
     pub fn sign_out(&self, cookie: &str) {
-        lock(&self.state).sessions.remove(&session_key(cookie));
+        let key = session_key(cookie);
+        let mut state = lock(&self.state);
+        state.sessions.remove(&key);
+        state
+            .approvals
+            .retain(|approval| approval.session.as_ref() != Some(&key));
+    }
+
+    /// Check the password again and allow `action` once, for a short time.
+    /// `session` is the address and the cookie of whoever uses the page, or
+    /// `None` for somebody at this computer. Returns the token that
+    /// [`Self::redeem`] wants.
+    ///
+    /// # Errors
+    /// Refuses a wrong password and too many attempts.
+    pub async fn authorize(
+        &self,
+        session: Option<(IpAddr, &str)>,
+        password: String,
+        action: Protected,
+    ) -> Result<String> {
+        let peer = session.map(|(peer, _)| peer);
+        self.count_attempt(peer)?;
+        let (login, generation) = {
+            let state = lock(&self.state);
+            (state.login.clone(), state.generation)
+        };
+        if !self.is_password(&login, password).await? {
+            log::warn!("An action was refused because the administrator password was wrong");
+            return Err(refuse(WRONG_LOGIN, "the administrator password is wrong"));
+        }
+        let token = random_name(32).map_err(failed("The approval could not be created"))?;
+        let session = session.map(|(_, cookie)| session_key(cookie));
+        let mut state = lock(&self.state);
+        let is_signed_in = session
+            .as_ref()
+            .is_none_or(|session| state.sessions.contains_key(session));
+        if state.generation != generation || !is_signed_in {
+            return Err(refuse(SIGNED_OUT, "the sign-in was changed just now"));
+        }
+        state.forget_old_approvals();
+        if state.approvals.len() >= MAX_APPROVALS {
+            state.approvals.remove(0);
+        }
+        state.approvals.push(Approval {
+            key: approval_key(&token),
+            action,
+            session,
+            created: Instant::now(),
+        });
+        drop(state);
+        self.attempts
+            .forget(ATTEMPT, Some(&self.addresses.key(peer)));
+        Ok(token)
+    }
+
+    /// Whether an approval was given to the session with this cookie.
+    pub fn is_approved_for(&self, cookie: &str, token: &str) -> bool {
+        let (key, session) = (approval_key(token), session_key(cookie));
+        lock(&self.state)
+            .approvals
+            .iter()
+            .any(|approval| approval.key == key && approval.session.as_ref() == Some(&session))
+    }
+
+    /// Use an approval up.
+    ///
+    /// # Errors
+    /// Refuses one that is old, was used, or is for something else.
+    pub fn redeem(&self, token: &str, action: &Protected) -> Result<()> {
+        let key = approval_key(token);
+        let mut state = lock(&self.state);
+        state.forget_old_approvals();
+        let place = state
+            .approvals
+            .iter()
+            .position(|approval| approval.key == key);
+        // Also a wrong use uses it up.
+        let approval = place.map(|place| state.approvals.remove(place));
+        drop(state);
+        match approval {
+            Some(approval) if approval.action == *action => Ok(()),
+            _ => Err(refuse(
+                code::NOT_APPROVED,
+                "this needs the administrator password again",
+            )),
+        }
     }
 
     /// Change name and password for somebody who is signed in, and end every
@@ -397,7 +510,7 @@ impl Access {
         username: String,
         password: Option<String>,
     ) -> Result<SignedIn> {
-        self.count_attempt(peer)?;
+        self.count_attempt(Some(peer))?;
         let _changes = self.changes.lock().await;
         let login = lock(&self.state).login.clone();
         if !self.is_password(&login, current).await? {
@@ -500,6 +613,12 @@ impl State {
         self.login = login;
         self.generation = self.generation.wrapping_add(1);
         self.sessions.clear();
+        self.approvals.clear();
+    }
+
+    fn forget_old_approvals(&mut self) {
+        self.approvals
+            .retain(|approval| approval.created.elapsed() < APPROVAL_AGE);
     }
 
     fn add_session(&mut self) -> Result<SignedIn> {

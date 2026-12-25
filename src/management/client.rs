@@ -38,7 +38,11 @@ pub struct Client {
     _lock: Option<InstanceLock>,
 }
 
-fn load_config(settings_path: &Path) -> Result<Config> {
+/// The settings, or the defaults if there is no file.
+///
+/// # Errors
+/// Fails if the file cannot be read or used.
+pub fn load_config(settings_path: &Path) -> Result<Config> {
     match settings_path.try_exists() {
         Ok(true) => {
             config::loader::load(settings_path).map_err(failed("settings.toml cannot be used"))

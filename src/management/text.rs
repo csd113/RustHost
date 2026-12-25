@@ -60,6 +60,9 @@ pub fn response(response: &Response) -> String {
         Response::Admin(view) => admin(view),
         Response::App(view) => super::app_text::view(view),
         Response::AppPlan(plan) => super::app_text::plan(plan),
+        Response::AppChanged(aside) => super::app_text::changed(aside.as_ref()),
+        Response::KeptAppData(kept) => super::app_text::kept(kept),
+        Response::Authorized { approval: _ } => "Confirmed.\n".to_owned(),
     };
     printable(&text)
 }
@@ -747,7 +750,7 @@ pub fn package(package: &PackageView) -> String {
 }
 
 /// Sizes in the manifest are exact; these are for reading.
-fn size_text(bytes: u64) -> String {
+pub(super) fn size_text(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     match bytes {
         0..=1023 => format_size(bytes),

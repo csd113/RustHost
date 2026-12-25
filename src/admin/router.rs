@@ -18,11 +18,12 @@ use serde_json::{Value, json};
 
 use super::{
     Admin,
-    access::{Check, SIGNED_OUT, SignedIn, TOO_MANY_ATTEMPTS, WRONG_LOGIN},
+    access::{Check, Protected, SIGNED_OUT, SignedIn, TOO_MANY_ATTEMPTS, WRONG_LOGIN},
     actions::Action,
     operations::Operation,
     policy::Entrance,
     status,
+    uploads::Limit,
 };
 use crate::{
     management::finish,
@@ -37,12 +38,13 @@ const FOREIGN: &str = "foreign-request";
 
 const PAGE: &str = include_str!("web/index.html");
 const STYLE: &str = include_str!("web/style.css");
-const SCRIPTS: [(&str, &str); 8] = [
+const SCRIPTS: [(&str, &str); 9] = [
     ("/js/main.js", include_str!("web/js/main.js")),
     ("/js/core.js", include_str!("web/js/core.js")),
     ("/js/operations.js", include_str!("web/js/operations.js")),
     ("/js/overview.js", include_str!("web/js/overview.js")),
     ("/js/application.js", include_str!("web/js/application.js")),
+    ("/js/packages.js", include_str!("web/js/packages.js")),
     ("/js/settings.js", include_str!("web/js/settings.js")),
     ("/js/plugins.js", include_str!("web/js/plugins.js")),
     ("/js/install.js", include_str!("web/js/install.js")),
@@ -71,6 +73,14 @@ struct NewLogin {
     username: String,
     /// Keeps the current one if absent.
     password: Option<String>,
+}
+
+/// The password again, for one action.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmation {
+    password: String,
+    action: Protected,
 }
 
 /// The name of the session cookie, and whether it needs HTTPS.
@@ -181,6 +191,9 @@ async fn route(
         return match path.as_str() {
             path if path.starts_with("/api/") => {
                 session(admin, cookie, request.headers())?;
+                if let Some(part) = path.strip_prefix("/api/downloads/") {
+                    return download(admin, part).await;
+                }
                 read(admin, path)
             }
             path => file(path).ok_or_else(not_found),
@@ -228,12 +241,40 @@ async fn route(
         "/api/actions" => {
             let action: Action = read_json(request).await?;
             is_signed_in()?;
+            // It was given to one session, which the service cannot tell.
+            if let Some(approval) = action.approval()
+                && !admin.access.is_approved_for(&own, approval)
+            {
+                return Err(refuse(
+                    code::NOT_APPROVED,
+                    "this needs the administrator password again",
+                ));
+            }
             let operation = admin.start(action)?;
             operation.settle().await;
             show(admin, &operation)
         }
-        "/api/uploads" => {
-            let id = admin.uploads.receive(request.into_body()).await?;
+        "/api/authorize" => {
+            let Confirmation { password, action } = read_json(request).await?;
+            is_signed_in()?;
+            let session = Some((peer, own.as_str()));
+            let approval = admin.access.authorize(session, password, action).await?;
+            Ok(json_response(admin, json!({ "approval": approval })))
+        }
+        "/api/uploads" | "/api/uploads/app" => {
+            let packages = &admin.config.packages;
+            let limit = if path == "/api/uploads" {
+                Limit {
+                    max_bytes: packages.plugin_size,
+                    setting: "max_plugin_size",
+                }
+            } else {
+                Limit {
+                    max_bytes: packages.app_size,
+                    setting: "max_app_size",
+                }
+            };
+            let id = admin.uploads.receive(request.into_body(), limit).await?;
             Ok(json_response(admin, json!({ "upload": id })))
         }
         path => {
@@ -245,6 +286,13 @@ async fn route(
             Ok(json_response(admin, Value::Null))
         }
     }
+}
+
+/// One part of a package that was built here: `<name>/<number>`.
+async fn download(admin: &Admin, part: &str) -> Result<Response<Body>> {
+    let (id, part) = part.split_once('/').ok_or_else(not_found)?;
+    let bytes = admin.uploads.part(id, number(part)?).await?;
+    Ok(text(StatusCode::OK, "application/octet-stream", bytes))
 }
 
 fn read(admin: &Admin, path: &str) -> Result<Response<Body>> {

@@ -8,19 +8,22 @@ use std::{
 };
 
 use rusthost_package::{
-    container::ContainerLimits,
-    pack::{PluginBuild, SigningKey, build_catalogue, build_plugin, sign_plugin},
+    app::AppPackage,
+    container::{ContainerLimits, Work},
+    pack::{PluginBuild, SigningKey, build_catalogue, build_plugin, sign_package},
+    package::Package,
     plugin::PluginPackage,
     units::format_size,
 };
 
 const HELP: &str = "\
-Builds and signs RustHost packages.
+Builds plugin packages, and signs packages of plugins and applications. The
+RustHost server builds application packages itself: rusthost-engine package build.
 
 USAGE:
     rusthost-pack plugin --manifest <plugin.toml> --binary <file> --target <triple> --out <dir>
-    rusthost-pack inspect <package.rhp>
-    rusthost-pack sign <package.rhp> --key <publisher.key>
+    rusthost-pack inspect <package.rhp|package.rha>
+    rusthost-pack sign <package.rhp|package.rha> --key <publisher.key>
     rusthost-pack catalogue <dir> --serial <n> --key <publisher.key>
 
 plugin      Build an unsigned package from a compiled program. README.md, LICENSE,
@@ -130,7 +133,40 @@ fn plugin(arguments: &[String]) -> Result<(), Failure> {
 
 fn inspect(arguments: &[String]) -> Result<(), Failure> {
     let options = Options::read(arguments, &[])?;
-    let package = PluginPackage::open(&options.path()?, &ContainerLimits::PLUGIN)?;
+    let package = Package::open(
+        &options.path()?,
+        &ContainerLimits::APP,
+        &ContainerLimits::PLUGIN,
+        &mut Work::unwatched(),
+    )?;
+    match package {
+        Package::App(package) => inspect_app(&package),
+        Package::Plugin(package) => inspect_plugin(&package),
+    }
+}
+
+fn show_signature(claimed: Option<String>) -> String {
+    claimed.map_or_else(
+        || "none".to_owned(),
+        |id| format!("claims key ID {id}, not checked here"),
+    )
+}
+
+fn inspect_app(package: &AppPackage) -> Result<(), Failure> {
+    let manifest = &package.manifest;
+    print(&format!(
+        "{} {} ({})\n{}\nUnpacked size: {}\nPackage digest: {}\nSignature: {}",
+        manifest.name,
+        manifest.version,
+        manifest.id,
+        manifest.description.as_deref().unwrap_or("An application"),
+        format_size(package.size()),
+        package.digest(),
+        show_signature(package.claimed_key_id()),
+    ))
+}
+
+fn inspect_plugin(package: &PluginPackage) -> Result<(), Failure> {
     let manifest = &package.manifest;
     print(&format!(
         "{} {} ({})\n{}\nTarget: {}\nUnpacked size: {}\nPackage digest: {}\nSignature: {}\nOperations:",
@@ -141,10 +177,7 @@ fn inspect(arguments: &[String]) -> Result<(), Failure> {
         manifest.target,
         format_size(package.size()),
         package.digest(),
-        package.claimed_key_id().map_or_else(
-            || "none".to_owned(),
-            |id| format!("claims key ID {id}, not checked here")
-        ),
+        show_signature(package.claimed_key_id()),
     ))?;
     for operation in &manifest.operations {
         print(&format!(
@@ -167,7 +200,7 @@ fn sign(arguments: &[String]) -> Result<(), Failure> {
     let options = Options::read(arguments, &["--key"])?;
     let key = load_key(&options)?;
     let path = options.path()?;
-    let digest = sign_plugin(&path, &key)?;
+    let digest = sign_package(&path, &key)?;
     print(&format!(
         "Signed {}\nPackage digest: {digest}\nPublic key: {}",
         path.display(),

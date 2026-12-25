@@ -1,8 +1,9 @@
-//! The application in the site folder: its state, its preview and the
-//! questions that activate or cancel it.
+//! The application of this site: its state, its packages, its preview and the
+//! questions that install, activate, replace or remove it.
 
 use std::{fmt::Write as _, sync::Arc};
 
+use rusthost_package::id::PackageId;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -12,7 +13,10 @@ use crate::{
         ui,
         viewport::Viewport,
     },
-    management::{AppPlan, AppView, Management, Request, Response, SiteState, app_text, text},
+    management::{
+        AppPackageRequest, AppPlan, AppView, CallError, ChangeKind, KeptData, Management,
+        ProgressSink, Protected, Request, Response, SiteState, app_text, text,
+    },
 };
 
 #[derive(Default)]
@@ -25,17 +29,46 @@ enum Question {
     Publish,
 }
 
+/// What Enter does with the text being typed.
+enum Purpose {
+    Package(ChangeKind),
+    /// The full public key of the publisher that nobody has trusted yet.
+    PublisherKey(AppPackageRequest),
+    /// The ID of the application whose data is deleted.
+    DeletedId,
+    /// The administrator password, for exactly this action.
+    Password(Protected),
+}
+
+struct Entry {
+    purpose: Purpose,
+    prompt: String,
+    text: String,
+}
+
 #[derive(Default)]
 pub struct AppPage {
     /// `None` until the plugins have been checked, and with `--serve`.
     pub view: Option<AppView>,
+    /// What removed applications left behind.
+    kept: Vec<KeptData>,
     question: Question,
-    busy: bool,
+    entry: Option<Entry>,
+    /// The package that is being checked.
+    checked: Option<AppPackageRequest>,
+    /// What is running, in words. Only one action runs at a time.
+    busy: Option<String>,
+    /// Ends the running action, if that changes nothing.
+    cancel: Option<CancellationToken>,
     message: Option<String>,
     viewport: Viewport,
 }
 
 impl AppPage {
+    pub const fn is_typing(&self) -> bool {
+        self.entry.is_some()
+    }
+
     /// `None` means the page does not use this key.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<Action> {
         match key {
@@ -47,33 +80,145 @@ impl AppPage {
                 self.viewport.down();
                 return Some(Action::None);
             }
-            _ if self.busy => return (key != KeyEvent::Back).then_some(Action::None),
+            _ if self.busy.is_some() => {
+                if key == KeyEvent::Cancel
+                    && let Some(cancel) = self.cancel.take()
+                {
+                    cancel.cancel();
+                }
+                return (key != KeyEvent::Back).then_some(Action::None);
+            }
             _ => {}
         }
         if !matches!(self.question, Question::None) {
             return match key {
                 KeyEvent::Confirm => Some(self.confirm()),
-                KeyEvent::Cancel | KeyEvent::Back => {
-                    self.ask(Question::None);
-                    Some(Action::None)
-                }
+                KeyEvent::Cancel | KeyEvent::Back => Some(self.decline()),
                 _ => Some(Action::None),
             };
         }
         let state = self.view.as_ref().map(|view| view.state);
+        let is_installed = matches!(state, Some(SiteState::Active | SiteState::Unavailable));
         match (key, state) {
-            (KeyEvent::Char('a'), Some(_)) => Some(self.start(Request::PreviewApp)),
-            (KeyEvent::Char('c'), Some(state)) if state != SiteState::Static => {
-                self.ask(Question::Cancel);
-                Some(Action::None)
+            (KeyEvent::Char('a'), Some(_)) => return Some(self.start(Request::PreviewApp)),
+            (KeyEvent::Char('c'), Some(SiteState::AwaitingApproval)) => {
+                let publish_files = false;
+                return Some(self.start(Request::CancelApp { publish_files }));
             }
-            (KeyEvent::Reload, Some(state)) if state != SiteState::Static => {
-                Some(self.start(Request::ReloadApp))
+            (KeyEvent::Char('c'), Some(state)) if !state.is_static() => self.ask(Question::Cancel),
+            (KeyEvent::Reload, Some(state)) if !state.is_static() => {
+                return Some(self.start(Request::ReloadApp));
             }
             // It must not reload the site behind the operator's back.
-            (KeyEvent::Reload, _) => Some(Action::None),
-            _ => None,
+            (KeyEvent::Reload, _) => {}
+            (KeyEvent::Char('i'), Some(SiteState::Empty)) => {
+                self.type_path("Path of an .rha file", ChangeKind::Install);
+            }
+            (KeyEvent::Char('u'), _) if is_installed => {
+                self.type_path("Path of the newer .rha file", ChangeKind::Update);
+            }
+            (KeyEvent::Char('g'), _) if is_installed => {
+                self.type_path("Path of the older .rha file", ChangeKind::Downgrade);
+            }
+            (KeyEvent::Char('x'), _) if is_installed => {
+                let id = self.view.as_ref()?.app.as_ref()?.id.clone();
+                let prompt =
+                    format!("Remove {id} and keep its data? Administrator password (not shown)");
+                self.type_password(prompt, Protected::RemoveApp(id));
+            }
+            (KeyEvent::Char('d'), _) if !self.kept.is_empty() => self.type_text(
+                Purpose::DeletedId,
+                "Type the ID of the application whose data is deleted for good".to_owned(),
+            ),
+            _ => return None,
         }
+        Some(Action::None)
+    }
+
+    fn type_text(&mut self, purpose: Purpose, prompt: String) {
+        self.message = None;
+        self.entry = Some(Entry {
+            purpose,
+            prompt,
+            text: String::new(),
+        });
+    }
+
+    fn type_path(&mut self, prompt: &str, kind: ChangeKind) {
+        self.type_text(Purpose::Package(kind), prompt.to_owned());
+    }
+
+    fn type_password(&mut self, prompt: String, action: Protected) {
+        self.type_text(Purpose::Password(action), prompt);
+    }
+
+    /// Handle a key while text is typed.
+    pub fn type_key(&mut self, key: KeyEvent) -> Action {
+        let Some(entry) = &mut self.entry else {
+            return Action::None;
+        };
+        match key {
+            KeyEvent::Char(c) => entry.text.push(c),
+            KeyEvent::Erase => {
+                entry.text.pop();
+            }
+            KeyEvent::Back => self.entry = None,
+            KeyEvent::OpenSelected => {
+                if let Some(entry) = self.entry.take() {
+                    return self.submit(entry);
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn submit(&mut self, entry: Entry) -> Action {
+        let typed = entry.text;
+        match entry.purpose {
+            Purpose::Package(kind) => match std::path::absolute(typed.trim()) {
+                Ok(file) => {
+                    return self.start(Request::PrepareApp(AppPackageRequest {
+                        file,
+                        kind,
+                        trust_key: None,
+                    }));
+                }
+                Err(error) => self.message = Some(error.to_string()),
+            },
+            Purpose::PublisherKey(request) => match typed.trim().parse() {
+                Ok(key) => {
+                    return self.start(Request::PrepareApp(AppPackageRequest {
+                        trust_key: Some(key),
+                        ..request
+                    }));
+                }
+                Err(error) => self.message = Some(format!("This is not a public key: {error}")),
+            },
+            Purpose::DeletedId => {
+                let typed: Option<PackageId> = typed.trim().parse().ok();
+                let is_known = |id: &PackageId| self.kept.iter().any(|kept| kept.id == *id);
+                match typed.filter(is_known) {
+                    Some(id) => {
+                        let prompt = format!(
+                            "Delete all data of {id}? This cannot be undone. Administrator \
+                             password (not shown)"
+                        );
+                        self.type_password(prompt, Protected::DeleteAppData(id));
+                    }
+                    None => {
+                        self.message = Some("This is not one of them. Nothing was deleted.".into());
+                    }
+                }
+            }
+            Purpose::Password(action) => {
+                return self.start(Request::Authorize {
+                    action,
+                    password: typed,
+                });
+            }
+        }
+        Action::None
     }
 
     fn ask(&mut self, question: Question) {
@@ -84,7 +229,12 @@ impl AppPage {
 
     fn start(&mut self, request: Request) -> Action {
         self.ask(Question::None);
-        self.busy = true;
+        self.busy = Some("Working".to_owned());
+        self.checked = match &request {
+            Request::PrepareApp(package) => Some(package.clone()),
+            _ => None,
+        };
+        self.cancel = self.checked.is_some().then(CancellationToken::new);
         Action::ManageApp(request)
     }
 
@@ -92,9 +242,15 @@ impl AppPage {
         match std::mem::take(&mut self.question) {
             Question::None => Action::None,
             Question::Approve(plan) if plan.problems.is_empty() => {
+                // A new version does not get what the old one was refused.
+                let without = if plan.package.is_some() {
+                    plan.declined().collect()
+                } else {
+                    Vec::new()
+                };
                 self.start(Request::ApproveApp {
                     plan: plan.plan,
-                    without: Vec::new(),
+                    without,
                 })
             }
             Question::Approve(plan) => {
@@ -110,32 +266,120 @@ impl AppPage {
             }),
         }
     }
+
+    /// A package that nobody wants is deleted. One that waits for a setting of a
+    /// new application stays for a while.
+    fn decline(&mut self) -> Action {
+        let question = std::mem::take(&mut self.question);
+        self.ask(Question::None);
+        if let Question::Approve(plan) = question
+            && let Some(package) = &plan.package
+            && (plan.problems.is_empty() || package.kind != ChangeKind::Install)
+        {
+            return self.start(Request::DiscardApp { plan: plan.plan });
+        }
+        Action::None
+    }
+
+    fn finish(&mut self, answer: Result<Response, CallError>) {
+        self.busy = None;
+        self.cancel = None;
+        let checked = self.checked.take();
+        match answer {
+            Ok(Response::AppPlan(plan)) => self.ask(Question::Approve(plan)),
+            Ok(Response::AppChanged(aside)) => {
+                self.message = Some(text::printable(&app_text::changed(aside.as_ref())));
+            }
+            Ok(_) => self.message = Some("Done.".to_owned()),
+            Err(error) => {
+                if let Some(request) = checked
+                    && request.trust_key.is_none()
+                    && error.message.contains("unknown publisher")
+                {
+                    self.type_text(
+                        Purpose::PublisherKey(request),
+                        "Full public key, from the publisher directly".to_owned(),
+                    );
+                }
+                self.message = Some(text::printable(&error.message));
+            }
+        }
+    }
+
+    fn controls(&self, view: &AppView) -> String {
+        let mut keys = vec![match view.state {
+            SiteState::Empty => "[I] Install a package",
+            SiteState::Static => "[A] Close the site and check its application",
+            SiteState::AwaitingApproval => "[A] Show and approve it  [C] Discard it",
+            SiteState::Requested => "[A] Check and approve  [C] Return to a static site",
+            SiteState::Active | SiteState::Unavailable => {
+                "[U] Update  [G] Downgrade  [X] Remove  [A] Check and approve\n\
+                 [R] Reload  [C] Return to a static site"
+            }
+        }];
+        if !self.kept.is_empty() {
+            keys.push("[D] Delete data");
+        }
+        keys.push("[Esc] Back");
+        keys.join("  ")
+    }
+}
+
+/// Ask for `action` with the password, and then for the action itself.
+async fn answer(
+    management: &Management,
+    request: Request,
+    progress: ProgressSink,
+    cancel: CancellationToken,
+) -> Result<Response, CallError> {
+    let Request::Authorize { action, password } = request else {
+        return management.handle(request, progress, cancel).await;
+    };
+    let ask = |request| management.handle(request, Arc::clone(&progress), cancel.clone());
+    let authorize = Request::Authorize {
+        action: action.clone(),
+        password,
+    };
+    let approval = match ask(authorize).await? {
+        Response::Authorized { approval } => approval,
+        other => return Ok(other),
+    };
+    ask(match action {
+        Protected::RemoveApp(id) => Request::RemoveApp { id, approval },
+        Protected::DeleteAppData(id) => Request::DeleteAppData {
+            typed: id.to_string(),
+            id,
+            approval,
+        },
+    })
+    .await
 }
 
 /// Carry out a request of this page and show the answer.
 pub fn run(console: &ConsoleHandle, management: Option<&Management>, request: Request) {
     let Some(management) = management.cloned() else {
         console.update(|state| {
-            state.app.busy = false;
+            state.app.busy = None;
             state.app.message = Some("Applications are not available with --serve.".to_owned());
         });
         return;
     };
     let console = console.clone();
     tokio::spawn(async move {
-        let quiet = Arc::new(|_, _| {});
-        let answer = management
-            .handle(request, quiet, CancellationToken::new())
-            .await;
-        console.update(|state| {
-            let page = &mut state.app;
-            page.busy = false;
-            match answer {
-                Ok(Response::AppPlan(plan)) => page.ask(Question::Approve(plan)),
-                Ok(_) => page.message = Some("Done.".to_owned()),
-                Err(error) => page.message = Some(text::printable(&error.message)),
-            }
+        let cancel = console.update(|state| state.app.cancel.clone());
+        let shown = console.clone();
+        let progress: ProgressSink = Arc::new(move |phase, fraction| {
+            let percent =
+                fraction.map_or_else(String::new, |part| format!(" {:.0}%", part * 100.0));
+            let line = format!("{}{percent}", text::printable(&phase));
+            shown.update(|state| {
+                if state.app.busy.is_some() {
+                    state.app.busy = Some(line);
+                }
+            });
         });
+        let answer = answer(&management, request, progress, cancel.unwrap_or_default()).await;
+        console.update(|state| state.app.finish(answer));
         load(&console, &management).await;
     });
 }
@@ -145,6 +389,11 @@ pub async fn load(console: &ConsoleHandle, management: &Management) {
     let answer = management.handle(Request::App, quiet, CancellationToken::new());
     if let Ok(Response::App(view)) = answer.await {
         console.update(|state| state.app.view = Some(view));
+    }
+    let quiet = Arc::new(|_, _| {});
+    let answer = management.handle(Request::KeptAppData, quiet, CancellationToken::new());
+    if let Ok(Response::KeptAppData(kept)) = answer.await {
+        console.update(|state| state.app.kept = kept);
     }
 }
 
@@ -156,39 +405,57 @@ pub fn render(page: &mut AppPage, size: (u16, u16)) -> String {
         (Question::Approve(plan), _) => {
             body.push_str(&text::printable(&app_text::plan(plan)));
             if plan.problems.is_empty() {
-                "[Y] Allow this and start it  [N] Not now  [↑↓/jk] Scroll"
+                "[Y] Allow this and start it  [N] Not now  [↑↓/jk] Scroll".to_owned()
             } else {
-                "[N] Back  [↑↓/jk] Scroll"
+                "[N] Back  [↑↓/jk] Scroll".to_owned()
             }
         }
         (Question::Cancel, _) => {
             body.push_str(app_text::CANCEL_QUESTION);
-            "[Y] Yes  [N] No"
+            "[Y] Yes  [N] No".to_owned()
         }
         (Question::Publish, _) => {
             body.push_str(app_text::PUBLISH_QUESTION);
-            "[Y] Yes, make them public  [N] No"
+            "[Y] Yes, make them public  [N] No".to_owned()
         }
         (Question::None, Some(view)) => {
             body.push_str(&text::printable(&app_text::view(view)));
-            body.push_str("\nSettings and secrets: rusthost-engine app settings\n");
-            if view.state == SiteState::Static {
-                "[A] Close the site and check its application  [Esc] Back"
-            } else {
-                "[A] Check and approve  [R] Reload  [C] Return to a static site  [Esc] Back"
+            if !page.kept.is_empty() {
+                body.push_str("\nData of removed applications:\n");
+                body.push_str(&text::printable(&app_text::kept(&page.kept)));
             }
+            body.push_str("\nSettings and secrets: rusthost-engine app settings\n");
+            page.controls(view)
         }
         (Question::None, None) => {
             body.push_str("The state of the application is not known yet.\n");
-            "[Esc] Back"
+            "[Esc] Back".to_owned()
         }
     };
     let mut footer = String::new();
-    if page.busy {
-        let _ = writeln!(footer, "{}", ui::dim("Working…"));
+    if let Some(entry) = &page.entry {
+        let shown = if matches!(entry.purpose, Purpose::Password(_)) {
+            "•".repeat(entry.text.chars().count())
+        } else {
+            entry.text.clone()
+        };
+        if let Some(message) = &page.message {
+            let _ = writeln!(footer, "{}", ui::yellow(message.trim_end()));
+        }
+        let _ = writeln!(footer, "{}: {shown}▏", text::printable(&entry.prompt));
+        ui::push_controls_footer(&mut footer, "[Enter] Continue  [Esc] Cancel");
+        return page.viewport.compose(&body, &footer, size);
+    }
+    if let Some(busy) = &page.busy {
+        let end = if page.cancel.is_some() {
+            "  [N] Cancel"
+        } else {
+            ""
+        };
+        let _ = writeln!(footer, "{}{end}", ui::dim(&format!("{busy}…")));
     } else if let Some(message) = &page.message {
         let _ = writeln!(footer, "{}", ui::yellow(message.trim_end()));
     }
-    ui::push_controls_footer(&mut footer, controls);
+    ui::push_controls_footer(&mut footer, &controls);
     page.viewport.compose(&body, &footer, size)
 }

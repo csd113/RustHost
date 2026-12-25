@@ -115,6 +115,16 @@ impl Declaration {
     }
 }
 
+/// The package that installed an application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FromPackage {
+    pub digest: String,
+    /// `None` for an unsigned package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<PublisherKey>,
+}
+
 /// An application that the operator approved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,11 +133,20 @@ pub struct Approved {
     pub version: Version,
     /// The number of its last applied migration.
     pub schema: u32,
+    /// `None` for an application that was unpacked by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<FromPackage>,
     /// Granted capabilities. A declared one that is missing here was declined.
     pub capabilities: BTreeSet<AppCapability>,
     #[serde(default)]
     pub plugins: BTreeMap<PackageId, PluginGrant>,
     pub declaration: Declaration,
+}
+
+impl Approved {
+    pub fn publisher(&self) -> Option<&PublisherKey> {
+        self.package.as_ref()?.publisher.as_ref()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,14 +157,86 @@ pub struct Deployment {
     pub app: Option<Approved>,
 }
 
-/// Written before the database changes, so that an interrupted activation can
-/// be undone.
+/// Written before anything changes, so that an interrupted activation or removal
+/// can be undone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Journal {
-    pub had_database: bool,
-    /// What the record says once the activation is complete.
-    pub new: Deployment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<DataStep>,
+    /// Set if the code in `site/` is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<SiteStep>,
+    /// What the record says once the change is complete: nothing after a removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<Deployment>,
+}
+
+/// A change below `app-data/<id>/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataStep {
+    pub id: PackageId,
+    /// The text of `owner.toml` from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Whether there was a database, if this one is created or migrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub had_database: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteStep {
+    pub old: OldCode,
+    /// Name of the folder in `runtime/app/removed/` for the operator's files.
+    pub aside: String,
+    /// The package that was found in `site/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<Dropped>,
+}
+
+/// What was in `site/` before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OldCode {
+    Placeholder,
+    /// An application that was unpacked by hand.
+    Folder,
+    /// The package with this digest.
+    Package(String),
+}
+
+impl OldCode {
+    pub fn of(app: Option<&Approved>) -> Self {
+        match app.map(|app| app.package.as_ref()) {
+            None => Self::Placeholder,
+            Some(None) => Self::Folder,
+            Some(Some(package)) => Self::Package(package.digest.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dropped {
+    pub name: String,
+    /// Its name in `runtime/app/imported/`.
+    pub kept_as: String,
+}
+
+impl Journal {
+    /// Whether the change had reached its commit point.
+    pub fn is_committed(&self, record: Option<&Deployment>) -> bool {
+        match (&self.new, record) {
+            (None, None) => true,
+            // Only the commit writes an application whose code is replaced. That
+            // it could not run later does not take that back.
+            (Some(new), Some(record)) if self.site.is_some() => new.app == record.app,
+            (Some(new), Some(record)) => new == record,
+            _ => false,
+        }
+    }
 }
 
 pub struct Records {

@@ -2,6 +2,7 @@
 
 use std::{
     io::{self, IsTerminal as _, Write as _},
+    path::Path,
     process::ExitCode,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -9,16 +10,19 @@ use std::{
 use rusthost::{
     lifecycle::{CliArgs, resolve_config_paths},
     management::{
-        CallError, CommitRequest, Consent, Plan, ProgressSink, Request, Response, Wanted, app_text,
-        client::Client, inspect, text,
+        AppPackageRequest, AppPlan, CallError, ChangeKind, CommitRequest, Consent, Plan,
+        ProgressSink, Protected, Request, Response, Wanted, app_text,
+        client::{self, Client},
+        packages::{self, Inspected, PackagesConfig},
+        text,
     },
 };
-use rusthost_package::{container::ContainerLimits, id::PackageId, signature::PublisherKey};
+use rusthost_package::{id::PackageId, signature::PublisherKey};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    commands::{CONSENTS, Command, Install, Parsed},
+    commands::{CONSENTS, Command, Install, Optional, Parsed},
     secret,
 };
 
@@ -40,7 +44,14 @@ fn describe(error: &CallError) -> String {
 /// Run a command to its end.
 pub async fn run(args: CliArgs, parsed: Parsed) -> ExitCode {
     let outcome = match &parsed.command {
-        Command::Inspect(path) => inspect_file(path, parsed.json),
+        Command::Inspect(path) => match package_limits(&args) {
+            Ok(limits) => inspect_file(path, &limits, parsed.json).await,
+            Err(error) => Err(error),
+        },
+        Command::Build { folder, out } => match package_limits(&args) {
+            Ok(limits) => build_app(folder, out, &limits, parsed.json).await,
+            Err(error) => Err(error),
+        },
         _ => manage(&args, parsed).await,
     };
     match outcome {
@@ -52,18 +63,67 @@ pub async fn run(args: CliArgs, parsed: Parsed) -> ExitCode {
     }
 }
 
-fn inspect_file(path: &std::path::Path, json: bool) -> Outcome {
-    match inspect(path, &ContainerLimits::PLUGIN).map_err(|error| describe(&error))? {
-        Ok(package) => {
-            say(&if json {
-                as_json(&package)?
-            } else {
-                text::package(&package)
-            });
-            Ok(())
+/// The operator's limits. Without settings the defaults count.
+fn package_limits(args: &CliArgs) -> Outcome<PackagesConfig> {
+    let (_, settings_path) = resolve_config_paths(args);
+    client::load_config(&settings_path)
+        .map(|config| config.packages)
+        .map_err(|error| describe(&error))
+}
+
+/// Run blocking work that Ctrl-C cancels.
+async fn work<T: Send + 'static>(
+    work: impl FnOnce(&ProgressSink, &CancellationToken) -> Result<T, CallError> + Send + 'static,
+) -> Outcome<T> {
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let running = tokio::task::spawn_blocking(move || work(&progress(), &cancel));
+    tokio::pin!(running);
+    let finished = tokio::select! {
+        finished = &mut running => finished,
+        _ = tokio::signal::ctrl_c() => {
+            note("Stopping…");
+            stop.cancel();
+            running.await
         }
-        Err(problems) => Err(format!("the package is not valid\n{problems}")),
-    }
+    };
+    finished
+        .map_err(|error| error.to_string())?
+        .map_err(|error| describe(&error))
+}
+
+async fn inspect_file(path: &Path, limits: &PackagesConfig, json: bool) -> Outcome {
+    let (path, limits) = (path.to_owned(), limits.clone());
+    let found =
+        work(move |progress, cancel| packages::inspect(&path, &limits, progress, cancel)).await?;
+    let package = found.map_err(|problems| {
+        format!(
+            "the package is not valid\n{}",
+            text::printable(&problems.to_string())
+        )
+    })?;
+    say(&if json {
+        as_json(&package)?
+    } else {
+        match &package {
+            Inspected::App(package) => app_text::package(package),
+            Inspected::Plugin(package) => text::package(package),
+        }
+    });
+    Ok(())
+}
+
+async fn build_app(folder: &Path, out: &Path, limits: &PackagesConfig, json: bool) -> Outcome {
+    let (folder, out, limits) = (folder.to_owned(), out.to_owned(), limits.clone());
+    let built =
+        work(move |progress, cancel| packages::build(&folder, &out, &limits, progress, cancel))
+            .await?;
+    say(&if json {
+        as_json(&built)?
+    } else {
+        app_text::built(&built)
+    });
+    Ok(())
 }
 
 fn as_json(value: &impl Serialize) -> Outcome<String> {
@@ -139,7 +199,8 @@ impl Session {
 
     async fn run(&self, command: Command) -> Outcome {
         match command {
-            Command::Inspect(path) => inspect_file(&path, self.json),
+            // Done before, without a session.
+            Command::Inspect(_) | Command::Build { folder: _, out: _ } => Ok(()),
             Command::Ask(request) => {
                 let checked = matches!(request, Request::CheckUpdates { source: _ });
                 let response = self.ask_or_explain(request).await?;
@@ -178,7 +239,13 @@ impl Session {
                 Ok(())
             }
             Command::ChangeKey(name, key) => self.change_key(name, key).await,
-            Command::ApproveApp { without } => self.approve_app(without).await,
+            Command::ApproveApp(optional) => {
+                let plan = self.app_plan(Request::PreviewApp).await?;
+                self.approve_app(plan, optional).await
+            }
+            Command::InstallApp(request, optional) => self.install_app(request, optional).await,
+            Command::RemoveApp(id) => self.remove_app(id).await,
+            Command::DeleteAppData(id) => self.delete_app_data(id).await,
             Command::CancelApp { publish_files } => self.cancel_app(publish_files).await,
             Command::SetAppSecret(name) => {
                 let value = Some(secret::read(&name).map_err(|error| error.to_string())?);
@@ -277,27 +344,134 @@ impl Session {
         self.show(&response)
     }
 
-    async fn approve_app(&self, without: Vec<String>) -> Outcome {
-        let Response::AppPlan(plan) = self.ask_or_explain(Request::PreviewApp).await? else {
-            return Err("RustHost gave an unexpected answer".to_owned());
-        };
+    async fn app_plan(&self, request: Request) -> Outcome<AppPlan> {
+        match self.ask_or_explain(request).await? {
+            Response::AppPlan(plan) => Ok(*plan),
+            _ => Err("RustHost gave an unexpected answer".to_owned()),
+        }
+    }
+
+    async fn install_app(&self, request: AppPackageRequest, optional: Optional) -> Outcome {
+        let plan = self.app_plan(Request::PrepareApp(request)).await?;
+        let id = plan.plan.clone();
+        let outcome = self.approve_app(plan, optional).await;
+        if outcome.is_err() {
+            // The unpacked files are also deleted later without this.
+            drop(self.ask(Request::DiscardApp { plan: id }).await);
+        }
+        outcome
+    }
+
+    async fn approve_app(&self, plan: AppPlan, optional: Optional) -> Outcome {
         note(&text::printable(&app_text::plan(&plan)));
-        let waiting = "The application is not approved, and visitors get 503 meanwhile. \
-                       See: rusthost-engine app status";
+        let waiting = if plan.package.is_some() {
+            "The application is not approved, and the site is as before."
+        } else {
+            "The application is not approved, and visitors get 503 meanwhile. \
+             See: rusthost-engine app status"
+        };
         if !plan.problems.is_empty() {
             return Err(waiting.to_owned());
+        }
+        let Optional { mut without, with } = optional;
+        // A new version does not get what the old one was refused.
+        if plan.package.is_some() {
+            for name in plan.declined() {
+                if !with.contains(&name) && !without.contains(&name) {
+                    without.push(name);
+                }
+            }
         }
         if !without.is_empty() {
             note(&format!("Not approved: {}", without.join(", ")));
         }
-        self.confirm("Allow this and start the application?")
+        let kind = plan.package.as_ref().map(|package| package.kind);
+        let question = match kind {
+            None => "Allow this and start the application?",
+            Some(ChangeKind::Install) => "Allow this and install the application?",
+            Some(ChangeKind::Update) => "Allow this and update the application?",
+            Some(ChangeKind::Downgrade) => {
+                "Go back to the older version, at the risk described above?"
+            }
+        };
+        self.confirm(question)
             .map_err(|reason| format!("{reason}\n{waiting}"))?;
         let request = Request::ApproveApp {
             plan: plan.plan,
             without,
         };
-        self.ask_or_explain(request).await?;
+        let changed = self.ask_or_explain(request).await?;
+        if !self.json {
+            self.show(&changed)?;
+        }
         let response = self.ask_or_explain(Request::App).await?;
+        self.show(&response)
+    }
+
+    /// Ask for the administrator password, for one action. `--yes` does not
+    /// answer this.
+    async fn authorize(&self, action: Protected) -> Outcome<String> {
+        let password = secret::read_from_terminal("the administrator password")
+            .map_err(|error| format!("{error}\nnothing was changed"))?;
+        match self
+            .ask_or_explain(Request::Authorize { action, password })
+            .await?
+        {
+            Response::Authorized { approval } => Ok(approval),
+            _ => Err("RustHost gave an unexpected answer".to_owned()),
+        }
+    }
+
+    async fn remove_app(&self, id: PackageId) -> Outcome {
+        note(&format!(
+            "This stops {id} and takes its code out of the site folder. Its database, stored \
+             files, settings and secrets stay in app-data/{id}."
+        ));
+        let approval = self.authorize(Protected::RemoveApp(id.clone())).await?;
+        let request = Request::RemoveApp {
+            id: id.clone(),
+            approval,
+        };
+        let response = self.ask_or_explain(request).await?;
+        self.show(&response)?;
+        if !self.json {
+            say(&format!(
+                "To delete its data too: rusthost-engine app delete-data {id}\n"
+            ));
+        }
+        Ok(())
+    }
+
+    async fn delete_app_data(&self, id: PackageId) -> Outcome {
+        let Response::KeptAppData(kept) = self.ask_or_explain(Request::KeptAppData).await? else {
+            return Err("RustHost gave an unexpected answer".to_owned());
+        };
+        let data: Vec<_> = kept.into_iter().filter(|data| data.id == id).collect();
+        if data.is_empty() {
+            return Err(format!(
+                "{id} is installed, or has no data here; remove an installed application first"
+            ));
+        }
+        note(&text::printable(&app_text::kept(&data)));
+        note("Deleting this cannot be undone, and RustHost keeps no copy.");
+        if !io::stdin().is_terminal() {
+            return Err("this has to be confirmed in a terminal; nothing was deleted".to_owned());
+        }
+        let _ = write!(io::stderr(), "Type {id} to delete all of it: ");
+        let mut typed = String::new();
+        io::stdin()
+            .read_line(&mut typed)
+            .map_err(|error| error.to_string())?;
+        if typed.trim() != id.as_str() {
+            return Err("nothing was deleted".to_owned());
+        }
+        let approval = self.authorize(Protected::DeleteAppData(id.clone())).await?;
+        let request = Request::DeleteAppData {
+            id,
+            typed,
+            approval,
+        };
+        let response = self.ask_or_explain(request).await?;
         self.show(&response)
     }
 

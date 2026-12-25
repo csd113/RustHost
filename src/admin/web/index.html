@@ -61,21 +61,21 @@
       <div class="panel" id="application-body"></div>
       <div id="application-settings"></div>
       <h3>Application packages</h3>
-      <div class="panel planned">
-        <p>Installing an application from a single <code>.rha</code> file is planned and not available yet (<a href="https://github.com/csd113/RustHost/issues/64" rel="noreferrer" target="_blank">issue 64</a>). Until then, unpack an application in the site folder and approve it above.</p>
-        <fieldset disabled>
-          <legend class="visually-hidden">Application packages, not available yet</legend>
-          <div class="drop" aria-disabled="true">Drop a <code>.rha</code> file here</div>
-          <div class="buttons">
-            <button type="button">Choose file</button>
-            <button type="button">Build or inspect</button>
-            <button type="button">Update</button>
-            <button type="button">Downgrade</button>
-            <button type="button">Remove</button>
-            <button type="button">Delete data</button>
-          </div>
-        </fieldset>
-      </div>
+      <div class="activity" id="packages-activity"></div>
+      <div id="packages-body"></div>
+      <input type="file" id="package-file" accept=".rha" hidden>
+      <div id="kept-data"></div>
+      <details class="panel" id="build">
+        <summary>Check or build a package <span class="quiet">For developers</span></summary>
+        <div class="inner">
+          <p class="quiet">A package is one <code>.rha</code> file with everything an application needs, and none of its data or secrets.</p>
+          <div class="activity" id="build-activity"></div>
+          <div id="build-result"></div>
+          <div class="buttons"><button type="button" id="inspect-file">Check a file</button></div>
+          <h4>Build from a folder</h4>
+          <div id="build-folders"><p class="quiet">Loading…</p></div>
+        </div>
+      </details>
     </section>
 
     <section aria-labelledby="plugins-title" id="plugins">

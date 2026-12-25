@@ -88,6 +88,12 @@ impl ConsoleState {
         {
             return self.plugins.type_key(key);
         }
+        if key != KeyEvent::ForceQuit
+            && self.screen == Screen::Page(Page::App)
+            && self.app.is_typing()
+        {
+            return self.app.type_key(key);
+        }
         let key = key.command();
         match key {
             KeyEvent::ForceQuit => return Action::Quit,

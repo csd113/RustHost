@@ -24,6 +24,18 @@ pub fn read(name: &str) -> io::Result<String> {
     Ok(line.strip_suffix('\r').unwrap_or(line).to_owned())
 }
 
+/// Read the administrator password for one action. Somebody has to type it: a
+/// pipe would let a script do it by accident.
+pub fn read_from_terminal(name: &str) -> io::Result<String> {
+    if io::stdin().is_terminal() {
+        return read(name);
+    }
+    Err(io::Error::other(format!(
+        "{name} has to be typed in a terminal; it is not taken from a pipe, an option or the \
+         environment"
+    )))
+}
+
 /// Restores the terminal however reading ends.
 struct RawMode;
 

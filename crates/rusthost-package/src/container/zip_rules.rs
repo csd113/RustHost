@@ -17,18 +17,18 @@ use crate::problem::{Error, Problems};
 const END_BYTES: usize = 22;
 const CENTRAL_BYTES: usize = 46;
 const LOCAL_BYTES: usize = 30;
-const END_SIGNATURE: u32 = 0x0605_4b50;
-const CENTRAL_SIGNATURE: u32 = 0x0201_4b50;
-const LOCAL_SIGNATURE: u32 = 0x0403_4b50;
+pub(super) const END_SIGNATURE: u32 = 0x0605_4b50;
+pub(super) const CENTRAL_SIGNATURE: u32 = 0x0201_4b50;
+pub(super) const LOCAL_SIGNATURE: u32 = 0x0403_4b50;
 /// Largest central directory: 20,000 files with the longest names fit easily.
 const MAX_DIRECTORY_BYTES: u32 = 64 * 1024 * 1024;
 /// Set by tools that mark names as UTF-8. Harmless for ASCII names.
 const FLAG_UTF8: u16 = 0x0800;
 const UNIX_TYPE_MASK: u32 = 0o170_000;
-const UNIX_REGULAR: u32 = 0o100_000;
+pub(super) const UNIX_REGULAR: u32 = 0o100_000;
 
 const STORED: u16 = 0;
-const DEFLATE: u16 = 8;
+pub(super) const DEFLATE: u16 = 8;
 
 pub(super) struct Entry {
     pub(super) name: String,

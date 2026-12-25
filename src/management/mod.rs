@@ -8,6 +8,7 @@
 pub mod app_text;
 pub mod client;
 mod control;
+pub mod packages;
 pub mod text;
 
 use std::{ops::ControlFlow, path::PathBuf, sync::Arc, time::Duration};
@@ -21,9 +22,13 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub use crate::admin::access::{AdminState, AdminView};
-pub use crate::app::views::{
-    AppPlan, AppSummary, AppView, PlannedCapability, PlannedPlugin, PlannedRoute, SiteState,
+pub use crate::admin::access::{AdminState, AdminView, Protected};
+pub use crate::app::{
+    install::AppPackageRequest,
+    views::{
+        AppPlan, AppSummary, AppView, ChangeKind, KeptData, PlannedCapability, PlannedPackage,
+        PlannedPlugin, PlannedRoute, SetAside, SiteState,
+    },
 };
 pub use crate::config::package::{Input, SettingChange, SettingView};
 pub use crate::plugins::{
@@ -31,7 +36,6 @@ pub use crate::plugins::{
     failure::CallError,
     install::{CommitRequest, Consent, PrepareRequest, Wanted},
     jobs::{CallRequest, InputFile, JobState, JobView},
-    manage::inspect,
     monitor::{Usage, show_cpu, show_memory},
     plugin::PluginState,
     sources::{SourceView, show_key},
@@ -137,8 +141,15 @@ pub enum Request {
     ResetLogin,
     /// What the site serves, and the application if there is one.
     App,
-    /// Close the site and check the application that is unpacked in it.
+    /// Show the package that waits in a site without an application, or close
+    /// the site and check the application that is unpacked in it.
     PreviewApp,
+    /// Check a package and unpack it next to the site.
+    PrepareApp(AppPackageRequest),
+    /// Delete a prepared package.
+    DiscardApp {
+        plan: String,
+    },
     ApproveApp {
         plan: String,
         /// Optional capabilities and plugins that are not approved.
@@ -148,6 +159,26 @@ pub enum Request {
     /// application would become public, unless `publish_files`.
     CancelApp {
         publish_files: bool,
+    },
+    /// Take the code away and keep the data. `approval` is the answer to
+    /// [`Self::Authorize`].
+    RemoveApp {
+        id: PackageId,
+        approval: String,
+    },
+    /// Data of applications that are not installed.
+    KeptAppData,
+    /// Delete such data for good.
+    DeleteAppData {
+        id: PackageId,
+        /// The ID as the operator typed it, to confirm that this is meant.
+        typed: String,
+        approval: String,
+    },
+    /// Check the administrator password for one action.
+    Authorize {
+        action: Protected,
+        password: String,
     },
     /// Look for changed files. Does nothing for a static site.
     ReloadApp,
@@ -188,6 +219,13 @@ pub enum Response {
     Admin(AdminView),
     App(AppView),
     AppPlan(Box<AppPlan>),
+    /// The code in the site was replaced, and maybe held files of the operator.
+    AppChanged(Option<SetAside>),
+    KeptAppData(Vec<KeptData>),
+    /// Allows one action, once and soon.
+    Authorized {
+        approval: String,
+    },
 }
 
 /// What an instance sends back over its control socket.
@@ -249,8 +287,41 @@ impl Management {
                     .map(done)
             }
             Request::ResetLogin => finish(async move { access.reset().await }).await.map(done),
-            request => return ControlFlow::Continue(request),
+            Request::Authorize { action, password } => access
+                .authorize(None, password, action)
+                .await
+                .map(|approval| Response::Authorized { approval }),
+            request => {
+                return match self.check_protected(&request) {
+                    Ok(()) => ControlFlow::Continue(request),
+                    Err(error) => ControlFlow::Break(Err(error)),
+                };
+            }
         })
+    }
+
+    /// Every client gets here, so none can forget the password.
+    fn check_protected(&self, request: &Request) -> Result<()> {
+        match request {
+            Request::RemoveApp { id, approval } => self
+                .access
+                .redeem(approval, &Protected::RemoveApp(id.clone())),
+            Request::DeleteAppData {
+                id,
+                typed,
+                approval,
+            } => {
+                if typed.trim() != id.as_str() {
+                    return Err(refuse(
+                        code::INVALID_ARGUMENTS,
+                        format!("the typed ID is not {id}; nothing was deleted"),
+                    ));
+                }
+                self.access
+                    .redeem(approval, &Protected::DeleteAppData(id.clone()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Do what `request` asks. A change that has begun is finished even if the
@@ -318,22 +389,49 @@ async fn handle(
     cancel: CancellationToken,
 ) -> Result<Response> {
     let affects_app = affects_app(&request);
-    let response = answer(manager, request, progress, cancel).await?;
+    let response = handle_app(manager, request, progress, cancel).await?;
     if affects_app && let Err(error) = manager.app.reload().await {
         log::debug!("The application did not take the change: {}", error.message);
     }
     Ok(response)
 }
 
-async fn handle_app(app: &Arc<Host>, request: Request) -> Result<Response> {
+/// What concerns the application, and [`answer`] for everything else.
+async fn handle_app(
+    manager: &Arc<Manager>,
+    request: Request,
+    progress: ProgressSink,
+    cancel: CancellationToken,
+) -> Result<Response> {
     let done = |()| Response::Done;
+    let app = &manager.app;
     let host = Arc::clone(app);
     match request {
         Request::PreviewApp => app
-            .preview()
+            .preview(progress, &cancel)
             .await
             .map(|plan| Response::AppPlan(Box::new(plan))),
-        Request::ApproveApp { plan, without } => app.approve(&plan, &without).await.map(done),
+        Request::PrepareApp(request) => app
+            .prepare_package(request, progress, &cancel)
+            .await
+            .map(|plan| Response::AppPlan(Box::new(plan))),
+        Request::DiscardApp { plan } => {
+            app.discard(&plan);
+            Ok(Response::Done)
+        }
+        Request::ApproveApp { plan, without } => app
+            .approve(&plan, &without, progress, &cancel)
+            .await
+            .map(Response::AppChanged),
+        Request::RemoveApp { id, approval: _ } => app.remove(&id).await.map(Response::AppChanged),
+        Request::KeptAppData => blocking(move || host.kept_data())
+            .await
+            .map(Response::KeptAppData),
+        Request::DeleteAppData {
+            id,
+            typed: _,
+            approval: _,
+        } => app.delete_data(&id).await.map(done),
         Request::CancelApp { publish_files } => app.cancel(publish_files).await.map(done),
         Request::ReloadApp => app.reload().await.map(done),
         Request::AppSettings => blocking(move || host.settings())
@@ -344,7 +442,8 @@ async fn handle_app(app: &Arc<Host>, request: Request) -> Result<Response> {
             check_only,
         } => app.change_settings(changes, check_only).await.map(done),
         Request::SetAppSecret { name, value } => app.set_secret(name, value).await.map(done),
-        _ => blocking(move || Ok(host.view())).await.map(Response::App),
+        Request::App => blocking(move || Ok(host.view())).await.map(Response::App),
+        request => answer(manager, request, progress, cancel).await,
     }
 }
 
@@ -438,27 +537,8 @@ async fn answer(
             let manager = Arc::clone(manager);
             blocking(move || manager.tor()).await.map(Response::Tor)
         }
-        // Answered before, without the manager.
-        Request::Admin
-        | Request::SetLogin {
-            username: _,
-            password: _,
-        }
-        | Request::ResetLogin => Err(refuse(code::UNAVAILABLE, "the account is not available")),
-        Request::App
-        | Request::PreviewApp
-        | Request::ApproveApp {
-            plan: _,
-            without: _,
-        }
-        | Request::CancelApp { publish_files: _ }
-        | Request::ReloadApp
-        | Request::AppSettings
-        | Request::ChangeAppSettings {
-            changes: _,
-            check_only: _,
-        }
-        | Request::SetAppSecret { name: _, value: _ } => handle_app(&manager.app, request).await,
+        // Answered before.
+        _ => Err(refuse(code::UNAVAILABLE, "this action is not available")),
     }
 }
 

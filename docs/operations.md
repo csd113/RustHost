@@ -38,7 +38,7 @@ Start with the generated `settings.toml`. The required top-level sections are `[
 | `tls.manual_cert` | `cert_path`, `key_path` |
 | `admin` | `enabled`, `port`, `bind`, `hosts` |
 | `plugins` | `max_active_jobs`, `max_queued_jobs`, `max_call_depth`, `max_nested_per_tree`, `max_calls_per_tree`, `max_nested_calls` |
-| `packages` | `max_plugin_size`, `max_unpacked_size`, `max_files`, `max_expansion` |
+| `packages` | `max_app_size`, `max_plugin_size`, `max_unpacked_size`, `max_files`, `max_expansion`, `build_folders` |
 
 The [types and defaults](../src/config/mod.rs), [validation](../src/config/loader.rs), and [generated settings](../src/config/defaults.rs) define exact accepted values. Unknown fields are rejected. Restart for all settings changes.
 
@@ -72,26 +72,54 @@ RustHost's HTTP/HTTPS access log preserves the conventional field order, but sto
 
 ## Applications
 
-An application is a site with code on the server. Its author compiles it to WebAssembly, and RustHost runs it in a sandbox: it gets no files, network, environment or programs of this computer, only what the [host API](../wit/app.wit) offers. One RustHost runs at most one application. The [notes example](../examples/notes/README.md) shows a complete one. Packages (`.rha`), and with them installing and updating in one step, do not exist yet: an application is a folder in `site/`.
+An application is a site with code on the server. Its author compiles it to WebAssembly, and RustHost runs it in a sandbox: it gets no files, network, environment or programs of this computer, only what the [host API](../wit/app.wit) offers. One RustHost runs at most one application. The [notes example](../examples/notes/README.md) shows a complete one. It comes as one package, an `.rha` file, or as a folder that you unpack in `site/` yourself.
 
 **The site is static until you activate an application.** An `app.toml` in `site/` changes nothing by itself, and is then served like every other file.
 
 ```sh
+rusthost-engine app install ./notes-0.1.0.rha
 rusthost-engine app status
-rusthost-engine app approve
 rusthost-engine app settings --set limits.max_upload="50 MiB"
-rusthost-engine app cancel
 ```
 
-The console's Application page (`M`, then Application) does the same.
+The console's Application page (`M`, then Application) and the [administration page](#administration-page) do the same.
+
+### Packages
+
+Everything here works offline, and the package file that you name is only read, never changed.
 
 | Topic | Behavior |
 | --- | --- |
-| `app approve` | Closes the site first: every page answers `503`, also after a restart, until you agree or cancel. Then it checks the folder and shows its identity, capabilities, plugin operations and routes without forgery protection. `--without <name>` refuses an optional part |
+| `app install <file>` | Only into an empty site: nothing but the untouched starter page. Existing files are never replaced. RustHost checks a copy, shows who made the package, what it may do and which plugins it uses, and asks. The site stays as it is until you agree, and also if anything fails. Missing plugins are named, never installed for you |
+| Dropped file | One `.rha` file in an otherwise empty `site/` is found at the next start. If it asks for nothing, it is installed. Otherwise it waits: approve it with `app approve` or discard it with `app cancel`. With several files, an invalid one or other content, nothing changes and the log says why. Such a file is never served. After the installation it is in `runtime/app/imported/` |
+| `app update <file>` | Needs a higher version of the same application ID, from the same publisher. The name of the file does not matter. Shows new permissions, changes to the database and files that you edited. Optional parts that you refused before stay refused unless you add `--with <name>` |
+| `app downgrade <file>` | Back to an older version, with a confirmation of its own. Only if both versions have the same database schema. Otherwise it is refused, because RustHost never reverses a migration |
+| If a change fails | The old version, its database and its settings are back, also when RustHost or the computer stopped in the middle: the next start finishes or undoes the change before anything is served. The copy of the database exists only during the change. It is no backup |
+| New required setting | If a newer version requires a setting without a default, the review says so and nothing changes. Add it to `app-data/<app-id>/settings.toml` and try again |
+| Signatures | An unsigned package is installed after a warning. A signed one needs the publisher's full key once, with `--trust-key <key>` or when the console or page asks for it. After that, only packages with this signature can replace it or use its data |
+| Your files | Files that you added or changed in the site folder are not deleted by an update or a removal. They move to `runtime/app/removed/`, and RustHost lists them |
+| `app remove <id>` | Stops the application, takes its code away and brings the starter page back. Database, uploads, settings and secrets stay, and `app kept-data` lists them. The same application uses them again if you install it later |
+| `app delete-data <id>` | Deletes them for good, after the application was removed. You also type the ID. Nothing else is touched. There is no undo, and no command that resets everything |
+| Password | Removing and deleting ask for the password of the administration page every time, also when you are signed in there. The commands read it only from a terminal, not from an option, a variable or a pipe |
+
+Authors build a package from a folder whose handler is compiled already:
+
+```sh
+rusthost-engine package build ./my-app --out ./dist
+rusthost-engine package inspect ./dist/my-app-1.0.0.rha
+```
+
+The same folder always gives the same file. All problems are listed at once. Data, settings and secrets are not in that folder and never become part of a package, and a file that does not belong there is an error. `rusthost-pack sign` adds a signature, on a computer that is not the server: see [rusthost-package](../crates/rusthost-package/README.md#signing).
+
+### Activation and operation
+
+| Topic | Behavior |
+| --- | --- |
+| `app approve` | For a package that waits: shows it and installs it. For a folder that you unpacked, it closes the site first: every page answers `503`, also after a restart, until you agree or cancel. Then it checks the folder and shows its identity, capabilities, plugin operations and routes without forgery protection. `--without <name>` refuses an optional part |
 | Active | Visitors get the declared routes and the files in `public/`, nothing else. Redirects from `settings.toml`, `/health` and `/ready` work as before. Tor hosting and other plugins see the same site |
 | When it cannot run | Every page answers `503`, and `app status` names the reason: an invalid manifest, a required part you did not approve, a missing or disabled plugin, a failed migration, a damaged record. RustHost never falls back to showing the folder. `/health` and `/ready` speak only for RustHost and do not show it |
 | Changed files | `R`, SIGHUP or a restart reads a changed folder. If it asks for more than you approved, it stays closed until the next `app approve` |
-| `app cancel` | Back to a static site. The folder is then public, with its handlers, migrations and private assets. RustHost asks for that separately, and `--yes` does not cover it: use `--publish-files`. To avoid it, move the folder away first |
+| `app cancel` | Discards a package that waits. For an active application: back to a static site. The folder is then public, with its handlers, migrations and private assets. RustHost asks for that separately, and `--yes` does not cover it: use `--publish-files`. To avoid it, move the folder away first |
 | Data | `app-data/<app-id>/` holds database, files, settings and secrets. Cancelling and new versions keep it. It belongs to the application that created it |
 | Migrations | Run when you approve, all or none, on a site that is closed. RustHost copies the database first, and refuses if the disk is known to have too little free space for that. If the free space cannot be determined, this check is skipped, and a copy that fails still leaves the database as it was. If one fails or RustHost is stopped in between, the database is as it was before. A changed migration that had already been applied is refused |
 | Settings and secrets | `app settings`, and `app secret <name>`, which reads the value from the terminal or a pipe. New values apply to the next request |
@@ -195,10 +223,13 @@ Open `http://127.0.0.1:9080` on the computer that runs RustHost. The dashboard's
 | Several instances | Each uses its own `port`, and you can be signed in to all of them in one browser. Browsers send cookies to every port of a computer, so the page also needs a second secret that only its own address can read |
 | Lost connection | An action that has begun goes on. The page asks again for about two minutes, and after a reload it finds what still runs or what ended within the last ten minutes. It never sends an action or a file a second time by itself |
 | Charts | CPU and memory of the RustHost process during the last five minutes. They are kept in memory and measured only while somebody is signed in. Plugins are separate processes; watching one is off until you switch it on in its details |
-| Files | A plugin package that you drop on the page stays on this server, and is checked and reviewed like any other. It is deleted when it was installed or when you cancel, and otherwise after ten minutes. The page cannot name or open other files of the server |
-| Not available yet | Installing, updating and removing application packages (`.rha`). The page shows these controls switched off |
+| Files | A package that you drop on the page stays on this server, and is checked and reviewed like any other. It is deleted when it was installed or when you cancel, and otherwise after ten minutes. The page cannot name or open other files of the server |
+| Application packages | While the site is empty, a drop zone installs the first application. Later there are buttons to update, downgrade and remove it, and to delete the data of a removed one |
+| Building packages | Off until you allow it, because it reads folders of the server. List them in `settings.toml`, `[packages] build_folders = ["/home/me/apps"]`, and restart. The page then offers the applications in these folders and directly below them, builds a package and sends it to your browser. Checking a file works without this |
 
-![Application packages switched off, and a plugin that failed, in the dark theme](images/admin-plugins-dark.jpg)
+![The review of an application update, in the dark theme](images/admin-app-update-dark.jpg)
+
+![A plugin that failed, and one that is ready, in the dark theme](images/admin-plugins-dark.jpg)
 
 ![Details and settings of a test plugin with an update available](images/admin-plugin-settings-dark.jpg)
 

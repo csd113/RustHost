@@ -161,7 +161,8 @@ fn first_run_interactive_message(data_dir: &Path, install_kind: InstallKind) -> 
 
 // ─── Placeholder HTML ────────────────────────────────────────────────────────
 
-const PLACEHOLDER_HTML: &str = r#"<!DOCTYPE html>
+/// The page of a new data directory. An application can be installed over it.
+pub const PLACEHOLDER_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">

@@ -8,6 +8,7 @@
 
 pub mod access;
 mod actions;
+mod app_actions;
 mod connection;
 mod folders;
 mod operations;
@@ -30,7 +31,7 @@ use tokio_rustls::TlsAcceptor;
 
 use self::{
     access::Access,
-    actions::Action,
+    actions::{Action, Context},
     folders::Folders,
     operations::{Operation, Operations},
     policy::Entrance,
@@ -85,9 +86,13 @@ impl Admin {
         let operation = self.operations.start(about)?;
         let (admin, running) = (Arc::clone(self), Arc::clone(&operation));
         tokio::spawn(async move {
-            let mut outcome = action
-                .run(&admin.management, &admin.uploads, &running)
-                .await;
+            let context = Context {
+                management: &admin.management,
+                uploads: &admin.uploads,
+                limits: &admin.config.packages,
+                operation: &running,
+            };
+            let mut outcome = action.run(context).await;
             if let Ok(value) = &mut outcome {
                 if shows_settings {
                     admin.folders.hide_in_settings(value);
@@ -125,7 +130,7 @@ impl Running {
             origins,
             state: context.state.clone(),
             metrics: Arc::clone(&context.metrics),
-            uploads: Uploads::new(&data_dir, context.config.packages.plugin_size),
+            uploads: Uploads::new(&data_dir),
             operations: Operations::default(),
             watch: Arc::new(Watch::new()),
             folders: Folders::new(&data_dir, home.as_deref()),

@@ -2,6 +2,8 @@
 //! `wasm32-wasip2` target, which the ordinary toolchain does not have, so they
 //! run only on request. `CONTRIBUTING.md` has the commands.
 
+mod lifecycle;
+
 use std::{
     fs,
     io::{Read as _, Write as _},

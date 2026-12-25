@@ -23,7 +23,7 @@ pub enum AppLimit {
 
 impl AppLimit {
     /// Provisional until they are measured.
-    const fn default(self) -> u64 {
+    pub const fn default(self) -> u64 {
         const MIB: u64 = 1024 * 1024;
         match self {
             Self::HandlerTime => 5_000,

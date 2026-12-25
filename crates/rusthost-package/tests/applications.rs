@@ -1,22 +1,29 @@
-//! Which applications are accepted, and which route answers a request.
+//! Which applications are accepted, packed or not, and which route answers a
+//! request.
 
 use std::{
     error::Error,
     fmt::Write as _,
     fs,
+    io::{Cursor, Write as _},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
 };
 
 use rusthost_package::{
-    app::AppFolder,
-    container::ContainerLimits,
+    app::{AppFolder, AppPackage, build_app, edits},
+    container::{
+        ContainerLimits, Work,
+        sums::{Sums, sha256},
+    },
     manifest::{
         app::AppManifest,
         routes::{RouteMatch, find_route, path_segments},
     },
+    pack::{SigningKey, sign_package},
     problem::Problems,
 };
+use zip::{ZipWriter, write::SimpleFileOptions};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -132,7 +139,7 @@ impl Folder {
         Ok(Self(path))
     }
 
-    fn write(&self, name: &str, content: &str) -> std::io::Result<()> {
+    fn write(&self, name: &str, content: impl AsRef<[u8]>) -> std::io::Result<()> {
         let path = self.0.join(name);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
@@ -164,7 +171,7 @@ fn an_unpacked_folder_is_checked_as_a_whole() -> TestResult {
     let folder = Folder::new()?;
     folder.write(
         "app.toml",
-        &format!("{HEAD}{RUNTIME}[database]\nprovider = \"sqlite\"\nschema = 2\n"),
+        format!("{HEAD}{RUNTIME}[database]\nprovider = \"sqlite\"\nschema = 2\n"),
     )?;
     folder.write("public/index.html", "hello")?;
     folder.write("handlers/app.wasm", "module")?;
@@ -199,4 +206,258 @@ fn an_unpacked_folder_is_checked_as_a_whole() -> TestResult {
     fs::remove_file(folder.0.join("handlers/app.wasm"))?;
     assert_eq!(folder.problems(), ["file-missing"]);
     Ok(())
+}
+
+fn open(path: &Path) -> Result<AppPackage, rusthost_package::Error> {
+    AppPackage::open(path, &ContainerLimits::APP, &mut Work::unwatched())
+}
+
+/// A small application in `app/`.
+fn small_app() -> Result<Folder, Box<dyn Error>> {
+    let folder = Folder::new()?;
+    folder.write(
+        "app/app.toml",
+        format!("{HEAD}{RUNTIME}[database]\nprovider = \"sqlite\"\nschema = 1\n"),
+    )?;
+    folder.write("app/public/index.html", "hello ".repeat(500))?;
+    folder.write("app/public/.well-known/security.txt", "Contact: nobody")?;
+    folder.write("app/handlers/app.wasm", "module")?;
+    folder.write("app/migrations/0001_init.sql", "CREATE TABLE a (b);\n")?;
+    folder.write("app/assets/empty", "")?;
+    Ok(folder)
+}
+
+/// Detects a package that depends on when, where or from which leftovers it was
+/// built, one that is not what its folder was, and work that cannot be ended.
+#[test]
+fn a_package_is_built_from_the_application_alone() -> TestResult {
+    let folder = small_app()?;
+    let source = folder.0.join("app");
+    let build = |out: &str, work: &mut Work<'_>| {
+        build_app(&source, &folder.0.join(out), &ContainerLimits::APP, work)
+    };
+    let mut last = (0, 0);
+    let first = build(
+        "one",
+        &mut Work::new(|done, total| {
+            assert!(done >= last.0 && done <= total, "{done} of {total}");
+            last = (done, total);
+            true
+        }),
+    )?;
+    assert_eq!(last.0, last.1, "the progress ends at its end");
+    assert!(first.path.ends_with("notes-1.0.0.rha"));
+    // The same on every platform and with every later version of the builder.
+    assert_eq!(
+        first.package.digest(),
+        "602762f47099dc3328e9566c282bd09ea0d4230180171a0e444f944a8f6bf902"
+    );
+    folder.write("app/.DS_Store", "clutter")?;
+    folder.write("app/package.sums", "of an earlier package")?;
+    folder.write("app/package.sums.minisig", "of an earlier package")?;
+    let second = build("two", &mut Work::unwatched())?;
+    assert_eq!(fs::read(&first.path)?, fs::read(&second.path)?);
+
+    let unpacked = folder.0.join("unpacked");
+    first.package.unpack(&unpacked, &mut Work::unwatched())?;
+    let app = AppFolder::open(&unpacked, &ContainerLimits::APP)?;
+    assert_eq!(app.module.as_deref(), Some(b"module".as_slice()));
+    let digest = first.package.digest();
+    assert_eq!(edits(&unpacked, &digest)?, edits(&unpacked, &digest)?);
+    assert_eq!(edits(&unpacked, &digest)?.changed, Vec::<PathBuf>::new());
+    folder.write("unpacked/public/index.html", "edited")?;
+    folder.write("unpacked/assets/new", "added")?;
+    fs::remove_file(unpacked.join("handlers/app.wasm"))?;
+    let found = edits(&unpacked, &digest)?;
+    assert_eq!(found.changed.len(), 2);
+    assert_eq!(found.private().count(), 2, "{found:?}");
+    folder.write("unpacked/package.sums", "")?;
+    assert!(edits(&unpacked, &digest)?.is_unknown);
+
+    assert!(build("three", &mut Work::new(|_, _| false)).is_err());
+    assert_eq!(fs::read_dir(folder.0.join("three"))?.count(), 0);
+    // It would be part of the next package.
+    assert!(build("app/public", &mut Work::unwatched()).is_err());
+    for (name, content) in [
+        ("app/secrets.toml", b"key = 1".as_slice()),
+        ("app/database.sqlite", b"SQLite format 3"),
+        ("app/assets/tool", b"\x7fELF\x01\x01\x01"),
+    ] {
+        folder.write(name, content)?;
+        assert!(build("four", &mut Work::unwatched()).is_err(), "{name}");
+        fs::remove_file(folder.0.join(name))?;
+    }
+    Ok(())
+}
+
+/// Detects a signature that changes what a package is, or that is accepted from
+/// somebody else.
+#[test]
+fn a_signature_names_one_publisher() -> TestResult {
+    let folder = small_app()?;
+    let built = build_app(
+        &folder.0.join("app"),
+        &folder.0,
+        &ContainerLimits::APP,
+        &mut Work::unwatched(),
+    )?;
+    let key = |name: &str| -> Result<SigningKey, Box<dyn Error>> {
+        let pair =
+            minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)?;
+        folder.write(name, pair.sk.to_box(None)?.into_string())?;
+        Ok(SigningKey::load(&folder.0.join(name), None)?)
+    };
+    let (own, stranger) = (key("a.key")?, key("b.key")?);
+    assert!(!built.package.is_signed());
+    let digest = sign_package(&built.path, &own)?;
+    assert_eq!(digest, built.package.digest());
+    let signed = open(&built.path)?;
+    signed.verify_signature(&own.public()?)?;
+    assert_eq!(signed.claimed_key_id(), own.public()?.short_id());
+    assert!(signed.verify_signature(&stranger.public()?).is_err());
+    Ok(())
+}
+
+type Files = Vec<(String, Vec<u8>)>;
+
+fn archive(files: &Files, link: Option<&str>) -> Result<Vec<u8>, Box<dyn Error>> {
+    let options = SimpleFileOptions::default();
+    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, content) in files {
+        archive.start_file(name.as_str(), options)?;
+        archive.write_all(content)?;
+    }
+    if let Some(name) = link {
+        archive.add_symlink(name, "/etc/passwd", options)?;
+    }
+    Ok(archive.finish()?.into_inner())
+}
+
+/// A package of an application that has only pages, with more files.
+fn package_with(more: &[(&str, &[u8])]) -> Files {
+    let manifest = HEAD.as_bytes();
+    let mut files: Files = [("app.toml", manifest), ("public/index.html", b"hello")]
+        .iter()
+        .chain(more)
+        .map(|(name, content)| ((*name).to_owned(), content.to_vec()))
+        .collect();
+    let mut sums = Sums::default();
+    for (name, content) in &files {
+        sums.insert(name.clone(), sha256(content));
+    }
+    files.push(("package.sums".to_owned(), sums.render().into_bytes()));
+    files
+}
+
+/// Detects a hostile or damaged file that gets past the check, whatever it
+/// would do on the disk.
+#[test]
+fn hostile_packages_are_refused() -> TestResult {
+    let folder = Folder::new()?;
+    let codes_of =
+        |bytes: &[u8], limits: &ContainerLimits| -> Result<Vec<String>, Box<dyn Error>> {
+            folder.write("case.rha", bytes)?;
+            let path = folder.0.join("case.rha");
+            match AppPackage::open(&path, limits, &mut Work::unwatched()) {
+                Err(rusthost_package::Error::Invalid(found)) => {
+                    Ok(codes(&found).into_iter().map(str::to_owned).collect())
+                }
+                Err(error) => Err(error.into()),
+                Ok(_) => Ok(Vec::new()),
+            }
+        };
+    let limits = ContainerLimits::APP;
+    let valid = archive(&package_with(&[("assets/a", b"one")]), None)?;
+    assert_eq!(codes_of(&valid, &limits)?, Vec::<String>::new());
+
+    let mut windows = vec![0; 256];
+    for (at, bytes) in [(0, b"MZ".as_slice()), (0x3c, &[0x80]), (0x80, b"PE\0\0")] {
+        let end = at + bytes.len();
+        windows
+            .get_mut(at..end)
+            .ok_or("too short")?
+            .copy_from_slice(bytes);
+    }
+    let zeros = vec![0; 4 * 1024 * 1024];
+    for (name, content, code) in [
+        ("assets/../../evil", b"x".as_slice(), "path-unsafe"),
+        ("/etc/evil", b"x", "path-unsafe"),
+        ("assets\\evil", b"x", "path-unsafe"),
+        ("C:/evil", b"x", "path-unsafe"),
+        ("assets/.hidden", b"x", "path-unsafe"),
+        ("public/INDEX.html", b"x", "path-duplicate"),
+        ("Public/other.html", b"x", "path-duplicate"),
+        ("owner.toml", b"x", "content-unexpected"),
+        ("public/tool.exe", &windows, "content-program"),
+        (
+            "public/tool",
+            b"\xcf\xfa\xed\xfe\x0c\0\0\x01",
+            "content-program",
+        ),
+        ("assets/zeros", &zeros, "limit-ratio"),
+    ] {
+        let found = codes_of(&archive(&package_with(&[(name, content)]), None)?, &limits)?;
+        assert!(found.iter().any(|found| found == code), "{name}: {found:?}");
+    }
+    let link = archive(&package_with(&[]), Some("public/link"))?;
+    assert_eq!(codes_of(&link, &limits)?, ["archive-entry"]);
+
+    // ZIP allows two entries with one name. Which one counts depends on the tool.
+    let twice = archive(
+        &package_with(&[("assets/a", b"one"), ("assets/b", b"two")]),
+        None,
+    )?;
+    let twice: Vec<u8> = replace(&twice, b"assets/b", b"assets/a");
+    assert_eq!(codes_of(&twice, &limits)?, ["path-duplicate"]);
+    let mut changed = package_with(&[]);
+    changed
+        .iter_mut()
+        .take(1)
+        .for_each(|(_, content)| content.push(b'\n'));
+    assert_eq!(
+        codes_of(&archive(&changed, None)?, &limits)?,
+        ["sums-mismatch"]
+    );
+    let mut unlisted = package_with(&[]);
+    unlisted.push(("assets/more".to_owned(), Vec::new()));
+    assert_eq!(
+        codes_of(&archive(&unlisted, None)?, &limits)?,
+        ["sums-unlisted"]
+    );
+
+    for (limits, code) in [
+        (ContainerLimits { files: 2, ..limits }, "limit-files"),
+        (
+            ContainerLimits {
+                expanded: 50,
+                ..limits
+            },
+            "limit-expanded",
+        ),
+        (
+            ContainerLimits {
+                compressed: 99,
+                ..limits
+            },
+            "limit-compressed",
+        ),
+    ] {
+        assert_eq!(codes_of(&valid, &limits)?, [code]);
+    }
+    Ok(())
+}
+
+fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut result = Vec::new();
+    let mut rest = bytes;
+    while let Some((first, after)) = rest.split_first() {
+        if let Some(after) = rest.strip_prefix(from) {
+            result.extend_from_slice(to);
+            rest = after;
+        } else {
+            result.push(*first);
+            rest = after;
+        }
+    }
+    result
 }

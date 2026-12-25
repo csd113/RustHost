@@ -26,7 +26,7 @@ const MAX_BYTES: u64 = 1024 * 1024;
 struct Owner {
     id: PackageId,
     version: Version,
-    /// `None` for an unpacked or unsigned application.
+    /// `None` for an unpacked folder or an unsigned package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publisher: Option<PublisherKey>,
 }
@@ -67,28 +67,64 @@ impl AppData {
             .map_err(failed(&format!("{name} of {} could not be saved", self.id)))
     }
 
-    /// Whether this unpacked application may use the folder.
+    /// Whether an application of `publisher` may use the folder.
     ///
     /// # Errors
-    /// Fails for data of a publisher: a folder of files cannot prove that it
-    /// comes from them.
-    pub fn check_owner(&self) -> Result<()> {
+    /// Fails for data of anybody else. Without a signature, nothing can prove
+    /// that an application comes from the publisher of the data.
+    pub fn check_owner(&self, publisher: Option<&PublisherKey>) -> Result<()> {
         let Some(text) = self.read(OWNER)? else {
             return Ok(());
         };
         let owner: Owner = toml::from_str(&text).map_err(failed("owner.toml is damaged"))?;
-        if owner.id != self.id || owner.publisher.is_some() {
+        if owner.id != self.id || owner.publisher.as_ref() != publisher {
             return Err(refuse(
                 CONFLICT,
-                format!("app-data/{} belongs to another application", self.id),
+                format!(
+                    "app-data/{} belongs to an application of another publisher. Only a package with \
+                     their signature can use it",
+                    self.id
+                ),
             ));
         }
         Ok(())
     }
 
+    /// The version that used the folder last, as far as it can be read.
+    pub fn last_version(&self) -> Option<Version> {
+        let text = self.read(OWNER).ok()??;
+        toml::from_str::<Owner>(&text)
+            .ok()
+            .map(|owner| owner.version)
+    }
+
+    pub fn has_settings(&self) -> bool {
+        self.folder.join(SETTINGS).exists()
+    }
+
+    pub fn has_secrets(&self) -> bool {
+        self.folder.join(SECRETS).exists()
+    }
+
+    /// The text of `owner.toml`, for [`Self::restore_owner`].
+    pub fn owner(&self) -> Result<Option<String>> {
+        self.read(OWNER)
+    }
+
+    /// Undo [`Self::claim`]. A folder in which nothing else is left goes, too.
+    pub fn restore_owner(&self, text: Option<&str>) -> Result<()> {
+        if let Some(text) = text {
+            return self.write(OWNER, text);
+        }
+        files::remove(&self.folder.join(OWNER))
+            .map_err(failed("owner.toml could not be deleted"))?;
+        // Fails if settings or files are there, which stay.
+        drop(std::fs::remove_dir(&self.folder));
+        Ok(())
+    }
+
     /// Create the folder, or take over the one that is there.
-    pub fn claim(&self, version: &Version) -> Result<()> {
-        self.check_owner()?;
+    pub fn claim(&self, version: &Version, publisher: Option<&PublisherKey>) -> Result<()> {
         let create = || {
             files::create_dir_all(&self.folder)?;
             if let Some(all) = self.folder.parent() {
@@ -100,7 +136,7 @@ impl AppData {
         let owner = Owner {
             id: self.id.clone(),
             version: version.clone(),
-            publisher: None,
+            publisher: publisher.cloned(),
         };
         let text = toml::to_string(&owner).map_err(failed("owner.toml could not be written"))?;
         if self.read(OWNER)?.as_ref() == Some(&text) {

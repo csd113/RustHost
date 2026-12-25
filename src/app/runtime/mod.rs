@@ -124,7 +124,7 @@ impl Program {
     ///
     /// # Errors
     /// Names an import that is not provided or an export that is missing.
-    pub fn compile(module: &[u8], has_tasks: bool, cache: &Path) -> Result<Self> {
+    pub fn compile(module: &[u8], has_tasks: bool, cache: Option<&Path>) -> Result<Self> {
         let unusable = |error: wasmtime::Error| {
             refuse(
                 code::INCOMPATIBLE,
@@ -157,14 +157,16 @@ impl Entry {
     }
 }
 
-fn engine(cache: &Path) -> wasmtime::Result<Engine> {
-    crate::storage::files::create_dir_all(cache)?;
-    crate::storage::private_dir::restrict_to_owner(cache)?;
-    let mut settings = CacheConfig::new();
-    settings.with_directory(std::path::absolute(cache)?);
+fn engine(cache: Option<&Path>) -> wasmtime::Result<Engine> {
     let mut config = Config::new();
     config.epoch_interruption(true);
-    config.cache(Some(Cache::new(settings)?));
+    if let Some(cache) = cache {
+        crate::storage::files::create_dir_all(cache)?;
+        crate::storage::private_dir::restrict_to_owner(cache)?;
+        let mut settings = CacheConfig::new();
+        settings.with_directory(std::path::absolute(cache)?);
+        config.cache(Some(Cache::new(settings)?));
+    }
     Engine::new(&config)
 }
 

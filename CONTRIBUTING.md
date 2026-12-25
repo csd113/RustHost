@@ -51,7 +51,7 @@ Audit the lockfile. Confirm the audit reports a nonzero dependency count.
 
 `tests/plugins/` builds, signs, installs and runs packages of a small fixture program through the real binaries. It needs `rusthost-pack` and the fixture, which `cargo test --locked --workspace --all-features` builds first.
 
-The tests in `tests/plugins/apps.rs` that run real applications are ignored by default, because they need two WebAssembly modules. Build these with the extra target of the pinned toolchain and run them whenever you change `src/app/`, `wit/`, the router or the broker:
+The tests in `tests/plugins/apps.rs` and `tests/plugins/apps/` that run real applications are ignored by default, because they need two WebAssembly modules. Build these with the extra target of the pinned toolchain and run them whenever you change `src/app/`, `wit/`, the router or the broker:
 
 ```sh
 rustup target add wasm32-wasip2

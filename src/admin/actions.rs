@@ -11,14 +11,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
+    app_actions::AppAction,
     operations::{About, Lane, Operation},
     uploads::Uploads,
     watch::Topic,
 };
 use crate::{
     management::{
-        CommitRequest, Management, Overview, PlanItem, PrepareRequest, Request, Response,
-        SettingChange, SourceCheck, Wanted, show_key, tor_install_request,
+        CommitRequest, Management, Overview, PlanItem, PrepareRequest, ProgressSink, Request,
+        Response, SettingChange, SourceCheck, Wanted, packages::PackagesConfig, show_key,
+        tor_install_request,
     },
     plugins::failure::{NOT_FOUND, Result, code, failed, refuse},
 };
@@ -54,10 +56,79 @@ impl From<WantedPlugin> for Wanted {
 pub struct TypedKey(String);
 
 impl TypedKey {
-    fn read(&self) -> Result<PublisherKey> {
+    pub fn read(&self) -> Result<PublisherKey> {
         self.0
             .parse()
             .map_err(|problem: String| refuse(code::INVALID_ARGUMENTS, problem))
+    }
+}
+
+/// Everything the page may ask for.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Action {
+    App(AppAction),
+    Engine(EngineAction),
+}
+
+impl Action {
+    /// What to call it while it runs, and which readings are out of date
+    /// afterwards, whether or not it worked.
+    pub fn about(&self) -> (About, &'static [Topic]) {
+        match self {
+            Self::App(action) => action.about(),
+            Self::Engine(action) => action.about(),
+        }
+    }
+
+    /// Whether the answer has values that the operator edits.
+    pub const fn shows_settings(&self) -> bool {
+        matches!(
+            self,
+            Self::App(AppAction::AppSettings) | Self::Engine(EngineAction::Settings(_))
+        )
+    }
+
+    /// The approval that it needs, which was given to one session.
+    pub const fn approval(&self) -> Option<&String> {
+        match self {
+            Self::App(action) => action.approval(),
+            Self::Engine(_) => None,
+        }
+    }
+
+    /// Do it, and report to the operation meanwhile.
+    ///
+    /// # Errors
+    /// Returns what the management service refused.
+    pub async fn run(self, context: Context<'_>) -> Result<Value> {
+        match self {
+            Self::App(action) => action.run(context).await,
+            Self::Engine(action) => action.run(context).await,
+        }
+    }
+}
+
+/// What an action works with.
+#[derive(Clone, Copy)]
+pub struct Context<'a> {
+    pub management: &'a Management,
+    pub uploads: &'a Uploads,
+    pub limits: &'a PackagesConfig,
+    pub operation: &'a Arc<Operation>,
+}
+
+impl Context<'_> {
+    pub fn progress(self) -> ProgressSink {
+        let operation = Arc::clone(self.operation);
+        Arc::new(move |text, fraction| operation.report(text, fraction))
+    }
+
+    pub async fn ask(self, request: Request) -> Result<Response> {
+        let cancel = self.operation.cancel.clone();
+        self.management
+            .handle(request, self.progress(), cancel)
+            .await
     }
 }
 
@@ -69,7 +140,7 @@ impl TypedKey {
     rename_all = "kebab-case",
     deny_unknown_fields
 )]
-pub enum Action {
+pub enum EngineAction {
     // These change nothing.
     Plugin(PackageId),
     Available,
@@ -77,7 +148,6 @@ pub enum Action {
     Sources,
     Usage(PackageId),
     Report(PackageId),
-    AppSettings,
     // Installing, in two steps.
     PreparePlugins {
         wanted: Vec<WantedPlugin>,
@@ -146,24 +216,6 @@ pub enum Action {
         key: TypedKey,
     },
     RevokeKey(PublisherKey),
-    // The application in the site folder.
-    PreviewApp,
-    ApproveApp {
-        plan: String,
-        without: Vec<String>,
-    },
-    CancelApp {
-        publish_files: bool,
-    },
-    ReloadApp,
-    ChangeAppSettings {
-        changes: Vec<SettingChange>,
-        check_only: bool,
-    },
-    SetAppSecret {
-        name: String,
-        value: Option<String>,
-    },
 }
 
 /// What to do for an action.
@@ -188,10 +240,8 @@ enum Work {
 /// What a plugin, a source or its settings can change.
 const PLUGINS: &[Topic] = &[Topic::Plugins, Topic::App, Topic::Tor];
 
-impl Action {
-    /// What to call it while it runs, and which readings are out of date
-    /// afterwards, whether or not it worked.
-    pub fn about(&self) -> (About, &'static [Topic]) {
+impl EngineAction {
+    fn about(&self) -> (About, &'static [Topic]) {
         let read = || (About::new("Loading", Lane::Read), &[][..]);
         let change = |title| About::new(title, Lane::Change);
         match self {
@@ -200,8 +250,7 @@ impl Action {
             | Self::Settings(_)
             | Self::Sources
             | Self::Usage(_)
-            | Self::Report(_)
-            | Self::AppSettings => read(),
+            | Self::Report(_) => read(),
             Self::PreparePlugins {
                 wanted: _,
                 with: _,
@@ -245,17 +294,6 @@ impl Action {
                 value: _,
             } => (change("Saving a secret").of(id), PLUGINS),
             Self::Monitor { id, enabled: _ } => (change("Saving").of(id), &[Topic::Plugins]),
-            Self::ChangeAppSettings {
-                changes: _,
-                check_only,
-            } => (
-                change("Saving settings").of(&"the application"),
-                if *check_only { &[] } else { &[Topic::App] },
-            ),
-            Self::SetAppSecret { name: _, value: _ } => (
-                change("Saving a secret").of(&"the application"),
-                &[Topic::App],
-            ),
             Self::AddSource {
                 name: _,
                 location: _,
@@ -279,21 +317,7 @@ impl Action {
                 &[Topic::Jobs],
             ),
             Self::CheckUpdates => (change("Checking for plugin updates").cancellable(), PLUGINS),
-            Self::PreviewApp => (change("Checking the application"), &[Topic::App]),
-            Self::ApproveApp {
-                plan: _,
-                without: _,
-            } => (change("Activating the application"), &[Topic::App]),
-            Self::CancelApp { publish_files: _ } => {
-                (change("Returning to static hosting"), &[Topic::App])
-            }
-            Self::ReloadApp => (change("Reloading the application"), &[Topic::App]),
         }
-    }
-
-    /// Whether the answer has values that the operator edits.
-    pub const fn shows_settings(&self) -> bool {
-        matches!(self, Self::Settings(_) | Self::AppSettings)
     }
 
     fn work(self) -> Result<Work> {
@@ -304,7 +328,6 @@ impl Action {
             Self::Sources => Request::Sources,
             Self::Usage(id) => Request::Usage(id),
             Self::Report(id) => Request::Report(id),
-            Self::AppSettings => Request::AppSettings,
             Self::PreparePlugins {
                 wanted,
                 with,
@@ -375,38 +398,15 @@ impl Action {
                 key: key.read()?,
             },
             Self::RevokeKey(key) => Request::RevokeKey(key),
-            Self::PreviewApp => Request::PreviewApp,
-            Self::ApproveApp { plan, without } => Request::ApproveApp { plan, without },
-            Self::CancelApp { publish_files } => Request::CancelApp { publish_files },
-            Self::ReloadApp => Request::ReloadApp,
-            Self::ChangeAppSettings {
-                changes,
-                check_only,
-            } => Request::ChangeAppSettings {
-                changes,
-                check_only,
-            },
-            Self::SetAppSecret { name, value } => Request::SetAppSecret { name, value },
         };
         Ok(Work::Ask(request))
     }
 
-    /// Do it, and report to `operation` meanwhile.
-    ///
     /// # Errors
     /// Returns what the management service refused.
-    pub async fn run(
-        self,
-        management: &Management,
-        uploads: &Uploads,
-        operation: &Arc<Operation>,
-    ) -> Result<Value> {
-        let asking = Arc::clone(operation);
-        let ask = move |request| {
-            let reporting = Arc::clone(&asking);
-            let progress = Arc::new(move |text, fraction| reporting.report(text, fraction));
-            management.handle(request, progress, asking.cancel.clone())
-        };
+    async fn run(self, context: Context<'_>) -> Result<Value> {
+        let (uploads, operation) = (context.uploads, context.operation);
+        let ask = |request| context.ask(request);
         let prepare = |path, with, trust_key| {
             ask(Request::Prepare(PrepareRequest {
                 wanted: vec![Wanted::File(path)],
@@ -541,6 +541,8 @@ pub fn describe(response: Response) -> Result<Value> {
             "app": view.app,
             "problem": view.problem,
             "has_manifest": view.manifest_in_site.is_some(),
+            "packages": view.packages_in_site,
+            "publisher": view.app.as_ref().and_then(|app| app.publisher.as_ref()).map(show_key),
         }),
         Response::AppPlan(plan) => {
             let permissions: Vec<_> = plan
@@ -548,7 +550,13 @@ pub fn describe(response: Response) -> Result<Value> {
                 .iter()
                 .map(|item| item.capability.permission())
                 .collect();
-            json!({ "plan": plan, "permissions": permissions })
+            let package = plan.package.as_ref();
+            let publisher = package.and_then(|package| package.publisher.as_ref());
+            json!({
+                "plan": plan,
+                "permissions": permissions,
+                "publisher": publisher.map(show_key),
+            })
         }
         Response::Sources(sources) => {
             let keys: Vec<_> = sources

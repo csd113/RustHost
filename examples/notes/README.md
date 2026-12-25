@@ -14,25 +14,28 @@ cargo build --release --target wasm32-wasip2 --manifest-path examples/notes/Carg
 cargo build --locked --release
 ```
 
-Put the folder and the compiled module together in a new data directory:
+Put the application and the compiled module together in a folder of their own, and build the package:
 
 ```sh
-mkdir -p notes-data/site
-cp -R examples/notes/app/. notes-data/site/
-mkdir -p notes-data/site/handlers
-cp target/apps/wasm32-wasip2/release/notes.wasm notes-data/site/handlers/app.wasm
+mkdir -p target/apps/notes
+cp -R examples/notes/app/. target/apps/notes/
+mkdir -p target/apps/notes/handlers
+cp target/apps/wasm32-wasip2/release/notes.wasm target/apps/notes/handlers/app.wasm
+target/release/rusthost-engine package build target/apps/notes --out target/apps
 ```
 
-Approve it, which shows what it may do and asks, then start RustHost:
+This writes `target/apps/notes-0.1.0.rha`. Building it again from the same folder gives the same file, byte for byte. A compiler on another system can produce another module, and then the package differs too.
+
+Install it, which shows what it may do and asks, then start RustHost:
 
 ```sh
-target/release/rusthost-engine app approve --data-dir notes-data
+target/release/rusthost-engine app install target/apps/notes-0.1.0.rha --data-dir notes-data
 target/release/rusthost-engine --data-dir notes-data
 ```
 
-Open `http://localhost:8080`. The plugin named in the preview is a test program of this repository. Without it everything works except **Copy in capitals**, which then says so.
+Open `http://localhost:8080`. The plugin named in the review is a test program of this repository. Without it everything works except **Copy in capitals**, which then says so.
 
-Until you approve it, `notes-data/site` is an ordinary static site and all of its files are public. Approving first and starting RustHost afterwards, as above, avoids that.
+While you develop, you can skip the package: copy the folder to `site/` in a data directory, without the starter page `index.html`, and run `app approve`. Until you approve it, that is an ordinary static site and all of its files are public. Approve first and start RustHost afterwards to avoid that.
 
 ## What is where
 
@@ -57,4 +60,12 @@ The database, the attachments and the settings are in `notes-data/app-data/notes
 
 ## Change it
 
-Edit the source, build it, copy the module again and run `app approve` once more. A new version that needs other tables adds `migrations/0002_….sql` and raises `schema` in `app.toml`. Never edit a migration that a published version has applied: RustHost refuses it and keeps the data as it is.
+Edit the source, build it, copy the module again, raise `version` in `app.toml`, and build a new package. `app update` installs it and keeps the notes:
+
+```sh
+target/release/rusthost-engine app update target/apps/notes-0.2.0.rha --data-dir notes-data
+```
+
+A new version that needs other tables adds `migrations/0002_….sql` and raises `schema` in `app.toml`. If anything fails, the old version and its database are back. Never edit a migration that a published version has applied: RustHost refuses it and keeps the data as it is. After a migration there is no way back to the older version with the same database.
+
+`app remove notes` takes the application away and keeps the notes. `app delete-data notes` deletes them for good.

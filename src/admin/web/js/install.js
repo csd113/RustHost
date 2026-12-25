@@ -76,7 +76,7 @@ function report(activity, results, { items }) {
     result.error?.message ?? result.note))));
 }
 
-async function askForKey(message) {
+export async function askForKey(message) {
   const input = h("input", { id: "trust-key", autocomplete: "off", spellcheck: "false", "aria-describedby": "trust-key-help" });
   const answer = await openDialog("Unknown publisher", [
     notice("warning", message),

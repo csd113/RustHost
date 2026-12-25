@@ -1,4 +1,8 @@
-//! A checked application, from an unpacked folder.
+//! Checked applications: an unpacked folder, or an `.rha` package.
+
+mod build;
+mod edits;
+mod package;
 
 use std::{
     collections::BTreeMap,
@@ -16,8 +20,13 @@ use crate::{
     manifest::app::{APP_MANIFEST, AppManifest},
     problem::{Error, Problems},
     schema::Schema,
+    target,
     units::format_size,
 };
+
+pub use build::{Built, build_app};
+pub use edits::{Edits, edits};
+pub use package::{AppPackage, EXTENSION};
 
 const ROOT_FILES: [&str; 5] = [APP_MANIFEST, SUMS, SIGNATURE, "README.md", "LICENSE"];
 const ROOT_FOLDERS: [&str; 5] = ["public", "handlers", "migrations", "assets", "schemas"];
@@ -40,6 +49,17 @@ pub struct Migration {
     pub sql: String,
     pub sha256: String,
 }
+
+/// What is read from an application to check it.
+struct Checked {
+    manifest: AppManifest,
+    settings: Option<Schema>,
+    migrations: Vec<Migration>,
+    module: Option<Vec<u8>>,
+}
+
+/// Reads one file of at most the given size.
+type Read<'a> = dyn Fn(&str, u64) -> Result<Vec<u8>, Error> + 'a;
 
 /// Everything of an application that is checked before it may run. The files
 /// below `public/` and `assets/` stay where they are.
@@ -69,78 +89,51 @@ impl AppFolder {
         if let Err(found) = check_tree(&files) {
             problems.append(found);
         }
-        for name in files.keys().filter(|name| !is_known_place(name)) {
-            problems.push_with_fix(
-                "content-unexpected",
-                name.as_str(),
-                "is not part of an application",
-                "Files for visitors belong below public/, private ones below assets/",
-            );
-        }
-        if !files.contains_key(APP_MANIFEST) {
-            problems.push("file-missing", APP_MANIFEST, "is required");
-            return Err(problems.into());
-        }
-        let manifest = match read_text(root, APP_MANIFEST, MAX_MANIFEST_BYTES)
-            .and_then(|text| Ok(AppManifest::parse(&text)?))
-        {
-            Ok(manifest) => manifest,
-            Err(Error::Invalid(found)) => {
-                problems.append(found);
-                return Err(problems.into());
-            }
-            Err(error) => return Err(error),
-        };
-        for page in manifest.public.not_found.iter().chain(
-            // The entry page answers every path of a single-page application.
-            manifest.public.spa.then_some(&manifest.public.index),
-        ) {
-            let name = format!("{PUBLIC}/{page}");
-            if !files.contains_key(&name) {
-                problems.push("file-missing", name, "is named in [public], but is missing");
-            }
-        }
-        let mut read = |name: &str, max: u64| -> Result<Option<Vec<u8>>, Error> {
-            if !files.contains_key(name) {
-                problems.push(
-                    "file-missing",
-                    name,
-                    "is named in the manifest, but is missing",
-                );
-                return Ok(None);
-            }
-            match read_file(root, name, max) {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(Error::Invalid(found)) => {
-                    problems.append(found);
-                    Ok(None)
-                }
-                Err(error) => Err(error),
-            }
-        };
-        let module = match &manifest.module {
-            Some(name) => read(name, MAX_MODULE_BYTES)?,
-            None => None,
-        };
-        let schema = match &manifest.settings {
-            Some(name) => {
-                read(name, MAX_MANIFEST_BYTES)?.map(|bytes| Schema::parse_settings(name, &bytes))
-            }
-            None => None,
-        };
-        let settings = schema.transpose().unwrap_or_else(|found| {
-            problems.append(found);
-            None
-        });
-        let migrations = read_migrations(root, &files, manifest.schema, &mut problems)?;
-        Ok(problems.into_result(Self {
+        let checked = check(&files, &|name, max| read_file(root, name, max), problems)?;
+        Ok(Self {
             root: root.to_owned(),
-            manifest,
-            settings,
-            migrations,
-            module,
+            manifest: checked.manifest,
+            settings: checked.settings,
+            migrations: checked.migrations,
+            module: checked.module,
             files,
-        })?)
+        })
+    }
+
+    /// Refuse programs for an operating system, which a package cannot contain.
+    ///
+    /// # Errors
+    /// Lists them, or returns an I/O error.
+    pub fn check_programs(&self) -> Result<(), Error> {
+        find_programs(&self.files, &|name, max| {
+            let mut head = Vec::new();
+            File::open(self.root.join(name))?
+                .take(max)
+                .read_to_end(&mut head)?;
+            Ok(head)
+        })
+    }
+
+    /// The same application after its folder was moved to `root`.
+    #[must_use]
+    pub fn moved_to(self, root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn file_count(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Total size of its files.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.files
+            .values()
+            .fold(0, |sum, size| sum.saturating_add(*size))
     }
 
     /// The folder whose files visitors can see.
@@ -175,8 +168,103 @@ impl AppFolder {
     }
 }
 
+/// Check everything except the files below `public/` and `assets/`, of which
+/// only the names matter. `problems` are the ones that are known already.
+fn check(
+    files: &BTreeMap<String, u64>,
+    read: &Read<'_>,
+    mut problems: Problems,
+) -> Result<Checked, Error> {
+    for name in files.keys().filter(|name| !is_known_place(name)) {
+        problems.push_with_fix(
+            "content-unexpected",
+            name.as_str(),
+            "is not part of an application",
+            "Files for visitors belong below public/, private ones below assets/",
+        );
+    }
+    if !files.contains_key(APP_MANIFEST) {
+        problems.push("file-missing", APP_MANIFEST, "is required");
+        return Err(problems.into());
+    }
+    let manifest = match read_text(read, APP_MANIFEST, MAX_MANIFEST_BYTES)
+        .and_then(|text| Ok(AppManifest::parse(&text)?))
+    {
+        Ok(manifest) => manifest,
+        Err(Error::Invalid(found)) => {
+            problems.append(found);
+            return Err(problems.into());
+        }
+        Err(error) => return Err(error),
+    };
+    for page in manifest.public.not_found.iter().chain(
+        // The entry page answers every path of a single-page application.
+        manifest.public.spa.then_some(&manifest.public.index),
+    ) {
+        let name = format!("{PUBLIC}/{page}");
+        if !files.contains_key(&name) {
+            problems.push("file-missing", name, "is named in [public], but is missing");
+        }
+    }
+    let mut read_named = |name: &str, max: u64| -> Result<Option<Vec<u8>>, Error> {
+        if !files.contains_key(name) {
+            problems.push(
+                "file-missing",
+                name,
+                "is named in the manifest, but is missing",
+            );
+            return Ok(None);
+        }
+        match read(name, max) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(Error::Invalid(found)) => {
+                problems.append(found);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    };
+    let module = match &manifest.module {
+        Some(name) => read_named(name, MAX_MODULE_BYTES)?,
+        None => None,
+    };
+    let schema = match &manifest.settings {
+        Some(name) => {
+            read_named(name, MAX_MANIFEST_BYTES)?.map(|bytes| Schema::parse_settings(name, &bytes))
+        }
+        None => None,
+    };
+    let settings = schema.transpose().unwrap_or_else(|found| {
+        problems.append(found);
+        None
+    });
+    let migrations = read_migrations(files, read, manifest.schema, &mut problems)?;
+    Ok(problems.into_result(Checked {
+        manifest,
+        settings,
+        migrations,
+        module,
+    })?)
+}
+
+fn find_programs(files: &BTreeMap<String, u64>, head: &Read<'_>) -> Result<(), Error> {
+    let mut problems = Problems::new();
+    for (name, size) in files {
+        if target::is_program(&head(name, target::HEADER_BYTES)?, *size) {
+            problems.push_with_fix(
+                "content-program",
+                name.as_str(),
+                "is a program for an operating system, which a package cannot contain",
+                "Only WebAssembly below handlers/ runs in an application",
+            );
+        }
+    }
+    Ok(problems.into_result(())?)
+}
+
 /// Files that operating systems leave in folders.
-fn is_clutter(name: &str) -> bool {
+#[must_use]
+pub fn is_clutter(name: &str) -> bool {
     let file = name.rsplit('/').next().unwrap_or(name);
     matches!(file, ".DS_Store" | "Thumbs.db" | "desktop.ini") || file.starts_with("._")
 }
@@ -204,8 +292,8 @@ fn read_file(root: &Path, name: &str, max: u64) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn read_text(root: &Path, name: &str, max: u64) -> Result<String, Error> {
-    String::from_utf8(read_file(root, name, max)?)
+fn read_text(read: &Read<'_>, name: &str, max: u64) -> Result<String, Error> {
+    String::from_utf8(read(name, max)?)
         .map_err(|_error| Problems::one("file-encoding", name, "must be UTF-8").into())
 }
 
@@ -218,8 +306,8 @@ fn migration_number(file: &str) -> Option<u32> {
 }
 
 fn read_migrations(
-    root: &Path,
     files: &BTreeMap<String, u64>,
+    read: &Read<'_>,
     schema: Option<u32>,
     problems: &mut Problems,
 ) -> Result<Vec<Migration>, Error> {
@@ -237,7 +325,7 @@ fn read_migrations(
             );
             continue;
         };
-        match read_text(root, name, MAX_MIGRATION_BYTES) {
+        match read_text(read, name, MAX_MIGRATION_BYTES) {
             Ok(sql) => migrations.push(Migration {
                 number,
                 file: file.to_owned(),

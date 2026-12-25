@@ -27,7 +27,7 @@ use crate::{
     storage::instance_lock::{self, InstanceLock},
 };
 
-pub use first_run::resolve_config_paths;
+pub use first_run::{PLACEHOLDER_HTML, resolve_config_paths};
 use instance::Launch;
 use signals::Signals;
 

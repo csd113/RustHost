@@ -22,7 +22,7 @@ fn add(uploads: &Uploads) -> Result<(String, PathBuf), Box<dyn std::error::Error
 #[tokio::test(start_paused = true)]
 async fn old_files_are_deleted_unless_somebody_reads_them() -> TestResult {
     let site = TestSite::new()?;
-    let uploads = Arc::new(Uploads::new(site.data_dir(), 100));
+    let uploads = Arc::new(Uploads::new(site.data_dir()));
     let (_, old) = add(&uploads)?;
     let (id, read) = add(&uploads)?;
     let other = uploads.folder.join("notes.txt");
@@ -48,7 +48,7 @@ async fn old_files_are_deleted_unless_somebody_reads_them() -> TestResult {
 #[tokio::test]
 async fn a_file_goes_with_its_last_plan() -> TestResult {
     let site = TestSite::new()?;
-    let uploads = Uploads::new(site.data_dir(), 100);
+    let uploads = Uploads::new(site.data_dir());
     let (id, path) = add(&uploads)?;
     for plan in ["first", "second"] {
         let file = uploads.open(&id).map_err(|error| error.message)?;
@@ -67,7 +67,7 @@ async fn a_file_goes_with_its_last_plan() -> TestResult {
 #[tokio::test]
 async fn there_is_room_for_a_few_files_only() -> TestResult {
     let site = TestSite::new()?;
-    let uploads = Uploads::new(site.data_dir(), 100);
+    let uploads = Uploads::new(site.data_dir());
     let mut files = Vec::new();
     for _ in 0..MAX_KEPT {
         files.push(add(&uploads)?);

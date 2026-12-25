@@ -6,8 +6,8 @@
 //! | Feature | Adds |
 //! | --- | --- |
 //! | none | [`manifest`], [`schema`], [`id`], [`units`] and [`problem`] |
-//! | `container` | Reading, checking and unpacking packages, and catalogues |
-//! | `pack` | Building and signing, and the `rusthost-pack` command |
+//! | `container` | Reading, checking and unpacking packages, building unsigned application packages, and catalogues |
+//! | `pack` | Building plugins and signing, and the `rusthost-pack` command |
 
 pub mod id;
 pub mod manifest;
@@ -21,6 +21,8 @@ pub mod app;
 pub mod catalogue;
 #[cfg(feature = "container")]
 pub mod container;
+#[cfg(feature = "container")]
+pub mod package;
 #[cfg(feature = "container")]
 pub mod plugin;
 #[cfg(feature = "container")]

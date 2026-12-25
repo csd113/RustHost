@@ -56,8 +56,9 @@ impl Browser {
         )?;
         request.extend_from_slice(body);
         stream.write_all(&request)?;
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer)?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer)?;
+        let answer = String::from_utf8_lossy(&answer);
         let (head, body) = answer.split_once("\r\n\r\n").ok_or("no answer")?;
         Ok(Answer {
             status: head.split(' ').nth(1).ok_or("no status")?.parse()?,
@@ -193,6 +194,106 @@ fn only_its_own_page_with_a_session_gets_answers() -> TestResult {
 
     assert_eq!(browser.post("/api/sign-out", &json!({}))?.status, 200);
     assert_eq!(browser.get("/api/status")?.status, 401);
+    Ok(())
+}
+
+/// Detects an installation, removal or deletion that the page allows without its
+/// review or without the password for exactly that; an approval that another
+/// session can use; and a builder that reaches folders nobody allowed.
+#[test]
+fn packages_go_through_review_and_a_fresh_password() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let apps = scratch.path("apps");
+    let settings = scratch.read("data/settings.toml")?;
+    let allowed = format!("{settings}\n[packages]\nbuild_folders = [{apps:?}]\n");
+    scratch.write("data/settings.toml", &allowed)?;
+    fs::remove_file(scratch.path("data/site/index.html"))?;
+    let manifest = "format = 1\nid = \"pages\"\nname = \"Pages\"\nversion = \"1.0.0\"\n";
+    for folder in ["apps/pages", "private/pages"] {
+        scratch.write(&format!("{folder}/app.toml"), manifest)?;
+        scratch.write(&format!("{folder}/public/index.html"), "the pages")?;
+    }
+    let instance = Instance::start(&scratch)?;
+    scratch.wait_for(&["admin", "status"], |view| {
+        view.text("/data/state") == "listening"
+    })?;
+    let (mut browser, mut other) = (Browser::new(&scratch), Browser::new(&scratch));
+    let password = json!({ "password": "admin",
+        "action": { "action": "remove-app", "app": "pages" } });
+    assert_eq!(browser.post("/api/authorize", &password)?.status, 401);
+    browser.sign_in()?;
+    other.sign_in()?;
+
+    let folders = browser.act(&json!({ "type": "build-folders" }))?;
+    assert_eq!(
+        folders.pointer("/result/names"),
+        Some(&json!(["apps/pages"]))
+    );
+    for name in [
+        "private/pages",
+        "../private/pages",
+        &scratch.path("private/pages"),
+    ] {
+        let built = browser.act(&json!({ "type": "build-app", "data": name }))?;
+        assert_eq!(built.text("/error/code"), "not-found", "{built}");
+    }
+    let built = browser.act(&json!({ "type": "build-app", "data": "apps/pages" }))?;
+    assert_eq!(built.text("/result/name"), "pages-1.0.0.rha", "{built}");
+    assert!(!built.to_string().contains(&apps), "{built}");
+    let file = built.text("/result/file");
+    let part = format!("/api/downloads/{file}/0");
+    let sent = browser.get(&part)?;
+    let length = format!("content-length: {}", built.text("/result/bytes"));
+    assert!(
+        sent.status == 200 && sent.head.contains(&length),
+        "{}",
+        sent.head
+    );
+    let token = std::mem::take(&mut browser.token);
+    assert_eq!(browser.get(&part)?.status, 403);
+    browser.token = token;
+    assert!(instance.get(&part).is_err());
+
+    let wrong = browser.send("POST", "/api/uploads/app", "application/octet-stream", b"x")?;
+    let wrong = json!({ "type": "prepare-app",
+        "data": { "upload": wrong.body.text("/upload"), "kind": "install" } });
+    assert_eq!(browser.act(&wrong)?.text("/error/code"), "package-invalid");
+    let prepare = json!({ "type": "prepare-app", "data": { "upload": file, "kind": "install" } });
+    let plan = browser.act(&prepare)?.text("/result/plan/plan");
+    assert!(instance.get("/").is_err(), "nobody has approved it");
+    let approve = json!({ "type": "approve-app", "data": { "plan": plan, "without": [] } });
+    browser.act(&approve)?;
+    assert_eq!(instance.get("/")?, "the pages");
+
+    let remove = |browser: &Browser, approval: &str| {
+        browser.post(
+            "/api/actions",
+            &json!({ "type": "remove-app", "data": { "id": "pages", "approval": approval } }),
+        )
+    };
+    assert_eq!(remove(&browser, "")?.status, 400);
+    let guess = json!({ "password": "wrong",
+        "action": { "action": "remove-app", "app": "pages" } });
+    assert_eq!(browser.post("/api/authorize", &guess)?.status, 403);
+    let approval = browser
+        .post("/api/authorize", &password)?
+        .body
+        .text("/approval");
+    assert_eq!(remove(&other, &approval)?.status, 400);
+    assert_eq!(instance.get("/")?, "the pages");
+    let removed = remove(&browser, &approval)?.body;
+    assert_eq!(removed.pointer("/error"), Some(&Value::Null), "{removed}");
+    assert_ne!(instance.get("/")?, "the pages");
+    assert_eq!(remove(&browser, &approval)?.status, 400, "it was used");
+    // The page itself was up all the time.
+    assert_eq!(browser.get("/api/status")?.status, 200);
+
+    // Guessing ends, also with a session.
+    let mut last = 0;
+    for _ in 0..30 {
+        last = browser.post("/api/authorize", &guess)?.status;
+    }
+    assert_eq!(last, 429);
     Ok(())
 }
 

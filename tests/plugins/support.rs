@@ -491,6 +491,15 @@ impl<'a> Operator<'a> {
         }
     }
 
+    /// The name of the plan for an application package.
+    pub fn prepare_app(&self, file: &str, kind: &str) -> TestResult<String> {
+        let request = serde_json::json!({ "file": file, "kind": kind });
+        match self.ask(Request::PrepareApp(serde_json::from_value(request)?))? {
+            Response::AppPlan(plan) => Ok(plan.plan),
+            _ => Err("no plan was made".into()),
+        }
+    }
+
     /// Accept everything that a plan asks for.
     pub fn commit(&self, plan: &Plan) -> TestResult<Vec<InstallResult>> {
         let request = CommitRequest {

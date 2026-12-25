@@ -1,7 +1,8 @@
-//! Package files that the browser sent, until the manager has read them.
+//! Package files that the browser sent, until the manager has read them, and
+//! those that were built here, until the browser has them.
 
 use std::{
-    io::Write as _,
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, SystemTime},
@@ -12,7 +13,6 @@ use tokio::time::Instant;
 use bytes::Bytes;
 use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
-use rusthost_package::plugin::EXTENSION;
 
 use crate::{
     plugins::{
@@ -28,6 +28,8 @@ use crate::{
 const MAX_AGE: Duration = Duration::from_mins(10);
 const MAX_KEPT: usize = 4;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// The browser asks for a built file in parts, so that no answer is large.
+pub const PART_BYTES: u64 = 4 * 1024 * 1024;
 /// How often old files are looked for.
 const CLEANING: Duration = Duration::from_secs(30);
 /// An installation can be prepared again with another choice.
@@ -35,7 +37,6 @@ const MAX_PLANS: usize = 4;
 
 pub struct Uploads {
     folder: PathBuf,
-    max_bytes: u64,
     /// Every file that may be there, oldest first.
     known: Mutex<Vec<Upload>>,
     /// One at a time, so that a disk cannot be filled in parallel.
@@ -101,10 +102,9 @@ impl Drop for InUse<'_> {
 }
 
 impl Uploads {
-    pub fn new(data_dir: &Path, max_bytes: u64) -> Self {
+    pub fn new(data_dir: &Path) -> Self {
         Self {
             folder: layout::admin(data_dir).join("uploads"),
-            max_bytes,
             known: Mutex::default(),
             receiving: tokio::sync::Mutex::default(),
         }
@@ -130,10 +130,10 @@ impl Uploads {
     /// Write the body to a private file. Returns the name it has from now on.
     ///
     /// # Errors
-    /// Refuses more bytes than a package may have, and a body that stops.
-    pub async fn receive(&self, body: Incoming) -> Result<String> {
-        if hyper::body::Body::size_hint(&body).lower() > self.max_bytes {
-            return Err(too_large());
+    /// Refuses more bytes than the limit, and a body that stops.
+    pub async fn receive(&self, body: Incoming, limit: Limit) -> Result<String> {
+        if hyper::body::Body::size_hint(&body).lower() > limit.max_bytes {
+            return Err(limit.exceeded());
         }
         let _receiving = self
             .receiving
@@ -141,7 +141,7 @@ impl Uploads {
             .map_err(|_busy| refuse(CONFLICT, "another file is being received"))?;
         self.make_room().await?;
         let receipt = self.expect()?;
-        let received = self.write(body, &receipt.path()).await;
+        let received = self.write(body, &receipt.path(), limit).await;
         if received.is_ok() {
             receipt.complete();
         }
@@ -151,6 +151,68 @@ impl Uploads {
             self.clean().await;
         }
         received.map(|()| id)
+    }
+
+    /// Keep a file that `build` puts into an empty folder. Returns its name from
+    /// now on, and what else `build` returns.
+    ///
+    /// # Errors
+    /// Fails if `build` does.
+    pub async fn keep<T: Send + 'static>(
+        &self,
+        build: impl FnOnce(&Path) -> Result<(PathBuf, T)> + Send + 'static,
+    ) -> Result<(String, T)> {
+        let _receiving = self
+            .receiving
+            .try_lock()
+            .map_err(|_busy| refuse(CONFLICT, "another file is being received or built"))?;
+        self.make_room().await?;
+        let receipt = self.expect()?;
+        let (folder, target) = (self.folder.clone(), receipt.path());
+        let made = blocking(move || {
+            let work = target.with_extension("folder");
+            files::create_dir_all(&work)
+                .and_then(|()| restrict_to_owner(&folder))
+                .map_err(failed("The file could not be saved"))?;
+            let made = build(&work).and_then(|(file, rest)| {
+                std::fs::rename(file, &target).map_err(failed("The file could not be saved"))?;
+                Ok(rest)
+            });
+            if let Err(error) = std::fs::remove_dir_all(&work) {
+                log::warn!("A folder for a new package could not be deleted: {error}");
+            }
+            made
+        })
+        .await;
+        if made.is_ok() {
+            receipt.complete();
+        }
+        let id = receipt.id.clone();
+        drop(receipt);
+        if made.is_err() {
+            self.clean().await;
+        }
+        made.map(|rest| (id, rest))
+    }
+
+    /// One part of a file, empty after its end.
+    ///
+    /// # Errors
+    /// Fails if the file is not there any more.
+    pub async fn part(&self, id: &str, number: u64) -> Result<Vec<u8>> {
+        let file = self.open(id)?;
+        let path = file.path();
+        blocking(move || {
+            let read = || {
+                let mut file = std::fs::File::open(path)?;
+                file.seek(SeekFrom::Start(number.saturating_mul(PART_BYTES)))?;
+                let mut part = Vec::new();
+                file.take(PART_BYTES).read_to_end(&mut part)?;
+                Ok(part)
+            };
+            read().map_err(failed::<std::io::Error>("The file could not be read"))
+        })
+        .await
     }
 
     /// A new name. Unless its file is completed, it is deleted with the next
@@ -167,7 +229,7 @@ impl Uploads {
         Ok(InUse { uploads: self, id })
     }
 
-    async fn write(&self, mut body: Incoming, path: &Path) -> Result<()> {
+    async fn write(&self, mut body: Incoming, path: &Path, limit: Limit) -> Result<()> {
         let (folder, target) = (self.folder.clone(), path.to_owned());
         let mut file = blocking(move || {
             files::create_dir_all(&folder)
@@ -176,7 +238,7 @@ impl Uploads {
                 .map_err(failed("The file could not be saved"))
         })
         .await?;
-        let mut left = self.max_bytes;
+        let mut left = limit.max_bytes;
         loop {
             let frame = tokio::time::timeout(FRAME_TIMEOUT, body.frame())
                 .await
@@ -190,7 +252,7 @@ impl Uploads {
             };
             left = left
                 .checked_sub(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-                .ok_or_else(too_large)?;
+                .ok_or_else(|| limit.exceeded())?;
             file = append(file, bytes).await?;
         }
         blocking(move || {
@@ -255,7 +317,7 @@ impl Uploads {
     }
 
     fn path(&self, id: &str) -> PathBuf {
-        self.folder.join(format!("{id}.{EXTENSION}"))
+        self.folder.join(format!("{id}.package"))
     }
 
     /// Delete the files that nobody wants or that are too old. One that cannot
@@ -317,11 +379,23 @@ impl Uploads {
     }
 }
 
-fn too_large() -> CallError {
-    refuse(
-        PACKAGE_INVALID,
-        "the file is larger than a plugin package may be ([packages] max_plugin_size)",
-    )
+/// How large a file may be, and which setting says so.
+#[derive(Clone, Copy)]
+pub struct Limit {
+    pub max_bytes: u64,
+    pub setting: &'static str,
+}
+
+impl Limit {
+    fn exceeded(self) -> CallError {
+        refuse(
+            PACKAGE_INVALID,
+            format!(
+                "the file is larger than such a package may be ([packages] {})",
+                self.setting
+            ),
+        )
+    }
 }
 
 async fn append(mut file: std::fs::File, bytes: Bytes) -> Result<std::fs::File> {

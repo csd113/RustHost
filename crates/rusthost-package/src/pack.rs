@@ -1,4 +1,4 @@
-//! Building and signing packages and catalogues.
+//! Building plugin packages, and signing packages and catalogues.
 //!
 //! Only `rusthost-pack` and tests use this module. A `RustHost` server never
 //! handles a private key.
@@ -6,28 +6,27 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Write as _},
+    io,
     path::{Path, PathBuf},
 };
 
 use serde::Deserialize;
 use toml::{Table, Value};
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
     FORMAT,
     catalogue::{Artifact, CATALOGUE, Catalogue, Entry, Publisher, Release},
     container::{
-        ContainerLimits,
-        sums::{Hashing, SIGNATURE, SUMS, Sums},
+        ContainerLimits, Work,
+        sums::{Hashing, SIGNATURE, SUMS},
+        writer::{Input, write_archive},
     },
     manifest::{PLUGIN_MANIFEST, PluginManifest},
+    package::Package,
     plugin::{EXTENSION, PluginPackage, is_known_place},
     problem::{Error, Problems},
     signature::PublisherKey,
 };
-
-const COMPRESSION_LEVEL: i64 = 9;
 
 /// Optional file beside the packages that describes the catalogue.
 pub const CATALOGUE_SOURCE: &str = "catalogue.toml";
@@ -114,28 +113,37 @@ pub fn build_plugin(build: &PluginBuild<'_>) -> Result<(PathBuf, String), Error>
     let mut files = package_files(source)?;
     files.insert(
         manifest.process.executable.clone(),
-        Input::File(build.binary.to_owned()),
+        file_input(build.binary.to_owned())?,
     );
-    files.insert(PLUGIN_MANIFEST.to_owned(), Input::Text(text));
+    files.insert(PLUGIN_MANIFEST.to_owned(), Input::Bytes(text.into_bytes()));
     let name = format!(
         "{}-{}-{}.{EXTENSION}",
         manifest.id, manifest.version, manifest.target
     );
     fs::create_dir_all(build.out)?;
     let path = build.out.join(name);
-    let staged = write_archive(&path, files, None)?;
+    let staged = write_beside(&path, files, None)?;
     // The installer's own checks decide whether the result is valid.
     let digest =
         PluginPackage::open(&staged, &ContainerLimits::PLUGIN).map(|package| package.digest());
     publish(&staged, &path, digest)
 }
 
-/// Add or replace the signature of a package. Its digest does not change.
+/// Add or replace the signature of a package of either kind. Its digest does
+/// not change.
 ///
 /// # Errors
 /// Fails if the package is not valid or cannot be replaced.
-pub fn sign_plugin(path: &Path, key: &SigningKey) -> Result<String, Error> {
-    let package = PluginPackage::open(path, &ContainerLimits::PLUGIN)?;
+pub fn sign_package(path: &Path, key: &SigningKey) -> Result<String, Error> {
+    let open = |path: &Path| {
+        Package::open(
+            path,
+            &ContainerLimits::APP,
+            &ContainerLimits::PLUGIN,
+            &mut Work::unwatched(),
+        )
+    };
+    let package = open(path)?;
     let digest = package.digest();
     let signature = key.sign(package.signed_bytes(), SUMS)?;
     let unpacked = path.with_extension("unpacked.tmp");
@@ -144,10 +152,10 @@ pub fn sign_plugin(path: &Path, key: &SigningKey) -> Result<String, Error> {
     }
     let staged = package
         .unpack(&unpacked)
-        .and_then(|()| write_archive(path, package_files(&unpacked)?, Some(signature)));
+        .and_then(|()| write_beside(path, all_files(&unpacked, |_| true)?, Some(signature)));
     fs::remove_dir_all(&unpacked)?;
     let staged = staged?;
-    let checked = PluginPackage::open(&staged, &ContainerLimits::PLUGIN).and_then(|signed| {
+    let checked = open(&staged).and_then(|signed| {
         signed.verify_signature(&key.public()?)?;
         if signed.digest() != digest {
             return Err(io::Error::other("the package digest changed while signing").into());
@@ -204,28 +212,39 @@ fn add_exe(program: &mut Value) {
     }
 }
 
-enum Input {
-    File(PathBuf),
-    Text(String),
+fn file_input(path: PathBuf) -> io::Result<Input> {
+    let size = fs::metadata(&path)?.len();
+    Ok(Input::File { path, size })
 }
 
-/// Everything in `source` that belongs in a package. Other files, such as the
-/// plugin's own source code, are left out.
+/// Everything in `source` that belongs in a plugin package. Other files, such
+/// as the plugin's own source code, are left out.
 fn package_files(source: &Path) -> io::Result<BTreeMap<String, Input>> {
+    all_files(source, is_known_place)
+}
+
+/// The files of a folder in places that `is_wanted` accepts, without the ones
+/// that are made for each archive.
+fn all_files(
+    source: &Path,
+    is_wanted: impl Fn(&str) -> bool,
+) -> io::Result<BTreeMap<String, Input>> {
     let mut files = BTreeMap::new();
     let mut waiting = vec![(source.to_owned(), String::new())];
     while let Some((folder, prefix)) = waiting.pop() {
         for entry in fs::read_dir(folder)? {
             let entry = entry?;
             let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            let hidden = name.rsplit('/').next().is_some_and(|name| {
+                // The only one that a package may contain.
+                name.starts_with('.') && name != ".well-known"
+            });
             if entry.path().is_dir() {
-                if !hidden && is_known_place(&format!("{name}/")) {
+                if !hidden && is_wanted(&format!("{name}/")) {
                     waiting.push((entry.path(), format!("{name}/")));
                 }
-            } else if !hidden && is_known_place(&name) && !matches!(name.as_str(), SUMS | SIGNATURE)
-            {
-                files.insert(name, Input::File(entry.path()));
+            } else if !hidden && is_wanted(&name) && !matches!(name.as_str(), SUMS | SIGNATURE) {
+                files.insert(name, file_input(entry.path())?);
             }
         }
     }
@@ -233,46 +252,15 @@ fn package_files(source: &Path) -> io::Result<BTreeMap<String, Input>> {
 }
 
 /// Write a reproducible archive beside `path` and return its temporary name.
-fn write_archive(
+fn write_beside(
     path: &Path,
     files: BTreeMap<String, Input>,
     signature: Option<String>,
 ) -> Result<PathBuf, Error> {
-    let staged = path.with_extension("rhp.tmp");
-    let mut sums = Sums::default();
-    for (name, input) in &files {
-        let mut hash = Hashing::new(io::sink());
-        copy_input(input, &mut hash)?;
-        sums.insert(name.clone(), hash.finish().1);
-    }
-    let mut files = files;
-    files.insert(SUMS.to_owned(), Input::Text(sums.render()));
-    if let Some(signature) = signature {
-        files.insert(SIGNATURE.to_owned(), Input::Text(signature));
-    }
-    // Defaults include the fixed timestamp 1980-01-01 00:00.
-    let options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .compression_level(Some(COMPRESSION_LEVEL))
-        .last_modified_time(zip::DateTime::default());
-    let mut archive = ZipWriter::new(File::create(&staged)?);
-    for (name, input) in &files {
-        archive
-            .start_file(name.as_str(), options)
-            .map_err(io::Error::other)?;
-        copy_input(input, &mut archive)?;
-    }
-    let mut file = archive.finish().map_err(io::Error::other)?;
-    file.flush()?;
-    file.sync_all()?;
+    let staged = path.with_extension("package.tmp");
+    let file = File::create(&staged)?;
+    write_archive(file, files, signature, &mut Work::unwatched())?;
     Ok(staged)
-}
-
-fn copy_input(input: &Input, output: &mut impl io::Write) -> io::Result<()> {
-    match input {
-        Input::File(path) => io::copy(&mut File::open(path)?, output).map(drop),
-        Input::Text(text) => output.write_all(text.as_bytes()),
-    }
 }
 
 /// `catalogue.toml`, written by the publisher.

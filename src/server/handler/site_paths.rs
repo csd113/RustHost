@@ -8,6 +8,7 @@ use std::{
 };
 
 use super::CustomErrorPage;
+use crate::app::site_folder::is_package;
 
 const MAX_DIRECTORY_LISTING_ENTRIES: usize = 512;
 
@@ -36,6 +37,16 @@ fn resolved_path_has_dotfile(resolved: &Path, root: &Path) -> bool {
             matches!(c, std::path::Component::Normal(name)
                 if name.to_str().is_some_and(|s| s.starts_with('.')))
         })
+}
+
+/// Whether this is an application package directly in the site folder. One is
+/// there to be installed, and holds private files. Elsewhere it is a download.
+fn is_dropped_package(resolved: &Path, root: &Path) -> bool {
+    resolved.parent() == Some(root)
+        && resolved
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_package)
 }
 
 #[derive(Debug, PartialEq)]
@@ -129,7 +140,7 @@ pub(super) fn resolve_path(opts: &ResolveOptions<'_>) -> Resolved {
         };
     };
 
-    if !canonical.starts_with(canonical_root) {
+    if !canonical.starts_with(canonical_root) || is_dropped_package(&canonical, canonical_root) {
         return Resolved::Forbidden;
     }
 
@@ -192,7 +203,8 @@ pub(super) fn build_directory_listing(
             let Ok(name) = entry?.file_name().into_string() else {
                 continue;
             };
-            if !expose_dotfiles && name.starts_with('.') {
+            if (!expose_dotfiles && name.starts_with('.')) || (url_path == "/" && is_package(&name))
+            {
                 continue;
             }
 

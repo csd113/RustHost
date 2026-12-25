@@ -3,6 +3,8 @@
 
 mod path;
 pub mod sums;
+pub(crate) mod work;
+pub(crate) mod writer;
 mod zip_rules;
 
 use std::{
@@ -19,6 +21,8 @@ use crate::{
     units::format_size,
 };
 use sums::{Hashing, SIGNATURE, SUMS, Sums};
+use work::Watched;
+pub use work::Work;
 use zip_rules::Entry;
 
 /// Expansion below this size is never suspicious.
@@ -117,6 +121,11 @@ impl Contents {
         self.files.contains_key(name)
     }
 
+    /// Every file with its size.
+    pub(crate) const fn files(&self) -> &BTreeMap<String, u64> {
+        &self.files
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.files.keys().map(String::as_str)
     }
@@ -190,8 +199,8 @@ impl Contents {
     ///
     /// # Errors
     /// Lists the files that differ.
-    pub fn verify(&self) -> Result<(), Error> {
-        self.each_listed(|_| Ok(io::sink()), |_| Ok(()))
+    pub fn verify(&self, work: &mut Work<'_>) -> Result<(), Error> {
+        self.each_listed(|_| Ok(io::sink()), |_| Ok(()), work)
     }
 
     /// Verify every file while writing it below `folder`, which must not exist.
@@ -199,7 +208,7 @@ impl Contents {
     ///
     /// # Errors
     /// Fails on any difference or I/O error. The folder is then incomplete.
-    pub fn unpack(&self, folder: &Path) -> Result<(), Error> {
+    pub fn unpack(&self, folder: &Path, work: &mut Work<'_>) -> Result<(), Error> {
         fs::create_dir(folder)?;
         let create = |name: &str| {
             let path = folder.join(name);
@@ -208,7 +217,7 @@ impl Contents {
             }
             private_file(&path)
         };
-        self.each_listed(create, |file| file.sync_all())?;
+        self.each_listed(create, |file| file.sync_all(), work)?;
         let mut file = private_file(&folder.join(SUMS))?;
         file.write_all(&self.sums_text)?;
         file.sync_all()?;
@@ -224,18 +233,23 @@ impl Contents {
         &self,
         mut create: impl FnMut(&str) -> io::Result<W>,
         mut close: impl FnMut(W) -> io::Result<()>,
+        work: &mut Work<'_>,
     ) -> Result<(), Error> {
         let names: Vec<String> = self.sums.paths().map(str::to_owned).collect();
         let mut problems = Problems::new();
         for name in names {
-            let (output, digest) = match self.copy(&name, create(&name)?) {
+            let output = Watched {
+                inner: create(&name)?,
+                work,
+            };
+            let (output, digest) = match self.copy(&name, output) {
                 Err(Error::Invalid(found)) => {
                     problems.append(found);
                     continue;
                 }
                 copied => copied?,
             };
-            close(output)?;
+            close(output.inner)?;
             if let Err(found) = self.check_digest(&name, &digest) {
                 problems.append(found);
             }

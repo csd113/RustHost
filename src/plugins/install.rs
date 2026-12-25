@@ -127,21 +127,25 @@ pub struct Staged {
 }
 
 /// Deleted when dropped.
-struct StagingFolder(PathBuf);
+pub struct StagingFolder(PathBuf);
 
 impl StagingFolder {
-    fn create(path: PathBuf) -> io::Result<Self> {
+    pub fn create(path: PathBuf) -> io::Result<Self> {
         files::create_dir_all(&path)?;
         let folder = Self(path);
         restrict_to_owner(&folder.0)?;
         Ok(folder)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
     }
 }
 
 impl Drop for StagingFolder {
     fn drop(&mut self) {
         if let Err(error) = remove_dir(&self.0) {
-            log::warn!("A temporary plugin folder could not be deleted: {error}");
+            log::warn!("A temporary folder of an installation could not be deleted: {error}");
         }
     }
 }

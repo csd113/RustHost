@@ -9,7 +9,7 @@ cargo install --locked --git https://github.com/csd113/RustHost --rev <commit> \
     rusthost-package --features pack
 ```
 
-It packages programs that are already compiled, one package for each platform.
+It packages plugins that are already compiled, one package for each platform. Application packages (`.rha`) are built with `rusthost-engine package build` instead; `inspect` and `sign` take both kinds.
 
 ```sh
 rusthost-pack plugin --manifest plugin.toml --binary target/release/thing \
@@ -53,4 +53,4 @@ Every package in a catalogue must be signed with the key of the catalogue. After
 
 ## As a library
 
-Manifests, IDs, units and schemas are always available. The feature `container` adds reading and checking packages and catalogues; `pack` adds building and signing.
+Manifests, IDs, units and schemas are always available. The feature `container` adds reading and checking packages and catalogues, and building unsigned application packages. `pack` adds building plugin packages, and signing.

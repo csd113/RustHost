@@ -1,0 +1,804 @@
+//! Installing, updating and downgrading an application from a package.
+//!
+//! `prepare_package` checks a package and unpacks it next to the site, changes
+//! nothing that is served, and describes it. `approve_package` accepts exactly
+//! that package for exactly the installed version.
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use rusthost_package::{
+    Error as PackageError,
+    app::{AppFolder, AppPackage, edits},
+    container::Work,
+    signature::PublisherKey,
+};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    activate::{Host, Shown},
+    data::AppData,
+    record::{Approved, Declaration, Deployment, Dropped, FromPackage, SiteStep},
+    site_folder::{self, Content},
+    switch::site_step,
+    views::{AppPlan, ChangeKind, PlannedPackage, SetAside},
+};
+use crate::{
+    plugins::{
+        endpoint::random_name,
+        failure::{
+            CONFLICT, CallError, NOT_FOUND, NOT_TRUSTED, Result, code, failed, invalid_package,
+            refuse,
+        },
+        install::{Phase, StagingFolder, blocking},
+        plugin::lock,
+        remove_dir,
+        sources::show_key,
+    },
+    storage::{files, layout},
+};
+
+/// An unpacked package is deleted if nobody approves it for this long. One that
+/// was found in the site folder waits until `RustHost` stops.
+const MAX_AGE: Duration = Duration::from_mins(10);
+const MAX_LISTED: usize = 50;
+
+/// A package file, and what the operator wants to do with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppPackageRequest {
+    pub file: PathBuf,
+    pub kind: ChangeKind,
+    /// A publisher whose application the operator accepts with the approval.
+    #[serde(default)]
+    pub trust_key: Option<PublisherKey>,
+}
+
+/// New code that waits next to the site. The folder is deleted with the last
+/// copy of this.
+#[derive(Clone)]
+pub struct Staged {
+    _folder: Arc<StagingFolder>,
+    pub code: PathBuf,
+    pub step: SiteStep,
+}
+
+/// A package that waits for its approval.
+pub struct Prepared {
+    created: Instant,
+    staged: Staged,
+    from: FromPackage,
+    kind: ChangeKind,
+    /// What was installed when it was checked.
+    basis: Option<Deployment>,
+}
+
+/// Who signed a package, and what that proves.
+struct Signer {
+    key: Option<PublisherKey>,
+    trust: String,
+    warnings: Vec<String>,
+}
+
+fn cancelled() -> CallError {
+    refuse(code::CANCELLED, "cancelled; nothing was changed")
+}
+
+/// Report real progress under one sentence, and end the work when it is
+/// cancelled.
+pub fn watch<'a>(phase: &'a Phase, cancel: &'a CancellationToken, text: &'a str) -> Work<'a> {
+    phase(text.to_owned(), None);
+    let mut percent = 0;
+    Work::new(move |done, total| {
+        let now = done.saturating_mul(100) / total.max(1);
+        if now > percent {
+            percent = now;
+            let fraction = u32::try_from(now.min(100)).unwrap_or(100);
+            phase(text.to_owned(), Some(f64::from(fraction) / 100.0));
+        }
+        !cancel.is_cancelled()
+    })
+}
+
+/// An error of work on a package that may have been cancelled.
+pub fn package_error(cancel: &CancellationToken, error: PackageError) -> CallError {
+    if cancel.is_cancelled() {
+        cancelled()
+    } else {
+        invalid_package(error)
+    }
+}
+
+/// Whether a package may replace the installed application. Its manifest alone
+/// says what it is, not the name of its file.
+fn check_replacement(package: &AppPackage, kind: ChangeKind, before: &Approved) -> Result<()> {
+    let manifest = &package.manifest;
+    if manifest.id != before.id {
+        return Err(refuse(
+            CONFLICT,
+            format!(
+                "this package is {}, and {} is installed; another application needs the removal \
+                 of the installed one first",
+                manifest.id, before.id
+            ),
+        ));
+    }
+    let problem = match (kind, manifest.version.cmp_precedence(&before.version)) {
+        (_, std::cmp::Ordering::Equal) => {
+            format!("{} {} is installed already", before.id, before.version)
+        }
+        (ChangeKind::Update, std::cmp::Ordering::Less) => format!(
+            "{} is older than the installed {}; an update never goes back. Use the downgrade if \
+             you want that",
+            manifest.version, before.version
+        ),
+        (ChangeKind::Downgrade, std::cmp::Ordering::Greater) => format!(
+            "{} is newer than the installed {}; use the update",
+            manifest.version, before.version
+        ),
+        _ => return Ok(()),
+    };
+    Err(refuse(CONFLICT, problem))
+}
+
+impl Host {
+    /// A new folder below `runtime/app/staging/`, on the filesystem of the site.
+    pub(super) fn staging_folder(&self) -> Result<StagingFolder> {
+        let name = random_name(6).map_err(failed("The change could not be named"))?;
+        let folder = layout::app_runtime(self.data_dir())
+            .join("staging")
+            .join(name);
+        StagingFolder::create(folder).map_err(failed("The staging folder could not be created"))
+    }
+
+    /// Delete what an earlier run left behind.
+    pub(super) async fn clean_up(self: &Arc<Self>) {
+        let host = Arc::clone(self);
+        let cleaned = blocking(move || {
+            remove_dir(&layout::app_runtime(host.data_dir()).join("staging"))
+                .map_err(failed("Old staging folders could not be deleted"))?;
+            host.finish_deletions()
+        });
+        if let Err(error) = cleaned.await {
+            log::warn!("{}", error.message);
+        }
+    }
+
+    /// Forget a package that nobody approved.
+    pub(super) fn discard_old(&self) {
+        drop(lock(&self.shown).take_if(|shown| {
+            shown.package.as_ref().is_some_and(|package| {
+                package.staged.step.dropped.is_none() && package.created.elapsed() >= MAX_AGE
+            })
+        }));
+    }
+
+    /// Delete a prepared package and leave everything as it is. A package file in
+    /// the site folder stays there.
+    pub fn discard(&self, plan: &str) {
+        drop(lock(&self.shown).take_if(|shown| shown.package.is_some() && shown.plan.plan == plan));
+    }
+
+    /// The plan of a package that waits in a site without an application.
+    pub(super) fn waiting_plan(&self) -> Option<AppPlan> {
+        self.discard_old();
+        if !self.records.is_static() {
+            return None;
+        }
+        lock(&self.shown)
+            .as_ref()
+            .filter(|shown| shown.package.is_some())
+            .map(|shown| shown.plan.clone())
+    }
+
+    /// The application whose settings are changed before its first approval.
+    pub(super) fn waiting_package(
+        &self,
+    ) -> Result<Option<(AppFolder, AppData, Option<PublisherKey>)>> {
+        if !self.records.is_static() {
+            return Ok(None);
+        }
+        let found = lock(&self.shown).as_ref().and_then(|shown| {
+            let package = shown.package.as_ref()?;
+            Some((package.staged.clone(), package.from.publisher.clone()))
+        });
+        let Some((staged, publisher)) = found else {
+            return Ok(None);
+        };
+        let folder = AppFolder::open(&staged.code, &self.limits()).map_err(invalid_package)?;
+        let data = self.data(&folder.manifest.id);
+        data.check_owner(publisher.as_ref())?;
+        Ok(Some((folder, data, publisher)))
+    }
+
+    /// Check a package, unpack it next to the site and describe it.
+    pub async fn prepare_package(
+        self: &Arc<Self>,
+        request: AppPackageRequest,
+        phase: Phase,
+        cancel: &CancellationToken,
+    ) -> Result<AppPlan> {
+        let _changes = self.changes.lock().await;
+        let (host, cancel) = (Arc::clone(self), cancel.clone());
+        blocking(move || {
+            let dropped = host.dropped_name(&request)?;
+            host.stage(&request, dropped, &phase, &cancel)
+        })
+        .await
+    }
+
+    /// The only package in a site that holds nothing else.
+    pub(super) fn prepare_dropped(
+        &self,
+        phase: &Phase,
+        cancel: &CancellationToken,
+    ) -> Result<AppPlan> {
+        let mut names = self.packages_in_site()?.unwrap_or_default();
+        let (Some(name), true) = (names.pop(), names.is_empty()) else {
+            return Err(refuse(
+                CONFLICT,
+                "there is more than one package in the site folder; leave only the one to install",
+            ));
+        };
+        let request = AppPackageRequest {
+            file: self.site_root().join(&name),
+            kind: ChangeKind::Install,
+            trust_key: None,
+        };
+        self.stage(&request, Some(name), phase, cancel)
+    }
+
+    /// Whether a new application may be installed, and which file in `site/` it
+    /// comes from.
+    fn dropped_name(&self, request: &AppPackageRequest) -> Result<Option<String>> {
+        if request.kind != ChangeKind::Install {
+            return Ok(None);
+        }
+        if !self.records.is_static() {
+            return Err(refuse(
+                CONFLICT,
+                "this site has an application already; update it, or remove it first",
+            ));
+        }
+        let content = site_folder::content(&self.site_root())
+            .map_err(failed("The site folder could not be read"))?;
+        match content {
+            Content::Empty => Ok(None),
+            Content::Packages(names) => match names.as_slice() {
+                [name] if is_same_file(&self.site_root().join(name), &request.file) => {
+                    Ok(Some(name.clone()))
+                }
+                _ => Err(refuse(
+                    CONFLICT,
+                    format!(
+                        "the site folder holds {}; move it away first, or install it: \
+                         rusthost-engine app approve",
+                        names.join(", ")
+                    ),
+                )),
+            },
+            Content::Other => Err(refuse(
+                CONFLICT,
+                "the site folder has content, and an installation never replaces it; move your \
+                 files away first",
+            )),
+        }
+    }
+
+    fn stage(
+        &self,
+        request: &AppPackageRequest,
+        dropped: Option<String>,
+        phase: &Phase,
+        cancel: &CancellationToken,
+    ) -> Result<AppPlan> {
+        // Only one waits at a time. Its folder is deleted here.
+        drop(lock(&self.shown).take_if(|shown| shown.package.is_some()));
+        self.recover()?;
+        let basis = self.records.load()?;
+        let before = basis.as_ref().and_then(|record| record.app.clone());
+        if before.is_none() && (request.kind != ChangeKind::Install || basis.is_some()) {
+            return Err(refuse(
+                NOT_FOUND,
+                "no application is installed that could be replaced",
+            ));
+        }
+        let limits = self.limits();
+        let mut work = watch(phase, cancel, "Checking the package");
+        let package = AppPackage::open(&request.file, &limits, &mut work)
+            .map_err(|error| package_error(cancel, error))?;
+        drop(work);
+        if let Some(before) = &before {
+            check_replacement(&package, request.kind, before)?;
+        }
+        let signer = self.judge(&package, before.as_ref(), request.trust_key.as_ref())?;
+        let data = self.data(&package.manifest.id);
+        // An update may add a signature, but the data has one owner until then.
+        let owner = before
+            .as_ref()
+            .map_or(signer.key.as_ref(), Approved::publisher);
+        data.check_owner(owner)?;
+
+        files::create_dir_all(&self.site_root())
+            .map_err(failed("The site folder could not be created"))?;
+        let staging = Arc::new(self.staging_folder()?);
+        site_folder::check_movable(&self.site_root(), staging.path())
+            .map_err(|problem| refuse(code::UNAVAILABLE, problem))?;
+        self.check_room(package.size(), "the unpacked application needs")?;
+        let staged = Staged {
+            code: staging.path().join("site"),
+            _folder: staging,
+            step: Self::new_step(before.as_ref(), dropped)?,
+        };
+        let mut work = watch(phase, cancel, "Unpacking the package");
+        package
+            .unpack(&staged.code, &mut work)
+            .map_err(|error| package_error(cancel, error))?;
+        drop(work);
+        let folder = AppFolder::open(&staged.code, &limits).map_err(invalid_package)?;
+        phase("Checking the handler".to_owned(), None);
+        drop(self.compile(&folder)?);
+        let migrations = self
+            .check_database(&folder, &data)
+            .map_err(|error| explain_schema(request.kind, error))?;
+        if request.kind == ChangeKind::Downgrade && migrations > 0 {
+            return Err(refuse(
+                code::INCOMPATIBLE,
+                "the older version has other migrations than the installed one; it cannot be \
+                 used with this database",
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let mut plan = self.plan_of(&folder, before.as_ref())?;
+        let mut planned = PlannedPackage {
+            kind: request.kind,
+            digest: package.digest(),
+            size: package.size(),
+            publisher: signer.key.clone(),
+            trust: signer.trust,
+            from: before.as_ref().map(|before| before.version.clone()),
+            added: Vec::new(),
+            removed: Vec::new(),
+            migrations,
+            edited: Vec::new(),
+            warnings: signer.warnings,
+        };
+        if let Some(before) = &before {
+            self.compare(&mut planned, &folder, before)?;
+        } else if plan.keeps_data {
+            planned.warnings.push(
+                "Data of an earlier installation of this application is used again".to_owned(),
+            );
+        }
+        plan.package = Some(planned);
+        let from = FromPackage {
+            digest: package.digest(),
+            publisher: signer.key,
+        };
+        *lock(&self.shown) = Some(Shown::of_package(
+            plan.clone(),
+            Declaration::of(&folder.manifest),
+            Prepared {
+                created: Instant::now(),
+                staged,
+                from,
+                kind: request.kind,
+                basis,
+            },
+        ));
+        Ok(plan)
+    }
+
+    fn new_step(before: Option<&Approved>, dropped: Option<String>) -> Result<SiteStep> {
+        let mut step = site_step(before)?;
+        step.dropped = dropped.map(|name| Dropped {
+            kept_as: format!("{}-{name}", step.aside),
+            name,
+        });
+        Ok(step)
+    }
+
+    /// Decide who made a package.
+    ///
+    /// # Errors
+    /// Refuses a wrong signature, a revoked key, an unknown publisher, and any
+    /// other publisher than the one of the installed version.
+    fn judge(
+        &self,
+        package: &AppPackage,
+        before: Option<&Approved>,
+        trust_key: Option<&PublisherKey>,
+    ) -> Result<Signer> {
+        let id = &package.manifest.id;
+        let installed = before.and_then(Approved::publisher);
+        if !package.is_signed() {
+            if let Some(key) = installed {
+                return Err(refuse(
+                    NOT_TRUSTED,
+                    format!(
+                        "the installed {id} is signed by {}, and this package is not signed",
+                        show_key(key)
+                    ),
+                ));
+            }
+            return Ok(Signer {
+                key: None,
+                trust: "not signed; nothing proves who made it".to_owned(),
+                warnings: vec![if before.is_some() {
+                    "Neither version is signed, so nothing proves that both come from the same \
+                     publisher"
+                        .to_owned()
+                } else {
+                    "Nobody signed this package, so its origin cannot be checked".to_owned()
+                }],
+            });
+        }
+        let claimed = package.claimed_key_id();
+        let sources = lock(&self.engine.sources);
+        let mut known = claimed
+            .as_deref()
+            .map_or_else(Vec::new, |short_id| sources.candidates(short_id));
+        known.extend(installed.cloned());
+        known.extend(trust_key.cloned());
+        let signer = known
+            .iter()
+            .find(|key| package.verify_signature(key).is_ok());
+        let Some(key) = signer else {
+            let is_unknown = !known
+                .iter()
+                .any(|key| key.short_id().is_some() && key.short_id() == claimed);
+            return Err(refuse(
+                NOT_TRUSTED,
+                if is_unknown {
+                    format!(
+                        "{id} is signed by an unknown publisher with key ID {}. If you trust \
+                         them, get their full public key from them and name it with the package",
+                        claimed.as_deref().unwrap_or("(unreadable)")
+                    )
+                } else {
+                    format!("the signature of {id} is not valid")
+                },
+            ));
+        };
+        sources.check_signer(id, key)?;
+        drop(sources);
+        match installed {
+            Some(installed) if installed != key => Err(refuse(
+                NOT_TRUSTED,
+                format!(
+                    "the installed {id} is signed by {}, and this package by {}",
+                    show_key(installed),
+                    show_key(key)
+                ),
+            )),
+            Some(_) => Ok(Signer {
+                key: Some(key.clone()),
+                trust: "signed by the publisher of the installed version".to_owned(),
+                warnings: Vec::new(),
+            }),
+            None => Ok(Signer {
+                key: Some(key.clone()),
+                trust: "signed; later versions must be signed with the same key".to_owned(),
+                warnings: before
+                    .map(|_unsigned| {
+                        "The installed version is not signed, so nothing proves that it comes \
+                         from this publisher"
+                            .to_owned()
+                    })
+                    .into_iter()
+                    .collect(),
+            }),
+        }
+    }
+
+    /// Say what changes for somebody who has `before` installed.
+    fn compare(
+        &self,
+        planned: &mut PlannedPackage,
+        folder: &AppFolder,
+        before: &Approved,
+    ) -> Result<()> {
+        let version = &folder.manifest.version;
+        let (old, new) = (
+            grants(&before.declaration),
+            grants(&Declaration::of(&folder.manifest)),
+        );
+        planned.added = new.difference(&old).cloned().collect();
+        planned.removed = old.difference(&new).cloned().collect();
+        // The installed folder may be damaged, which is a reason to update.
+        if let Ok(installed) = self.inspect()
+            && installed.manifest.id == before.id
+        {
+            let (old, new) = (features(&installed), features(folder));
+            planned.removed.extend(old.difference(&new).cloned());
+        }
+        planned.edited = match &before.package {
+            None => vec!["the whole folder, which was unpacked by hand".to_owned()],
+            Some(package) => {
+                let found = edits(&self.site_root(), &package.digest)
+                    .map_err(failed("The installed application could not be read"))?;
+                if found.is_unknown {
+                    vec![
+                        "the whole folder, because its package.sums is not the installed one"
+                            .to_owned(),
+                    ]
+                } else {
+                    shorten(&found.changed)
+                }
+            }
+        };
+        if planned.kind == ChangeKind::Downgrade {
+            planned.warnings.push(format!(
+                "This is a downgrade. {version} may misunderstand what {} stored, although both \
+                 use the same database schema. RustHost cannot check that",
+                before.version
+            ));
+        } else if planned.migrations > 0 {
+            planned.warnings.push(format!(
+                "The update changes the database, so {} cannot be used again afterwards. RustHost \
+                 copies the database first, and restores it if the update fails",
+                before.version
+            ));
+        }
+        let unused = self.data(&before.id).settings()?.unused(folder);
+        if !unused.is_empty() {
+            planned.warnings.push(format!(
+                "{version} does not know these settings. They are kept and have no effect: {}",
+                unused.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// Replace the site with what the operator was shown.
+    pub(super) async fn approve_package(
+        self: &Arc<Self>,
+        shown: Shown,
+        package: Prepared,
+        without: BTreeSet<String>,
+        phase: &Phase,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SetAside>> {
+        phase("Checking the application".to_owned(), None);
+        let (shown, package) = (Arc::new(shown), Arc::new(package));
+        let host = Arc::clone(self);
+        let (seen, checked) = (Arc::clone(&shown), Arc::clone(&package));
+        let checks = blocking(move || {
+            host.check_again(&checked)?;
+            let staged = checked.staged.clone();
+            let folder = AppFolder::open(&staged.code, &host.limits()).map_err(invalid_package)?;
+            let mut approved = host.approval(&folder, &seen, &without)?;
+            approved.package = Some(checked.from.clone());
+            Ok((folder, approved, staged))
+        });
+        let ready = async {
+            let (folder, approved, staged) = checks.await?;
+            let ready = self.prepare_with(folder, approved, Some(staged)).await?;
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            Ok(ready)
+        };
+        match ready.await {
+            Ok(ready) => {
+                // It cannot be approved twice.
+                drop((shown, package));
+                phase("Replacing the application".to_owned(), None);
+                self.switch(ready).await
+            }
+            Err(error) => {
+                // Nothing was changed. After a missing setting or plugin was
+                // added, the same approval can be given again.
+                if let (Ok(mut shown), Ok(package)) =
+                    (Arc::try_unwrap(shown), Arc::try_unwrap(package))
+                {
+                    shown.package = Some(package);
+                    lock(&self.shown).get_or_insert(shown);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether everything is still as it was shown.
+    fn check_again(&self, package: &Prepared) -> Result<()> {
+        let out_of_date = || {
+            refuse(
+                CONFLICT,
+                "the site was changed after the preview; ask for a new one",
+            )
+        };
+        self.recover()?;
+        let is_same = match (self.records.load()?, &package.basis) {
+            (None, None) => self.records.is_static(),
+            // That it could not run is no reason against an update.
+            (Some(now), Some(then)) => now.app == then.app,
+            _ => false,
+        };
+        if !is_same {
+            return Err(out_of_date());
+        }
+        if package.kind == ChangeKind::Install {
+            let content = site_folder::content(&self.site_root())
+                .map_err(failed("The site folder could not be read"))?;
+            let is_as_shown = match (&content, &package.staged.step.dropped) {
+                (Content::Empty, None) => true,
+                (Content::Packages(names), Some(dropped)) => {
+                    names.iter().eq(std::iter::once(&dropped.name))
+                }
+                _ => false,
+            };
+            if !is_as_shown {
+                return Err(out_of_date());
+            }
+        }
+        if let Some(key) = &package.from.publisher
+            && lock(&self.engine.sources).is_revoked(key)
+        {
+            return Err(refuse(
+                NOT_TRUSTED,
+                "the key that signed this package was revoked",
+            ));
+        }
+        let found = edits(&package.staged.code, &package.from.digest)
+            .map_err(failed("The unpacked package could not be read"))?;
+        if found == rusthost_package::app::Edits::default() {
+            Ok(())
+        } else {
+            Err(refuse(
+                CONFLICT,
+                "the unpacked package was changed after the preview; ask for a new one",
+            ))
+        }
+    }
+
+    /// At the start of `RustHost`: look for a package in a site without an
+    /// application. It is installed at once only if it asks for nothing.
+    pub(super) async fn take_dropped(self: &Arc<Self>) {
+        let host = Arc::clone(self);
+        let silent: Phase = Arc::new(|_, _| {});
+        let phase = Arc::clone(&silent);
+        let found = blocking(move || {
+            let names = site_folder::packages(&host.site_root())
+                .map_err(failed("The site folder could not be read"))?;
+            if names.is_empty() {
+                return Ok(None);
+            }
+            if host.packages_in_site()?.is_none() {
+                return Err(refuse(
+                    CONFLICT,
+                    "the site folder has other content, which an installation never replaces",
+                ));
+            }
+            host.prepare_dropped(&phase, &CancellationToken::new())
+                .map(Some)
+        });
+        let plan = match found.await {
+            Ok(None) => return,
+            Ok(Some(plan)) => plan,
+            Err(error) => {
+                self.report_dropped(&format!(
+                    "The package in the site folder was not installed: {}",
+                    error.message
+                ));
+                return;
+            }
+        };
+        let name = format!("{} {} ({})", plan.name, plan.version, plan.id);
+        let asks_for_nothing = plan.capabilities.is_empty()
+            && plan.plugins.is_empty()
+            && plan.routes.is_empty()
+            && plan.tasks.is_empty()
+            && plan.problems.is_empty()
+            && !plan.keeps_data;
+        if !asks_for_nothing {
+            log::warn!("{name} waits for approval");
+            say(&format!(
+                "\nAn application in the site folder waits for your approval. The site is as \
+                 before.\n\n{}\nTo approve or discard it: rusthost-engine app approve\n",
+                crate::management::app_text::plan(&plan)
+            ));
+            return;
+        }
+        let shown = lock(&self.shown).take();
+        let Some((mut shown, package)) = shown.and_then(|mut shown| {
+            let package = shown.package.take()?;
+            Some((shown, package))
+        }) else {
+            return;
+        };
+        shown.package = None;
+        let never = CancellationToken::new();
+        let installed = self.approve_package(shown, package, BTreeSet::new(), &silent, &never);
+        match installed.await {
+            Ok(_) => log::info!("{name} was installed from the site folder"),
+            Err(error) => {
+                self.report_dropped(&format!("{name} was not installed: {}", error.message));
+            }
+        }
+    }
+
+    fn report_dropped(&self, message: &str) {
+        log::error!("{message}");
+        *lock(&self.problem) = Some(message.to_owned());
+        say(&format!("{message}\n"));
+    }
+}
+
+/// Print for somebody who starts `RustHost` without the console. The console
+/// draws over it at once.
+fn say(text: &str) {
+    use std::io::Write as _;
+    let mut output = std::io::stdout();
+    // A closed standard output must not stop the server.
+    let _ = output.write_all(text.as_bytes());
+    let _ = output.flush();
+}
+
+fn is_same_file(left: &Path, right: &Path) -> bool {
+    matches!((left.canonicalize(), right.canonicalize()), (Ok(left), Ok(right)) if left == right)
+}
+
+/// A database that is newer than an older version is the usual case.
+fn explain_schema(kind: ChangeKind, mut error: CallError) -> CallError {
+    if kind == ChangeKind::Downgrade && error.code == code::UNAVAILABLE {
+        error.message = format!(
+            "this version cannot use the database of the installed one: {}. RustHost never \
+             reverses a migration; nothing was changed",
+            error.message
+        );
+    }
+    error
+}
+
+/// What an operator grants, one sentence each.
+fn grants(declaration: &Declaration) -> BTreeSet<String> {
+    let capabilities = declaration
+        .capabilities
+        .iter()
+        .map(|capability| capability.permission().to_owned());
+    let operations = declaration.plugins.iter().flat_map(|(id, plugin)| {
+        let version = &plugin.version;
+        plugin
+            .operations
+            .iter()
+            .map(move |operation| format!("Use {operation} of the plugin {id} {version}"))
+    });
+    let routes = declaration
+        .cross_origin
+        .iter()
+        .map(|route| format!("Accept requests from other sites on the route {route}"));
+    capabilities.chain(operations).chain(routes).collect()
+}
+
+/// What visitors and the schedule can reach.
+fn features(folder: &AppFolder) -> BTreeSet<String> {
+    let manifest = &folder.manifest;
+    let routes = manifest
+        .routes
+        .iter()
+        .map(|route| format!("The route {} ({})", route.path, route.name));
+    let tasks = manifest
+        .tasks
+        .iter()
+        .map(|task| format!("The background task {}", task.name));
+    routes.chain(tasks).collect()
+}
+
+fn shorten(paths: &[PathBuf]) -> Vec<String> {
+    let mut names: Vec<String> = paths
+        .iter()
+        .take(MAX_LISTED)
+        .map(|path| path.display().to_string())
+        .collect();
+    if let Some(more) = paths.len().checked_sub(MAX_LISTED).filter(|more| *more > 0) {
+        names.push(format!("and {more} more"));
+    }
+    names
+}

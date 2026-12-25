@@ -68,7 +68,7 @@ impl Page {
             Self::Network => "Inspect bind addresses, ports, HTTPS, and local reachability.",
             Self::Site => "Inspect the active site and the files a reload would pick up.",
             Self::Settings => "Review runtime settings and configuration choices.",
-            Self::App => "Approve, check or cancel the application in the site folder.",
+            Self::App => "Install, approve, update or remove the application of this site.",
             Self::Tor => "Publish the site as an onion service, with the optional Arti plugin.",
             Self::Plugins => "Install, update, configure and switch plugins.",
             Self::Admin => "Find the administration page for your browser, or reset its sign-in.",

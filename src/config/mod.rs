@@ -7,6 +7,7 @@ use rusthost_package::{container::ContainerLimits, units::parse_size};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::net::IpAddr;
 use std::num::NonZeroU16;
+use std::path::PathBuf;
 
 // ─── Log level ───────────────────────────────────────────────────────────────
 /// Typed log-level value that serde deserialises directly from the TOML string.
@@ -333,6 +334,8 @@ impl Default for AdminConfig {
 pub struct PackagesConfig {
     #[serde(rename = "max_plugin_size", deserialize_with = "deserialize_size")]
     pub plugin_size: u64,
+    #[serde(rename = "max_app_size", deserialize_with = "deserialize_size")]
+    pub app_size: u64,
     #[serde(rename = "max_unpacked_size", deserialize_with = "deserialize_size")]
     pub unpacked_size: u64,
     #[serde(rename = "max_files")]
@@ -340,25 +343,39 @@ pub struct PackagesConfig {
     /// Largest expansion factor of one compressed file.
     #[serde(rename = "max_expansion")]
     pub expansion: u32,
+    /// The administration page builds applications only from these folders and
+    /// from those directly in them.
+    pub build_folders: Vec<PathBuf>,
 }
 impl Default for PackagesConfig {
     fn default() -> Self {
         let limits = ContainerLimits::PLUGIN;
         Self {
             plugin_size: limits.compressed,
+            app_size: ContainerLimits::APP.compressed,
             unpacked_size: limits.expanded,
             files: u32::try_from(limits.files).unwrap_or(u32::MAX),
             expansion: u32::try_from(limits.ratio).unwrap_or(u32::MAX),
+            build_folders: Vec::new(),
         }
     }
 }
 impl PackagesConfig {
+    #[must_use]
     pub fn plugin_limits(&self) -> ContainerLimits {
         ContainerLimits {
             compressed: self.plugin_size,
             expanded: self.unpacked_size,
             files: u64::from(self.files),
             ratio: u64::from(self.expansion),
+        }
+    }
+
+    #[must_use]
+    pub fn app_limits(&self) -> ContainerLimits {
+        ContainerLimits {
+            compressed: self.app_size,
+            ..self.plugin_limits()
         }
     }
 }

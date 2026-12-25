@@ -2,14 +2,20 @@
 
 use std::path::PathBuf;
 
-use rusthost_package::{Version, id::PackageId, manifest::app::AppCapability};
+use rusthost_package::{
+    Version, id::PackageId, manifest::app::AppCapability, signature::PublisherKey,
+};
 use serde::{Deserialize, Serialize};
 
 /// What the public listeners serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SiteState {
+    /// Nothing but the placeholder page, so an application can be installed.
+    Empty,
     Static,
+    /// A package is checked and waits for the operator. The site is unchanged.
+    AwaitingApproval,
     /// Waits for the operator's approval. Visitors get `503`.
     Requested,
     Active,
@@ -21,13 +27,19 @@ impl SiteState {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Empty => "empty",
             Self::Static => "static",
+            Self::AwaitingApproval => "awaiting approval",
             Self::Requested => "requested",
             Self::Active => "active",
             Self::Unavailable => "unavailable",
         }
     }
 }
+
+/// The problem of a site whose folder is gone. The administration page looks for
+/// exactly this text.
+pub const MISSING_FOLDER: &str = "the site folder is missing";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppView {
@@ -37,6 +49,17 @@ pub struct AppView {
     pub problem: Option<String>,
     /// A static site has this file, which starts nothing by itself.
     pub manifest_in_site: Option<PathBuf>,
+    /// Package files in the folder of a site without an application. They are
+    /// never served.
+    pub packages_in_site: Vec<String>,
+}
+
+impl SiteState {
+    /// Whether the folder is served as it is.
+    #[must_use]
+    pub const fn is_static(self) -> bool {
+        matches!(self, Self::Empty | Self::Static | Self::AwaitingApproval)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +72,64 @@ pub struct AppSummary {
     pub schema: u32,
     /// Jobs and tasks that wait or run now.
     pub jobs: usize,
+    /// Digest of the package that installed it.
+    pub package: Option<String>,
+    pub publisher: Option<PublisherKey>,
+}
+
+/// What replaces the installed application, if there is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChangeKind {
+    Install,
+    Update,
+    Downgrade,
+}
+
+/// The package of a plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedPackage {
+    pub kind: ChangeKind,
+    /// The approval is for exactly this content.
+    pub digest: String,
+    pub size: u64,
+    pub publisher: Option<PublisherKey>,
+    /// What the signature proves, in a sentence.
+    pub trust: String,
+    /// The installed version.
+    pub from: Option<Version>,
+    /// Permissions, plugins and features that the installed version lacks.
+    pub added: Vec<String>,
+    /// What stops working.
+    pub removed: Vec<String>,
+    /// How many migrations change the database.
+    pub migrations: usize,
+    /// Files in the installed code that the operator added or changed. They are
+    /// set aside.
+    pub edited: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Files of the operator that were in the replaced code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAside {
+    /// Below the data directory.
+    pub folder: String,
+    pub files: Vec<String>,
+}
+
+/// What an application that is not installed left behind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptData {
+    pub id: PackageId,
+    /// The version that used it last.
+    pub version: Option<Version>,
+    pub database: u64,
+    /// How many files the application stored, and their size.
+    pub files: usize,
+    pub file_bytes: u64,
+    pub has_settings: bool,
+    pub has_secrets: bool,
 }
 
 /// What the operator is asked to approve.
@@ -72,6 +153,25 @@ pub struct AppPlan {
     pub keeps_data: bool,
     /// What has to be solved before it can be approved.
     pub problems: Vec<String>,
+    /// `None` for an application that is unpacked in `site/`.
+    pub package: Option<PlannedPackage>,
+}
+
+impl AppPlan {
+    /// Optional parts that the operator refused for the installed version.
+    pub fn declined(&self) -> impl Iterator<Item = String> {
+        let capabilities = self
+            .capabilities
+            .iter()
+            .filter(|item| item.declined && !item.required)
+            .map(|item| item.capability.to_string());
+        let plugins = self
+            .plugins
+            .iter()
+            .filter(|item| item.declined && !item.required)
+            .map(|item| item.id.to_string());
+        capabilities.chain(plugins)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +179,8 @@ pub struct PlannedCapability {
     pub capability: AppCapability,
     pub required: bool,
     pub reason: String,
+    /// The operator declined it for the installed version.
+    pub declined: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +189,8 @@ pub struct PlannedPlugin {
     pub needs: String,
     pub required: bool,
     pub reason: String,
+    /// The operator declined it for the installed version.
+    pub declined: bool,
     pub installed: Option<Version>,
     /// Whose plugin is approved.
     pub trust: Option<String>,

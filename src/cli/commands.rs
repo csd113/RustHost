@@ -7,8 +7,8 @@ use std::{collections::BTreeSet, path::PathBuf, str::FromStr};
 use rusthost::{
     lifecycle::CliArgs,
     management::{
-        CallRequest, Consent, InputFile, PrepareRequest, Request, SettingChange, Wanted,
-        tor_install_request,
+        AppPackageRequest, CallRequest, ChangeKind, Consent, InputFile, PrepareRequest, Request,
+        SettingChange, Wanted, tor_install_request,
     },
 };
 use rusthost_package::{
@@ -19,8 +19,12 @@ use super::args::ArgError;
 
 /// A management command with everything it needs.
 pub enum Command {
-    /// Needs no data directory.
+    /// Neither needs a running instance or changes anything of one.
     Inspect(PathBuf),
+    Build {
+        folder: PathBuf,
+        out: PathBuf,
+    },
     /// Ask and show the answer.
     Ask(Request),
     /// Ask only after a confirmation.
@@ -35,9 +39,13 @@ pub enum Command {
     /// The value is read from standard input.
     SetSecret(PackageId, String),
     /// Close the site, show what the application asks for, and approve it.
-    ApproveApp {
-        without: Vec<String>,
-    },
+    ApproveApp(Optional),
+    /// Check a package, show what it asks for, and install it.
+    InstallApp(AppPackageRequest, Optional),
+    /// Take the code away. Asks for the administrator password.
+    RemoveApp(PackageId),
+    /// Asks for the ID and the administrator password.
+    DeleteAppData(PackageId),
     /// `publish_files` was given in advance.
     CancelApp {
         publish_files: bool,
@@ -45,6 +53,14 @@ pub enum Command {
     SetAppSecret(String),
     /// Name of the administrator. The password is read from standard input.
     SetLogin(String),
+}
+
+/// Answers about the optional parts of an application.
+#[derive(Default)]
+pub struct Optional {
+    pub without: Vec<String>,
+    /// Allow what was declined for the installed version.
+    pub with: Vec<String>,
 }
 
 /// Choices for an installation or update.
@@ -181,6 +197,10 @@ impl Words {
         parsed("plugin ID", &self.next("a plugin ID")?)
     }
 
+    fn app_id(&mut self) -> Result<PackageId, ArgError> {
+        parsed("application ID", &self.next("the ID of the application")?)
+    }
+
     fn number(&mut self) -> Result<u64, ArgError> {
         parsed("job number", &self.next("a job number")?)
     }
@@ -260,7 +280,14 @@ fn command(words: &mut Words) -> Result<Command, ArgError> {
     let name = words.name.clone();
     let request = match name.as_str() {
         "package inspect" | "package validate" => {
-            return Ok(Command::Inspect(words.next("a package file")?.into()));
+            let path = words.next("a package file or the folder of an application")?;
+            return Ok(Command::Inspect(path.into()));
+        }
+        "package build" => {
+            return Ok(Command::Build {
+                folder: words.next("the folder of an application")?.into(),
+                out: words.one("--out")?.unwrap_or_else(|| ".".to_owned()).into(),
+            });
         }
         "plugin list" => Request::Plugins,
         "plugin show" => Request::Plugin(words.id()?),
@@ -368,11 +395,13 @@ fn admin(words: &mut Words) -> Result<Command, ArgError> {
 fn app(words: &mut Words) -> Result<Command, ArgError> {
     Ok(Command::Ask(match words.name.as_str() {
         "app status" => Request::App,
-        "app approve" => {
-            return Ok(Command::ApproveApp {
-                without: words.all("--without"),
-            });
-        }
+        "app approve" => return Ok(Command::ApproveApp(optional(words))),
+        "app install" => return app_package(words, ChangeKind::Install),
+        "app update" => return app_package(words, ChangeKind::Update),
+        "app downgrade" => return app_package(words, ChangeKind::Downgrade),
+        "app remove" => return words.app_id().map(Command::RemoveApp),
+        "app kept-data" => Request::KeptAppData,
+        "app delete-data" => return words.app_id().map(Command::DeleteAppData),
         "app cancel" => {
             return Ok(Command::CancelApp {
                 publish_files: words.flag("--publish-files"),
@@ -388,6 +417,25 @@ fn app(words: &mut Words) -> Result<Command, ArgError> {
         }
         name => return Err(unknown(&format!("unrecognised command '{name}'"))),
     }))
+}
+
+fn optional(words: &mut Words) -> Optional {
+    Optional {
+        without: words.all("--without"),
+        with: words.all("--with"),
+    }
+}
+
+fn app_package(words: &mut Words, kind: ChangeKind) -> Result<Command, ArgError> {
+    let request = AppPackageRequest {
+        file: absolute(&words.next("a package file")?)?,
+        kind,
+        trust_key: words
+            .one("--trust-key")?
+            .map(|key| parsed("public key", &key))
+            .transpose()?,
+    };
+    Ok(Command::InstallApp(request, optional(words)))
 }
 
 /// A running instance has another working directory.

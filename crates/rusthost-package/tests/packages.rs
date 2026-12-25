@@ -17,7 +17,7 @@ use rusthost_package::{
         ContainerLimits,
         sums::{Hashing, Sums, sha256},
     },
-    pack::{PluginBuild, SigningKey, build_catalogue, build_plugin, sign_plugin},
+    pack::{PluginBuild, SigningKey, build_catalogue, build_plugin, sign_package},
     plugin::PluginPackage,
     schema::Schema,
 };
@@ -131,7 +131,7 @@ fn a_signed_package_keeps_its_digest_and_names_its_publisher() -> TestResult {
     assert_eq!(fs::read(&path)?, first);
 
     let (key, stranger) = (scratch.key("a.key")?, scratch.key("b.key")?);
-    assert_eq!(sign_plugin(&path, &key)?, digest);
+    assert_eq!(sign_package(&path, &key)?, digest);
     let package = open(&path)?;
     package.verify_signature(&key.public()?)?;
     assert!(package.verify_signature(&stranger.public()?).is_err());
@@ -271,7 +271,7 @@ fn a_catalogue_needs_its_publishers_signature() -> TestResult {
     let scratch = Scratch::new()?;
     let (path, _) = scratch.build()?;
     let key = scratch.key("a.key")?;
-    sign_plugin(&path, &key)?;
+    sign_package(&path, &key)?;
     scratch.write(
         "dist/catalogue.toml",
         "url = \"https://example.org/<id>-v<version>/<file>\"\n[publisher]\nname = \"Test\"\n[notes]\n\"thing 0.1.0\" = \"First\"\n",

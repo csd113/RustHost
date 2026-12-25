@@ -1,7 +1,8 @@
 // The one website or application, and Tor hosting for it.
 
-import { Activity, button, buttons, byId, changed, confirm, draw, duration, facts, h, notice, openDialog, quoted, sentence, state, UNCHECKED } from "./core.js";
+import { Activity, button, buttons, byId, changed, confirm, draw, facts, h, notice, quoted, sentence, state, UNCHECKED } from "./core.js";
 import { install } from "./install.js";
+import * as packages from "./packages.js";
 import { TOR_STATES, age } from "./overview.js";
 import { SettingsForm } from "./settings.js";
 
@@ -9,19 +10,21 @@ const activity = new Activity(byId("application-activity"));
 const torActivity = new Activity(byId("tor-activity"));
 
 const STATES = {
+  empty: ["good", "Nothing of yours yet"],
+  "awaiting-approval": ["warning", "A package waits for your approval"],
   static: ["good", "Static files"],
   requested: ["warning", "Waits for your approval"],
   active: ["good", "Application runs"],
   unavailable: ["error", "Application cannot run"],
 };
 const MEANING = {
+  empty: "Visitors see the placeholder page, if it is there. Put your files into the site folder, or install an application below.",
+  "awaiting-approval": "Visitors see the site as before until you approve the package below.",
   static: "The whole site folder is served as plain files. Nothing needs to be set up.",
   requested: "Visitors get an error page (503) until you approve the application or return to static files.",
   active: "Visitors use the application in the site folder.",
   unavailable: "Visitors get an error page (503). RustHost tries again after a reload or a restart.",
 };
-
-const list = (items) => h("ul", { class: "items" }, items.map(([text, sub]) => h("li", {}, text, sub && h("span", { class: "sub" }, sub))));
 
 // The application that was approved last, as the newest status has it.
 let approved = null;
@@ -32,46 +35,7 @@ async function check(isStatic) {
   if (isStatic && !(await confirm("Check the application?", "This closes the site first: visitors get an error page (503) until you approve the application or return to static files. Private files are no longer served from this moment.", "Close the site and check"))) return;
   const checked = await activity.run("Checking the application", "preview-app");
   changed();
-  if (checked) await approve(checked);
-}
-
-async function approve({ plan, permissions }) {
-  const boxes = new Map();
-  // What was not allowed before stays off until somebody allows it.
-  const before = approved?.id === plan.id ? new Set([...approved.capabilities, ...approved.plugins]) : null;
-  const choice = (name, isRequired, text, sub) => {
-    if (isRequired) return h("li", {}, text, h("span", { class: "sub" }, sub));
-    const box = h("input", { type: "checkbox", checked: before?.has(name) ?? true });
-    boxes.set(name, box);
-    return h("li", {}, h("label", { class: "check" }, box, h("span", {}, text, h("span", { class: "sub" }, `Optional. ${sub}`))));
-  };
-  const isBlocked = plan.problems.length > 0;
-  const answer = await openDialog(`${plan.name} ${plan.version}`, [
-    ...plan.problems.map((problem) => notice("error", problem)),
-    plan.description && h("p", {}, quoted(plan.description)),
-    h("p", { class: "quiet" }, `${plan.id}. ${plan.license ? `License: ${plan.license}. ` : ""}It is unpacked in the site folder, and nobody signed it.`),
-    plan.capabilities.length > 0 && h("h4", {}, "What it may do"),
-    h("ul", { class: "items" }, plan.capabilities.map((item, index) => choice(item.capability, item.required, permissions[index], quoted(item.reason)))),
-    plan.plugins.length > 0 && h("h4", {}, "Plugins it uses"),
-    h("ul", { class: "items" }, plan.plugins.map((plugin) => choice(plugin.id, plugin.required, `${plugin.id} ${plugin.needs}`, [
-      quoted(plugin.reason),
-      ...plugin.operations.map(([operation, permission]) => permission ?? operation),
-      plugin.installed ? `Installed: ${plugin.installed}, ${plugin.trust ?? "publisher not known"}` : "Not installed. Install it under Plugins first",
-      plugin.installed && plugin.problem,
-    ].filter(Boolean).join(". ")))),
-    plan.routes.length > 0 && h("h4", {}, "Addresses it answers"),
-    list(plan.routes.map((route) => [`${route.methods.join(", ")} ${route.path}`, route.cross_origin && "Pages of other sites may send requests for a visitor here"])),
-    plan.tasks.length > 0 && h("h4", {}, "Work in the background"),
-    list(plan.tasks.map((task) => [task.name, task.every ? `Every ${duration(task.every / 1000)}` : "When the application asks for it"])),
-    plan.keeps_data && h("p", {}, "Data of an earlier activation is used again."),
-  ].filter(Boolean), [
-    { text: "Not now", value: null },
-    { text: "Allow and start", kind: "primary", value: () => [...boxes].filter(([, box]) => !box.checked).map(([name]) => name), ready: () => !isBlocked },
-  ]);
-  if (answer && (await activity.run("Activating the application", "approve-app", { plan: plan.plan, without: answer })) !== undefined) {
-    activity.show("good", "The application runs.");
-  }
-  changed();
+  if (checked) await packages.review(activity, checked, approved);
 }
 
 const reload = () => activity.only(async () => {
@@ -100,22 +64,23 @@ function drawApplication(reading) {
     const view = reading?.value;
     if (!view) return h("p", { class: "quiet" }, reading?.problem ?? "Not known yet.");
     const { app } = view;
-    const isStatic = view.state === "static";
+    const isStatic = ["empty", "static", "awaiting-approval"].includes(view.state);
     // Static files need no more than the folder.
-    const isMissing = isStatic && view.problem;
+    const isMissing = isStatic && view.problem === "the site folder is missing";
     const [kind, label] = isMissing ? ["error", "Site folder not found"] : STATES[view.state] ?? ["", view.state];
     return [
       facts([
         ["Served now", state(kind, label), h("span", { class: "quiet" }, isMissing ? "Visitors get an error page (503) until the folder is back." : MEANING[view.state], " ", age(reading))],
         !isStatic && view.problem && ["Reason", view.problem],
         app && ["Application", app.id, h("span", { class: "quiet" }, `Version ${app.version}`)],
+        app && ["Installed from", app.package ? "A package" : "The site folder", app.package && h("span", { class: "quiet" }, view.publisher ? ["Signed with ", h("code", {}, view.publisher)] : "Nobody signed it"), app.package && h("span", { class: "quiet" }, "Package digest ", h("code", {}, app.package))],
         app && ["Runs as", "WebAssembly, in a sandbox", h("span", { class: "quiet" }, `Database schema ${app.schema}, ${app.jobs} open jobs and tasks`)],
         app && ["May use", app.capabilities.join(", ") || "Nothing beyond its own files"],
         app && ["Plugins", app.plugins.join(", ") || "None"],
       ], true),
-      !isMissing && h("div", { class: "inner" },
+      !isMissing && (!isStatic || view.state === "static") && h("div", { class: "inner" },
         isStatic && view.has_manifest && notice("warning", "The site folder has an app.toml. It is served as an ordinary file, like everything else in the folder, and starts nothing. Approve the application before you put anything secret into the folder."),
-        isStatic && !view.has_manifest && h("p", { class: "quiet" }, "To run an application instead, unpack it in the site folder. It starts only after you have seen what it may do and approved it."),
+        view.state === "static" && !view.has_manifest && h("p", { class: "quiet" }, "To run an application instead, unpack it in the site folder, or empty the folder and install a package below. It starts only after you have seen what it may do and approved it."),
         buttons(
           (!isStatic || view.has_manifest) && button(view.state === "active" ? "Check it again" : "Check and approve", () => preview(isStatic), view.state === "active" ? null : "primary"),
           !isStatic && button("Reload", reload),
@@ -129,11 +94,13 @@ let form = null;
 // Somebody signed in again. Settings can have changed since.
 export function renew() {
   if (form?.isLoaded) form.load();
+  packages.renew();
 }
 
 // Apart from the rest, which changes with every job, because people type here.
 function drawSettings(view) {
-  const app = view?.state === "requested" ? null : view?.app;
+  const isWaiting = view?.state === "awaiting-approval";
+  const app = isWaiting ? { id: "waiting" } : view?.state === "requested" ? null : view?.app;
   draw(byId("application-settings"), app ? [app.id, app.version] : null, () => {
     if (!app) return null;
     const target = h("div", {});
@@ -225,6 +192,7 @@ function offer() {
 export function update(status) {
   if (status.app?.value) approved = status.app.value.app;
   drawApplication(status.app);
+  packages.update(status);
   if (status.app?.value) drawSettings(status.app.value);
   drawTor(status.tor);
 }

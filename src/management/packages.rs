@@ -1,0 +1,301 @@
+//! Building and checking application packages. This needs no instance, and
+//! nothing of a package runs.
+
+use std::path::{Path, PathBuf};
+
+use rusthost_package::{
+    Error as PackageError, Version,
+    app::{AppFolder, build_app},
+    id::PackageId,
+    manifest::{
+        PLUGIN_MANIFEST,
+        app::{APP_MANIFEST, AppCapability, AppManifest},
+    },
+    package::Package,
+    problem::Problems,
+};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+pub use crate::config::PackagesConfig;
+use crate::{
+    app::{
+        install::{package_error, watch},
+        runtime::Program,
+    },
+    plugins::{
+        failure::{Result, failed},
+        install::Phase,
+        manage,
+        views::{PackageView, plain_text},
+    },
+};
+
+/// What a package is, as far as the file itself can tell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Inspected {
+    App(Box<AppPackageView>),
+    Plugin(Box<PackageView>),
+}
+
+/// An application that was checked and not installed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppPackageView {
+    pub id: PackageId,
+    pub name: String,
+    pub version: Version,
+    pub description: Option<String>,
+    pub license: Option<String>,
+    /// `None` for a folder.
+    pub digest: Option<String>,
+    /// Of all files together.
+    pub size: u64,
+    pub files: usize,
+    pub signature: String,
+    pub has_handler: bool,
+    pub schema: u32,
+    /// Name, permission, reason, and whether the application needs it.
+    pub capabilities: Vec<InspectedCapability>,
+    pub plugins: Vec<String>,
+    pub routes: Vec<String>,
+    pub tasks: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InspectedCapability {
+    pub capability: AppCapability,
+    pub required: bool,
+    pub reason: String,
+}
+
+/// A package that was built.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltPackage {
+    pub file: PathBuf,
+    /// Size of the file.
+    pub bytes: u64,
+    pub package: Box<AppPackageView>,
+}
+
+fn describe(manifest: &AppManifest) -> AppPackageView {
+    let optional = |required: bool| if required { "" } else { ", optional" };
+    AppPackageView {
+        id: manifest.id.clone(),
+        name: plain_text(&manifest.name),
+        version: manifest.version.clone(),
+        description: manifest.description.as_deref().map(plain_text),
+        license: manifest.license.as_deref().map(plain_text),
+        digest: None,
+        size: 0,
+        files: 0,
+        signature: "none".to_owned(),
+        has_handler: manifest.module.is_some(),
+        schema: manifest.schema.unwrap_or(0),
+        capabilities: manifest
+            .capabilities
+            .iter()
+            .map(|request| InspectedCapability {
+                capability: request.capability,
+                required: request.required,
+                reason: plain_text(&request.reason),
+            })
+            .collect(),
+        plugins: manifest
+            .plugins
+            .iter()
+            .map(|need| {
+                format!(
+                    "{} {}{}: {}",
+                    need.id,
+                    need.version,
+                    optional(need.required),
+                    plain_text(&need.reason)
+                )
+            })
+            .collect(),
+        routes: manifest
+            .routes
+            .iter()
+            .map(|route| format!("{} {}", route.methods.join(", "), route.path))
+            .collect(),
+        tasks: manifest
+            .tasks
+            .iter()
+            .map(|task| task.name.clone())
+            .collect(),
+    }
+}
+
+fn check_handler(module: Option<&[u8]>, manifest: &AppManifest) -> Result<()> {
+    module.map_or(Ok(()), |module| {
+        Program::compile(module, !manifest.tasks.is_empty(), None).map(drop)
+    })
+}
+
+/// The folder of an application that the administration page may build. The page
+/// knows only its name.
+pub struct SourceFolder {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// The applications in the folders that the operator allowed, and directly in
+/// them. Links are not followed. Blocking.
+#[must_use]
+pub fn source_folders(limits: &PackagesConfig) -> Vec<SourceFolder> {
+    let has_manifest = |path: &Path| path.join(APP_MANIFEST).is_file();
+    let name = |path: &Path| {
+        path.file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+    };
+    let mut found: Vec<SourceFolder> = Vec::new();
+    for allowed in &limits.build_folders {
+        if has_manifest(allowed) {
+            found.push(SourceFolder {
+                name: name(allowed),
+                path: allowed.clone(),
+            });
+        }
+        for entry in std::fs::read_dir(allowed).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) && has_manifest(&path) {
+                found.push(SourceFolder {
+                    name: format!("{}/{}", name(allowed), name(&path)),
+                    path,
+                });
+            }
+        }
+    }
+    // Two allowed folders can have the same name.
+    found.sort_by(|left, right| (&left.name, &left.path).cmp(&(&right.name, &right.path)));
+    let mut last = String::new();
+    let mut count = 1_u32;
+    for folder in &mut found {
+        if folder.name == last {
+            count = count.saturating_add(1);
+            folder.name = format!("{} ({count})", folder.name);
+        } else {
+            last.clone_from(&folder.name);
+            count = 1;
+        }
+    }
+    found
+}
+
+/// Pack the application in `folder` into `out`. Blocking.
+///
+/// # Errors
+/// Lists everything that would stop the package from being installed.
+pub fn build(
+    folder: &Path,
+    out: &Path,
+    limits: &PackagesConfig,
+    phase: &Phase,
+    cancel: &CancellationToken,
+) -> Result<BuiltPackage> {
+    let limits = limits.app_limits();
+    // Before anything is written. Every problem is found in one go.
+    let source = AppFolder::open(folder, &limits).map_err(|error| package_error(cancel, error))?;
+    phase("Checking the handler".to_owned(), None);
+    check_handler(source.module.as_deref(), &source.manifest)?;
+    drop(source);
+    let mut work = watch(phase, cancel, "Building the package");
+    let built =
+        build_app(folder, out, &limits, &mut work).map_err(|error| package_error(cancel, error))?;
+    let package = &built.package;
+    Ok(BuiltPackage {
+        file: built.path,
+        bytes: built.bytes,
+        package: Box::new(AppPackageView {
+            digest: Some(package.digest()),
+            size: package.size(),
+            files: package.file_count(),
+            ..describe(&package.manifest)
+        }),
+    })
+}
+
+/// Check a package file of either kind, or the folder of an application, as the
+/// installer would. Blocking.
+///
+/// # Errors
+/// Fails if it cannot be read. One that breaks the rules is not an error here:
+/// the inner result lists its problems.
+pub fn inspect(
+    path: &Path,
+    limits: &PackagesConfig,
+    phase: &Phase,
+    cancel: &CancellationToken,
+) -> Result<Result<Inspected, Problems>> {
+    let app_limits = limits.app_limits();
+    let is_folder = std::fs::metadata(path)
+        .map_err(failed("The package could not be read"))?
+        .is_dir();
+    let plugin_limits = limits.plugin_limits();
+    if is_folder && !path.join(PLUGIN_MANIFEST).exists() {
+        let folder = AppFolder::open(path, &app_limits);
+        return outcome(cancel, folder, |folder| {
+            folder.check_programs()?;
+            Ok((
+                AppPackageView {
+                    size: folder.size(),
+                    files: folder.file_count(),
+                    signature: "none; this is a folder".to_owned(),
+                    ..describe(&folder.manifest)
+                },
+                check_handler(folder.module.as_deref(), &folder.manifest),
+            ))
+        });
+    }
+    let as_plugin = || {
+        manage::inspect(path, &plugin_limits)
+            .map(|found| found.map(|view| Inspected::Plugin(Box::new(view))))
+    };
+    if is_folder {
+        return as_plugin();
+    }
+    let mut work = watch(phase, cancel, "Checking the package");
+    let package = Package::open(path, &app_limits, &plugin_limits, &mut work);
+    drop(work);
+    let package = match package {
+        Ok(Package::Plugin(_)) => return as_plugin(),
+        Ok(Package::App(package)) => Ok(package),
+        Err(error) => Err(error),
+    };
+    phase("Checking the handler".to_owned(), None);
+    outcome(cancel, package, |package| {
+        Ok((
+            AppPackageView {
+                digest: Some(package.digest()),
+                size: package.size(),
+                files: package.file_count(),
+                signature: package.claimed_key_id().map_or_else(
+                    || "none".to_owned(),
+                    |key| format!("by key ID {key}; checked when you install it"),
+                ),
+                ..describe(&package.manifest)
+            },
+            check_handler(package.module.as_deref(), &package.manifest),
+        ))
+    })
+}
+
+type Described = (AppPackageView, Result<()>);
+
+fn outcome<T>(
+    cancel: &CancellationToken,
+    opened: Result<T, PackageError>,
+    look: impl FnOnce(&T) -> Result<Described, PackageError>,
+) -> Result<Result<Inspected, Problems>> {
+    match opened.and_then(|found| look(&found)) {
+        Ok((view, Ok(()))) => Ok(Ok(Inspected::App(Box::new(view)))),
+        Ok((_, Err(error))) => Ok(Err(Problems::one(
+            "handler-unusable",
+            "app.toml: module",
+            error.message,
+        ))),
+        Err(PackageError::Invalid(problems)) => Ok(Err(problems)),
+        Err(error) => Err(package_error(cancel, error)),
+    }
+}

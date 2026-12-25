@@ -206,12 +206,21 @@ fn validate_plugins(cfg: &Config, errors: &mut Vec<String>) {
         ("[plugins] max_active_jobs", u64::from(plugins.active_jobs)),
         ("[plugins] max_queued_jobs", u64::from(plugins.queued_jobs)),
         ("[packages] max_plugin_size", packages.plugin_size),
+        ("[packages] max_app_size", packages.app_size),
         ("[packages] max_unpacked_size", packages.unpacked_size),
         ("[packages] max_files", u64::from(packages.files)),
         ("[packages] max_expansion", u64::from(packages.expansion)),
     ] {
         if value == 0 {
             errors.push(format!("{name} must be at least 1"));
+        }
+    }
+    for folder in &packages.build_folders {
+        if !folder.is_absolute() {
+            errors.push(format!(
+                "[packages] build_folders: '{}' must be a complete path",
+                folder.display()
+            ));
         }
     }
 }

@@ -4,6 +4,7 @@ import * as application from "./application.js";
 import { ask, busy, byId, changeAccount, changed, draw, duration, findOperations, findSession, forgetOperations, h, icon, notice, onChange, onSignedOut, sentence, signIn, signOut } from "./core.js";
 import * as operations from "./operations.js";
 import * as overview from "./overview.js";
+import * as packages from "./packages.js";
 import * as plugins from "./plugins.js";
 import { drawConfiguration } from "./settings.js";
 
@@ -215,6 +216,7 @@ function setUpTheme() {
 setUpTheme();
 setUpSignIn();
 setUpAccount();
+packages.start();
 plugins.start();
 onChange(() => setTimeout(poll, 250));
 document.addEventListener("visibilitychange", () => {

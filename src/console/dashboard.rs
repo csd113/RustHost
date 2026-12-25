@@ -143,6 +143,10 @@ fn served(view: &AppView) -> String {
             "static files, including an app.toml (see Application in the menu)".to_owned()
         }
         SiteState::Static => "static files".to_owned(),
+        SiteState::Empty => "the placeholder page".to_owned(),
+        SiteState::AwaitingApproval => {
+            ui::yellow("static files; an application waits for your approval")
+        }
         SiteState::Requested => ui::yellow("503, an application waits for your approval"),
         SiteState::Active => ui::green(&format!("application {name}")),
         SiteState::Unavailable => ui::red(&format!("503, application {name} cannot run")),

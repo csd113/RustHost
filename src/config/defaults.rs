@@ -156,9 +156,13 @@ hosts = []
 [packages]
 # Largest package files that are accepted.
 # max_plugin_size = "1 GiB"
+# max_app_size = "512 MiB"
 # max_unpacked_size = "2 GiB"
 # max_files = 20000
 # max_expansion = 200
+# The administration page may build applications from these folders and from
+# those directly in them. The command line can use any folder.
+# build_folders = ["/home/me/apps"]
 "#;
 
 /// Write the default `settings.toml` **only if it does not already exist**.

@@ -29,7 +29,7 @@ use crate::{
     storage::{files, private_dir::restrict_to_owner},
 };
 
-const FOLDER: &str = "files";
+pub const FOLDER: &str = "files";
 const INCOMING: &str = "incoming";
 pub const UNKNOWN_MEDIA: &str = "application/octet-stream";
 const MAX_MEDIA_BYTES: usize = 100;
