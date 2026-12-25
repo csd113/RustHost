@@ -2,8 +2,8 @@
 //!
 //! One writer and a few readers have a thread each, so no statement runs on a
 //! Tokio worker. A transaction keeps the writer until it ends. Cancelling a
-//! call interrupts the statement it is running, and the caller waits for that:
-//! nothing goes on behind the back of a call that has ended.
+//! call interrupts the statement it is running or its wait for a lock, and the
+//! caller waits for that: nothing goes on behind the back of an ended call.
 
 mod guard;
 pub mod migrations;
@@ -18,6 +18,7 @@ use std::{
         mpsc,
     },
     thread::JoinHandle,
+    time::Duration,
 };
 
 use rusqlite::{
@@ -49,17 +50,37 @@ const MAX_MEMORY: u32 = 256 * 1024 * 1024;
 const SPARE_PAGES: u32 = 256;
 /// `SQLite` instructions between two looks at the cancellation.
 const CHECK_INTERVAL: i32 = 1_000;
+/// How often a statement tries again to get a lock that another program holds:
+/// for about five seconds.
+const LOCK_INTERVAL: Duration = Duration::from_millis(10);
+const LOCK_TRIES: i32 = 500;
 
 pub struct Rows {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Value>>,
 }
 
+/// The cancellation of the call that a connection works for at the moment.
+#[derive(Clone, Default)]
+struct Watched(Arc<Mutex<Option<CancellationToken>>>);
+
+impl Watched {
+    fn set(&self, cancel: Option<CancellationToken>) {
+        *lock(&self.0) = cancel;
+    }
+
+    fn is_cancelled(&self) -> bool {
+        lock(&self.0)
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+}
+
 /// One connection and what its callbacks see.
 pub struct Link {
     pub connection: Connection,
     guard: Arc<Guard>,
-    cancel: Arc<Mutex<Option<CancellationToken>>>,
+    watched: Watched,
     max_bytes: u64,
 }
 
@@ -83,11 +104,10 @@ impl Link {
             (),
             |_| Ok(()),
         )?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
         let mut link = Self {
             connection,
             guard: Arc::default(),
-            cancel: Arc::default(),
+            watched: Watched::default(),
             max_bytes,
         };
         let guard = Arc::clone(&link.guard);
@@ -95,22 +115,16 @@ impl Link {
             .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
                 guard.check(&context)
             }))?;
-        let cancel = Arc::clone(&link.cancel);
-        link.connection.progress_handler(
-            CHECK_INTERVAL,
-            Some(move || {
-                cancel
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .as_ref()
-                    .is_some_and(CancellationToken::is_cancelled)
-            }),
-        )?;
+        let watched = link.watched.clone();
+        link.connection
+            .progress_handler(CHECK_INTERVAL, Some(move || watched.is_cancelled()))?;
+        // The timeout of SQLite itself would go on after a cancellation.
+        let watched = link.watched.clone();
+        link.connection.busy_handler(Some(move |tries| {
+            std::thread::sleep(LOCK_INTERVAL);
+            tries < LOCK_TRIES && !watched.is_cancelled()
+        }))?;
         Ok(link)
-    }
-
-    fn watch(&self, cancel: Option<CancellationToken>) {
-        *self.cancel.lock().unwrap_or_else(PoisonError::into_inner) = cancel;
     }
 
     /// Run SQL of the application, which cannot reach the reserved tables.
@@ -167,6 +181,9 @@ impl Link {
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(|error| self.explain(&error))?;
         let result = work(self).and_then(|value| {
+            if self.watched.is_cancelled() {
+                return Err(cancelled());
+            }
             self.connection
                 .execute_batch("COMMIT")
                 .map(|()| value)
@@ -261,6 +278,7 @@ impl Link {
                 refuse(code::LIMIT_EXCEEDED, "a value may have at most 16 MiB")
             }
             Some(ErrorCode::ConstraintViolation) => refuse(CONFLICT, text),
+            Some(ErrorCode::DatabaseBusy) if self.watched.is_cancelled() => cancelled(),
             Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
                 CallError::retryable(code::UNAVAILABLE, "the database is busy")
             }
@@ -475,9 +493,11 @@ impl Database {
         let mark = started.clone();
         let job: Job = Box::new(move |link| {
             let begun = mark.begin().and_then(|()| {
-                link.connection
-                    .execute_batch("BEGIN IMMEDIATE")
-                    .map_err(|error| link.explain(&error))
+                link.watched.set(Some(mark.cancel.clone()));
+                let result = link.connection.execute_batch("BEGIN IMMEDIATE");
+                let result = result.map_err(|error| link.explain(&error));
+                link.watched.set(None);
+                result
             });
             if let Err(error) = begun {
                 drop(answer.send(Err(error)));
@@ -598,9 +618,9 @@ async fn run<T: Send + 'static>(
     let mark = started.clone();
     let job: Job = Box::new(move |link| {
         let result = mark.begin().and_then(|()| {
-            link.watch(Some(mark.cancel.clone()));
+            link.watched.set(Some(mark.cancel.clone()));
             let result = work(link);
-            link.watch(None);
+            link.watched.set(None);
             result
         });
         drop(answer.send(result));
@@ -608,3 +628,7 @@ async fn run<T: Send + 'static>(
     queue.send(job)?;
     started.wait(answered).await
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/app/database.rs"]
+mod tests;
