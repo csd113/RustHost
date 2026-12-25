@@ -5,12 +5,15 @@
 
 use std::{
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use rusthost_package::app::{EXTENSION, edits, is_clutter};
 
-use super::record::{Dropped, OldCode, SiteStep};
+use super::{
+    record::{Dropped, OldCode, SiteStep},
+    views::SetAside,
+};
 use crate::{
     lifecycle::PLACEHOLDER_HTML,
     plugins::remove_dir,
@@ -19,7 +22,8 @@ use crate::{
 
 /// Name of the old folder below `runtime/app/rollback/`.
 const OLD: &str = "site";
-const DISCARDED: &str = "discarded";
+/// Name of the new folder there, after an undo.
+const DISPLACED: &str = "discarded";
 const INDEX: &str = "index.html";
 
 /// What an operator put into `site/`.
@@ -165,20 +169,25 @@ impl Places<'_> {
         rename(new, self.site)
     }
 
-    /// Bring back what [`Self::replace`] moved, however far it came.
-    pub fn restore(&self, step: &SiteStep) -> io::Result<()> {
+    /// Bring back what [`Self::replace`] moved, however far it came. The
+    /// replaced code waits in the rollback folder for
+    /// [`Self::set_aside_new`].
+    pub fn restore(&self, step: &SiteStep, new: &OldCode) -> io::Result<()> {
         let old = self.rollback().join(OLD);
-        if old.try_exists()? {
-            if self.site.try_exists()? {
-                let discarded = self.rollback().join(DISCARDED);
-                remove_dir(&discarded)?;
-                rename(self.site, &discarded)?;
+        if exists(&old)? {
+            if exists(self.site)? {
+                // There is one already if a crash came between these renames,
+                // and somebody made another folder since.
+                self.set_aside_new(step, new)?;
+                let displaced = self.rollback().join(DISPLACED);
+                remove_dir(&displaced)?;
+                rename(self.site, &displaced)?;
             }
             rename(&old, self.site)?;
         }
         if let Some(dropped) = &step.dropped {
             let (imported, place) = (self.imported(dropped), self.site.join(&dropped.name));
-            if imported.try_exists()? && !place.try_exists()? {
+            if exists(&imported)? && !exists(&place)? {
                 rename(&imported, &place)?;
             }
         }
@@ -186,55 +195,142 @@ impl Places<'_> {
     }
 
     /// Move the operator's files out of the old code, and name them.
-    pub fn set_aside(&self, step: &SiteStep) -> io::Result<Vec<String>> {
-        let old = self.rollback().join(OLD);
-        if !old.try_exists()? {
-            return Ok(Vec::new());
+    pub fn set_aside(&self, step: &SiteStep) -> io::Result<Option<SetAside>> {
+        self.keep(&self.rollback().join(OLD), &step.old, &step.aside)
+    }
+
+    /// Like [`Self::set_aside`], for the code that [`Self::restore`] replaced.
+    /// `new` says what it was before anybody changed it.
+    pub fn set_aside_new(&self, step: &SiteStep, new: &OldCode) -> io::Result<Option<SetAside>> {
+        self.keep(&self.rollback().join(DISPLACED), new, &step.aside)
+    }
+
+    /// Move whatever is not part of `origin` from `code` to `removed/<name>/`.
+    /// This can be repeated: it goes on with the files that are left.
+    fn keep(&self, code: &Path, origin: &OldCode, name: &str) -> io::Result<Option<SetAside>> {
+        if !exists(code)? {
+            return Ok(None);
+        }
+        let changed = changes(code, origin)?;
+        if changed.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(None);
         }
         let removed = self.runtime.join("removed");
-        let aside = removed.join(&step.aside);
-        let changed: Option<Vec<PathBuf>> = match &step.old {
-            OldCode::Folder => None,
-            OldCode::Placeholder => {
-                let mut found = Vec::new();
-                for entry in fs::read_dir(&old)? {
-                    let entry = entry?;
-                    let is_package = entry.file_name().to_str().is_some_and(is_package);
-                    if is_package || is_content(&entry)? {
-                        found.push(entry.file_name().into());
-                    }
-                }
-                Some(found)
-            }
-            OldCode::Package(digest) => {
-                let found = edits(&old, digest)?;
-                (!found.is_unknown).then_some(found.changed)
-            }
-        };
-        let Some(changed) = changed else {
-            private_folder(&removed)?;
-            rename(&old, &aside)?;
-            return Ok(vec!["the whole folder".to_owned()]);
-        };
-        if changed.is_empty() {
-            return Ok(Vec::new());
-        }
         private_folder(&removed)?;
+        let name = vacant(&removed, name, changed.as_deref())?;
+        let folder = format!("runtime/app/removed/{name}");
+        // Before the first one is moved: after a crash, nothing else tells.
+        log::warn!("Files that were added or changed by hand are moved to {folder}");
+        let aside = removed.join(name);
+        let Some(changed) = changed else {
+            rename(code, &aside)?;
+            let files = vec!["the whole folder".to_owned()];
+            return Ok(Some(SetAside { folder, files }));
+        };
         for path in &changed {
             let place = aside.join(path);
-            if let Some(folder) = place.parent() {
-                files::create_dir_all(folder)?;
+            if let Some(parent) = place.parent() {
+                files::create_dir_all(parent)?;
             }
-            rename(&old.join(path), &place)?;
+            rename(&code.join(path), &place)?;
         }
-        Ok(changed
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect())
+        let files = changed.iter().map(|path| path.display().to_string());
+        Ok(Some(SetAside {
+            folder,
+            files: files.collect(),
+        }))
+    }
+}
+
+/// What in `code` is not part of `origin`. `None` if nothing tells, or if it is
+/// a link or a file, which is never opened.
+fn changes(code: &Path, origin: &OldCode) -> io::Result<Option<Vec<PathBuf>>> {
+    if !fs::symlink_metadata(code)?.is_dir() {
+        return Ok(None);
+    }
+    match origin {
+        OldCode::Folder => Ok(None),
+        OldCode::Placeholder => {
+            let mut found = Vec::new();
+            for entry in fs::read_dir(code)? {
+                let entry = entry?;
+                let is_package = entry.file_name().to_str().is_some_and(is_package);
+                if is_package || is_content(&entry)? {
+                    found.push(entry.file_name().into());
+                }
+            }
+            Ok(Some(found))
+        }
+        OldCode::Package(digest) => {
+            let found = edits(code, digest)?;
+            Ok((!found.is_unknown).then_some(found.changed))
+        }
+    }
+}
+
+/// The first of `name`, `name-2` and so on in `removed` that can take `files`,
+/// or a whole folder, without replacing anything. It stays the same one after an
+/// interruption, because what was moved is not in the code any more.
+fn vacant(removed: &Path, name: &str, files: Option<&[PathBuf]>) -> io::Result<String> {
+    let mut parts = Path::new(name).components();
+    if !matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the journal names no folder for them",
+        ));
+    }
+    let whole = [PathBuf::new()];
+    let files = files.unwrap_or(&whole);
+    let mut candidate = name.to_owned();
+    let mut number = 1_u32;
+    loop {
+        let mut is_vacant = true;
+        for file in files {
+            is_vacant = is_vacant && is_free(removed, &Path::new(&candidate).join(file))?;
+        }
+        if is_vacant {
+            return Ok(candidate);
+        }
+        number = number.saturating_add(1);
+        candidate = format!("{name}-{number}");
+    }
+}
+
+/// Whether nothing is at `path` below `root`, and only folders are on the way.
+fn is_free(root: &Path, path: &Path) -> io::Result<bool> {
+    let mut place = root.to_owned();
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        place.push(part);
+        match fs::symlink_metadata(&place) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+            Ok(found) if found.is_dir() && parts.peek().is_some() => {}
+            Ok(_) => return Ok(false),
+        }
+    }
+    Ok(false)
+}
+
+/// Whether anything is there. A link counts, wherever it points.
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
 fn private_folder(path: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|found| !found.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("{} is a link or a file, not a folder", path.display()),
+        ));
+    }
     files::create_dir_all(path)?;
     restrict_to_owner(path)
 }

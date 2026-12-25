@@ -184,10 +184,7 @@ impl Host {
         let result = result.and_then(|started| self.commit(&journal).map(|()| started));
         match result {
             Ok(started) => Ok((started, self.finish_or_warn(&journal))),
-            Err(error) => {
-                self.undo(&journal)?;
-                Err(error)
-            }
+            Err(error) => Err(self.undo_after(error, &journal)),
         }
     }
 
@@ -371,10 +368,8 @@ impl Host {
     /// files are moved first. After an error or a crash, this can be repeated:
     /// it goes on with the files that are left.
     fn finish(&self, journal: &Journal) -> Result<Option<SetAside>> {
-        let mut aside = None;
-        if let Some(step) = &journal.site {
-            let files = self
-                .with_places(|places| places.set_aside(step))
+        let aside = if let Some(step) = &journal.site {
+            self.with_places(|places| places.set_aside(step))
                 .map_err(|error| {
                     refuse(
                         code::UNAVAILABLE,
@@ -385,13 +380,10 @@ impl Host {
                              move them"
                         ),
                     )
-                })?;
-            if !files.is_empty() {
-                let folder = format!("runtime/app/removed/{}", step.aside);
-                log::warn!("Files that were added or changed by hand are now in {folder}");
-                aside = Some(SetAside { folder, files });
-            }
-        }
+                })?
+        } else {
+            None
+        };
         self.records.clear_journal()?;
         if let Err(error) = remove_dir(&self.rollback()) {
             log::warn!("The rollback copy could not be deleted: {error}");
@@ -406,12 +398,30 @@ impl Host {
         })
     }
 
-    /// Bring back the database and the code from before a change.
+    /// Undo the change that failed with `error`, and say where files of the
+    /// operator are now.
+    fn undo_after(&self, mut error: CallError, journal: &Journal) -> CallError {
+        match self.undo(journal) {
+            Err(problem) => problem,
+            Ok(None) => error,
+            Ok(Some(aside)) => {
+                error.message = format!(
+                    "{}; files that were added or changed by hand are now in {}",
+                    error.message, aside.folder
+                );
+                error
+            }
+        }
+    }
+
+    /// Bring back the database and the code from before a change. What the
+    /// operator put into the new code is kept, but not in the site.
     ///
     /// # Errors
     /// Fails for a change that was committed, and if the record does not tell.
-    /// The journal then stays for the next attempt.
-    fn undo(&self, journal: &Journal) -> Result<()> {
+    /// The journal then stays for the next attempt, and also if files of the
+    /// operator cannot be kept.
+    fn undo(&self, journal: &Journal) -> Result<Option<SetAside>> {
         if self.records.is_committed(journal)? {
             return Err(refuse(
                 code::INTERNAL,
@@ -429,12 +439,28 @@ impl Host {
                 data.restore_owner(step.owner.as_deref())?;
             }
         }
-        if let Some(step) = &journal.site {
-            self.with_places(|places| places.restore(step))
+        let aside = if let Some(step) = &journal.site {
+            let new = OldCode::of(journal.new.as_ref().and_then(|new| new.app.as_ref()));
+            self.with_places(|places| places.restore(step, &new))
                 .map_err(failed("The site folder from before could not be restored"))?;
-        }
+            self.with_places(|places| places.set_aside_new(step, &new))
+                .map_err(|error| {
+                    refuse(
+                        code::UNAVAILABLE,
+                        format!(
+                            "an interrupted change of the application was undone, but files of \
+                             yours in runtime/app/rollback could not be moved to \
+                             runtime/app/removed: {error}. The site stays closed until RustHost \
+                             can read and move them"
+                        ),
+                    )
+                })?
+        } else {
+            None
+        };
         self.records.clear_journal()?;
-        remove_dir(&self.rollback()).map_err(failed("The rollback copy could not be deleted"))
+        remove_dir(&self.rollback()).map_err(failed("The rollback copy could not be deleted"))?;
+        Ok(aside)
     }
 
     /// Complete or undo what a crash interrupted. Returns why the cleanup of a
@@ -491,10 +517,7 @@ impl Host {
             .and_then(|()| self.commit(&journal));
         match removed {
             Ok(()) => self.finish(&journal),
-            Err(error) => {
-                self.undo(&journal)?;
-                Err(error)
-            }
+            Err(error) => Err(self.undo_after(error, &journal)),
         }
     }
 }

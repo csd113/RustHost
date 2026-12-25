@@ -671,11 +671,11 @@ There is no override. Going back to an older version is a different action, desc
 If a step before 9 fails, RustHost undoes the change and resumes the old version. At startup, before serving, it does the same if it finds a journal:
 
 - `deployment.toml` already holds the **new** state from the journal: finish step 10. If that fails, for example because a file cannot be read, the journal and the files stay, and the change is never undone. An active application keeps running. Everything that would change the record is refused, before anything is stopped, until step 10 has worked.
-- Otherwise, undo. If the database copy exists under its final name, delete `database.sqlite`, `-wal` and `-shm`, then restore the copy. If `rollback/site` exists, put it back as `site/`. Discard the new code.
+- Otherwise, undo. If the database copy exists under its final name, delete `database.sqlite`, `-wal` and `-shm`, then restore the copy. If `rollback/site` exists, move the new code from `site/` to the rollback folder and put the old one back as `site/`. Then set aside the operator's files from the new code, as in step 10, and discard the rest. They never get into the restored site. If one cannot be moved, the journal and the files stay, the site stays closed, and the next attempt goes on.
 
 Undo can be repeated safely if it is interrupted. If the journal says there was no earlier database, undo deletes the one just created. If there was one but no finished copy, migrations had not started and the database is left alone.
 
-In step 10, files in the old `site/` that the operator added or edited, meaning anything that does not match its `package.sums`, move to `runtime/app/removed/` and are reported. An unpacked folder moves there whole.
+In step 10, files in the old `site/` that the operator added or edited, meaning anything that does not match its `package.sums`, move to `runtime/app/removed/` and are reported. An unpacked folder moves there whole, and so does one whose `package.sums` is not that of the package. Nothing that is there already is replaced: the folder then gets a number.
 
 This covers a stop between the migration commit and the code swap. Stored files need no copy: they are immutable, migrations are SQL only, and no application code runs before the commit point.
 
