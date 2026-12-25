@@ -3,12 +3,18 @@ name: CI
 # Validate each candidate once: on its pull request, then on main after merging.
 # Development branches run only on request:
 #   gh workflow run CI --ref rusthost-engine-alpha-1
+# Add `-f skip_macos=true` if a Mac has validated the same commit.
 on:
   pull_request:
     branches: [main, rusthost-engine-alpha-1]
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      skip_macos:
+        description: Skip the hosted Mac if a Mac has validated this commit
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -80,6 +86,18 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Run regression tests and doctests
         run: cargo test --locked --workspace --all-features
+      # Not in the workspace: they only build for WebAssembly.
+      - name: Build the applications for the tests
+        run: &guests |
+          rustup target add wasm32-wasip2
+          for app in examples/notes tests/fixtures/test_app; do
+            cargo build --locked --release --target wasm32-wasip2 \
+              --manifest-path "$app/Cargo.toml" --target-dir target/apps
+          done
+      - name: Run applications end to end
+        run: &apps >-
+          cargo test --locked --workspace --all-features --test plugins --
+          --ignored apps::
 
   platform:
     name: Platform smoke (${{ matrix.name }})
@@ -109,11 +127,17 @@ jobs:
       # Processes, private sockets and file replacement differ by platform.
       - name: Run plugins end to end
         run: &plugins cargo test --locked --workspace --all-features --test packages --test plugins
+      - name: Build the applications for the tests
+        run: *guests
+      - name: Run applications end to end
+        run: *apps
 
   # One hosted Mac covers both architectures. Apple Silicon is linted, built and
   # run natively. Intel is cross-compiled and inspected, never executed.
   macos:
-    name: Platform smoke (macos-apple-silicon)
+    # A skipped job counts as passed, so it must not have the required name.
+    name: ${{ inputs.skip_macos && 'Hosted Mac skipped' || 'Platform smoke (macos-apple-silicon)' }}
+    if: ${{ !inputs.skip_macos }}
     runs-on: macos-26
     timeout-minutes: 45
     steps:

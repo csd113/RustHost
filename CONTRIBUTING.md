@@ -60,18 +60,18 @@ cargo build --release --target wasm32-wasip2 --manifest-path tests/fixtures/test
 cargo test --locked --workspace --all-features --test plugins -- --ignored apps::
 ```
 
-CI does not run them yet. The two are not members of the workspace, because they only build for WebAssembly. The code that `wit-bindgen` generates into them contains `unsafe` and breaks two Clippy rules of the workspace; their own code follows the policy otherwise.
+CI builds and runs them on Linux and Windows. The hosted Mac does not, so run them on a Mac yourself. The two are not members of the workspace, because they only build for WebAssembly. The code that `wit-bindgen` generates into them contains `unsafe` and breaks two Clippy rules of the workspace; their own code follows the policy otherwise.
 
 Keep unit tests in `tests/unit/<subsystem>/`. A module that needs access to private items declares its test file with `#[cfg(test)]`, `#[path = "..."]` and `mod tests;`; do not make items public for a test. Add a test only for a regression, security boundary or contract that nothing else covers, and say which failure it detects. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
 
-CI validates each pull request once, then the commit on `main`. Development branches run on request: `gh workflow run CI --ref <branch>`. Every job reads its compiler from `rust-toolchain.toml`.
+CI validates each pull request once, then the commit on `main`. Development branches run on request: `gh workflow run CI --ref <branch>`. Add `-f skip_macos=true` to leave out the hosted Mac when a Mac has validated the same commit; the required check is then missing, not passed. Every job reads its compiler from `rust-toolchain.toml`.
 
 | Required check | What it verifies |
 | --- | --- |
 | `Quality` | Compiler pins agree, formatting, Clippy and documentation on Linux x86_64 |
-| `Tests` | Regression tests and doctests on Linux x86_64 |
-| `Platform smoke (linux-arm64)` | Native build checked with the smoke script and the plugin tests |
-| `Platform smoke (windows-x86_64)` | Clippy, then a native build checked with the smoke script (without signals) and the plugin tests |
+| `Tests` | Regression tests, doctests and the application tests on Linux x86_64 |
+| `Platform smoke (linux-arm64)` | Native build checked with the smoke script, the plugin tests and the application tests |
+| `Platform smoke (windows-x86_64)` | Clippy, then a native build checked with the smoke script (without signals), the plugin tests and the application tests |
 | `Platform smoke (macos-apple-silicon)` | Clippy, then a native Apple Silicon build checked with the smoke script and the plugin tests; also cross-compiles the Intel binary |
 
 `.github/scripts/smoke.sh <binary>` runs the same checks locally: exit codes, Doctor, health and readiness, GET and HEAD, a custom error page, a port conflict, successful and failed reloads, shutdown and restart. It uses no public network.
