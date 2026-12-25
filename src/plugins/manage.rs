@@ -22,7 +22,6 @@ use super::{
     monitor::{self, Usage},
     platform,
     plugin::{Plugin, lock},
-    settings::{SettingChange, SettingView, SettingsFile, is_secret},
     sources::{self, SourceView, Sources},
     store::Approvals,
     tor::{self, TorView},
@@ -31,9 +30,14 @@ use super::{
         PluginDetails, PluginView, SourceCheck, plain_text, trust_label,
     },
 };
+use crate::{
+    app::activate::Host,
+    config::package::{SettingChange, SettingView, SettingsFile, is_secret},
+};
 
 pub struct Manager {
     pub engine: Arc<Engine>,
+    pub app: Arc<Host>,
     /// Held by every action that changes what is installed or enabled.
     pub changes: tokio::sync::Mutex<()>,
     pub prepared: Mutex<Vec<Prepared>>,
@@ -41,9 +45,10 @@ pub struct Manager {
 }
 
 impl Manager {
-    pub fn new(engine: Arc<Engine>) -> Arc<Self> {
+    pub fn new(engine: Arc<Engine>, app: Arc<Host>) -> Arc<Self> {
         Arc::new(Self {
             engine,
+            app,
             changes: tokio::sync::Mutex::new(()),
             prepared: Mutex::default(),
             fetcher: OnceLock::new(),
@@ -71,7 +76,7 @@ impl Manager {
         Ok((entry, plugin))
     }
 
-    /// Installed plugins that use `id`.
+    /// Installed plugins that use `id`, and the application if it does.
     pub fn dependents(&self, id: &PackageId) -> Vec<Dependent> {
         self.engine
             .entries()
@@ -87,6 +92,7 @@ impl Manager {
                     enabled: entry.record.enabled,
                 })
             })
+            .chain(self.app.dependent_on(id))
             .collect()
     }
 
@@ -110,7 +116,7 @@ impl Manager {
         }
         Err(refuse(
             super::failure::DEPENDENCY,
-            format!("other plugins use {id}: {}", affected.join(", ")),
+            format!("{id} is in use: {}", affected.join(", ")),
         ))
     }
 
@@ -586,7 +592,7 @@ pub fn inspect(
     let limits = rusthost_package::manifest::LimitKey::ALL
         .into_iter()
         .map(|key| {
-            let shown = key.display(manifest.limits.get(key).default);
+            let shown = key.unit().display(manifest.limits.get(key).default);
             (key.name().to_owned(), serde_json::Value::from(shown))
         })
         .collect();

@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     console::{
         ConsoleHandle,
-        pages::{Page, plugins},
+        pages::{Page, app, plugins},
         state::{ConsoleState, Screen},
         ui,
         viewport::Viewport,
@@ -66,14 +66,13 @@ impl TorPage {
 /// Keep the shown state current while anyone looks.
 pub async fn follow(console: &ConsoleHandle, management: &Management) {
     loop {
-        let is_shown = console.update(|state| {
-            matches!(
-                state.screen,
-                Screen::Dashboard | Screen::Page(Page::Home | Page::Tor)
-            )
-        });
-        if is_shown {
+        let screen = console.update(|state| state.screen);
+        let is_home = matches!(screen, Screen::Dashboard | Screen::Page(Page::Home));
+        if is_home || screen == Screen::Page(Page::Tor) {
             load(console, management).await;
+        }
+        if is_home || screen == Screen::Page(Page::App) {
+            app::load(console, management).await;
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }

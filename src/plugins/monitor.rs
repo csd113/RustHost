@@ -218,7 +218,7 @@ pub fn report(plugin: &Plugin, usage: &Usage) -> String {
     );
     let _ = writeln!(text, "Limits:");
     for key in LimitKey::ALL {
-        let value = key.display(values.limit(key));
+        let value = key.unit().display(values.limit(key));
         let _ = writeln!(text, "  {}: {value}", key.name());
     }
     let _ = writeln!(

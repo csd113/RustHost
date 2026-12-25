@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use super::{
     pages::{
-        Page, doctor::DoctorPage, help::HelpPage, plugins::PluginsPage, settings::SettingsPage,
-        site::SitePage, tor::TorPage,
+        Page, app::AppPage, doctor::DoctorPage, help::HelpPage, plugins::PluginsPage,
+        settings::SettingsPage, site::SitePage, tor::TorPage,
     },
     reports::Report,
 };
@@ -66,6 +66,7 @@ pub struct ConsoleState {
     pub site: SitePage,
     pub settings: SettingsPage,
     pub plugins: PluginsPage,
+    pub app: AppPage,
     pub tor: TorPage,
     pub help: HelpPage,
 }

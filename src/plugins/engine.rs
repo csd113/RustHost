@@ -27,11 +27,14 @@ use super::{
     resolve::{describe_cycle, find_cycle},
     scheduler::Scheduler,
     service,
-    settings::SettingsFile,
     sources::Sources,
     store::{Record, Store, remove_dir},
 };
-use crate::{config::Config, logging::PluginLog, storage::layout};
+use crate::{
+    config::{Config, package::SettingsFile},
+    logging::PluginLog,
+    storage::layout,
+};
 
 /// How long running calls may finish when their plugin is stopped, before they
 /// are cancelled. Provisional.

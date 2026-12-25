@@ -91,6 +91,8 @@ pub async fn serve(
         metrics: _,
         data_dir: _,
         site_watch: _,
+        gate: _,
+        visitors: _,
     } = context;
     let grace = Duration::from_secs(settings.server.shutdown_grace_secs);
     let bind_addr = settings.server.bind;

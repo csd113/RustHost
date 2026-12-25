@@ -44,6 +44,12 @@ impl ContainerLimits {
         files: 20_000,
         ratio: 200,
     };
+
+    /// Defaults for `.rha`, and for an unpacked application.
+    pub const APP: Self = Self {
+        compressed: 512 * 1024 * 1024,
+        ..Self::PLUGIN
+    };
 }
 
 enum Source {
@@ -73,7 +79,10 @@ impl Contents {
     /// Returns the violated rules, or an I/O error.
     pub fn open(path: &Path, limits: &ContainerLimits) -> Result<Self, Error> {
         let (source, files) = if fs::symlink_metadata(path)?.is_dir() {
-            (Source::Folder(path.to_owned()), folder_files(path, limits)?)
+            (
+                Source::Folder(path.to_owned()),
+                folder_files(path, limits, |_| false)?,
+            )
         } else {
             open_archive(path, limits)?
         };
@@ -393,8 +402,13 @@ fn check_expanded(
     }
 }
 
-/// List a folder by the rules of an archive. Links are refused, not followed.
-fn folder_files(root: &Path, limits: &ContainerLimits) -> Result<BTreeMap<String, u64>, Error> {
+/// List a folder by the rules of an archive, without the names that `ignored`
+/// accepts. Links are refused, not followed.
+pub(crate) fn folder_files(
+    root: &Path,
+    limits: &ContainerLimits,
+    ignored: impl Fn(&str) -> bool,
+) -> Result<BTreeMap<String, u64>, Error> {
     let mut files = BTreeMap::new();
     let mut problems = Problems::new();
     let mut waiting = vec![(root.to_owned(), String::new())];
@@ -402,6 +416,9 @@ fn folder_files(root: &Path, limits: &ContainerLimits) -> Result<BTreeMap<String
         for entry in fs::read_dir(&folder)? {
             let entry = entry?;
             let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+            if ignored(&name) {
+                continue;
+            }
             if let Some(problem) = path::problem(&name) {
                 problems.push("path-unsafe", name, problem);
                 continue;
@@ -430,7 +447,7 @@ fn folder_files(root: &Path, limits: &ContainerLimits) -> Result<BTreeMap<String
 
 /// No two names may collide on a filesystem that ignores letter case, and no
 /// name may be both a file and a folder.
-fn check_tree(files: &BTreeMap<String, u64>) -> Result<(), Problems> {
+pub(crate) fn check_tree(files: &BTreeMap<String, u64>) -> Result<(), Problems> {
     let mut problems = Problems::new();
     let mut names: BTreeMap<String, &str> = BTreeMap::new();
     for name in files.keys() {

@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::*;
 use crate::{
+    app::activate::{Host, gate},
     config::Config,
     plugins::{
         engine::{Engine, Environment},
@@ -98,7 +99,8 @@ fn start(site: &TestSite, official: &[(&Signer, bool)]) -> TestResult<Arc<Manage
         ingress: None,
         run_services: false,
     })?;
-    let manager = Manager::new(engine);
+    let app = Host::new(Arc::clone(&engine), gate(site.data_dir()));
+    let manager = Manager::new(engine, Arc::new(app));
     manager.sources().official = official
         .iter()
         .map(|(signer, revoked)| (signer.public.clone(), *revoked))

@@ -26,8 +26,8 @@ pub type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_rusthost-engine");
 /// Generous, because hosted runners can be slow.
-const PATIENCE: Duration = Duration::from_secs(60);
-const RETRY: Duration = Duration::from_millis(50);
+pub const PATIENCE: Duration = Duration::from_secs(60);
+pub const RETRY: Duration = Duration::from_millis(50);
 
 const AMOUNT: &str = r#"{"type":"object","additionalProperties":false,
 "properties":{"count":{"type":"integer","minimum":0}}}"#;
@@ -101,7 +101,7 @@ impl Package {
             let callers = if kind == "service" {
                 "[\"operator\"]"
             } else {
-                "[\"operator\", \"plugin\"]"
+                "[\"operator\", \"plugin\", \"app\"]"
             };
             let _ = write!(
                 manifest,
@@ -191,6 +191,33 @@ fn built(name: &str) -> TestResult<String> {
     )
 }
 
+/// A WebAssembly component that was built as `CONTRIBUTING.md` says.
+pub fn test_app(name: &str) -> TestResult<PathBuf> {
+    let target = Path::new(PROGRAM).parent().and_then(Path::parent);
+    let module = target
+        .ok_or("no target folder")?
+        .join("apps/wasm32-wasip2/release")
+        .join(format!("{name}.wasm"));
+    if module.is_file() {
+        return Ok(module);
+    }
+    Err(format!("build it first: {}", module.display()).into())
+}
+
+pub fn copy_folder(from: &Path, to: &Path) -> TestResult {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let from = entry?.path();
+        let to = to.join(from.file_name().ok_or("no name")?);
+        if from.is_dir() {
+            copy_folder(&from, &to)?;
+        } else {
+            fs::copy(from, to)?;
+        }
+    }
+    Ok(())
+}
+
 /// Run the tool for plugin authors, and return what it prints.
 fn pack(arguments: &[&str]) -> TestResult<String> {
     let output = Command::new(built("rusthost-pack")?)
@@ -245,6 +272,10 @@ impl Scratch {
     pub fn trusting(mut self, host: &CatalogueHost) -> Self {
         self.authority = Some(host.certificate.clone());
         self
+    }
+
+    pub const fn port(&self) -> u16 {
+        self.port
     }
 
     pub fn path(&self, name: &str) -> String {

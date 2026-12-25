@@ -5,6 +5,7 @@
 //! works. [`client::Client`] does the same for another process: it finds out
 //! whether an instance is running and either asks it or works directly.
 
+pub mod app_text;
 pub mod client;
 mod control;
 pub mod text;
@@ -16,9 +17,14 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     sync::watch,
     task::{JoinHandle, spawn_blocking},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
+pub use crate::app::views::{
+    AppPlan, AppSummary, AppView, PlannedCapability, PlannedPlugin, PlannedRoute, SiteState,
+};
+pub use crate::config::package::{SettingChange, SettingView};
 pub use crate::plugins::{
     CallAnswer, ProgressSink,
     failure::CallError,
@@ -27,7 +33,6 @@ pub use crate::plugins::{
     manage::inspect,
     monitor::{Usage, show_cpu, show_memory},
     plugin::PluginState,
-    settings::{SettingChange, SettingView},
     sources::{SourceView, show_key},
     tor::{TorState, TorView, install_request as tor_install_request},
     views::{
@@ -37,6 +42,7 @@ pub use crate::plugins::{
     },
 };
 use crate::{
+    app::activate::{Gate, Host},
     config::Config,
     plugins::{
         engine::{Engine, Environment, SiteIngress},
@@ -117,6 +123,32 @@ pub enum Request {
     Report(PackageId),
     /// How Tor hosting is doing. The other actions apply to its plugin.
     Tor,
+    /// What the site serves, and the application if there is one.
+    App,
+    /// Close the site and check the application that is unpacked in it.
+    PreviewApp,
+    ApproveApp {
+        plan: String,
+        /// Optional capabilities and plugins that are not approved.
+        without: Vec<String>,
+    },
+    /// Return to static hosting. Fails with a list if private parts of the
+    /// application would become public, unless `publish_files`.
+    CancelApp {
+        publish_files: bool,
+    },
+    /// Look for changed files. Does nothing for a static site.
+    ReloadApp,
+    AppSettings,
+    ChangeAppSettings {
+        changes: Vec<SettingChange>,
+        check_only: bool,
+    },
+    SetAppSecret {
+        name: String,
+        /// `None` clears it.
+        value: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +173,8 @@ pub enum Response {
     Usage(Usage),
     Report(String),
     Tor(TorView),
+    App(AppView),
+    AppPlan(Box<AppPlan>),
 }
 
 /// What an instance sends back over its control socket.
@@ -196,7 +230,71 @@ impl Management {
     }
 }
 
+/// The application may depend on what an action did to a plugin.
+const fn affects_app(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Commit(_)
+            | Request::Enable(_)
+            | Request::Disable {
+                id: _,
+                confirmed: _
+            }
+            | Request::Remove {
+                id: _,
+                confirmed: _
+            }
+            | Request::ChangeSettings {
+                id: _,
+                changes: _,
+                check_only: false,
+            }
+            | Request::SetSecret {
+                id: _,
+                name: _,
+                value: _
+            }
+    )
+}
+
 async fn handle(
+    manager: &Arc<Manager>,
+    request: Request,
+    progress: ProgressSink,
+    cancel: CancellationToken,
+) -> Result<Response> {
+    let affects_app = affects_app(&request);
+    let response = answer(manager, request, progress, cancel).await?;
+    if affects_app && let Err(error) = manager.app.reload().await {
+        log::debug!("The application did not take the change: {}", error.message);
+    }
+    Ok(response)
+}
+
+async fn handle_app(app: &Arc<Host>, request: Request) -> Result<Response> {
+    let done = |()| Response::Done;
+    let host = Arc::clone(app);
+    match request {
+        Request::PreviewApp => app
+            .preview()
+            .await
+            .map(|plan| Response::AppPlan(Box::new(plan))),
+        Request::ApproveApp { plan, without } => app.approve(&plan, &without).await.map(done),
+        Request::CancelApp { publish_files } => app.cancel(publish_files).await.map(done),
+        Request::ReloadApp => app.reload().await.map(done),
+        Request::AppSettings => blocking(move || host.settings())
+            .await
+            .map(Response::Settings),
+        Request::ChangeAppSettings {
+            changes,
+            check_only,
+        } => app.change_settings(changes, check_only).await.map(done),
+        Request::SetAppSecret { name, value } => app.set_secret(name, value).await.map(done),
+        _ => blocking(move || Ok(host.view())).await.map(Response::App),
+    }
+}
+
+async fn answer(
     manager: &Arc<Manager>,
     request: Request,
     progress: ProgressSink,
@@ -285,6 +383,20 @@ async fn handle(
             let manager = Arc::clone(manager);
             blocking(move || manager.tor()).await.map(Response::Tor)
         }
+        Request::App
+        | Request::PreviewApp
+        | Request::ApproveApp {
+            plan: _,
+            without: _,
+        }
+        | Request::CancelApp { publish_files: _ }
+        | Request::ReloadApp
+        | Request::AppSettings
+        | Request::ChangeAppSettings {
+            changes: _,
+            check_only: _,
+        }
+        | Request::SetAppSecret { name: _, value: _ } => handle_app(&manager.app, request).await,
     }
 }
 
@@ -300,7 +412,7 @@ pub struct Running {
 impl Running {
     /// Load and start the plugins in the background, so that the public site
     /// never waits for them. A failure disables plugins and nothing else.
-    pub fn start(data_dir: PathBuf, config: Arc<Config>, ingress: SiteIngress) -> Self {
+    pub fn start(data_dir: PathBuf, config: Arc<Config>, ingress: SiteIngress, gate: Gate) -> Self {
         let (opened, manager) = watch::channel(None);
         let environment = Environment {
             data_dir: data_dir.clone(),
@@ -309,7 +421,7 @@ impl Running {
             run_services: true,
         };
         let opening = tokio::spawn(async move {
-            let result = open(environment).await;
+            let result = open(environment, gate).await;
             match &result {
                 Ok(manager) => {
                     manager.engine.start_enabled();
@@ -317,7 +429,11 @@ impl Running {
                 }
                 Err(error) => log::error!("Plugins are not available: {}", error.message),
             }
+            let app = result.as_ref().ok().map(|manager| Arc::clone(&manager.app));
             opened.send_replace(Some(result));
+            if let Some(app) = app {
+                app.resume().await;
+            }
             // Kept until the instance stops, so that waiting requests see it.
             opened.closed().await;
         });
@@ -344,14 +460,20 @@ impl Running {
         let opened = self.engine.borrow().clone();
         self.opening.abort();
         if let Some(Ok(manager)) = opened {
-            manager.engine.shutdown(grace).await;
+            let started = Instant::now();
+            // First, because its jobs run in plugins.
+            let share = grace.checked_div(2).unwrap_or_default();
+            manager.app.stop(share).await;
+            let left = grace.saturating_sub(started.elapsed());
+            manager.engine.shutdown(left).await;
         }
     }
 }
 
-async fn open(environment: Environment) -> Result<Arc<Manager>> {
-    spawn_blocking(move || Engine::open(environment))
+async fn open(environment: Environment, gate: Gate) -> Result<Arc<Manager>> {
+    let engine = spawn_blocking(move || Engine::open(environment))
         .await
-        .map_err(failed("Loading the plugins failed"))?
-        .map(Manager::new)
+        .map_err(failed("Loading the plugins failed"))??;
+    let app = Host::new(Arc::clone(&engine), gate);
+    Ok(Manager::new(engine, Arc::new(app)))
 }

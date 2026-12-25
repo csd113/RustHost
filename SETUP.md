@@ -10,16 +10,18 @@ This guide is for the engine alpha, which has no release yet. [Build RustHost fr
 ./rusthost-engine --data-dir ./rusthost-data
 ```
 
-The first run creates `settings.toml` and a starter page. You own those two; RustHost manages everything in `plugins/` and `runtime/`, which are never served. Its subdirectories appear when a service first needs them:
+The first run creates `settings.toml` and a starter page. You own those two; RustHost manages everything in `app-data/`, `plugins/` and `runtime/`, which are never served. Its subdirectories appear when a service first needs them:
 
 ```text
 rusthost-data/
   settings.toml          your configuration
   site/                  your public files
     index.html
+  app-data/<app-id>/     an application's database, files, settings and secrets
   plugins/<id>/          an optional plugin: package, settings, secrets, private state
   runtime/
     instance.lock        lets only one RustHost use this folder
+    app/                 which application is active, and compiled code
     control/             how commands reach a running RustHost
     plugins/             sources and their keys, downloaded catalogues, unfinished installations
     jobs/                files of running plugin jobs, emptied at startup
@@ -121,6 +123,18 @@ The second way needs no network. Both show what the plugin may do and ask before
 
 Your site needs no other change: the plugin publishes the files that RustHost serves over HTTP. If the site must stay anonymous, keep `bind` at `127.0.0.1` and check that your pages do not name you. More in the [operations reference](docs/operations.md#tor-hosting).
 
+## Run an application
+
+A site can also be a program that answers requests, with a database, sign-in and uploads. It is a folder with an `app.toml`, compiled to WebAssembly by its author. The [notes example](examples/notes/README.md) has all commands from source to running site.
+
+The folder goes into `site/`, without the starter page `index.html`. Nothing in it runs until you say so:
+
+```sh
+./rusthost-engine app approve
+```
+
+This shows who made it, what it may do and which plugins it uses, and asks. **Until then the folder is an ordinary static site, and every file in it is public.** Approve it before you start RustHost, or before you put anything secret there. More in the [operations reference](docs/operations.md#applications).
+
 ## Troubleshoot
 
 ```sh
@@ -135,6 +149,7 @@ Doctor checks the configuration, paths, listeners, TLS, favicon, and logging wit
 | Changed settings have no effect | Restart; `R` only rescans site files |
 | Site rescan fails | Check permissions, file paths, configured error pages, and the scan limits in the operations reference |
 | HTTPS browser warning | Self-signed certificates are untrusted; configure your own trusted certificate |
+| The whole site answers `503` | An application is waiting for approval or cannot run. `app status` names the reason |
 | Favicon missing | Check the path under the site folder and request the address that matches its file type |
 
 ## Upgrade

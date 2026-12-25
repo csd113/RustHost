@@ -8,7 +8,9 @@ use std::{
 
 use super::CliArgs;
 use crate::{
-    Result, config,
+    Result,
+    app::record::Records,
+    config,
     storage::{display::display_path, files, layout::runtime_root},
 };
 
@@ -16,6 +18,8 @@ use crate::{
 /// production startup.
 pub fn resolve_config_paths(args: &CliArgs) -> (PathBuf, PathBuf) {
     let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+    // Commands from another folder and plugins get paths below it.
+    let data_dir = std::path::absolute(&data_dir).unwrap_or(data_dir);
     let settings_path = args
         .config_path
         .clone()
@@ -68,8 +72,12 @@ pub(super) fn set_up(data_dir: &Path, settings_path: &Path, headless: bool) -> R
     files::create_dir_all(&data_dir.join("site"))?;
     files::create_dir_all(&runtime_root(data_dir))?;
 
-    let placeholder = data_dir.join("site/index.html");
-    files::publish_new(&placeholder, PLACEHOLDER_HTML.as_bytes())?;
+    // An application can be approved before the first start. The page would not
+    // belong to it.
+    if Records::new(data_dir).is_static() {
+        let placeholder = data_dir.join("site/index.html");
+        files::publish_new(&placeholder, PLACEHOLDER_HTML.as_bytes())?;
+    }
     // Publish settings last: interrupted first-run setup is safe to retry.
     config::defaults::write_default_config(settings_path)?;
 

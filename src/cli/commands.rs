@@ -1,4 +1,4 @@
-//! `plugin`, `tor`, `source`, `package` and `job`: words to actions.
+//! `app`, `plugin`, `tor`, `source`, `package` and `job`: words to actions.
 //!
 //! Unknown words and options are refused, never ignored.
 
@@ -34,6 +34,15 @@ pub enum Command {
     ChangeKey(String, PublisherKey),
     /// The value is read from standard input.
     SetSecret(PackageId, String),
+    /// Close the site, show what the application asks for, and approve it.
+    ApproveApp {
+        without: Vec<String>,
+    },
+    /// `publish_files` was given in advance.
+    CancelApp {
+        publish_files: bool,
+    },
+    SetAppSecret(String),
 }
 
 /// Choices for an installation or update.
@@ -55,7 +64,10 @@ pub struct Parsed {
 
 /// Words that start a management command.
 pub fn is_command(word: &str) -> bool {
-    matches!(word, "plugin" | "tor" | "source" | "package" | "job")
+    matches!(
+        word,
+        "app" | "plugin" | "tor" | "source" | "package" | "job"
+    )
 }
 
 /// The words after a command, sorted by kind.
@@ -87,6 +99,7 @@ const FLAGS: &[&str] = &[
     "--downgrade",
     "--json",
     "--no-enable",
+    "--publish-files",
     "--reset-all",
     "--reuse-data",
     "--trust-unverified",
@@ -295,6 +308,7 @@ fn command(words: &mut Words) -> Result<Command, ArgError> {
         }
         "plugin usage" => Request::Usage(words.id()?),
         "plugin report" => Request::Report(words.id()?),
+        _ if name.starts_with("app ") => return app(words),
         "tor status" => Request::Tor,
         "tor install" => return install_tor(words).map(Command::Install),
         "source list" => Request::Sources,
@@ -332,6 +346,31 @@ fn command(words: &mut Words) -> Result<Command, ArgError> {
         _ => return Err(unknown(&format!("unrecognised command '{name}'"))),
     };
     Ok(Command::Ask(request))
+}
+
+fn app(words: &mut Words) -> Result<Command, ArgError> {
+    Ok(Command::Ask(match words.name.as_str() {
+        "app status" => Request::App,
+        "app approve" => {
+            return Ok(Command::ApproveApp {
+                without: words.all("--without"),
+            });
+        }
+        "app cancel" => {
+            return Ok(Command::CancelApp {
+                publish_files: words.flag("--publish-files"),
+            });
+        }
+        "app settings" => app_settings(words)?,
+        "app secret" => {
+            let name = words.next("the name of a secret")?;
+            if !words.flag("--clear") {
+                return Ok(Command::SetAppSecret(name));
+            }
+            Request::SetAppSecret { name, value: None }
+        }
+        name => return Err(unknown(&format!("unrecognised command '{name}'"))),
+    }))
 }
 
 /// A running instance has another working directory.
@@ -403,8 +442,8 @@ fn install_tor(words: &mut Words) -> Result<Install, ArgError> {
     Ok(install)
 }
 
-fn settings(words: &mut Words) -> Result<Request, ArgError> {
-    let id = words.id()?;
+/// The changes a command asks for, and whether to check them only.
+fn setting_changes(words: &mut Words) -> Result<(Vec<SettingChange>, bool), ArgError> {
     let mut changes = Vec::new();
     // First, so that it can be combined with new values.
     if words.flag("--reset-all") {
@@ -422,7 +461,24 @@ fn settings(words: &mut Words) -> Result<Request, ArgError> {
             value: value.to_owned(),
         });
     }
-    let check_only = words.flag("--check");
+    Ok((changes, words.flag("--check")))
+}
+
+fn app_settings(words: &mut Words) -> Result<Request, ArgError> {
+    let (changes, check_only) = setting_changes(words)?;
+    Ok(if changes.is_empty() && !check_only {
+        Request::AppSettings
+    } else {
+        Request::ChangeAppSettings {
+            changes,
+            check_only,
+        }
+    })
+}
+
+fn settings(words: &mut Words) -> Result<Request, ArgError> {
+    let id = words.id()?;
+    let (changes, check_only) = setting_changes(words)?;
     if changes.is_empty() && !check_only {
         return Ok(Request::Settings(id));
     }

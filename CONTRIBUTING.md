@@ -51,6 +51,17 @@ Audit the lockfile. Confirm the audit reports a nonzero dependency count.
 
 `tests/plugins/` builds, signs, installs and runs packages of a small fixture program through the real binaries. It needs `rusthost-pack` and the fixture, which `cargo test --locked --workspace --all-features` builds first.
 
+The tests in `tests/plugins/apps.rs` that run real applications are ignored by default, because they need two WebAssembly modules. Build these with the extra target of the pinned toolchain and run them whenever you change `src/app/`, `wit/`, the router or the broker:
+
+```sh
+rustup target add wasm32-wasip2
+cargo build --release --target wasm32-wasip2 --manifest-path examples/notes/Cargo.toml --target-dir target/apps
+cargo build --release --target wasm32-wasip2 --manifest-path tests/fixtures/test_app/Cargo.toml --target-dir target/apps
+cargo test --locked --workspace --all-features --test plugins -- --ignored apps::
+```
+
+CI does not run them yet. The two are not members of the workspace, because they only build for WebAssembly. The code that `wit-bindgen` generates into them contains `unsafe` and breaks two Clippy rules of the workspace; their own code follows the policy otherwise.
+
 Keep unit tests in `tests/unit/<subsystem>/`. A module that needs access to private items declares its test file with `#[cfg(test)]`, `#[path = "..."]` and `mod tests;`; do not make items public for a test. Add a test only for a regression, security boundary or contract that nothing else covers, and say which failure it detects. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
 
 CI validates each pull request once, then the commit on `main`. Development branches run on request: `gh workflow run CI --ref <branch>`. Every job reads its compiler from `rust-toolchain.toml`.
@@ -86,6 +97,17 @@ The manifest denies compiler warnings and Clippy's `all`, `pedantic`, `nursery` 
 
 [clippy.toml](clippy.toml) lists known duplicate crate names required by incompatible dependency lines. Unexpected duplicate names still fail the lint. [deny.toml](deny.toml) records the dependency-policy subset. Remove exceptions as upstream versions converge; do not force incompatible libraries onto one version merely to silence a warning.
 
+These duplicates came with Wasmtime and SQLite and were approved on 2026-12-24. All are older versions beside the one RustHost uses:
+
+| Crates | Versions | Needed by |
+| --- | --- | --- |
+| `base64` | 0.22.1, 0.23.1 | `wasmtime-internal-cache` |
+| `toml`, with `toml_datetime` and `winnow` | 0.9.12 (0.7.5, 0.7.15), 1.2.3 (1.1.3, 1.0.5) | `wasmtime-internal-cache` |
+| `thiserror`, `thiserror-impl` | 1.0.69, 2.0.21 | `redox_users`, through `directories-next` of `wasmtime-internal-cache`. Compiled on Redox only |
+| `embedded-io` | 0.4.0, 0.6.1 | Optional features of `postcard` and `cobs`. In the lockfile only, never compiled |
+
+Wasmtime is used without its default features. Follow its long-term releases, 48.x now, and do not add a feature without approval: each one adds code to every binary.
+
 There are no advisory exceptions. The weekly Dependency Audit reports two results: `Active dependencies (cargo-deny)` covers what RustHost builds, and `Full lockfile (cargo-audit)` also covers optional crates that are never compiled.
 
 `process-wrap` is pinned to 11.0.0 because 11.1.0 uses other Windows bindings than `sysinfo`, which would build both. The `zip` crate only writes archives, in `rusthost-pack`. The server reads them with its own strict reader, so that the bytes it checks are the bytes it unpacks.
@@ -107,13 +129,16 @@ There are no advisory exceptions. The weekly Dependency Audit reports two result
 | `src/logging/` | Application and access logs, rotation and recovery |
 | `src/diagnostics/` | Doctor and the reports the console shows |
 | `src/console/` | Dashboard, pages, keys and scrolling |
+| `src/app/` | Applications: activation, the WebAssembly runtime, database, files, sessions, jobs and tasks |
 | `src/plugins/` | Installed packages, sources, dependencies, processes, and the broker for calls and jobs |
 | `src/management/` | The one service behind every interface, its control socket and client |
 | `crates/rusthost-package/` | Package container, manifests, schemas, signatures and `rusthost-pack` |
 | `crates/rusthost-plugin/` | Plugin protocol and SDK |
+| `wit/` | The host API of applications |
 | `src/platform/` | Browser launch, local time and Windows integration |
 | `tests/unit/` | Tests, in the same folders as the code they cover |
-| `tests/plugins/`, `tests/fixtures/` | Plugins end to end, and the program inside their packages |
+| `tests/plugins/`, `tests/fixtures/` | Plugins and applications end to end, the program inside the test plugins, and a misbehaving application |
+| `examples/notes/` | A complete application, also used by the tests |
 | `.github/` | Smoke check, quality, audit and release automation |
 
 Core never knows an operation of a plugin. Everything the broker checks comes from the manifest and schemas of the installed package. The [platform specification](docs/architecture/application-and-plugin-platform.md) is the contract for packages, the protocol and management.
@@ -122,9 +147,9 @@ Dependencies point one way. `lifecycle` starts services; services publish to `ru
 
 ### Data formats and migrations
 
-RustHost has no database. Version 1.2.1 had none either, so the engine starts without old schemas to migrate.
+RustHost has no database of its own. Each application has one, in the private folder `app-data/<app-id>/`, which also holds the reserved `_rusthost_` tables. Their layout is defined once, in `src/app/database/schema.rs`. Version 1.2.1 had no database, so there are no old schemas to migrate.
 
-When RustHost first stores its own data, define the current schema once and keep every later migration in a single `databasemigration.rs`. Keep application and dependency migrations out of it. A format that RustHost does not support must stop with an explicit error and leave the data as it was. Application data will use a private `app-data/<app-id>/` folder beside `site/`, `plugins/` and `runtime/`; nothing creates it yet.
+Before the first release, revise that layout in place. After it, keep every migration of RustHost's own tables in a single `databasemigration.rs`. The SQL files of an application are something else and stay out of it. A format that RustHost does not support must stop with an explicit error and leave the data as it was.
 
 The 10 files in `docs/fixtures/html_stress/` are a small sample site.
 

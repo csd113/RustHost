@@ -1,0 +1,191 @@
+/// What a RustHost application can use, and what it has to provide.
+///
+/// This file is the only definition of the host API. Every function that can be
+/// refused returns an `error` with a stable code. An interface whose capability
+/// was not approved still links; its functions return `not-approved`.
+package rusthost:app@1.0.0;
+
+interface types {
+  /// `code` is stable, `message` is for people. `retryable` says whether the
+  /// same call may succeed later.
+  record error { code: string, message: string, retryable: bool }
+  record field { name: string, value: string }
+  /// An unguessable name. Holding it is not a permission: the application
+  /// decides who may use which file.
+  type file-id = string;
+  type job-id = string;
+}
+
+interface http {
+  use types.{field, file-id, error};
+
+  /// A body is read once: with `read` or with `form`.
+  resource body {
+    /// The next bytes, at most `max`. An empty list is the end.
+    read: func(max: u32) -> result<list<u8>, error>;
+    /// The whole body as a form, URL-encoded or multipart. Uploaded files are
+    /// deleted after the request unless the application keeps them.
+    form: func() -> result<form, error>;
+  }
+
+  record form { fields: list<field>, files: list<upload> }
+
+  /// `file-name` and `media-type` are what the browser claims.
+  record upload {
+    field: string,
+    file-name: string,
+    media-type: string,
+    size: u64,
+    file: file-id,
+  }
+
+  record request {
+    /// The name of the route in the manifest.
+    route: string,
+    method: string,
+    /// As sent, without the query.
+    path: string,
+    /// Percent-decoded.
+    params: list<field>,
+    query: list<field>,
+    /// Without the cookies of RustHost and without addresses of the visitor.
+    headers: list<field>,
+    https: bool,
+    body: body,
+  }
+
+  variant content { empty, bytes(list<u8>), file(file-id) }
+
+  record response { status: u16, headers: list<field>, content: content }
+}
+
+interface database {
+  use types.{file-id, error};
+
+  variant value { null, integer(s64), real(f64), text(string), blob(list<u8>) }
+  record rows { columns: list<string>, rows: list<list<value>> }
+
+  /// A statement that only reads.
+  query: func(sql: string, params: list<value>) -> result<rows, error>;
+  /// The number of changed rows.
+  execute: func(sql: string, params: list<value>) -> result<u64, error>;
+  begin: func() -> result<transaction, error>;
+
+  /// Rolled back when it is dropped without `commit`.
+  resource transaction {
+    query: func(sql: string, params: list<value>) -> result<rows, error>;
+    execute: func(sql: string, params: list<value>) -> result<u64, error>;
+    /// Keeps the upload only if the transaction is committed.
+    keep-file: func(file: file-id) -> result<_, error>;
+    commit: func() -> result<_, error>;
+  }
+}
+
+interface files {
+  use types.{file-id, error};
+
+  /// Make an upload permanent. Its content never changes afterwards.
+  keep: func(file: file-id) -> result<_, error>;
+  delete: func(file: file-id) -> result<_, error>;
+}
+
+interface jobs {
+  use types.{file-id, job-id, error};
+
+  record input { slot: string, file: file-id }
+  record output { slot: string, file: file-id, media-type: string, size: u64 }
+  enum state { queued, running, succeeded, failed, cancelled }
+  /// No `fraction` means that the plugin cannot tell.
+  record progress { stage: string, fraction: option<f64> }
+  record job-status {
+    state: state,
+    progress: option<progress>,
+    result-json: option<string>,
+    outputs: list<output>,
+    error: option<error>,
+  }
+
+  /// Run an immediate operation of a plugin.
+  call: func(operation: string, args-json: string) -> result<string, error>;
+  /// Queue a job of a plugin. `then` names a task that runs once when the job
+  /// has ended, however it ended, with the payload `{"job":"<job-id>"}`.
+  start: func(
+    operation: string,
+    args-json: string,
+    inputs: list<input>,
+    then: option<string>,
+  ) -> result<job-id, error>;
+  /// Queue a task from the manifest.
+  start-task: func(task: string, payload-json: string) -> result<job-id, error>;
+  status: func(job: job-id) -> result<job-status, error>;
+  cancel: func(job: job-id) -> result<_, error>;
+  /// Start a job that has ended again, as a new job.
+  retry: func(job: job-id) -> result<job-id, error>;
+}
+
+interface sessions {
+  use types.{error};
+
+  hash-password: func(password: string) -> result<string, error>;
+  /// `hash` is what `hash-password` returned.
+  verify-password: func(password: string, hash: string) -> result<bool, error>;
+  /// Sign the visitor in. `subject` is the application's own name for the
+  /// account. The response carries the cookie.
+  create: func(subject: string) -> result<_, error>;
+  /// Who is signed in, if anybody.
+  current: func() -> result<option<string>, error>;
+  /// Sign the visitor out.
+  revoke: func() -> result<_, error>;
+  /// End every session of an account, for example after a password change.
+  revoke-all: func(subject: string) -> result<_, error>;
+  /// For a hidden form field `_token` or the header `X-CSRF-Token`.
+  form-token: func() -> result<string, error>;
+  /// Count one attempt of this visitor. False means too many in the window.
+  allow: func(action: string, max: u32, window-seconds: u32) -> result<bool, error>;
+}
+
+interface assets {
+  use types.{error};
+
+  /// A file below `assets/`, named by its path in there.
+  read: func(path: string) -> result<list<u8>, error>;
+}
+
+interface settings {
+  use types.{error};
+
+  /// The value of an operator setting as JSON.
+  get: func(name: string) -> result<string, error>;
+  secret: func(name: string) -> result<string, error>;
+}
+
+interface log {
+  enum level { debug, info, warn, error }
+
+  /// Write to the application's own log. Do not log personal data.
+  write: func(level: level, message: string);
+}
+
+/// An application that answers requests.
+world app {
+  use http.{request, response};
+  use types.{error};
+
+  import database;
+  import files;
+  import jobs;
+  import sessions;
+  import assets;
+  import settings;
+  import log;
+
+  export handle: func(request: request) -> result<response, error>;
+}
+
+/// An application whose manifest lists tasks.
+world app-with-tasks {
+  include app;
+  use types.{error as task-error};
+
+  export run-task: func(name: string, payload-json: string) -> result<_, task-error>;
+}

@@ -2,7 +2,7 @@
 //!
 //! | Module | Responsibility |
 //! | --- | --- |
-//! | [`store`], [`settings`] | Files of each plugin |
+//! | [`store`] | Files of each plugin |
 //! | [`sources`], [`fetch`] | Catalogues, publisher keys and downloads |
 //! | [`resolve`], [`install`] | What to install, and activating it safely |
 //! | [`process`], [`service`], [`plugin`] | Running processes |
@@ -11,24 +11,24 @@
 //! | [`manage`], [`views`] | What an operator can do and see |
 //! | [`tor`] | Tor hosting, by the one plugin that core knows by name |
 
-mod calls;
+pub mod app_calls;
+pub mod calls;
 pub mod endpoint;
 pub mod engine;
 pub mod failure;
 mod fetch;
 pub mod install;
-mod job_files;
+pub mod job_files;
 pub mod jobs;
 pub mod manage;
 pub mod monitor;
 mod platform;
 pub mod plugin;
-mod process;
+pub mod process;
 mod resolve;
 mod restarts;
-mod scheduler;
+pub mod scheduler;
 mod service;
-pub mod settings;
 pub mod sources;
 mod store;
 pub mod tor;

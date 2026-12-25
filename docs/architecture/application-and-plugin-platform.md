@@ -1,6 +1,6 @@
 # Application and plugin platform specification
 
-> **Status: approved design. Checkpoint 1 ([#62](https://github.com/csd113/RustHost/issues/62)) and the core part of checkpoint 2 ([#68](https://github.com/csd113/RustHost/issues/68)) are implemented**: packages, plugins and their management from the command line and the terminal console, and Tor hosting through the Arti plugin. Applications, the web console and official, signed plugin releases do not exist yet. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions, and what was amended or added since, are listed in [section 14](#14-approved-decisions).
+> **Status: approved design. Checkpoint 1 ([#62](https://github.com/csd113/RustHost/issues/62)), the core part of checkpoint 2 ([#68](https://github.com/csd113/RustHost/issues/68)) and checkpoint 3 ([#58](https://github.com/csd113/RustHost/issues/58)) are implemented**: plugins and their packages, unpacked applications, the management of both from the command line and the terminal console, and Tor hosting through the Arti plugin. Application packages (`.rha`), the web console and official, signed plugin releases do not exist yet. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions, and what was amended or added since, are listed in [section 14](#14-approved-decisions).
 
 This document defines how RustHost packages and runs web applications (`.rha`), how it installs and supervises native plugins (`.rhp`), and the one contract that connects them. It covers [#58](https://github.com/csd113/RustHost/issues/58) (runtime), [#62](https://github.com/csd113/RustHost/issues/62) (plugins), [#64](https://github.com/csd113/RustHost/issues/64) (application packages), [#39](https://github.com/csd113/RustHost/issues/39) (administration) and [#68](https://github.com/csd113/RustHost/issues/68) (Arti).
 
@@ -135,12 +135,12 @@ Versions were checked on 2026-12-24. Exact pins are chosen when each checkpoint 
 | Speed | Native code | Interpreted; slow for template rendering or computation |
 | Maintenance | LTS every 12 releases, security fixes for 24 months | Regular releases |
 
-Wasmtime costs binary size and saves RustHost from inventing and maintaining an ABI. That trade is right for a contract meant to outlive one guest language. Follow LTS releases only: 48.x now, then 60.x. This choice is approved subject to measuring binary size and performance at [checkpoint 3](#checkpoint-3-dynamic-runtime). Neither has been measured yet.
+Wasmtime costs binary size and saves RustHost from inventing and maintaining an ABI. That trade is right for a contract meant to outlive one guest language. Follow LTS releases only: 48.x now, then 60.x. This choice is approved subject to measuring binary size and performance at [checkpoint 3](#checkpoint-3-dynamic-runtime). Both were measured there on an Apple Silicon Mac, and Connor accepted the results (A6). With the engine the release binary grew from 7.9 to 16.6 MiB, a linked but unused engine cost 0.2 MiB of memory, and a small handler took about 0.05 ms per request. The Raspberry Pi was not measured.
 
 Constraints that follow from this repository's rules:
 
 - **Precompiled code.** `Component::deserialize` is an `unsafe fn`, so core cannot load its own precompiled files. Use Wasmtime's built-in compilation cache (`Config::cache`), pointed at `runtime/app/cache/`. Packages always contain portable WASM, never native code.
-- **Generated bindings.** Wasmtime's derive macros expand to `unsafe impl`. If that trips `unsafe_code = "forbid"`, register host functions through the dynamic API (`func_new_async` with `Val`), which needs no generated code. The lint must not be relaxed.
+- **Generated bindings.** Wasmtime's `bindgen!` macro passes the lint, so core uses it for the typed interface. Had it tripped `unsafe_code = "forbid"`, the dynamic API (`func_new_async` with `Val`) would have been the way, which needs no generated code. The lint must not be relaxed.
 - **Features.** Disable default features. Enable only the runtime, Cranelift, component model, async, cache and `std`.
 - **Licence.** Wasmtime is `Apache-2.0 WITH LLVM-exception`. That exact expression is approved for `deny.toml`. It is added together with the dependency, and no other licence is implied.
 
@@ -155,6 +155,8 @@ Constraints that follow from this repository's rules:
 | Environment, arguments, standard input | Empty |
 | Filesystem | Present, with no directories. Every open fails |
 | Exit | Ends the call with an error |
+| `wasi:io` streams, polling and errors | Only what the entries above need (A9) |
+| Terminal queries | Always "not a terminal" (A9) |
 | Sockets, HTTP, anything else | Not linked. The validator rejects the module and names the import |
 
 All real functionality comes from the RustHost host API, never from WASI.
@@ -434,11 +436,11 @@ These rules describe the basic runtime. Calls that last longer than one response
 4. Files in `public/`
 5. SPA fallback or the not-found page
 
-Inside core this extends `route_request` in [`routes.rs`](../../src/server/handler/routes.rs). Today the connection handler drops request bodies ([`connection.rs`](../../src/server/handler/connection.rs)) and the router rejects every method except `GET`, `HEAD` and `OPTIONS`. Both must become route-aware while static requests keep their current path.
+Inside core this is `route_request` in [`routes.rs`](../../src/server/handler/routes.rs). Bodies and methods other than `GET`, `HEAD` and `OPTIONS` are accepted for application routes only. Static requests keep their path.
 
 ### 6.3 Host API
 
-The API is a WIT package, `rusthost:app`. It is the single definition for every guest language and runtime provider. This sketch shows its shape; checkpoint 3 produces the complete file in `wit/`.
+The API is a WIT package, `rusthost:app`. It is the single definition for every guest language and runtime provider. The complete file is [`wit/app.wit`](../../wit/app.wit). The sketch below shows its shape. It leaves out some `use` lines, and the status of a job is the record `job-status` there, because WIT does not allow a record and a function of the same name (A8).
 
 ```wit
 package rusthost:app@1.0.0;
@@ -1231,7 +1233,7 @@ rusthost-engine app install app.rha             rusthost-engine plugin settings 
 rusthost-engine app approve                     rusthost-engine source add owner/repo
 ```
 
-The commands for `app` and for `.rha` files are not implemented yet.
+Of the application commands, `status`, `approve`, `cancel`, `settings` and `secret` exist, for an unpacked application. Those that need a `.rha` file do not exist yet, nor do removing an application and deleting its data.
 
 `plugin call` runs an operation that lists `operator` in `callers`. It is also how checkpoint 1 is tested:
 
@@ -1485,6 +1487,16 @@ Approved by Connor on 2026-12-24, after a governance audit of the edits that fol
 | A3 | Real-time applications | WebSockets, server-sent events and streamed responses will be supported, at a later checkpoint after the basic runtime | "WebSockets and server-sent events" in the list of 14.1, as a permanent exclusion | 6.9, checkpoint 8 | Design only |
 | A4 | Explicit activation | Static hosting is the default. A manifest in `site/` does not switch the mode or the served folder. Installing an approved `.rha` or approving an unpacked application does. From then on, everything fails closed | The rule that `app.toml` in `site/` selects application mode | 3, 7.1, 7.2 | Design only |
 | A5 | Explicit downgrades | An operator may go back to an older compatible plugin or application version on purpose. Nothing downgrades by itself. Unknown risk to data is stated, never denied | "downgrades" in the list of 14.1, and "Downgrades are refused" | 7.3, 10.4, 10.5 | Implemented for plugins; design only for applications |
+
+Approved by Connor on 2026-12-24 for [RustHost #58](https://github.com/csd113/RustHost/issues/58), after the measurements of checkpoint 3.
+
+| # | Topic | Decision | Replaces | Section | State |
+| --- | --- | --- | --- | --- | --- |
+| A6 | WASM engine | The measured cost of Wasmtime 48.0.12 is accepted, from a spike on an Apple Silicon Mac only. The Raspberry Pi that checkpoint 3 names was not measured. The engine starts only when an application needs it. The pooling allocator is left for [#71](https://github.com/csd113/RustHost/issues/71) | Completes "WASM engine" in 14.1 | 2.1, checkpoint 3 | Implemented |
+| A7 | Dependencies | `BSD-2-Clause` is allowed for `zstd-sys`, besides the licence of Wasmtime. Seven more crates may exist in two versions: `base64`, `toml`, `toml_datetime`, `winnow`, `thiserror`, `thiserror-impl`, `embedded-io`. Any other needs a new approval | — | 2.1 | Implemented |
+| A8 | Host API syntax | The sketch of 6.3 is corrected where it was not valid WIT: `request`, `response` and `error` are imported into the world, and the record and the function `status` in `jobs` get different names | The sketch in 6.3 | 6.3 | Implemented |
+| A9 | WASI interfaces | `wasi:io/{poll,error,streams}` and `wasi:cli/terminal-*` are linked as well, bounded and without a real terminal, because every ordinary handler imports them. Sockets, HTTP and unknown imports are still refused before anything runs | Completes the table in 2.2 | 2.2 | Implemented |
+| A10 | Explicit activation | No change to A4. Its state is now: implemented for an unpacked application, design only for `.rha` | — | 7.1 | Record of the code |
 
 ### 14.3 Edits after the approval
 

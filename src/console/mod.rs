@@ -284,6 +284,7 @@ impl Renderer {
                 config,
                 data_dir,
                 state.tor.view.as_ref(),
+                state.app.view.as_ref(),
             ),
             Screen::Menu => pages::render_menu(state.selected_page()),
             Screen::Logs | Screen::Page(Page::Logs) => {
@@ -298,6 +299,7 @@ impl Renderer {
             Screen::Page(Page::Settings) => {
                 pages::settings::render(&mut state.settings, config, &status, data_dir, size)
             }
+            Screen::Page(Page::App) => pages::app::render(&mut state.app, size),
             Screen::Page(Page::Tor) => pages::tor::render(&mut state, size),
             Screen::Page(Page::Plugins) => pages::plugins::render(&mut state.plugins, size),
             Screen::Page(Page::Help) => pages::help::render(&state.help),

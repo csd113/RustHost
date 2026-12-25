@@ -1,0 +1,26 @@
+# Built for WebAssembly, so it is not part of the RustHost workspace.
+[workspace]
+
+[package]
+name = "probe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Misbehaves on purpose in the tests of RustHost"
+license = "MIT"
+repository = "https://github.com/csd113/RustHost"
+keywords = ["rusthost", "test"]
+categories = ["web-programming"]
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "=0.64.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

@@ -64,7 +64,8 @@ impl Client {
                     ingress: None,
                     run_services: false,
                 };
-                let manager = open(environment).await?;
+                let gate = crate::app::activate::gate(data_dir);
+                let manager = open(environment, gate).await?;
                 manager.engine.start_enabled();
                 let (_, manager) = watch::channel(Some(Ok(manager)));
                 return Ok(Self {
@@ -123,6 +124,7 @@ impl Client {
         if let Mode::Direct(management) = &self.mode
             && let Ok(manager) = management.manager().await
         {
+            manager.app.stop(STOP_GRACE).await;
             manager.engine.shutdown(STOP_GRACE).await;
         }
     }

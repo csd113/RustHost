@@ -22,6 +22,7 @@ use super::{
 };
 use crate::{
     AppError, Result,
+    app::{activate::Gate, sessions::VisitorKeys},
     config::Config,
     plugins::engine::SiteIngress,
     runtime::{
@@ -49,6 +50,9 @@ pub struct ListenerContext {
     pub data_dir: PathBuf,
     pub shutdown: Shutdown,
     pub site_watch: watch::Receiver<Arc<SiteSnapshot>>,
+    /// Whether the site folder, nothing or an application is served.
+    pub gate: Gate,
+    pub visitors: VisitorKeys,
     pub budget: ConnectionBudget,
 }
 
@@ -143,6 +147,9 @@ fn handler_settings(role: ListenerRole, context: &ListenerContext) -> handler::H
     let config = &context.config;
     handler::HandlerConfig {
         site_watch: context.site_watch.clone(),
+        mode: context.gate.subscribe(),
+        // Replaced for a visitor whose address is known.
+        visitor: context.visitors.key(None).into(),
         index_file: Arc::from(config.site.index_file.as_str()),
         flags: handler::FeatureFlags {
             is_https: role == ListenerRole::Https,
@@ -167,7 +174,7 @@ fn handler_settings(role: ListenerRole, context: &ListenerContext) -> handler::H
 fn spawn_connection(
     stream: TcpStream,
     peer: SocketAddr,
-    settings: handler::HandlerConfig,
+    mut settings: handler::HandlerConfig,
     acceptor: Option<TlsAcceptor>,
     context: &ListenerContext,
     mut shutdown: Shutdown,
@@ -190,6 +197,7 @@ fn spawn_connection(
             return;
         }
     };
+    settings.visitor = context.visitors.key(Some(peer.ip())).into();
     let metrics = Arc::clone(&context.metrics);
     connections.spawn(async move {
         let _admission = admission;

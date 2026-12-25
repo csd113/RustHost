@@ -61,6 +61,7 @@ impl Services {
             context.data_dir.clone(),
             std::sync::Arc::clone(&context.config),
             listeners::site_ingress(context),
+            std::sync::Arc::clone(&context.gate),
         );
         let management = running.management.clone();
         self.plugins = Some(running);

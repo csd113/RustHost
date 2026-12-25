@@ -57,6 +57,8 @@ pub fn response(response: &Response) -> String {
         Response::Usage(usage) => self::usage(usage),
         Response::Report(report) => report.clone(),
         Response::Tor(view) => tor_with_advice(view),
+        Response::App(view) => super::app_text::view(view),
+        Response::AppPlan(plan) => super::app_text::plan(plan),
     };
     printable(&text)
 }

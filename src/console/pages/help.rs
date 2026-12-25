@@ -46,6 +46,7 @@ impl HelpTopic {
                 "rusthost-engine --version",
                 "rusthost-engine doctor",
                 "rusthost-engine doctor --data-dir ./rusthost-data",
+                "rusthost-engine app status",
                 "rusthost-engine plugin list",
                 "rusthost-engine tor status",
                 "rusthost-engine --help lists every command.",
@@ -57,6 +58,8 @@ impl HelpTopic {
             ],
             Self::SiteFiles => &[
                 "Site shows the active site and the files the next reload would use.",
+                "A folder with an app.toml stays a static site until you approve it.",
+                "Application, in the menu, shows its state and what it may do.",
                 "Configured error pages must exist, or a reload keeps the previous site.",
                 "Large directory scans are bounded to keep the console responsive.",
             ],

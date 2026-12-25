@@ -6,7 +6,7 @@ use super::ui;
 use crate::{
     config::Config,
     logging,
-    management::{TorState, TorView},
+    management::{AppView, SiteState, TorState, TorView, text},
     runtime::{
         address,
         metrics::{MetricsSnapshot, format_bytes, format_uptime},
@@ -22,6 +22,7 @@ pub fn render_dashboard(
     config: &Config,
     data_dir: &Path,
     tor: Option<&TorView>,
+    app: Option<&AppView>,
 ) -> String {
     let mut out = String::with_capacity(1_024);
     ui::push_header(&mut out, &config.identity.instance_name);
@@ -60,6 +61,9 @@ pub fn render_dashboard(
         " Directory : {}\r",
         display_path(&layout::site_root(data_dir, config))
     );
+    if let Some(app) = app {
+        let _ = writeln!(out, " Served : {}\r", served(app));
+    }
     if let Some(site) = &status.site {
         let _ = writeln!(out, " Files : {}\r", site.file_count);
         let _ = writeln!(out, " Size : {}\r", format_bytes(site.total_bytes));
@@ -108,6 +112,22 @@ fn listener_status(status: &ListenerStatus) -> String {
         ListenerStatus::Draining => ui::yellow("DRAINING"),
         ListenerStatus::Stopped => ui::dim("STOPPED"),
         ListenerStatus::Failed(reason) => ui::red(&format!("FAILED ({reason})")),
+    }
+}
+
+/// Whether the folder itself is the site.
+fn served(view: &AppView) -> String {
+    let name = view.app.as_ref().map_or_else(String::new, |app| {
+        format!("{} {}", text::printable(app.id.as_str()), app.version)
+    });
+    match view.state {
+        SiteState::Static if view.manifest_in_site.is_some() => {
+            "static files, including an app.toml (see Application in the menu)".to_owned()
+        }
+        SiteState::Static => "static files".to_owned(),
+        SiteState::Requested => ui::yellow("503, an application waits for your approval"),
+        SiteState::Active => ui::green(&format!("application {name}")),
+        SiteState::Unavailable => ui::red(&format!("503, application {name} cannot run")),
     }
 }
 

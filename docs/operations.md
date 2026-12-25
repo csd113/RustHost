@@ -19,7 +19,7 @@ Use the setup guide for common tasks. This reference covers deployment behavior 
 | `-h`, `--help` | Print usage |
 | `-V`, `--version` | Print version, profile, commit, and target |
 
-The words `plugin`, `tor`, `source`, `package` and `job` start management commands; see [Plugins](#plugins) and [Tor hosting](#tor-hosting).
+The words `app`, `plugin`, `tor`, `source`, `package` and `job` start management commands; see [Applications](#applications), [Plugins](#plugins) and [Tor hosting](#tor-hosting).
 
 One-shot mode ignores managed settings (it warns if `--config` or `--data-dir` is also given), binds to `127.0.0.1`, enables directory listings, and disables file logging. It uses the resolved site's parent as its data root, so `runtime/` may be created there even though no settings file is written.
 
@@ -61,13 +61,57 @@ curl -i http://127.0.0.1:8080/ready
 
 `/health` returns `OK`; `/ready` returns `READY` after startup and active-directory checks succeed. Use the HTTPS endpoint when HTTP redirects are enabled. Readiness does not prove that the site is reachable from outside or that the certificate is trusted.
 
-The dashboard's Home, Logs, Doctor, Network, Site, Settings, Tor, Plugins, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
+The dashboard's Home, Logs, Doctor, Network, Site, Settings, Application, Tor, Plugins, and Help pages show runtime status. `M` opens the menu, `L` shows logs, `H` shows help, `O` opens the local URL, and `Esc` goes back. `Q` asks for shutdown confirmation. In headless mode use Ctrl+C or the service manager; Unix also supports SIGHUP for a site rescan.
 
 The site does not depend on the terminal. If its window is paused, the dashboard waits and later shows the current state. If the terminal disappears on macOS or Linux, the dashboard closes and the server keeps running; stop it with SIGTERM, for example `kill <pid>`. On Windows, closing the console window ends RustHost. Use `--headless` for anything that should run in the background.
 
 `R` and SIGHUP prepare a new site snapshot, including favicon and custom error pages. Each request selects one complete generation, even on existing keep-alive connections. A failed scan keeps the previous generation. It cannot undo external file changes: retain old deployment directories until in-flight requests finish, and switch a stable symlink or equivalent when publishing a new tree. Editing files in place is not a filesystem snapshot.
 
 RustHost's HTTP/HTTPS access log preserves the conventional field order, but stores only timestamps, status codes and known response sizes; client and request fields use placeholders. Opaque dependency records are suppressed at every log level. Existing active and rotated files are not retroactively anonymized. Reverse proxies and external logging are outside RustHost's control.
+
+## Applications
+
+An application is a site with code on the server. Its author compiles it to WebAssembly, and RustHost runs it in a sandbox: it gets no files, network, environment or programs of this computer, only what the [host API](../wit/app.wit) offers. One RustHost runs at most one application. The [notes example](../examples/notes/README.md) shows a complete one. Packages (`.rha`), and with them installing and updating in one step, do not exist yet: an application is a folder in `site/`.
+
+**The site is static until you activate an application.** An `app.toml` in `site/` changes nothing by itself, and is then served like every other file.
+
+```sh
+rusthost-engine app status
+rusthost-engine app approve
+rusthost-engine app settings --set limits.max_upload="50 MiB"
+rusthost-engine app cancel
+```
+
+The console's Application page (`M`, then Application) does the same.
+
+| Topic | Behavior |
+| --- | --- |
+| `app approve` | Closes the site first: every page answers `503`, also after a restart, until you agree or cancel. Then it checks the folder and shows its identity, capabilities, plugin operations and routes without forgery protection. `--without <name>` refuses an optional part |
+| Active | Visitors get the declared routes and the files in `public/`, nothing else. Redirects from `settings.toml`, `/health` and `/ready` work as before. Tor hosting and other plugins see the same site |
+| When it cannot run | Every page answers `503`, and `app status` names the reason: an invalid manifest, a required part you did not approve, a missing or disabled plugin, a failed migration, a damaged record. RustHost never falls back to showing the folder. `/health` and `/ready` speak only for RustHost and do not show it |
+| Changed files | `R`, SIGHUP or a restart reads a changed folder. If it asks for more than you approved, it stays closed until the next `app approve` |
+| `app cancel` | Back to a static site. The folder is then public, with its handlers, migrations and private assets. RustHost asks for that separately, and `--yes` does not cover it: use `--publish-files`. To avoid it, move the folder away first |
+| Data | `app-data/<app-id>/` holds database, files, settings and secrets. Cancelling and new versions keep it. It belongs to the application that created it |
+| Migrations | Run when you approve, all or none, on a site that is closed. If one fails or RustHost is stopped in between, the database is as it was before. A changed migration that had already been applied is refused |
+| Settings and secrets | `app settings`, and `app secret <name>`, which reads the value from the terminal or a pipe. New values apply to the next request |
+| Plugins | An application calls only the operations you approved. An optional plugin that is missing makes those calls fail, not the application. Disabling a plugin that it requires asks first and then closes the site |
+| Jobs and tasks | Kept in the database. After a stop, waiting ones start again, and one that was running is marked failed. A scheduled task that is still running skips its next turn |
+| Logs | What the application writes goes to `runtime/logs/app.log`. RustHost adds no addresses, and cannot check what the application writes |
+| Privacy | The application never learns a visitor's address, nor the cookies of RustHost |
+
+All limits are yours to change with `app settings`. The defaults are provisional.
+
+| `limits.` | Default | When it is reached |
+| --- | --- | --- |
+| `handler_time` | 5 s | The call ends with `503`. Counts the application's own code, not the time it waits for RustHost |
+| `request_timeout` | 30 s | The call ends with `503`, and so does what it was waiting for. Does not count the upload |
+| `handler_memory` | 64 MiB | The call ends with an error. Each request has its own memory |
+| `max_concurrent_requests` | 32 | Further ones wait briefly, then get `503` |
+| `max_upload` | 512 MiB | `413`. A route can set less |
+| `max_file_storage`, `max_database` | 10 GiB, 1 GiB | The application gets an error; what is stored stays readable |
+| `max_queued_jobs`, `max_active_jobs` | 50, 4 | A new job is refused, or waits |
+
+The first start of an application compiles it, which can take a second and tens of MiB of memory for a large one. The result is kept in `runtime/app/cache/`, which you can delete while RustHost is stopped. A static site loads none of this.
 
 ## Plugins
 
@@ -125,13 +169,13 @@ RustHost has no Tor code. The optional Arti plugin, `rusthost-arti`, publishes t
 
 ## Exposure and HTTP behavior
 
-The default HTTP bind is loopback. Use firewall rules for public HTTP/HTTPS and put an authentication service in front if needed. RustHost has no accounts or access-control layer.
+The default HTTP bind is loopback. Use firewall rules for public HTTP/HTTPS and put an authentication service in front if needed. RustHost has no accounts or access-control layer for a static site. An application brings its own.
 
 Keep sensitive content outside the site root. Dotfiles are blocked by default, including hidden symlink targets; path and favicon containment checks do not make a directory writable by hostile local users safe. Only regular files are served. Ancestor replacement by a local writer remains a filesystem race boundary.
 
 Forwarded client addresses are ignored. CSP defaults to `off`; `relaxed` permits external resources and eval, while `strict` uses same-origin resources but still permits inline scripts/styles. `Referrer-Policy: no-referrer` is always sent.
 
-HTTP supports GET, HEAD, and OPTIONS. Compression respects encoding negotiation; `.br` and `.gz` sidecars must match the selected encoding. Metadata ETags are not proof of byte identity: `If-Range` conservatively returns full content, and HEAD ignores ranges. Keep sidecars synchronized with their source files.
+Files support GET, HEAD, and OPTIONS. An application route also takes the methods it declares. Compression respects encoding negotiation; `.br` and `.gz` sidecars must match the selected encoding. Metadata ETags are not proof of byte identity: `If-Range` conservatively returns full content, and HEAD ignores ranges. Keep sidecars synchronized with their source files.
 
 ## Resource limits
 
@@ -153,11 +197,12 @@ HTTP supports GET, HEAD, and OPTIONS. Compression respects encoding negotiation;
 | Plugin jobs | One per plugin and one per CPU core in total, at least two; others wait, at most 50 for all plugins together (`[plugins] max_queued_jobs`, at least 1), and further ones are refused. Ten minutes and 4 GiB of output per job |
 | Plugin requests | Two at a time per plugin, ten seconds each; never queued |
 | Calls between plugins | Four levels, four open at once and 64 in total for one first call |
+| Application | See its own table under [Applications](#applications) |
 | Plugin messages | 1 MiB; larger data travels as files |
 
 ## Persistence and backup
 
-Stop the instance and back up the whole data directory. Treat everything in `runtime/tls/` as secret. `plugins/<id>/secrets.toml` and `plugins/<id>/state/` are secret as well.
+Stop the instance and back up the whole data directory. Treat everything in `runtime/tls/` as secret. `plugins/<id>/secrets.toml` and `plugins/<id>/state/` are secret as well. So is all of `app-data/`. An application's database consists of up to three files that belong together, which is one more reason to stop RustHost first.
 
 Development TLS stores the certificate and key together in `runtime/tls/dev/self-signed.pem`. Renewal retains `self-signed.previous.pem`. A missing or malformed certificate bundle without a valid recovery pair requires operator repair; it is not silently replaced.
 
@@ -169,7 +214,7 @@ Unix writes sync file contents and directory metadata. These guarantees depend o
 
 ### Databases and formats
 
-RustHost has no database, so there is no schema to migrate.
+RustHost itself has no database. Each application has one, `app-data/<app-id>/database.sqlite`, with the application's own tables and those of RustHost, whose names start with `_rusthost_`. If these are not as this RustHost expects them, the application does not start and the file is left unchanged. There is no conversion between unreleased versions of the engine.
 
 `settings.toml`, and the file of the same name of each plugin, are the only formats operators edit. Unknown or invalid settings stop startup with a message for each problem, and the file is left unchanged. A certificate or key that cannot be read is also reported, never replaced.
 

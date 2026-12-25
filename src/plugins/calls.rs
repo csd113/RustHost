@@ -44,30 +44,31 @@ pub struct CallAnswer {
 }
 
 /// A checked call that has its slot.
-struct Work {
-    plugin: Arc<Plugin>,
-    operation: Operation,
-    args: Value,
-    sources: Vec<Source>,
-    permit: Permit,
-    progress: ProgressSink,
+pub(super) struct Work {
+    pub(super) plugin: Arc<Plugin>,
+    pub(super) operation: Operation,
+    pub(super) args: Value,
+    pub(super) sources: Vec<Source>,
+    pub(super) permit: Permit,
+    pub(super) progress: ProgressSink,
 }
 
-struct Finished {
-    result: Value,
-    outputs: Vec<Output>,
+#[derive(Default)]
+pub struct Finished {
+    pub result: Value,
+    pub outputs: Vec<Output>,
     /// Holds the outputs until they are taken.
     folder: Option<Arc<JobFolder>>,
 }
 
 /// The place of a call in its tree.
-struct Place {
-    tree: Arc<Tree>,
-    above: Vec<rusthost_package::id::PackageId>,
-    depth: u32,
+pub(super) struct Place {
+    pub(super) tree: Arc<Tree>,
+    pub(super) above: Vec<rusthost_package::id::PackageId>,
+    pub(super) depth: u32,
     /// Asked for by the caller. It can only shorten the time.
-    timeout: Option<Duration>,
-    cancel: CancellationToken,
+    pub(super) timeout: Option<Duration>,
+    pub(super) cancel: CancellationToken,
 }
 
 const fn slot(kind: OperationKind) -> Slot {
@@ -99,7 +100,7 @@ fn timed_out(plugin: &Plugin) -> CallError {
     )
 }
 
-fn check_caller(operation: &Operation, caller: CallerKind) -> Result<()> {
+pub(super) fn check_caller(operation: &Operation, caller: CallerKind) -> Result<()> {
     if operation.callers.contains(&caller) {
         return Ok(());
     }
@@ -109,7 +110,7 @@ fn check_caller(operation: &Operation, caller: CallerKind) -> Result<()> {
     ))
 }
 
-fn check_inputs<'a>(
+pub(super) fn check_inputs<'a>(
     operation: &Operation,
     given: impl Iterator<Item = (&'a str, &'a str)>,
 ) -> Result<()> {
@@ -127,7 +128,12 @@ async fn on_disk<T: Send + 'static>(
 }
 
 impl Engine {
-    fn new_tree(&self, plugin: &Plugin, kind: OperationKind, caller: Caller) -> Arc<Tree> {
+    pub(super) fn new_tree(
+        &self,
+        plugin: &Plugin,
+        kind: OperationKind,
+        caller: Caller,
+    ) -> Arc<Tree> {
         Tree::new(
             caller,
             time_limit(plugin, kind),
@@ -355,7 +361,7 @@ impl Engine {
     }
 
     /// Run a call that was checked and has its slot, and check its answer.
-    async fn execute(self: &Arc<Self>, work: Work, place: Place) -> Result<Finished> {
+    pub(super) async fn execute(self: &Arc<Self>, work: Work, place: Place) -> Result<Finished> {
         let running = work.plugin.begin_call();
         let plugin = Arc::clone(&work.plugin);
         let operation = work.operation.id.clone();

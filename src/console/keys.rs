@@ -70,6 +70,8 @@ pub enum Action {
     Collect(ReportRequest),
     /// Ask the management service. The page shows the answer.
     Manage(Request),
+    /// The same for the page of the application.
+    ManageApp(Request),
 }
 
 impl ConsoleState {
@@ -162,7 +164,7 @@ impl ConsoleState {
             Page::Network => self.network.is_none(),
             Page::Site => self.site.report.is_none(),
             Page::Settings => self.settings.favicon.is_none(),
-            Page::Home | Page::Logs | Page::Tor | Page::Plugins | Page::Help => false,
+            Page::Home | Page::Logs | Page::App | Page::Tor | Page::Plugins | Page::Help => false,
         };
         ReportRequest::for_page(page)
             .filter(|_| missing)
@@ -173,6 +175,9 @@ impl ConsoleState {
     fn handle_page_key(&mut self, page: Page, key: KeyEvent) -> Option<Action> {
         if page == Page::Plugins {
             return self.plugins.handle_key(key);
+        }
+        if page == Page::App {
+            return self.app.handle_key(key);
         }
         if page == Page::Tor {
             return self.handle_tor_key(key);

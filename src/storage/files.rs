@@ -186,6 +186,50 @@ pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Create an empty private file, unless there is a regular file already.
+pub fn create_private(path: &Path) -> io::Result<()> {
+    reject_special(path)?;
+    private_options()
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map(drop)
+}
+
+/// Create a private file that does not exist yet.
+pub fn create_new_private(path: &Path) -> io::Result<File> {
+    private_options().create_new(true).open(path)
+}
+
+/// Copy one file to the new private file `to`, and flush it.
+pub fn copy_private(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = File::open(from)?;
+    let mut copy = create_new_private(to)?;
+    io::copy(&mut source, &mut copy)?;
+    copy.sync_all()
+}
+
+/// Delete a file, if it is there, and flush its folder.
+pub fn remove(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    sync_parent(path)
+}
+
+/// Make a rename or a deletion in the folder of `path` durable.
+pub fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 // std has no portable directory flush on Windows. File contents are synced;
 // power-loss durability of the rename needs platform-specific validation.
 #[cfg(unix)]

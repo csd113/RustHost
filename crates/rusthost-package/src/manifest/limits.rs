@@ -23,8 +23,9 @@ pub enum LimitKey {
     MaxJobOutput,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Unit {
+/// How the amount of a limit is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
     Count,
     Milliseconds,
     Bytes,
@@ -69,7 +70,8 @@ impl LimitKey {
         Self::ALL.into_iter().find(|key| key.name() == name)
     }
 
-    const fn unit(self) -> Unit {
+    #[must_use]
+    pub const fn unit(self) -> Unit {
         match self {
             Self::MaxConcurrentJobs | Self::MaxConcurrentRequests | Self::WorkerThreads => {
                 Unit::Count
@@ -89,22 +91,24 @@ impl LimitKey {
             Self::MaxJobOutput => 4 * 1024 * 1024 * 1024,
         }
     }
+}
 
+impl Unit {
     /// Read a value as it is written in TOML.
     ///
     /// # Errors
     /// Names the accepted form.
     pub fn read(self, value: &Value) -> Result<u64, String> {
-        let amount = match self.unit() {
-            Unit::Count => value
+        let amount = match self {
+            Self::Count => value
                 .as_integer()
                 .and_then(|count| u64::try_from(count).ok())
                 .ok_or_else(|| "must be a whole number".to_owned()),
-            Unit::Milliseconds => value
+            Self::Milliseconds => value
                 .as_str()
                 .ok_or_else(|| "must be a duration such as \"15 min\"".to_owned())
                 .and_then(parse_duration_ms),
-            Unit::Bytes => value
+            Self::Bytes => value
                 .as_str()
                 .ok_or_else(|| "must be a size such as \"512 MiB\"".to_owned())
                 .and_then(parse_size),
@@ -120,12 +124,12 @@ impl LimitKey {
     /// # Errors
     /// Names the accepted form.
     pub fn read_text(self, text: &str) -> Result<u64, String> {
-        let value = match self.unit() {
-            Unit::Count => Value::Integer(
+        let value = match self {
+            Self::Count => Value::Integer(
                 text.parse()
                     .map_err(|_not_a_number| "must be a whole number".to_owned())?,
             ),
-            Unit::Milliseconds | Unit::Bytes => Value::String(text.to_owned()),
+            Self::Milliseconds | Self::Bytes => Value::String(text.to_owned()),
         };
         self.read(&value)
     }
@@ -133,19 +137,19 @@ impl LimitKey {
     /// The TOML form of an amount.
     #[must_use]
     pub fn write(self, amount: u64) -> Value {
-        match self.unit() {
-            Unit::Count => Value::Integer(i64::try_from(amount).unwrap_or(i64::MAX)),
-            Unit::Milliseconds => Value::String(format_duration_ms(amount)),
-            Unit::Bytes => Value::String(format_size(amount)),
+        match self {
+            Self::Count => Value::Integer(i64::try_from(amount).unwrap_or(i64::MAX)),
+            Self::Milliseconds => Value::String(format_duration_ms(amount)),
+            Self::Bytes => Value::String(format_size(amount)),
         }
     }
 
     #[must_use]
     pub fn display(self, amount: u64) -> String {
-        match self.unit() {
-            Unit::Count => amount.to_string(),
-            Unit::Milliseconds => format_duration_ms(amount),
-            Unit::Bytes => format_size(amount),
+        match self {
+            Self::Count => amount.to_string(),
+            Self::Milliseconds => format_duration_ms(amount),
+            Self::Bytes => format_size(amount),
         }
     }
 }
@@ -169,12 +173,12 @@ impl Limit {
 
     /// # Errors
     /// Names the bound that `amount` breaks.
-    pub fn check(self, key: LimitKey, amount: u64) -> Result<(), String> {
+    pub fn check(self, unit: Unit, amount: u64) -> Result<(), String> {
         if let Some(min) = self.min.filter(|min| amount < *min) {
-            return Err(format!("must be at least {}", key.display(min)));
+            return Err(format!("must be at least {}", unit.display(min)));
         }
         if let Some(max) = self.max.filter(|max| amount > *max) {
-            return Err(format!("must be at most {}", key.display(max)));
+            return Err(format!("must be at most {}", unit.display(max)));
         }
         Ok(())
     }
@@ -212,7 +216,8 @@ impl Limits {
             };
             let mut amount = |name: &'static str| {
                 let value = entry.get(name)?;
-                key.read(value)
+                key.unit()
+                    .read(value)
                     .map_err(|error| problems.push("manifest-value", entry.place(name), error))
                     .ok()
             };
@@ -228,7 +233,7 @@ impl Limits {
                     "the value used until the operator changes it",
                     problems,
                 );
-            } else if let Err(error) = limit.check(key, limit.default) {
+            } else if let Err(error) = limit.check(key.unit(), limit.default) {
                 problems.push("manifest-value", entry.place("default"), error);
             }
             entry.finish(problems);

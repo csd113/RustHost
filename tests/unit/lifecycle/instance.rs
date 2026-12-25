@@ -9,7 +9,11 @@ use super::{
     Metrics, ReportJobs, RuntimeState, Semaphore, Shutdown, SiteReloads, SiteSnapshot, mpsc,
     serve_until, watch,
 };
-use crate::{console::state::Screen, test_support::TestSite};
+use crate::{
+    app::{Mode, sessions::VisitorKeys},
+    console::state::Screen,
+    test_support::TestSite,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -90,6 +94,8 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
         data_dir,
         shutdown: Shutdown::from_receiver(signal),
         site_watch: published.clone(),
+        gate: Arc::new(watch::Sender::new(Mode::Static)),
+        visitors: VisitorKeys::new().map_err(|error| error.message)?,
         budget: ConnectionBudget {
             semaphore: Arc::new(Semaphore::new(1)),
             per_ip_map: Arc::new(DashMap::new()),
@@ -111,6 +117,7 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
     });
     let console = ConsoleHandle::default();
     let (keys, received) = mpsc::channel(8);
+    let mode = watch::Sender::new(Mode::Static);
     let events = EventLoop {
         console: &console,
         runtime: &runtime,
@@ -119,6 +126,7 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
         reports: ReportJobs::new(&context, None),
         site,
         management: None,
+        mode: mode.subscribe(),
     };
 
     let operator = async {

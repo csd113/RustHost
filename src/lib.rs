@@ -3,6 +3,7 @@
 //! This library exists for the `rusthost-engine` binary. Its public surface is
 //! only what that binary calls; it is not a stable API.
 
+mod app;
 mod config;
 mod console;
 mod diagnostics;

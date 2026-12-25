@@ -23,7 +23,11 @@ use super::file_response::{
 use super::site_paths::{
     ResolveOptions, Resolved, build_directory_listing, percent_decode, resolve_path,
 };
-use super::{FeatureFlags, HandlerConfig, ReadinessConfig};
+use super::{
+    FeatureFlags, HandlerConfig, ReadinessConfig,
+    application::{route_app, unavailable},
+};
+use crate::app::{Mode, forms::Body};
 use crate::runtime::{metrics::SharedMetrics, status::RuntimeState};
 use crate::site::{
     SiteSnapshot,
@@ -35,26 +39,58 @@ static READINESS_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Immutable routing policy with one site snapshot selected for this request.
 pub(super) struct RouteConfig {
     site: Arc<SiteSnapshot>,
+    mode: Mode,
     index_file: Arc<str>,
-    csp: Arc<str>,
-    flags: FeatureFlags,
+    pub(super) csp: Arc<str>,
+    pub(super) flags: FeatureFlags,
     state: RuntimeState,
     readiness: ReadinessConfig,
     /// Operator redirect or rewrite rules checked before filesystem resolution.
     redirects: Arc<Vec<crate::config::RedirectRule>>,
+    pub(super) visitor: Arc<str>,
+    /// What the idle timeout of the connection watches.
+    progress: Arc<AtomicU64>,
 }
 
 impl RouteConfig {
-    pub(super) fn for_request(config: &HandlerConfig) -> Self {
+    pub(super) fn for_request(config: &HandlerConfig, progress: &Arc<AtomicU64>) -> Self {
+        let mode = config.mode.borrow().clone();
+        let (site, index_file, flags) = match &mode {
+            Mode::Static | Mode::Closed => (
+                Arc::clone(&config.site_watch.borrow()),
+                Arc::clone(&config.index_file),
+                config.flags,
+            ),
+            // Settings for a site of plain files must not show more of an
+            // application than its manifest does.
+            Mode::Active(app) => (
+                app.site(),
+                Arc::from(app.manifest.public.index.as_str()),
+                FeatureFlags {
+                    dir_listing: false,
+                    expose_dotfiles: false,
+                    spa_routing: app.manifest.public.spa,
+                    is_https: config.flags.is_https,
+                },
+            ),
+        };
         Self {
-            site: Arc::clone(&config.site_watch.borrow()),
-            index_file: Arc::clone(&config.index_file),
+            site,
+            mode,
+            index_file,
             csp: Arc::clone(&config.csp),
-            flags: config.flags,
+            flags,
             state: config.state.clone(),
             readiness: config.readiness.clone(),
             redirects: Arc::clone(&config.redirects),
+            visitor: Arc::clone(&config.visitor),
+            progress: Arc::clone(progress),
         }
+    }
+
+    /// Work goes on for this connection, although nothing is sent.
+    pub(super) fn keep_connection(&self) {
+        self.progress.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -63,10 +99,11 @@ impl RouteConfig {
 /// gets exactly one of each.
 pub(super) async fn route(
     req: &Request<()>,
+    body: Body,
     cfg: &RouteConfig,
     metrics: &SharedMetrics,
 ) -> Response<BoxBody> {
-    let response = route_request(req, cfg).await.unwrap_or_else(|error| {
+    let response = route_request(req, body, cfg).await.unwrap_or_else(|error| {
         failure_response(
             &error,
             req.method() == Method::HEAD,
@@ -93,7 +130,11 @@ fn is_error(status: StatusCode) -> bool {
 }
 
 /// Errors returned here are answered by [`failure_response`].
-async fn route_request(req: &Request<()>, cfg: &RouteConfig) -> std::io::Result<Response<BoxBody>> {
+async fn route_request(
+    req: &Request<()>,
+    body: Body,
+    cfg: &RouteConfig,
+) -> std::io::Result<Response<BoxBody>> {
     if !has_valid_host_header(req) {
         return Ok(text_response(
             StatusCode::BAD_REQUEST,
@@ -106,18 +147,25 @@ async fn route_request(req: &Request<()>, cfg: &RouteConfig) -> std::io::Result<
         return route_operational_endpoint(req, cfg, endpoint).await;
     }
 
-    match *req.method() {
-        Method::OPTIONS => {
-            return Ok(options_response());
-        }
-        Method::GET | Method::HEAD => {}
-        _ => {
-            return Ok(method_not_allowed());
-        }
-    }
-
     let decoded = percent_decode(req.uri().path());
-    if let Some(rule) = cfg.redirects.iter().find(|rule| decoded == rule.from) {
+    let is_read = matches!(*req.method(), Method::GET | Method::HEAD);
+    let redirect = cfg.redirects.iter().find(|rule| decoded == rule.from);
+    match &cfg.mode {
+        Mode::Closed => return Ok(unavailable(cfg)),
+        Mode::Active(app) if redirect.is_none() || !is_read => {
+            if let Some(response) = route_app(app, req, body, cfg).await? {
+                return Ok(response);
+            }
+        }
+        Mode::Active(_) | Mode::Static => {}
+    }
+    if *req.method() == Method::OPTIONS {
+        return Ok(options_response());
+    }
+    if !is_read {
+        return Ok(method_not_allowed());
+    }
+    if let Some(rule) = redirect {
         let safe = sanitize_header_value(&rule.to);
         return external_redirect_response(&safe, rule.status, &cfg.csp);
     }

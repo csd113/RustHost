@@ -63,6 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             Some("crash") => plugin.request(id, |_: &Call, _: Amount| -> Result<Value, _> {
                 std::process::abort()
             }),
+            Some("stall") => plugin.request(id, |call, args| stall(call, &args)),
             Some("relay") => plugin.request(id, move |call, args: Amount| {
                 let reply = call.nested(&last).args(&args);
                 reply.send::<Value>().map(|reply| reply.result)
@@ -89,6 +90,15 @@ fn failed(error: impl std::fmt::Display) -> CallError {
 fn bops(call: &Call, args: &Amount, version: &str) -> Result<Value, CallError> {
     let settings: Settings = call.settings()?;
     Ok(json!({"bops": args.count, "greeting": settings.greeting, "version": version}))
+}
+
+/// Take `count` ticks to answer, unless it is cancelled.
+fn stall(call: &Call, args: &Amount) -> Result<Value, CallError> {
+    for _ in 0..args.count {
+        call.check_cancelled()?;
+        std::thread::sleep(TICK);
+    }
+    Ok(json!({"bops": args.count}))
 }
 
 /// Copy the input in capitals, after `count` ticks of measured progress.

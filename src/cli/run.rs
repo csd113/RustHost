@@ -9,7 +9,7 @@ use std::{
 use rusthost::{
     lifecycle::{CliArgs, resolve_config_paths},
     management::{
-        CallError, CommitRequest, Consent, Plan, ProgressSink, Request, Response, Wanted,
+        CallError, CommitRequest, Consent, Plan, ProgressSink, Request, Response, Wanted, app_text,
         client::Client, inspect, text,
     },
 };
@@ -178,6 +178,15 @@ impl Session {
                 Ok(())
             }
             Command::ChangeKey(name, key) => self.change_key(name, key).await,
+            Command::ApproveApp { without } => self.approve_app(without).await,
+            Command::CancelApp { publish_files } => self.cancel_app(publish_files).await,
+            Command::SetAppSecret(name) => {
+                let value = Some(secret::read(&name).map_err(|error| error.to_string())?);
+                let response = self
+                    .ask_or_explain(Request::SetAppSecret { name, value })
+                    .await?;
+                self.show(&response)
+            }
             Command::SetSecret(id, name) => {
                 let value = Some(secret::read(&name).map_err(|error| error.to_string())?);
                 let response = self
@@ -251,6 +260,48 @@ impl Session {
         self.confirm(&text::key_change(source, &old, &key))?;
         let request = Request::ChangeSourceKey { name, old, key };
         let response = self.ask_or_explain(request).await?;
+        self.show(&response)
+    }
+
+    async fn approve_app(&self, without: Vec<String>) -> Outcome {
+        let Response::AppPlan(plan) = self.ask_or_explain(Request::PreviewApp).await? else {
+            return Err("RustHost gave an unexpected answer".to_owned());
+        };
+        note(&text::printable(&app_text::plan(&plan)));
+        let waiting = "The application is not approved, and visitors get 503 meanwhile. \
+                       See: rusthost-engine app status";
+        if !plan.problems.is_empty() {
+            return Err(waiting.to_owned());
+        }
+        if !without.is_empty() {
+            note(&format!("Not approved: {}", without.join(", ")));
+        }
+        self.confirm("Allow this and start the application?")
+            .map_err(|reason| format!("{reason}\n{waiting}"))?;
+        let request = Request::ApproveApp {
+            plan: plan.plan,
+            without,
+        };
+        self.ask_or_explain(request).await?;
+        let response = self.ask_or_explain(Request::App).await?;
+        self.show(&response)
+    }
+
+    async fn cancel_app(&self, mut publish_files: bool) -> Outcome {
+        self.confirm(app_text::CANCEL_QUESTION)?;
+        // Not covered by --yes: it makes private files public.
+        if !publish_files && !self.yes && io::stdin().is_terminal() {
+            self.confirm(app_text::PUBLISH_QUESTION)?;
+            publish_files = true;
+        }
+        let request = Request::CancelApp { publish_files };
+        let response = self.ask(request).await.map_err(|error| {
+            let mut message = describe(&error);
+            if !publish_files {
+                message.push_str("\nAdd --publish-files if they may become public.");
+            }
+            message
+        })?;
         self.show(&response)
     }
 

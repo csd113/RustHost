@@ -6,7 +6,10 @@ use bytes::Bytes;
 use futures::TryStreamExt as _;
 use http_body_util::{BodyExt as _, Full, StreamBody};
 use hyper::{Request, Response, StatusCode, header};
-use tokio::{io::AsyncReadExt as _, sync::SemaphorePermit};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncSeekExt as _},
+    sync::SemaphorePermit,
+};
 use tokio_util::io::ReaderStream;
 
 use super::super::mime;
@@ -40,11 +43,11 @@ pub(super) use self::replies::{
 pub(super) type BoxBody = http_body_util::combinators::BoxBody<Bytes, std::io::Error>;
 const IDENTITY_STREAM_CHUNK_BYTES: usize = 128 * 1024;
 
-fn full_body(data: impl Into<Bytes>) -> BoxBody {
+pub(super) fn full_body(data: impl Into<Bytes>) -> BoxBody {
     Full::new(data.into()).map_err(|e| match e {}).boxed()
 }
 
-fn empty_body() -> BoxBody {
+pub(super) fn empty_body() -> BoxBody {
     full_body(Bytes::new())
 }
 
@@ -64,6 +67,47 @@ where
             .map_ok(hyper::body::Frame::data),
     )
     .boxed()
+}
+
+/// Complete a response with a stored file, or the part of it that was asked for.
+/// Such a file never changes, so ranges always fit together.
+pub(super) async fn stored_file_response(
+    mut response: Response<BoxBody>,
+    mut file: tokio::fs::File,
+    size: u64,
+    req: &Request<()>,
+) -> std::io::Result<Response<BoxBody>> {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::ACCEPT_RANGES,
+        header::HeaderValue::from_static("bytes"),
+    );
+    let range = if response.status() == StatusCode::OK {
+        parse_range(req, size)
+    } else {
+        None
+    };
+    let (start, length, described) = match range {
+        None => (0, size, None),
+        Some(Ok(range)) => {
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            (range.start(), range.len(), Some(range.describe(size)))
+        }
+        Some(Err(())) => {
+            *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            (0, 0, Some(format!("bytes */{size}")))
+        }
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, length.into());
+    if let Some(value) = described.and_then(|text| text.parse().ok()) {
+        headers.insert(header::CONTENT_RANGE, value);
+    }
+    if *req.method() != hyper::Method::HEAD && length > 0 {
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+        *response.body_mut() = identity_reader_body(file.take(length));
+    }
+    Ok(response)
 }
 
 struct FileResponseContext<'a> {

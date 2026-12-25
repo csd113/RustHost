@@ -1,5 +1,6 @@
 //! HTTP/1.1 connection and request handling.
 
+mod application;
 mod connection;
 mod file_response;
 mod routes;
@@ -8,6 +9,7 @@ mod site_paths;
 use std::{path::Path, sync::Arc, time::Duration};
 
 use crate::{
+    app::ModeWatch,
     runtime::status::RuntimeState,
     site::{CustomErrorPage, SiteSnapshot},
 };
@@ -29,6 +31,8 @@ pub struct FeatureFlags {
 #[derive(Clone)]
 pub struct HandlerConfig {
     pub site_watch: tokio::sync::watch::Receiver<Arc<SiteSnapshot>>,
+    /// Whether the site folder, nothing or an application is served.
+    pub mode: ModeWatch,
     pub index_file: Arc<str>,
     pub flags: FeatureFlags,
     pub state: RuntimeState,
@@ -37,6 +41,8 @@ pub struct HandlerConfig {
     pub redirects: Arc<Vec<crate::config::RedirectRule>>,
     /// How long a visitor may take nothing of a response.
     pub response_idle: Duration,
+    /// Stands for the visitor's address on this connection.
+    pub visitor: Arc<str>,
 }
 
 #[derive(Clone)]

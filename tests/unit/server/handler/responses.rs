@@ -2,8 +2,9 @@
 
 use std::{fs::File, io, path::Path, sync::Arc, time::Duration};
 
-use http_body_util::BodyExt as _;
+use http_body_util::{BodyExt as _, Empty};
 use hyper::{Method, Request, Response, StatusCode, header};
+use tokio::sync::watch;
 
 use super::{
     FeatureFlags, HandlerConfig, ReadinessConfig,
@@ -11,6 +12,7 @@ use super::{
     routes::{RouteConfig, route},
 };
 use crate::{
+    app::{Mode, forms::Body},
     config::Config,
     runtime::{metrics::Metrics, status::RuntimeState},
     site::SiteSnapshot,
@@ -31,15 +33,22 @@ fn request(
     builder.body(())
 }
 
+/// The body of a request that has none.
+fn nothing() -> Body {
+    Empty::new().map_err(|never| match never {}).boxed_unsync()
+}
+
 async fn body(response: Response<BoxBody>) -> io::Result<Vec<u8>> {
     Ok(response.into_body().collect().await?.to_bytes().to_vec())
 }
 
 pub fn handler(site: &TestSite, config: &Config) -> crate::Result<HandlerConfig> {
     let snapshot = SiteSnapshot::prepare(config, site.data_dir())?;
-    let (_sender, site_watch) = tokio::sync::watch::channel(snapshot);
+    let (_sender, site_watch) = watch::channel(snapshot);
     Ok(HandlerConfig {
         site_watch,
+        mode: watch::Sender::new(Mode::Static).subscribe(),
+        visitor: "".into(),
         index_file: config.site.index_file.as_str().into(),
         flags: FeatureFlags {
             dir_listing: config.site.enable_directory_listing,
@@ -95,7 +104,10 @@ async fn every_request_has_exactly_one_counted_outcome() -> TestResult {
     ];
     for (request, status, is_error) in cases {
         let metrics = Arc::new(Metrics::new());
-        let response = route(&request, &RouteConfig::for_request(&handler), &metrics).await;
+        let response = {
+            let settings = RouteConfig::for_request(&handler, &Arc::default());
+            route(&request, nothing(), &settings, &metrics).await
+        };
         let counted = metrics.snapshot();
         let context = format!("{} {}", request.method(), request.uri());
         assert_eq!(response.status().as_u16(), status, "{context}");

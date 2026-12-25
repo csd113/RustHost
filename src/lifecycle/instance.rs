@@ -5,10 +5,12 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use dashmap::DashMap;
 use futures::{Stream, StreamExt as _};
 use tokio::sync::{Semaphore, mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 use super::{headless, reload::SiteReloads, services::Services};
 use crate::{
     AppError, Result,
+    app::{Mode, ModeWatch, activate, sessions::VisitorKeys},
     config::Config,
     console::{
         self, ConsoleHandle,
@@ -18,7 +20,7 @@ use crate::{
         state::{ConsoleState, StatusMessage},
     },
     logging,
-    management::Management,
+    management::{Management, Request},
     platform::browser::open_browser,
     runtime::{
         metrics::{Metrics, format_bytes},
@@ -101,7 +103,21 @@ async fn operate(
         offer_tor,
     } = launch;
     let has_plugins = settings_path.is_some();
-    let site = prepare_site(Arc::clone(&config), data_dir.clone()).await?;
+    // Decided before anything listens, so that private files are never public
+    // for a moment.
+    let gate = if has_plugins {
+        activate::gate(&data_dir)
+    } else {
+        Arc::new(watch::Sender::new(Mode::Static))
+    };
+    let is_static = matches!(*gate.borrow(), Mode::Static);
+    let site = match prepare_site(Arc::clone(&config), data_dir.clone()).await {
+        Err(error) if !is_static => {
+            log::warn!("The site folder cannot be served as it is: {error}");
+            SiteSnapshot::unprepared(&config, &data_dir)
+        }
+        site => site?,
+    };
     runtime.set_site(site.active());
     if let Err(error) = logging::init_access_log(&config.logging, &data_dir) {
         log::warn!("Could not initialise access log: {error}");
@@ -113,6 +129,8 @@ async fn operate(
         data_dir,
         shutdown,
         site_watch,
+        gate: Arc::clone(&gate),
+        visitors: VisitorKeys::new().map_err(|error| AppError::ServerStartup(error.message))?,
         budget: ConnectionBudget {
             semaphore: Arc::new(Semaphore::new(connection_limit(&config)?)),
             per_ip_map: Arc::new(DashMap::new()),
@@ -152,6 +170,7 @@ async fn operate(
         reports: ReportJobs::new(&context, settings_path),
         management,
         site: site_tx,
+        mode: gate.subscribe(),
     };
     tokio::select! {
         result = services.wait_for_failure(runtime) => result,
@@ -188,6 +207,7 @@ struct EventLoop<'a> {
     /// Absent for `--serve`, which has no plugins.
     management: Option<Management>,
     site: watch::Sender<Arc<SiteSnapshot>>,
+    mode: ModeWatch,
 }
 
 impl EventLoop<'_> {
@@ -209,6 +229,7 @@ impl EventLoop<'_> {
                     log::info!("SIGHUP received — reloading site state.");
                     self.reloads.request();
                 }
+                Ok(()) = self.mode.changed() => self.follow_mode(),
                 prepared = self.reloads.next() => self.publish(prepared),
                 report = self.reports.next() => {
                     if let Some(report) = report {
@@ -228,6 +249,9 @@ impl EventLoop<'_> {
             Action::ReloadSite => self.reloads.request(),
             Action::OpenBrowser => open_local_site(self.runtime),
             Action::Collect(request) => self.reports.request(request),
+            Action::ManageApp(request) => {
+                pages::app::run(self.console, self.management.as_ref(), request);
+            }
             Action::Manage(request) => {
                 pages::plugins::run(self.console, self.management.as_ref(), request);
             }
@@ -235,7 +259,46 @@ impl EventLoop<'_> {
         false
     }
 
+    /// An application was started or stopped, or has new public files.
+    fn follow_mode(&mut self) {
+        let site = match &*self.mode.borrow_and_update() {
+            Mode::Static => None,
+            Mode::Closed => return,
+            Mode::Active(app) => Some(app.site()),
+        };
+        match site {
+            Some(site) => self.runtime.set_site(site.active()),
+            None => self.reloads.request(),
+        }
+    }
+
+    /// Let the application look for changed files, off the event loop.
+    fn reload_app(&self) {
+        let Some(management) = self.management.clone() else {
+            return;
+        };
+        let console = self.console.clone();
+        tokio::spawn(async move {
+            let silent = Arc::new(|_, _| {});
+            let never = CancellationToken::new();
+            let message = match management.handle(Request::ReloadApp, silent, never).await {
+                Ok(_) => {
+                    StatusMessage::temporary("Reload complete".to_owned(), RELOAD_STATUS_DURATION)
+                }
+                Err(error) => StatusMessage::persistent(format!(
+                    "The application is unavailable: {}",
+                    error.message
+                )),
+            };
+            console.update(|state| state.message = Some(message));
+        });
+    }
+
     fn publish(&self, prepared: std::result::Result<Arc<SiteSnapshot>, String>) {
+        if !matches!(*self.mode.borrow(), Mode::Static) {
+            self.reload_app();
+            return;
+        }
         let message = match prepared {
             Ok(site) => {
                 let active = site.active();

@@ -118,6 +118,12 @@ impl<'a> Fields<'a> {
             .unwrap_or_default()
     }
 
+    /// Optional `true` or `false`; absent means `false`.
+    pub(super) fn flag(&mut self, key: &'static str, problems: &mut Problems) -> bool {
+        self.typed(key, "true or false", problems, Value::as_bool)
+            .unwrap_or_default()
+    }
+
     pub(super) fn count(
         &mut self,
         key: &'static str,

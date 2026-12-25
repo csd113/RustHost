@@ -50,3 +50,7 @@ zip      = { version = "9.10.1", default-features = false, features = ["deflate-
 [[test]]
 name = "packages"
 required-features = ["pack"]
+
+[[test]]
+name = "applications"
+required-features = ["container"]

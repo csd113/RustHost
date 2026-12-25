@@ -3,6 +3,7 @@
 //!
 //! Keys, packages, sites and folders are made for each test and removed again.
 
+mod apps;
 #[cfg(unix)]
 mod console;
 mod support;

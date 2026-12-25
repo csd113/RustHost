@@ -1,6 +1,7 @@
 //! # Config Module
 pub mod defaults;
 pub mod loader;
+pub mod package;
 use log::LevelFilter;
 use rusthost_package::{container::ContainerLimits, units::parse_size};
 use serde::{Deserialize, Deserializer};

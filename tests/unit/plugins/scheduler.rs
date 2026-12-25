@@ -111,7 +111,7 @@ fn the_queue_holds_as_many_waiting_jobs_as_configured() -> Result<(), Box<dyn Er
     scheduler.close(&one);
     drop((second, fifth, nested));
     assert!(try_now(&mut fourth).is_some());
-    assert_eq!(scheduler.lock().queued_jobs(), 0);
+    assert_eq!(scheduler.lock().queued_jobs(), (0, 0));
     assert_eq!(scheduler.lock().active_jobs, 0);
     Ok(())
 }

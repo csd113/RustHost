@@ -7,6 +7,7 @@ mod scan;
 use std::{path::Path, sync::Arc};
 
 use hyper::StatusCode;
+use rusthost_package::manifest::app::Public;
 
 use crate::{
     AppError, Result,
@@ -76,6 +77,59 @@ impl SiteSnapshot {
             file_count,
             total_bytes,
         }))
+    }
+
+    /// The files below `public/` of an application. Blocking.
+    ///
+    /// # Errors
+    /// Like [`Self::prepare`]. The folder itself may be missing.
+    pub fn of_app(public: &Path, pages: &Public, favicon: &str) -> Result<Arc<Self>> {
+        let has_files = public.try_exists()?;
+        let root = if has_files {
+            public.canonicalize()?
+        } else {
+            public.to_owned()
+        };
+        let (file_count, total_bytes) = if has_files {
+            scan::scan_site(&root)?
+        } else {
+            (0, 0)
+        };
+        let load = |page: &String| {
+            error_page::load(&root, page, StatusCode::NOT_FOUND)
+                .map(Arc::new)
+                .map_err(|problem| AppError::ConfigLoad(format!("public/{page}: {problem}")))
+        };
+        let error_404_page = pages.not_found.as_ref().map(load).transpose()?;
+        let canonical_root: Arc<Path> = root.into();
+        Ok(Arc::new(Self {
+            favicon: Arc::new(FaviconConfig {
+                path: canonical_root.join(favicon),
+                site_root: Arc::clone(&canonical_root),
+            }),
+            canonical_root,
+            error_404_page,
+            error_503_page: None,
+            file_count,
+            total_bytes,
+        }))
+    }
+
+    /// Stands in while an application is served and the folder as a whole is
+    /// not usable. Nothing is served from it.
+    pub fn unprepared(config: &Config, data_dir: &Path) -> Arc<Self> {
+        let root: Arc<Path> = layout::site_root(data_dir, config).into();
+        Arc::new(Self {
+            favicon: Arc::new(FaviconConfig {
+                path: root.join(&config.site.favicon),
+                site_root: Arc::clone(&root),
+            }),
+            canonical_root: root,
+            error_404_page: None,
+            error_503_page: None,
+            file_count: 0,
+            total_bytes: 0,
+        })
     }
 
     pub fn active(&self) -> ActiveSite {

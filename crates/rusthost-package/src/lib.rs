@@ -16,6 +16,8 @@ pub mod schema;
 pub mod units;
 
 #[cfg(feature = "container")]
+pub mod app;
+#[cfg(feature = "container")]
 pub mod catalogue;
 #[cfg(feature = "container")]
 pub mod container;

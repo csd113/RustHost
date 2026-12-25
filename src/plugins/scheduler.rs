@@ -4,6 +4,9 @@
 //! it never holds one while waiting for the other. A call between plugins
 //! waits only for a slot of the called plugin and goes ahead of first calls.
 //! Plugins cannot depend on each other in a cycle, so no wait can.
+//!
+//! Jobs and tasks of the application wait here as well. They also need one of
+//! the application's own slots, and a task needs nothing else.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -29,7 +32,36 @@ pub struct Capacity {
     pub requests: u64,
 }
 
+/// How many jobs and tasks the application may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppShare {
+    pub active: u64,
+    pub queued: u64,
+}
+
 type Waiter = oneshot::Sender<Permit>;
+
+/// A first job that waits.
+struct Root {
+    waiter: Waiter,
+    by_app: bool,
+    /// Counts up, to compare jobs in different queues.
+    order: u64,
+}
+
+impl Root {
+    fn is_waiting(&self) -> bool {
+        !self.waiter.is_closed()
+    }
+}
+
+/// Who starts a first job, and where it runs.
+#[derive(Clone, Copy)]
+enum Start<'a> {
+    Operator(&'a PackageId),
+    AppJob(&'a PackageId),
+    AppTask,
+}
 
 #[derive(Default)]
 struct Lane {
@@ -38,7 +70,7 @@ struct Lane {
     capacity: Option<Capacity>,
     nested_jobs: VecDeque<Waiter>,
     nested_requests: VecDeque<Waiter>,
-    root_jobs: VecDeque<Waiter>,
+    root_jobs: VecDeque<Root>,
 }
 
 impl Lane {
@@ -64,12 +96,21 @@ impl Lane {
     }
 }
 
+#[derive(Default)]
+struct AppQueue {
+    share: Option<AppShare>,
+    active: u64,
+    tasks: VecDeque<Root>,
+}
+
 struct State {
     lanes: BTreeMap<PackageId, Lane>,
     /// First jobs running in the whole instance.
     active_jobs: u64,
     /// The plugin that last started a first job; the next one has priority.
     last_served: Option<PackageId>,
+    app: AppQueue,
+    orders: u64,
 }
 
 pub struct Scheduler {
@@ -80,10 +121,13 @@ pub struct Scheduler {
 }
 
 struct Taken {
-    plugin: PackageId,
+    /// `None` for a task of the application.
+    plugin: Option<PackageId>,
     slot: Slot,
     /// Also holds an instance job slot.
     counted: bool,
+    /// Also holds a slot of the application.
+    by_app: bool,
 }
 
 /// A running call's slots, given back when dropped.
@@ -119,6 +163,8 @@ impl Scheduler {
                 lanes: BTreeMap::new(),
                 active_jobs: 0,
                 last_served: None,
+                app: AppQueue::default(),
+                orders: 0,
             }),
         })
     }
@@ -148,38 +194,95 @@ impl Scheduler {
         }
     }
 
+    /// Accept jobs and tasks of the application.
+    pub fn open_app(self: &Arc<Self>, share: AppShare) {
+        self.lock().app.share = Some(share);
+        self.dispatch();
+    }
+
+    /// Stop starting work of the application and fail what waits.
+    pub fn close_app(&self) {
+        let mut state = self.lock();
+        state.app.share = None;
+        state.app.tasks.clear();
+        for lane in state.lanes.values_mut() {
+            lane.root_jobs.retain(|root| !root.by_app);
+        }
+    }
+
     /// Start a first job, or queue it if no slot is free.
     ///
     /// # Errors
     /// Fails at once if it would have to wait and too many do already.
     pub fn root_job(self: &Arc<Self>, plugin: &PackageId) -> Result<Waiting> {
+        self.enqueue(Start::Operator(plugin), false)
+    }
+
+    /// The same for the application: a job of `plugin`, or one of its own
+    /// tasks. Work that was accepted before is queued however many wait.
+    ///
+    /// # Errors
+    /// Fails at once if it would have to wait and too many do already.
+    pub fn app_job(
+        self: &Arc<Self>,
+        plugin: Option<&PackageId>,
+        was_accepted: bool,
+    ) -> Result<Waiting> {
+        self.enqueue(plugin.map_or(Start::AppTask, Start::AppJob), was_accepted)
+    }
+
+    fn enqueue(self: &Arc<Self>, start: Start<'_>, was_accepted: bool) -> Result<Waiting> {
         let (waiter, waiting) = oneshot::channel();
         let mut state = self.lock();
-        if let Some(lane) = state.lanes.get_mut(plugin) {
-            lane.root_jobs.push_back(waiter);
+        let order = state.orders;
+        state.orders = order.saturating_add(1);
+        if let Some(queue) = state.queue(start) {
+            queue.push_back(Root {
+                waiter,
+                by_app: !matches!(start, Start::Operator(_)),
+                order,
+            });
         }
         // What can run now does not wait, so it is not counted.
         let started: Vec<_> = std::iter::from_fn(|| state.next(self.max_active_jobs)).collect();
-        // Jobs of one plugin start in order: if this one waits, it is the last.
-        let is_refused = state.queued_jobs() > u64::from(self.max_queued_jobs)
-            && state
-                .lanes
-                .get_mut(plugin)
-                .is_some_and(|lane| lane.root_jobs.pop_back().is_some());
+        let full = if was_accepted {
+            None
+        } else {
+            self.full_queue(&mut state, start)
+        };
+        // Only if this very job is one of those that wait.
+        let refused = full.filter(|_| {
+            state
+                .queue(start)
+                .is_some_and(|queue| queue.pop_back_if(|last| last.order == order).is_some())
+        });
         drop(state);
         for (waiter, taken) in started {
             self.grant(waiter, taken);
         }
-        if is_refused {
-            return Err(CallError::retryable(
+        refused.map_or(Ok(Waiting(waiting)), |limit| {
+            Err(CallError::retryable(
                 code::QUEUE_FULL,
-                format!(
-                    "[plugins] max_queued_jobs = {} is reached; try again later",
-                    self.max_queued_jobs
-                ),
+                format!("{limit} is reached; try again later"),
+            ))
+        })
+    }
+
+    /// The limit that is exceeded by the jobs that wait now.
+    fn full_queue(&self, state: &mut State, start: Start<'_>) -> Option<String> {
+        let (of_plugins, of_app) = state.queued_jobs();
+        if !matches!(start, Start::Operator(_))
+            && let Some(share) = state.app.share
+            && of_app > share.queued
+        {
+            return Some(format!(
+                "max_queued_jobs = {} of the application",
+                share.queued
             ));
         }
-        Ok(Waiting(waiting))
+        let is_full =
+            !matches!(start, Start::AppTask) && of_plugins > u64::from(self.max_queued_jobs);
+        is_full.then(|| format!("[plugins] max_queued_jobs = {}", self.max_queued_jobs))
     }
 
     /// Start a call at once or not at all: a request, or work a plugin starts
@@ -242,6 +345,16 @@ impl Scheduler {
 }
 
 impl State {
+    fn queue(&mut self, start: Start<'_>) -> Option<&mut VecDeque<Root>> {
+        match start {
+            Start::Operator(plugin) => self.lanes.get_mut(plugin).map(|lane| &mut lane.root_jobs),
+            // Nothing waits for an application that has stopped.
+            Start::AppJob(_) | Start::AppTask if self.app.share.is_none() => None,
+            Start::AppJob(plugin) => self.lanes.get_mut(plugin).map(|lane| &mut lane.root_jobs),
+            Start::AppTask => Some(&mut self.app.tasks),
+        }
+    }
+
     fn take(&mut self, plugin: &PackageId, slot: Slot, counted: bool) -> Taken {
         if let Some(lane) = self.lanes.get_mut(plugin) {
             let active = lane.active(slot);
@@ -251,29 +364,42 @@ impl State {
             self.active_jobs = self.active_jobs.saturating_add(1);
         }
         Taken {
-            plugin: plugin.clone(),
+            plugin: Some(plugin.clone()),
             slot,
             counted,
+            by_app: false,
         }
     }
 
     fn give_back(&mut self, taken: &Taken) {
-        if let Some(lane) = self.lanes.get_mut(&taken.plugin) {
+        if let Some(plugin) = &taken.plugin
+            && let Some(lane) = self.lanes.get_mut(plugin)
+        {
             let active = lane.active(taken.slot);
             *active = active.saturating_sub(1);
         }
         if taken.counted {
             self.active_jobs = self.active_jobs.saturating_sub(1);
         }
+        if taken.by_app {
+            self.app.active = self.app.active.saturating_sub(1);
+        }
     }
 
-    /// First jobs that wait, without those whose caller has left.
-    fn queued_jobs(&mut self) -> u64 {
-        self.lanes.values_mut().fold(0, |queued, lane| {
-            lane.root_jobs.retain(|waiter| !waiter.is_closed());
-            let waiting = u64::try_from(lane.root_jobs.len()).unwrap_or(u64::MAX);
-            queued.saturating_add(waiting)
-        })
+    /// First jobs that wait, without those whose caller has left: jobs of
+    /// plugins, and everything of the application.
+    fn queued_jobs(&mut self) -> (u64, u64) {
+        let count = |roots: usize| u64::try_from(roots).unwrap_or(u64::MAX);
+        self.app.tasks.retain(Root::is_waiting);
+        let mut of_plugins = 0_u64;
+        let mut of_app = count(self.app.tasks.len());
+        for lane in self.lanes.values_mut() {
+            lane.root_jobs.retain(Root::is_waiting);
+            of_plugins = of_plugins.saturating_add(count(lane.root_jobs.len()));
+            let by_app = lane.root_jobs.iter().filter(|root| root.by_app).count();
+            of_app = of_app.saturating_add(count(by_app));
+        }
+        (of_plugins, of_app)
     }
 
     /// Take the slots for the next call that may start.
@@ -290,25 +416,63 @@ impl State {
                 }
             }
         }
-        if self.active_jobs >= max_active_jobs {
-            return None;
-        }
+        self.next_root(&plugins, max_active_jobs)
+    }
+
+    /// Take the slots for the next first job or task.
+    fn next_root(
+        &mut self,
+        plugins: &[PackageId],
+        max_active_jobs: u64,
+    ) -> Option<(Waiter, Taken)> {
+        let has_app_slot = self
+            .app
+            .share
+            .is_some_and(|share| self.app.active < share.active);
+        self.app.tasks.retain(Root::is_waiting);
+        let task = self.app.tasks.front().filter(|_| has_app_slot);
         // Take turns, starting after the plugin that was served last.
         let start = self
             .last_served
             .as_ref()
             .map_or(0, |last| plugins.partition_point(|plugin| plugin <= last));
-        for plugin in plugins.iter().skip(start).chain(plugins.iter().take(start)) {
-            let waiter = self.lanes.get_mut(plugin).and_then(|lane| {
-                let free = lane.is_free(Slot::Job);
-                next_waiter(&mut lane.root_jobs, free)
-            });
-            if let Some(waiter) = waiter {
-                self.last_served = Some(plugin.clone());
-                return Some((waiter, self.take(plugin, Slot::Job, true)));
-            }
+        let mut turns = plugins.iter().skip(start).chain(plugins.iter().take(start));
+        let job = turns
+            .find_map(|plugin| {
+                let lane = self.lanes.get_mut(plugin)?;
+                lane.root_jobs.retain(Root::is_waiting);
+                let may_start = |root: &Root| has_app_slot || !root.by_app;
+                let place = lane.root_jobs.iter().position(may_start)?;
+                let root = lane.root_jobs.get(place)?;
+                lane.is_free(Slot::Job)
+                    .then_some((plugin, place, root.by_app, root.order))
+            })
+            .filter(|_| self.active_jobs < max_active_jobs);
+        // The application's own work starts in the order it was asked for.
+        if let Some(task) = task
+            && job.is_none_or(|(_, _, by_app, order)| by_app && task.order < order)
+        {
+            let root = self.app.tasks.pop_front()?;
+            self.app.active = self.app.active.saturating_add(1);
+            let taken = Taken {
+                plugin: None,
+                slot: Slot::Job,
+                counted: false,
+                by_app: true,
+            };
+            return Some((root.waiter, taken));
         }
-        None
+        let (plugin, place, by_app, _) = job?;
+        let root = self.lanes.get_mut(plugin)?.root_jobs.remove(place)?;
+        self.last_served = Some(plugin.clone());
+        if by_app {
+            self.app.active = self.app.active.saturating_add(1);
+        }
+        let taken = Taken {
+            by_app,
+            ..self.take(plugin, Slot::Job, true)
+        };
+        Some((root.waiter, taken))
     }
 }
 

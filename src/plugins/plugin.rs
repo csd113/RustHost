@@ -22,10 +22,9 @@ use super::{
     failure::{Result, code, refuse},
     process::{Process, clean},
     scheduler::Capacity,
-    settings::Effective,
     store::Approvals,
 };
-use crate::logging::PluginLog;
+use crate::{config::package::Effective, logging::PluginLog};
 
 /// How long an idle on-demand process waits for the next call. Provisional.
 const IDLE_REUSE: Duration = Duration::from_secs(10);

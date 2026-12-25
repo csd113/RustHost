@@ -18,6 +18,21 @@ pub(super) struct ByteRange {
     end: u64, // inclusive
 }
 
+impl ByteRange {
+    pub(super) const fn start(self) -> u64 {
+        self.start
+    }
+
+    pub(super) const fn len(self) -> u64 {
+        self.end.saturating_sub(self.start).saturating_add(1)
+    }
+
+    /// The `Content-Range` header.
+    pub(super) fn describe(self, file_len: u64) -> String {
+        format!("bytes {}-{}/{file_len}", self.start, self.end)
+    }
+}
+
 /// Parse `Range: bytes=N-M` from the request.
 ///
 /// - `None` — no `Range` header present; serve the full file.
@@ -73,7 +88,7 @@ pub(super) async fn build_range_response(
     use tokio::io::AsyncSeekExt as _;
 
     file.seek(std::io::SeekFrom::Start(range.start)).await?;
-    let send_len = range.end.saturating_sub(range.start).saturating_add(1);
+    let send_len = range.len();
     let body = if ctx.is_head {
         empty_body()
     } else {
@@ -82,10 +97,7 @@ pub(super) async fn build_range_response(
 
     let mut builder = Response::builder()
         .status(StatusCode::PARTIAL_CONTENT)
-        .header(
-            "Content-Range",
-            format!("bytes {}-{}/{}", range.start, range.end, file_len),
-        )
+        .header("Content-Range", range.describe(file_len))
         .header("Accept-Ranges", "bytes")
         .header("ETag", ctx.etag)
         .header(header::VARY, "Accept-Encoding")

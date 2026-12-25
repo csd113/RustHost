@@ -1100,9 +1100,10 @@ impl Manager {
             }
             let plugin = engine.activate(&record)?;
             if engine.store.settings(&record.id)?.is_none() {
-                engine
-                    .store
-                    .save_settings(&plugin.package, &super::settings::SettingsFile::default())?;
+                engine.store.save_settings(
+                    &plugin.package,
+                    &crate::config::package::SettingsFile::default(),
+                )?;
             }
             Ok(plugin)
         })

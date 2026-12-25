@@ -7,7 +7,8 @@ use std::{
     time::Duration,
 };
 
-use hyper::StatusCode;
+use http_body_util::BodyExt as _;
+use hyper::{Request, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
@@ -58,6 +59,7 @@ where
         return Ok(());
     };
     let cfg = Arc::new(config);
+    let working = Arc::clone(&progress);
 
     let io = TokioIo::new(PrefixedStream::new(prefetched, stream));
 
@@ -69,12 +71,14 @@ where
         .max_buf_size(MAX_REQUEST_BUFFER_BYTES)
         .serve_connection(
             io,
-            hyper::service::service_fn(move |req| {
-                let cfg = RouteConfig::for_request(&cfg);
+            hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                let cfg = RouteConfig::for_request(&cfg, &working);
                 let met = Arc::clone(&metrics);
-                // No route reads a request body.
-                let req = req.map(drop);
-                async move { Ok::<_, std::convert::Infallible>(route(&req, &cfg, &met).await) }
+                let (parts, body) = req.into_parts();
+                let req = Request::from_parts(parts, ());
+                // Only a route of an application reads the body.
+                let body = body.boxed_unsync();
+                async move { Ok::<_, std::convert::Infallible>(route(&req, body, &cfg, &met).await) }
             }),
         );
     let connection = async {

@@ -80,3 +80,17 @@ pub fn relative_path_problem(path: &str) -> Option<&'static str> {
     }
     problem
 }
+
+/// The record of an activated application, its journal and compiled code.
+pub fn app_runtime(data_dir: &Path) -> PathBuf {
+    runtime_root(data_dir).join("app")
+}
+
+/// Database, files, settings and secrets of one application.
+pub fn app_data(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("app-data").join(id)
+}
+
+pub fn app_log(data_dir: &Path) -> PathBuf {
+    runtime_root(data_dir).join("logs/app.log")
+}

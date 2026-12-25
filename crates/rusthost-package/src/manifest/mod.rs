@@ -1,7 +1,9 @@
 //! `plugin.toml`.
 
+pub mod app;
 mod fields;
 mod limits;
+pub mod routes;
 
 use std::{collections::BTreeSet, fmt, str::FromStr};
 
@@ -9,7 +11,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
-pub use limits::{Limit, LimitKey, Limits};
+pub use limits::{Limit, LimitKey, Limits, Unit};
 
 use crate::{
     FORMAT,
@@ -53,6 +55,7 @@ macro_rules! named_values {
         }
     };
 }
+use named_values;
 
 named_values! {
     /// When a plugin has a running process.
@@ -216,21 +219,7 @@ impl PluginManifest {
         })?;
         let mut problems = Problems::new();
         let mut top = Fields::new(&table, String::new());
-        match top.get("format").map(Value::as_integer) {
-            Some(Some(FORMAT)) => {}
-            Some(Some(other)) => {
-                // Nothing else in an unknown format can be judged.
-                return Err(Problems::one(
-                    "format-unknown",
-                    "format",
-                    format!(
-                        "format {other} is not supported by this RustHost; it knows format {FORMAT}"
-                    ),
-                ));
-            }
-            Some(None) => problems.push("manifest-type", "format", "must be a whole number"),
-            None => top.missing("format", &FORMAT.to_string(), &mut problems),
-        }
+        read_format(&mut top, &mut problems)?;
         let id: Option<PackageId> = top.required_parsed("id", "an ID", &mut problems);
         let version = top.required_parsed("version", "a version such as \"1.2.0\"", &mut problems);
         let name = top.required_text("name", &mut problems);
@@ -271,6 +260,26 @@ impl PluginManifest {
             _ => Err(problems),
         }
     }
+}
+
+/// # Errors
+/// Nothing else in an unknown format can be judged, so that ends the reading.
+fn read_format(top: &mut Fields<'_>, problems: &mut Problems) -> Result<(), Problems> {
+    match top.get("format").map(Value::as_integer) {
+        Some(Some(FORMAT)) => {}
+        Some(Some(other)) => {
+            return Err(Problems::one(
+                "format-unknown",
+                "format",
+                format!(
+                    "format {other} is not supported by this RustHost; it knows format {FORMAT}"
+                ),
+            ));
+        }
+        Some(None) => problems.push("manifest-type", "format", "must be a whole number"),
+        None => top.missing("format", &FORMAT.to_string(), problems),
+    }
+    Ok(())
 }
 
 fn web_address(

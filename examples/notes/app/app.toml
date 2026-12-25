@@ -1,0 +1,98 @@
+format = 1
+id = "notes"
+name = "Notes"
+version = "0.1.0"
+description = "Private notes with attachments, for several accounts"
+license = "MIT"
+settings = "schemas/settings.json"
+
+[runtime]
+type = "wasm"
+api = "1.0"
+module = "handlers/app.wasm"
+
+[[routes]]
+name = "start"
+path = "/"
+methods = ["GET"]
+
+[[routes]]
+name = "account"
+path = "/account"
+methods = ["POST"]
+
+[[routes]]
+name = "session"
+path = "/session"
+methods = ["POST"]
+
+[[routes]]
+name = "sign-out"
+path = "/session/end"
+methods = ["POST"]
+
+[[routes]]
+name = "notes"
+path = "/notes"
+methods = ["GET", "POST"]
+max_body = "20 MiB"
+
+[[routes]]
+name = "note"
+path = "/notes/{id}"
+methods = ["GET", "POST"]
+
+[[routes]]
+name = "delete"
+path = "/notes/{id}/delete"
+methods = ["POST"]
+
+[[routes]]
+name = "file"
+path = "/notes/{id}/file"
+methods = ["GET"]
+
+[[routes]]
+name = "copy"
+path = "/notes/{id}/copy"
+methods = ["GET", "POST"]
+
+[[routes]]
+name = "copy-action"
+path = "/notes/{id}/copy/{action}"
+methods = ["POST"]
+
+[[routes]]
+name = "greeting"
+path = "/greeting"
+methods = ["GET"]
+
+[database]
+provider = "sqlite"
+schema = 1
+
+# Started when a copy has ended.
+[[tasks]]
+name = "store-copy"
+
+[[tasks]]
+name = "count-notes"
+every = "1 h"
+
+[[capabilities]]
+name = "files"
+required = true
+reason = "Keep the files attached to notes"
+
+[[capabilities]]
+name = "sessions"
+required = true
+reason = "Let people sign in to their own notes"
+
+# The test plugin of the RustHost repository. Notes work without it.
+[[plugins]]
+id = "thing"
+version = "^0.1"
+operations = ["thing.bops", "thing.copy"]
+required = false
+reason = "Make a copy of a text attachment in capitals"

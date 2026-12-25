@@ -28,11 +28,11 @@ use rusthost_package::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{
-    failure::{CONFLICT, Result, failed, invalid_package, refuse},
-    settings::{Secrets, SettingsFile, parse_secrets, render_secrets},
+use super::failure::{CONFLICT, Result, failed, invalid_package, refuse};
+use crate::{
+    config::package::{Secrets, SettingsFile, parse_secrets, render_secrets},
+    storage::{files, private_dir::restrict_to_owner},
 };
-use crate::storage::{files, private_dir::restrict_to_owner};
 
 const PACKAGE: &str = "package";
 const PREVIOUS: &str = "package.previous";

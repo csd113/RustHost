@@ -25,7 +25,7 @@ impl ReportRequest {
             Page::Network => Some(Self::Network),
             Page::Site => Some(Self::Site),
             Page::Settings => Some(Self::Settings),
-            Page::Home | Page::Logs | Page::Tor | Page::Plugins | Page::Help => None,
+            Page::Home | Page::Logs | Page::App | Page::Tor | Page::Plugins | Page::Help => None,
         }
     }
 }

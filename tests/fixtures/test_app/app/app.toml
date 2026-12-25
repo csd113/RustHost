@@ -1,0 +1,49 @@
+format = 1
+id = "probe"
+name = "Probe"
+version = "0.1.0"
+
+[runtime]
+type = "wasm"
+api = "1.0"
+module = "handlers/app.wasm"
+
+[[routes]]
+name = "probe"
+path = "/probe/{what}"
+methods = ["GET", "POST"]
+max_body = "8 MiB"
+
+[[routes]]
+name = "open"
+path = "/open"
+methods = ["POST"]
+cross_origin = true
+
+[database]
+provider = "sqlite"
+schema = 1
+
+[[tasks]]
+name = "act"
+
+[[tasks]]
+name = "tick"
+every = "1 min"
+
+[[capabilities]]
+name = "files"
+required = true
+reason = "Tests uploads"
+
+[[capabilities]]
+name = "sessions"
+required = true
+reason = "Tests cookies"
+
+[[plugins]]
+id = "thing"
+version = "^0.1"
+operations = ["thing.bops", "thing.copy", "thing.break", "thing.crash", "thing.stall"]
+required = false
+reason = "Tests calls"

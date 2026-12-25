@@ -1,4 +1,4 @@
-//! A plugin's `settings.toml` and `secrets.toml`.
+//! The `settings.toml` and `secrets.toml` of a plugin or an application.
 //!
 //! The files hold only what the operator changed. Everything else follows the
 //! defaults of the installed version.
@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, fmt::Write as _};
 
 use rusthost_package::{
-    manifest::{Lifecycle, LimitKey, PluginManifest},
+    manifest::{Lifecycle, Limit, LimitKey, Unit},
     plugin::PluginPackage,
     schema::{Apply, Kind, Schema},
 };
@@ -19,6 +19,71 @@ const SETTINGS: &str = "settings";
 /// How interfaces name a limit, next to the plugin's own settings.
 const LIMIT_PREFIX: &str = "limits.";
 const MISSING: &str = "needs a value";
+
+/// The limits that one kind of package has.
+pub trait LimitName: Copy + Ord + 'static {
+    const ALL: &'static [Self];
+
+    fn name(self) -> &'static str;
+    fn description(self) -> &'static str;
+    fn unit(self) -> Unit;
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|key| key.name() == name)
+    }
+}
+
+impl LimitName for LimitKey {
+    const ALL: &'static [Self] = &Self::ALL;
+
+    fn name(self) -> &'static str {
+        self.name()
+    }
+
+    fn description(self) -> &'static str {
+        self.description()
+    }
+
+    fn unit(self) -> Unit {
+        self.unit()
+    }
+}
+
+/// What an operator can set.
+pub trait Configurable {
+    type Limit: LimitName;
+    /// "plugin" or "application".
+    const KIND: &'static str;
+
+    fn title(&self) -> &str;
+    fn bounds(&self, limit: Self::Limit) -> Limit;
+    fn schema(&self) -> Option<&Schema>;
+    /// Whether it keeps the old value of a limit until it restarts. The host
+    /// enforces the others itself.
+    fn read_at_start(&self, limit: Self::Limit) -> bool;
+}
+
+impl Configurable for PluginPackage {
+    type Limit = LimitKey;
+    const KIND: &'static str = "plugin";
+
+    fn title(&self) -> &str {
+        &self.manifest.name
+    }
+
+    fn bounds(&self, limit: LimitKey) -> Limit {
+        self.manifest.limits.get(limit)
+    }
+
+    fn schema(&self) -> Option<&Schema> {
+        self.schema(self.manifest.settings.as_deref()?)
+    }
+
+    /// A service sets up its threads once.
+    fn read_at_start(&self, limit: LimitKey) -> bool {
+        limit == LimitKey::WorkerThreads && self.manifest.process.lifecycle == Lifecycle::Persistent
+    }
+}
 
 /// Values by name. Never shown, logged or sent to another plugin.
 pub type Secrets = BTreeMap<String, String>;
@@ -60,19 +125,21 @@ pub enum SettingChange {
     ResetAll,
 }
 
-/// The values a plugin works with.
-#[derive(Clone, Default)]
-pub struct Effective {
-    pub limits: BTreeMap<LimitKey, u64>,
+/// The values a package works with.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Effective<L: LimitName = LimitKey> {
+    limits: BTreeMap<L, u64>,
     pub settings: Map<String, Json>,
     pub secrets: Secrets,
 }
 
-impl Effective {
-    pub fn limit(&self, key: LimitKey) -> u64 {
+impl<L: LimitName> Effective<L> {
+    pub fn limit(&self, key: L) -> u64 {
         self.limits.get(&key).copied().unwrap_or(1)
     }
+}
 
+impl Effective {
     /// The limits a plugin is told about, because it has to obey them.
     pub fn announced_limits(&self) -> Map<String, Json> {
         [
@@ -86,13 +153,22 @@ impl Effective {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SettingsFile {
-    limits: BTreeMap<LimitKey, u64>,
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsFile<L: LimitName = LimitKey> {
+    limits: BTreeMap<L, u64>,
     settings: Table,
 }
 
-impl SettingsFile {
+impl<L: LimitName> Default for SettingsFile<L> {
+    fn default() -> Self {
+        Self {
+            limits: BTreeMap::new(),
+            settings: Table::new(),
+        }
+    }
+}
+
+impl<L: LimitName> SettingsFile<L> {
     /// Read the file. The values are checked by [`Self::problems`].
     ///
     /// # Errors
@@ -107,7 +183,7 @@ impl SettingsFile {
             match (name.as_str(), value) {
                 (LIMITS, Value::Table(limits)) => {
                     for (key, value) in limits {
-                        match LimitKey::from_name(&key).map(|limit| (limit, limit.read(&value))) {
+                        match L::from_name(&key).map(|limit| (limit, limit.unit().read(&value))) {
                             Some((limit, Ok(amount))) => {
                                 file.limits.insert(limit, amount);
                             }
@@ -132,19 +208,24 @@ impl SettingsFile {
     }
 
     /// The file's text: the operator's values, and every default as a comment.
-    pub fn render(&self, package: &PluginPackage) -> String {
-        let manifest = &package.manifest;
+    pub fn render(&self, package: &impl Configurable<Limit = L>) -> String {
         let mut text = format!(
-            "# Settings of the {} plugin.\n\
+            "# Settings of the {} {}.\n\
              # RustHost rewrites this file when settings are saved in its interface.\n\
              # A value behind \"#\" is a default; remove the \"#\" to change it.\n\n[limits]\n",
-            one_line(&manifest.name)
+            one_line(package.title()),
+            kind(package)
         );
-        for key in LimitKey::ALL {
+        for key in L::ALL.iter().copied() {
             let _ = writeln!(text, "# {}", key.description());
             let set = self.limits.get(&key);
-            let amount = set.map_or_else(|| manifest.limits.get(key).default, |amount| *amount);
-            push_entry(&mut text, key.name(), &key.write(amount), set.is_some());
+            let amount = set.map_or_else(|| package.bounds(key).default, |amount| *amount);
+            push_entry(
+                &mut text,
+                key.name(),
+                &key.unit().write(amount),
+                set.is_some(),
+            );
         }
         text.push_str("\n[settings]\n");
         let mut unused = self.settings.clone();
@@ -169,7 +250,11 @@ impl SettingsFile {
     }
 
     /// Why the plugin cannot run with these values, one entry per setting.
-    pub fn problems(&self, package: &PluginPackage, secrets: &Secrets) -> Vec<SettingProblem> {
+    pub fn problems(
+        &self,
+        package: &impl Configurable<Limit = L>,
+        secrets: &Secrets,
+    ) -> Vec<SettingProblem> {
         let mut problems = Vec::new();
         let mut report = |key: String, message: String| {
             problems.push(SettingProblem {
@@ -179,11 +264,11 @@ impl SettingsFile {
             });
         };
         for (key, amount) in &self.limits {
-            if let Err(message) = package.manifest.limits.get(*key).check(*key, *amount) {
+            if let Err(message) = package.bounds(*key).check(key.unit(), *amount) {
                 report(format!("{LIMIT_PREFIX}{}", key.name()), message);
             }
         }
-        let required = settings_schema(package).map_or(&[][..], |schema| &schema.required);
+        let required = package.schema().map_or(&[][..], |schema| &schema.required);
         for (name, schema) in properties(package) {
             let set = self.settings.get(name);
             if schema.hints.secret {
@@ -207,17 +292,21 @@ impl SettingsFile {
     }
 
     /// Names of saved values that this version does not know.
-    pub fn unused(&self, package: &PluginPackage) -> Vec<String> {
+    pub fn unused(&self, package: &impl Configurable<Limit = L>) -> Vec<String> {
         let is_known = |name: &str| properties(package).any(|(known, _)| known == name);
         let names = self.settings.keys().filter(|name| !is_known(name));
         names.cloned().collect()
     }
 
-    pub fn effective(&self, package: &PluginPackage, secrets: &Secrets) -> Effective {
+    pub fn effective(
+        &self,
+        package: &impl Configurable<Limit = L>,
+        secrets: &Secrets,
+    ) -> Effective<L> {
         Effective {
-            limits: LimitKey::ALL
-                .into_iter()
-                .map(|key| (key, self.limit(&package.manifest, key)))
+            limits: L::ALL
+                .iter()
+                .map(|key| (*key, self.limit(package, *key)))
                 .collect(),
             settings: properties(package)
                 .filter(|(_, schema)| !schema.hints.secret)
@@ -234,18 +323,22 @@ impl SettingsFile {
         }
     }
 
-    fn limit(&self, manifest: &PluginManifest, key: LimitKey) -> u64 {
+    fn limit(&self, package: &impl Configurable<Limit = L>, key: L) -> u64 {
         self.limits
             .get(&key)
             .copied()
-            .unwrap_or_else(|| manifest.limits.get(key).default)
+            .unwrap_or_else(|| package.bounds(key).default)
     }
 
     /// Apply one change to this copy. Nothing is saved.
     ///
     /// # Errors
     /// Explains an unknown key or a value of the wrong form.
-    pub fn apply(&mut self, package: &PluginPackage, change: &SettingChange) -> Result<(), String> {
+    pub fn apply(
+        &mut self,
+        package: &impl Configurable<Limit = L>,
+        change: &SettingChange,
+    ) -> Result<(), String> {
         let (key, value) = match change {
             SettingChange::ResetAll => {
                 *self = Self::default();
@@ -255,11 +348,11 @@ impl SettingsFile {
             SettingChange::Reset { key } => (key, None),
         };
         if let Some(name) = key.strip_prefix(LIMIT_PREFIX) {
-            let limit =
-                LimitKey::from_name(name).ok_or_else(|| format!("'{name}' is not a limit"))?;
+            let limit = L::from_name(name).ok_or_else(|| format!("'{name}' is not a limit"))?;
             match value {
                 Some(value) => {
                     let amount = limit
+                        .unit()
                         .read_text(value)
                         .map_err(|error| format!("{key} {error}"))?;
                     self.limits.insert(limit, amount);
@@ -272,9 +365,10 @@ impl SettingsFile {
             self.settings.remove(key);
             return Ok(());
         };
-        let schema = settings_schema(package)
+        let schema = package
+            .schema()
             .and_then(|schema| schema.properties.get(key))
-            .ok_or_else(|| format!("'{key}' is not a setting of this plugin"))?;
+            .ok_or_else(|| format!("'{key}' is not a setting of this {}", kind(package)))?;
         if schema.hints.secret {
             return Err(format!("{key} is a secret; set it as one"));
         }
@@ -283,30 +377,33 @@ impl SettingsFile {
         Ok(())
     }
 
-    pub fn views(&self, package: &PluginPackage, secrets: &Secrets) -> Vec<SettingView> {
+    pub fn views(
+        &self,
+        package: &impl Configurable<Limit = L>,
+        secrets: &Secrets,
+    ) -> Vec<SettingView> {
         let mut problems: BTreeMap<String, String> = self
             .problems(package, secrets)
             .into_iter()
             .map(|problem| (problem.key, problem.message))
             .collect();
-        let manifest = &package.manifest;
-        let limits = LimitKey::ALL.into_iter().map(|limit| {
-            let bounds = manifest.limits.get(limit);
+        let limits = L::ALL.iter().copied().map(|limit| {
+            let (bounds, unit) = (package.bounds(limit), limit.unit());
             let key = format!("{LIMIT_PREFIX}{}", limit.name());
             SettingView {
                 title: limit.name().replace('_', " "),
                 description: limit.description().to_owned(),
                 unit: None,
-                value: limit.display(self.limit(manifest, limit)),
-                default: Some(limit.display(bounds.default)),
+                value: unit.display(self.limit(package, limit)),
+                default: Some(unit.display(bounds.default)),
                 changed: self.limits.contains_key(&limit),
                 secret: false,
                 accepts: range(
                     "",
-                    bounds.min.map(|min| limit.display(min)),
-                    bounds.max.map(|max| limit.display(max)),
+                    bounds.min.map(|min| unit.display(min)),
+                    bounds.max.map(|max| unit.display(max)),
                 ),
-                needs_restart: read_at_start(manifest, limit),
+                needs_restart: package.read_at_start(limit),
                 problem: problems.remove(&key),
                 key,
             }
@@ -367,10 +464,9 @@ impl SettingsFile {
 
     /// Whether going from `old` to `self` changes a value that a running
     /// plugin reads only when it starts.
-    pub fn needs_restart(&self, old: &Self, package: &PluginPackage) -> bool {
-        let manifest = &package.manifest;
-        let limits = LimitKey::ALL.into_iter().any(|key| {
-            read_at_start(manifest, key) && self.limit(manifest, key) != old.limit(manifest, key)
+    pub fn needs_restart(&self, old: &Self, package: &impl Configurable<Limit = L>) -> bool {
+        let limits = L::ALL.iter().copied().any(|key| {
+            package.read_at_start(key) && self.limit(package, key) != old.limit(package, key)
         });
         limits
             || properties(package).any(|(name, schema)| {
@@ -380,24 +476,20 @@ impl SettingsFile {
     }
 }
 
-/// Whether a running plugin may use the old value of a limit until it restarts.
-/// The host enforces the others itself. A service sets up its threads once.
-fn read_at_start(manifest: &PluginManifest, key: LimitKey) -> bool {
-    key == LimitKey::WorkerThreads && manifest.process.lifecycle == Lifecycle::Persistent
+const fn kind<P: Configurable>(_package: &P) -> &'static str {
+    P::KIND
 }
 
-fn settings_schema(package: &PluginPackage) -> Option<&Schema> {
-    package.schema(package.manifest.settings.as_deref()?)
-}
-
-fn properties(package: &PluginPackage) -> impl Iterator<Item = (&String, &Schema)> {
-    settings_schema(package)
+fn properties(package: &impl Configurable) -> impl Iterator<Item = (&String, &Schema)> {
+    package
+        .schema()
         .into_iter()
         .flat_map(|schema| &schema.properties)
 }
 
-pub fn is_secret(package: &PluginPackage, name: &str) -> bool {
-    settings_schema(package)
+pub fn is_secret(package: &impl Configurable, name: &str) -> bool {
+    package
+        .schema()
         .and_then(|schema| schema.properties.get(name))
         .is_some_and(|schema| schema.hints.secret)
 }
@@ -412,7 +504,7 @@ pub fn parse_secrets(text: &str) -> Result<Secrets, String> {
 }
 
 pub fn render_secrets(secrets: &Secrets) -> String {
-    let mut text = "# Secrets of this plugin. Keep this file private.\n".to_owned();
+    let mut text = "# Secrets. Keep this file private.\n".to_owned();
     for (name, value) in secrets {
         push_entry(&mut text, name, &Value::String(value.clone()), true);
     }

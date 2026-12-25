@@ -26,7 +26,8 @@ USAGE:
     {bin} [OPTIONS]              Run the site configured in settings.toml
     {bin} --serve <dir> [...]    Serve one directory without settings
     {bin} doctor [OPTIONS]       Check the configured site and exit
-    {bin} <COMMAND> [OPTIONS]    Manage plugins, also while RustHost runs
+    {bin} <COMMAND> [OPTIONS]    Manage applications and plugins, also while
+                                 RustHost runs
 
 CONFIGURED SITE AND DOCTOR:
     --config   <path>   Override the path to settings.toml
@@ -38,6 +39,15 @@ ONE-SHOT SERVING (settings.toml, --config and --data-dir are not used):
     --serve    <dir>    Serve a directory directly — no first-run setup needed
                         Example: {bin} --serve ./docs --port 3000
     --port     <n>      Port for --serve mode (default: 8080)
+
+APPLICATION (unpacked in the site folder; without one the site is static):
+    app status                       What the site serves, and any problem
+    app approve                      Close the site, show what its application may
+           [--without <name>]        do, then start it if you agree
+    app cancel [--publish-files]     Stop it and return to a static site
+    app settings                     Show its settings and limits
+           [--set <key>=<value>] [--reset <key>] [--reset-all] [--check]
+    app secret <name> [--clear]      Set a secret from standard input
 
 PLUGINS:
     plugin list                      Installed plugins and their state

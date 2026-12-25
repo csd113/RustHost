@@ -22,4 +22,14 @@ allowed-duplicate-crates = [
     "hashbrown",
     "syn",
     "windows-sys",
+    # Wasmtime 48.0.12 brings an older line of each of these. The other line is
+    # used by RustHost or by a dependency it had before. CONTRIBUTING.md lists the
+    # versions and paths.
+    "base64",
+    "embedded-io",
+    "thiserror",
+    "thiserror-impl",
+    "toml",
+    "toml_datetime",
+    "winnow",
 ]
