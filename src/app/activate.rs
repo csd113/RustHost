@@ -50,7 +50,7 @@ use crate::{
         views::{Dependent, plain_text, trust_label},
     },
     site::SiteSnapshot,
-    storage::{files, layout, private_dir::restrict_to_owner},
+    storage::{files, free_space, layout, private_dir::restrict_to_owner},
 };
 
 /// How long open requests may finish before a changed application replaces the
@@ -620,6 +620,8 @@ impl Host {
                 return Ok(Some(link));
             }
             // Dropping the only connection closes the database cleanly.
+            drop(link);
+            self.check_space(&data.folder)?;
         }
         // Not active in between, so that a crash cannot look like success.
         self.records.save(&Deployment {
@@ -645,6 +647,28 @@ impl Host {
         let pending = migrations::pending(&link, &folder.migrations).map_err(unusable)?;
         migrations::apply(&link, pending).map_err(unusable)?;
         Ok(Some(link))
+    }
+
+    /// Whether the copy of the database for the rollback has room. It can still
+    /// fail if the disk is not known, or fills up meanwhile.
+    fn check_space(&self, folder: &Path) -> Result<()> {
+        const MIB: u64 = 1024 * 1024;
+        let needed = std::fs::metadata(database::file(folder))
+            .map_err(failed("The database could not be read"))?
+            .len();
+        let rollback = self.rollback();
+        match rollback.parent().and_then(free_space::available) {
+            Some(free) if free < needed => Err(refuse(
+                code::LIMIT_EXCEEDED,
+                format!(
+                    "a migration first copies the database, which needs {} MiB, but the disk has \
+                     only {} MiB free; nothing was changed",
+                    needed.div_ceil(MIB),
+                    free / MIB
+                ),
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// The activation is recorded, so what could undo it can go.

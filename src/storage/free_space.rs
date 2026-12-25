@@ -1,0 +1,35 @@
+//! Free space of the disk that holds a folder.
+
+use std::path::Path;
+
+use sysinfo::{Disk, DiskRefreshKind, Disks};
+
+/// The bytes that can still be written where `folder` is, or `None` if that is
+/// not known: network and memory filesystems are not looked at. Blocking.
+pub fn available(folder: &Path) -> Option<u64> {
+    let only_space = DiskRefreshKind::nothing().with_storage();
+    let disks = Disks::new_with_refreshed_list_specifics(only_space).ok()?;
+    find(&disks, folder).map(Disk::available_space)
+}
+
+/// By device: a path alone can name the wrong disk, because some are not listed.
+#[cfg(unix)]
+fn find<'a>(disks: &'a [Disk], folder: &Path) -> Option<&'a Disk> {
+    use std::os::unix::fs::MetadataExt as _;
+    let device = std::fs::metadata(folder).ok()?.dev();
+    disks.iter().find(|disk| {
+        std::fs::metadata(disk.mount_point()).is_ok_and(|metadata| metadata.dev() == device)
+    })
+}
+
+#[cfg(not(unix))]
+fn find<'a>(disks: &'a [Disk], folder: &Path) -> Option<&'a Disk> {
+    let folder = folder.canonicalize().ok()?;
+    let folder = folder.to_str()?;
+    // Disks are listed without the prefix of a canonical path.
+    let folder = Path::new(folder.strip_prefix(r"\\?\").unwrap_or(folder));
+    disks
+        .iter()
+        .filter(|disk| folder.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+}
