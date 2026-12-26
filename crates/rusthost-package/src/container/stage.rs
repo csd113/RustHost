@@ -78,12 +78,35 @@ impl Stage {
         Ok(stage)
     }
 
-    fn verify(&self) -> io::Result<()> {
-        let staged = self.folder.owned()?.file(Path::new("archive"))?;
-        if Identity::of(&self.output)? != Identity::of(&staged)? {
+    fn check_identity(&self, file: &File) -> io::Result<()> {
+        if Identity::of(&self.output)? != Identity::of(file)? {
             return Err(io::Error::other("package staging was replaced"));
         }
         Ok(())
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        self.check_identity(&self.folder.owned()?.file(Path::new("archive"))?)
+    }
+
+    /// A returned application package keeps the verifying handle alive.
+    /// A clone of the writer would block the signer's deny-write open.
+    #[cfg(windows)]
+    pub fn read_only(mut self) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        // Keep the object pinned across closing the writer and opening the
+        // strict reader. The intermediate handle needs only metadata access.
+        let pin = File::options()
+            .access_mode(0)
+            .custom_flags(0x0020_0000) // FILE_FLAG_OPEN_REPARSE_POINT
+            .open(&self.path)?;
+        self.check_identity(&pin)?;
+        self.output = pin;
+        let reader = super::tree::open_regular(&self.path)?;
+        self.check_identity(&reader)?;
+        self.output = reader;
+        Ok(self)
     }
 
     /// Verification used the same open file. Never delete a destination

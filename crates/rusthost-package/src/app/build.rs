@@ -65,6 +65,8 @@ pub fn build_app(
     let path = out.join(format!("{}-{}.{EXTENSION}", manifest.id, manifest.version));
     let staged = Stage::new(&path)?;
     write_archive(staged.file()?, files, None, work)?;
+    #[cfg(windows)]
+    let staged = staged.read_only()?;
     // The installer's own checks decide whether the result is valid.
     let package = AppPackage::check(Contents::archive(staged.file()?, limits)?, work)?;
     let bytes = staged.file()?.metadata()?.len();

@@ -52,6 +52,7 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 
 ### Fixed
 
+- On Windows a newly built application package can be signed while the builder still holds its checked copy. The builder closes its writer before returning the package.
 - Managed sites reject paths that overlap private storage. Restored file deletions, package recovery and permanent data deletion check the complete operation before changing data.
 - Installed applications verify the approved package on reload and restart. A handler requires approval even without routes. Retained data requires a matching owner, migrations require database permission and queued tasks honor the current grant.
 - Plugin calls check the approved recipient and operations. Installation checks signed catalogue metadata, platform and protocol before launch. A local-only review stays offline. Damaged plugin state leaves independent administration and applications available.
