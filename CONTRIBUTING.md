@@ -62,7 +62,7 @@ cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixt
 cargo test --locked --workspace --all-features --test plugins -- --ignored apps::
 ```
 
-CI builds and runs them on Linux and Windows. The hosted Mac does not, so run them on a Mac yourself. The two are not members of the workspace, because they only build for WebAssembly. The code that `wit-bindgen` generates into them contains `unsafe` and breaks two Clippy rules of the workspace; their own code follows the policy otherwise.
+CI builds and runs them on Linux and Windows. The hosted Mac does not, so run them on a Mac yourself. The two are not members of the workspace, because they only build for WebAssembly. The code that `wit-bindgen` generates into them contains `unsafe`. For both guests the workspace Clippy groups flag `same_length_and_capacity` and `too_many_arguments` in `wit_bindgen::generate!`. The selected restriction lints also flag `mem_forget` in that expansion. The guest code written by hand follows the workspace policy.
 
 Keep unit tests in `tests/unit/<subsystem>/`. A module that needs access to private items declares its test file with `#[cfg(test)]`, `#[path = "..."]` and `mod tests;`; do not make items public for a test. Add a test only for a regression, security boundary or contract that nothing else covers, and say which failure it detects. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
 

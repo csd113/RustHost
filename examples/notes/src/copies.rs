@@ -2,7 +2,8 @@
 //! The host owns scheduling, live progress and the immutable file contents.
 
 use super::{
-    Answer, NOT_FOUND, Refusal, attachment, field, find, first, pages, param, query, redirect,
+    Answer, NOT_FOUND, Refusal, attachment, field, find, first, pages, param, query, record_id,
+    redirect,
     rusthost::app::{
         database::{self, Value},
         files,
@@ -80,7 +81,7 @@ fn lookup(owner: i64, id: i64, attempt: Option<i64>) -> Result<Attempt, Refusal>
 }
 
 pub fn download(owner: i64, id: i64, request: &Request) -> Answer {
-    let attempt = param(request, "attempt").parse().map_err(|_| NOT_FOUND)?;
+    let attempt = record_id(param(request, "attempt")).ok_or(NOT_FOUND)?;
     let found = database::query(
         "SELECT c.file FROM copies c JOIN notes n ON n.id = c.note \
          WHERE n.owner = ?1 AND n.id = ?2 AND c.id = ?3 AND c.outcome = 'succeeded'",
@@ -154,7 +155,7 @@ pub fn show(owner: i64, id: i64, request: &Request) -> Answer {
 
 pub fn control(owner: i64, id: i64, request: &Request) -> Answer {
     let form = request.body.form()?;
-    let number = field(&form, "attempt").parse().map_err(|_| NOT_FOUND)?;
+    let number = record_id(field(&form, "attempt")).ok_or(NOT_FOUND)?;
     let attempt = lookup(owner, id, Some(number))?;
     match param(request, "action") {
         "cancel" if attempt.outcome.is_none() => {

@@ -1,6 +1,8 @@
 //! An application that misbehaves on request. Each path names one deed, and the
 //! answer says what the host did about it.
 
+use std::{arch::wasm32, fmt::Write as _};
+
 use rusthost::app::{
     database::{self, Value},
     files,
@@ -43,19 +45,22 @@ impl Guest for App {
                 transaction.commit()?;
                 format!("{} files", form.files.len())
             }
-            "headers" => request
-                .headers
-                .iter()
-                .map(|header| format!("{}: {}\n", header.name, header.value))
-                .collect(),
+            "headers" => {
+                let mut lines = String::new();
+                for header in &request.headers {
+                    let _ = writeln!(lines, "{}: {}", header.name, header.value);
+                }
+                lines
+            }
             "form" => {
                 let form = request.body.form()?;
                 let sizes: Vec<_> = form.files.iter().map(|file| file.size).collect();
                 format!("{} fields, files {sizes:?}", form.fields.len())
             }
             "form-trap" => {
-                let form = request.body.form()?;
-                panic!("with {} files", form.files.len())
+                let _form = request.body.form()?;
+                // Trap before the guest can release any uploads.
+                wasm32::unreachable()
             }
             // The file is recorded in a transaction that is never committed.
             "form-dropped" => {
@@ -133,11 +138,13 @@ fn act(what: &str, text: &str) -> Result<String, Error> {
         "loop" => loop {
             std::hint::spin_loop();
         },
-        "trap" => panic!("on purpose"),
+        "trap" => wasm32::unreachable(),
         "memory" => {
             let mut kept = Vec::new();
             loop {
                 kept.push(vec![1_u8; 1024 * 1024]);
+                // Keep the allocations live even in the optimized component.
+                std::hint::black_box(kept.as_slice());
             }
         }
         "error" => {
@@ -163,7 +170,8 @@ fn act(what: &str, text: &str) -> Result<String, Error> {
         "half" => {
             let transaction = database::begin()?;
             transaction.execute("INSERT INTO marks VALUES ('half')", &[])?;
-            panic!("before the commit")
+            // The host must roll back even if the guest never unwinds.
+            wasm32::unreachable()
         }
         "sql" => {
             let rows = database::query(text, &[])?.rows;

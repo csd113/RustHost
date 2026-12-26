@@ -88,7 +88,7 @@ impl Guest for App {
 fn answer(request: &Request) -> Answer {
     match (request.route.as_str(), request.method.as_str()) {
         ("start", _) => {
-            if sessions::current()?.is_some() {
+            if current_account()?.is_some() {
                 return Ok(redirect("/notes"));
             }
             let open = settings::get("open_registration")? == "true";
@@ -130,10 +130,14 @@ fn answer(request: &Request) -> Answer {
 
 // ── Accounts ─────────────────────────────────────────────────────────────────
 
-/// The account of the visitor.
+// Use the same check on the sign-in page and on protected routes. A
+// malformed session subject must not redirect between the two forever.
+fn current_account() -> Result<Option<i64>, Error> {
+    Ok(sessions::current()?.as_deref().and_then(record_id))
+}
+
 fn owner() -> Result<i64, Refusal> {
-    let subject = sessions::current()?.ok_or(Refusal::SignIn)?;
-    subject.parse().map_err(|_| Refusal::SignIn)
+    current_account()?.ok_or(Refusal::SignIn)
 }
 
 fn check_attempts() -> Result<(), Refusal> {
@@ -203,7 +207,7 @@ fn query(request: &Request, name: &str) -> Result<Option<i64>, Refusal> {
         .query
         .iter()
         .find(|item| item.name == name)
-        .map(|item| item.value.parse().map_err(|_| NOT_FOUND))
+        .map(|item| record_id(&item.value).ok_or(NOT_FOUND))
         .transpose()
 }
 
@@ -351,8 +355,17 @@ fn param<'a>(request: &'a Request, name: &str) -> &'a str {
     found.map_or("", |field| &field.value)
 }
 
+/// Notes only creates positive SQLite IDs. Treat a malformed or out-of-range
+/// value like an absent record, without exposing parsing details to visitors.
+fn record_id(value: &str) -> Option<i64> {
+    match value.parse() {
+        Ok(id) if id > 0 => Some(id),
+        _ => None,
+    }
+}
+
 fn note_id(request: &Request) -> Result<i64, Refusal> {
-    param(request, "id").parse().map_err(|_| NOT_FOUND)
+    record_id(param(request, "id")).ok_or(NOT_FOUND)
 }
 
 fn note_text(form: &Form) -> Result<&str, Refusal> {

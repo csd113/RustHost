@@ -308,6 +308,13 @@ fn accounts_keep_their_notes_files_and_jobs_apart() -> TestResult {
     scratch.ok(&["plugin", "disable", "thing", "--yes"])?;
     assert_eq!(ben.get("/greeting")?.status, 503);
     assert_eq!(ben.get("/notes")?.status, 200);
+
+    // An unreadable account ID in a restored session must lead back to
+    // sign-in. Checking only for a session there caused a redirect loop.
+    rusqlite::Connection::open(scratch.path("data/app-data/notes/database.sqlite"))?
+        .execute("UPDATE _rusthost_sessions SET subject = 'invalid'", [])?;
+    assert_eq!(ben.get("/notes")?.header("location"), "/");
+    assert_eq!(ben.get("/")?.status, 200);
     Ok(())
 }
 

@@ -56,6 +56,7 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 
 - Package builds check the compiled handler before publication, verify the checked manifest and component against the archive and reject an output folder inside the input tree before creating it.
 - Application approval checks plugin availability again. A waiting review protects the data it uses. Mistyping an ID consumes the authorization for permanent deletion.
+- Notes returns visitors to sign-in if a restored session has an invalid account ID. The page used to redirect between sign-in and the list of notes.
 - Completed job results survive until their follow-up task finishes. Cancelling a staged first installation also frees its temporary browser upload.
 - On Windows a newly built application package can be signed while the builder still holds its checked copy. The builder closes its writer before returning the package.
 - Managed sites reject paths that overlap private storage. Restored file deletions, package recovery and permanent data deletion check the complete operation before changing data.
