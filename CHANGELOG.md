@@ -18,7 +18,7 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 - A file in the site folder itself that ends in `.rha` is never served. Deeper ones are ordinary downloads.
 - **Administration page.** A page for your browser at `http://127.0.0.1:9080` shows the state of RustHost with live charts, and manages the application, plugins, sources, settings and Tor hosting. It has its own listener and account, answers only on this computer unless you configure a private address with HTTPS and another sign-in, and is never part of the site or Tor. `[admin]` in `settings.toml`, the commands `admin status`, `set-login` and `reset-login`, and a console page belong to it. See [operations](docs/operations.md#administration-page).
 - **Plugins.** Optional native programs, packaged as `.rhp` files, can be installed, updated, configured and called from the command line and the console's new Plugins page, offline or from signed catalogues. Failed updates are undone, and a failing plugin does not affect the site. No official plugin has been released yet. See [operations](docs/operations.md#plugins).
-- **Tor hosting with the optional Arti plugin.** The first start of the dashboard offers to install it, a new Tor page and `tor status` show how it is doing, and `tor install` downloads the newest version from your sources. Nothing is downloaded without a yes. There is no official release of the plugin yet. See [operations](docs/operations.md#tor-hosting).
+- **Tor hosting with the optional Arti plugin.** The first start of the dashboard offers to install it, a new Tor page and `tor status` show how it is doing, and `tor install` selects a compatible stable release from the official source. Use `plugin install` for a custom publisher or offline file. Nothing is downloaded without a yes. There is no official release of the plugin yet. See [operations](docs/operations.md#tor-hosting).
 - **Going back to an older plugin version** with `plugin install <id>@<version> --downgrade`. It shows the risk, needs its own confirmation, and restores version, settings and state if the older version does not start. Updates and dependencies never go back by themselves.
 - **New signing keys need your confirmation**, once for each source and also for the official one. `source change-key` and the Plugins page show the old and the new key. A key that you revoked stays revoked.
 - Downloads of plugins and catalogues can be cancelled.
@@ -51,6 +51,12 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 - Reorganize the source by responsibility and move tests to `tests/unit/`.
 
 ### Fixed
+
+- Managed sites reject paths that overlap private storage. Restored file deletions, package recovery and permanent data deletion check the complete operation before changing data.
+- Installed applications verify the approved package on reload and restart. A handler requires approval even without routes. Retained data requires a matching owner, migrations require database permission and queued tasks honor the current grant.
+- Plugin calls check the approved recipient and operations. Installation checks signed catalogue metadata, platform and protocol before launch. A local-only review stays offline. Damaged plugin state leaves independent administration and applications available.
+- Native starts use a verified package copy. Package builds and signing use exclusive staging and refuse linked or special source entries.
+- A restored account cannot enable remote factory-password access.
 
 - A terminal that nobody reads, for example a paused one, no longer stops the server and its shutdown.
 - RustHost no longer uses a whole CPU core and ignores SIGTERM after its terminal has disappeared. It closes the dashboard and keeps serving.

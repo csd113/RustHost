@@ -7,6 +7,7 @@ mod admin;
 mod apps;
 #[cfg(unix)]
 mod console;
+mod launch;
 mod support;
 mod tor;
 
@@ -967,4 +968,142 @@ fn an_unsigned_package_has_no_claim_to_what_another_left() -> TestResult {
     assert_eq!(scratch.read("data/plugins/thing/state/identity")?, "mine");
     scratch.ok(&["plugin", "remove", "thing"])?;
     refused(&known_copy)
+}
+
+/// Catalogue selection and executable-header checks alone let mutually
+/// inconsistent, validly signed metadata reach an installation probe.
+#[test]
+fn signed_compatibility_claims_must_agree_before_launch() -> TestResult {
+    let host = catalogue_host()?;
+    let scratch = Scratch::new("")?.trusting(&host);
+    let key = scratch.key("publisher.key")?;
+    let id = "trace-compat";
+    let plugin = |version| Package::new(id, version, &["bops"]);
+    scratch.ok(&[
+        "source",
+        "add",
+        &host.url(),
+        "--name",
+        "test",
+        "--key",
+        &key.public,
+        "--yes",
+    ])?;
+    host.publish(&scratch.build(&plugin("0.1.0"))?, 1, &key)?;
+    let check = ["plugin", "check-updates", "--source", "test"];
+    scratch.ok(&check)?;
+    scratch.ok(&["plugin", "install", id, "--yes"])?;
+    let starts = "data/plugins/trace-compat/state/starts";
+    let record = "data/plugins/trace-compat/install.toml";
+    let before = scratch.read(record)?;
+    let launched = scratch.read(starts)?;
+    assert!(launched.contains("0.1.0"));
+    let other = support::target().replacen('-', "-fixture-", 1);
+    let builds = [
+        (
+            "0.2.0",
+            scratch.build(&plugin("0.2.0").protocol(2))?,
+            vec![1],
+        ),
+        ("0.3.0", scratch.build(&plugin("0.3.0"))?, vec![1, 2]),
+        (
+            "0.4.0",
+            scratch.build_for(&plugin("0.4.0"), &other)?,
+            vec![1],
+        ),
+    ];
+    for (serial, (version, file, protocol)) in (2..).zip(builds) {
+        host.publish(&file, serial, &key)?;
+        host.advertise(version, &protocol, &key)?;
+        scratch.ok(&check)?;
+        scratch.refused(
+            &["plugin", "update", id, "--yes"],
+            "is not what the catalogue",
+        )?;
+        assert_eq!(scratch.read(record)?, before);
+        assert_eq!(scratch.read(starts)?, launched);
+    }
+    scratch.ok(&["plugin", "call", "trace-compat.bops"])?;
+    Ok(())
+}
+
+/// Late installation and removal do not change a caller's grant. Use a new
+/// engine for each call so a dispatched call must also start a process.
+#[test]
+fn a_nested_call_keeps_its_approved_recipient() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let author = scratch.key("author.key")?;
+    let stranger = scratch.key("stranger.key")?;
+    let helper = "trace-helper";
+    let caller = Package::new("caller", "0.1.0", &["relay", "convert"])
+        .needs(helper, &["copy", "bops"])
+        .optional();
+    let signed = |package: &Package, key: &Key| -> TestResult {
+        let file = scratch.build(package)?;
+        sign(&file, key)?;
+        scratch.ok(&[
+            "plugin",
+            "install",
+            &file,
+            "--trust-key",
+            &key.public,
+            "--yes",
+            "--reuse-data",
+        ])?;
+        Ok(())
+    };
+    signed(&caller, &author)?;
+    let relay = ["plugin", "call", "caller.relay"];
+    scratch.refused(&relay, "not-installed")?;
+    let starts = "data/plugins/trace-helper/state/starts";
+    let input = format!(
+        "source={}",
+        scratch.write("fixture.txt", "in the right hands")?
+    );
+    let out = scratch.path("out");
+    let convert = [
+        "plugin",
+        "call",
+        "caller.convert",
+        "--input",
+        &input,
+        "--out",
+        &out,
+    ];
+    let denied = || -> TestResult {
+        let before = scratch.read(starts)?;
+        scratch.refused(&relay, "not-approved")?;
+        scratch.refused(&convert, "not-approved")?;
+        assert_eq!(scratch.read(starts)?, before);
+        assert!(!Path::new(&out).join("copy.txt").exists());
+        Ok(())
+    };
+    let receiver = |version| Package::new(helper, version, &["bops", "copy"]);
+    signed(&receiver("0.1.0"), &stranger)?;
+    denied()?;
+    scratch.ok(&["plugin", "remove", helper, "--yes"])?;
+    signed(&receiver("0.1.1"), &author)?;
+    scratch.ok(&relay)?;
+    scratch.ok(&["plugin", "remove", helper, "--yes"])?;
+    signed(&receiver("0.1.2"), &stranger)?;
+    denied()?;
+    // A local installation can use a directly confirmed successor. Merely
+    // registering a source or reviewing the change cannot give that approval.
+    scratch.ok(&[
+        "source",
+        "add",
+        "https://localhost:1/test.json",
+        "--name",
+        "test",
+        "--key",
+        &author.public,
+        "--yes",
+    ])?;
+    let rotate = ["source", "change-key", "test", "--key", &stranger.public];
+    scratch.refused(&rotate, "Add --yes to confirm.")?;
+    denied()?;
+    scratch.ok(&[&rotate[..], &["--yes"]].concat())?;
+    scratch.ok(&convert)?;
+    assert_eq!(scratch.read("out/copy.txt")?, "IN THE RIGHT HANDS");
+    Ok(())
 }

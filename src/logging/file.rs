@@ -187,10 +187,16 @@ impl RotatingFile {
 
 /// Append only, and readable only by the owner.
 pub(super) fn open_private(path: &Path) -> io::Result<File> {
+    crate::storage::files::check_private_file(path)?;
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
     options.open(path)
 }
 

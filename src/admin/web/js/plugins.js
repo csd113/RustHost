@@ -193,7 +193,7 @@ class Row {
         h("details", { class: "plain" }, h("summary", {}, `What's new in ${plugin.update}`), h("p", { class: "notes" }, offer?.notes || "The publisher wrote no release notes.")),
       ],
       buttons(
-        plugin.update && button(`Review update to ${plugin.update}`, () => get(plugin.update), "primary", plugin.name),
+        plugin.update && button(`Download ${plugin.update} for review`, () => get(plugin.update), "primary", plugin.name),
         plugin.enabled && button("Restart", () => this.restart(), null, plugin.name),
         button("Remove", () => this.remove(), "danger", plugin.name)),
       facts([
@@ -211,12 +211,12 @@ class Row {
         ])),
       (details.dependencies.length > 0 || details.dependents.length > 0) && h("details", { class: "plain" }, h("summary", {}, "Plugins it works with"),
         list([
-          ...details.dependencies.map((need) => point(`Needs ${need.id} ${need.requirement}, ${need.required ? "required" : "optional"}`, `${need.state}. ${quoted(need.reason)}`)),
+          ...details.dependencies.map((need) => point(`Needs ${need.id} ${need.requirement}, ${need.required ? "required" : "optional"}`, `${need.state}. ${need.publisher ? `Publisher for calls ${need.publisher}. ` : ""}${quoted(need.reason)}`)),
           ...details.dependents.map((other) => point(`Used by ${other.id}`, `${other.required ? "Required" : "Optional"}, ${other.enabled ? "on" : "off"}`)),
         ])),
       others.length > 0 && h("details", { class: "plain" }, h("summary", {}, "Install another version"),
         h("p", { class: "quiet" }, "An older version may lack fixes, and may not read the state that a newer one wrote."),
-        h("div", { class: "with-unit field" }, pick, button("Review", () => get(pick.value), null, `another version of ${plugin.name}`))),
+        h("div", { class: "with-unit field" }, pick, button("Download and review", () => get(pick.value), null, `another version of ${plugin.name}`))),
     ].flat();
   }
 
@@ -367,7 +367,7 @@ function drawInstalled(reading) {
     age(reading, 60) && h("p", { class: "quiet" }, age(reading, 60)),
     found.length > 0 && [h("h3", {}, "Found in the plugins folder"), h("div", { class: "panel" }, found.map((file) => simpleRow(
       file.id ? `${file.id} ${file.version}` : file.name, file.problem ?? `${file.name}, ${isThere(file) ? "this version is installed" : "not installed"}`,
-      file.id && !isThere(file) && button("Review and install", () => install(activity, "prepare-found", { name: file.name }), null, file.id))))],
+      file.id && !isThere(file) && button("Review offline", () => install(activity, "prepare-found", { name: file.name }), null, file.id))))],
     kept.length > 0 && [h("h3", {}, "Data of removed plugins"), h("div", { class: "panel" }, kept.map((id) => simpleRow(
       id, "Settings, secrets or state are kept for a later installation",
       button("Delete data", () => activity.only(async () => {
@@ -392,7 +392,7 @@ function drawAvailable() {
   const problems = sources.sources.filter((source) => source.checked && source.problem);
   byId("last-check").textContent = checks.length
     ? `Last check: ${date(Math.min(...checks))}. The list below is from then.`
-    : "Never checked. RustHost asks the sources only when you press this.";
+    : "Never checked. Check for plugin updates to download the catalogues.";
   draw(byId("available"), [available, problems], () => {
     if (!available.length) {
       return h("p", { class: "quiet" }, "No list of plugins has been downloaded yet. Check for plugin updates to get one, or install a file below.");
@@ -412,7 +412,7 @@ function drawAvailable() {
             h("p", {}, "Signed with ", h("code", {}, offer.publisher)))),
         h("div", { class: "row-side" },
           offer.installed && h("span", { class: "quiet" }, isCurrent ? "Installed" : `Installed: ${offer.installed}`),
-          offer.version && !isCurrent && button("Review and install", get, null, `${offer.name} from ${offer.source}`),
+          offer.version && !isCurrent && button("Download and review", get, null, `${offer.name} from ${offer.source}`),
           !offer.version && state("", "Not for this computer"))));
     });
   });
@@ -437,29 +437,34 @@ async function checkUpdates() {
 
 // Files
 
-async function installFile(file) {
-  if (!file.name.toLowerCase().endsWith(".rhp")) {
-    activity.show("error", "Choose a RustHost plugin package. Its name ends in .rhp.");
+async function installFiles(files) {
+  if (files.length > 4 || files.some((file) => !file.name.toLowerCase().endsWith(".rhp"))) {
+    activity.show("error", "Choose up to four .rhp files together. For larger sets, use plugin install on the command line.");
     return;
   }
-  activity.progress("Receiving the file", { fraction: 0 });
+  const ids = [];
   try {
-    const id = await upload(file, (fraction) => activity.progress("Receiving the file", { fraction }));
-    await proceed(activity, "prepare-upload", { upload: id });
+    for (const file of files) {
+      const title = files.length === 1 ? "Receiving the file" : `Receiving file ${ids.length + 1} of ${files.length}`;
+      activity.progress(title, { fraction: 0 });
+      ids.push(await upload(file, (fraction) => activity.progress(title, { fraction })));
+    }
+    const [first, ...additional_uploads] = ids;
+    await proceed(activity, "prepare-upload", { upload: first, additional_uploads });
   } catch (error) {
     activity.clear();
     if (error.code !== "signed-out") activity.show("error", error.message);
   }
 }
 
-const takeFile = (file) => file && activity.only(() => installFile(file));
+const takeFiles = (files) => files.length && activity.only(() => installFiles(files));
 
 function setUpFiles() {
   const drop = byId("plugin-drop");
   const input = byId("plugin-file");
   byId("plugin-choose").addEventListener("click", () => input.click());
   input.addEventListener("change", () => {
-    takeFile(input.files[0]);
+    takeFiles(Array.from(input.files));
     input.value = "";
   });
   const over = (isOver) => (event) => {
@@ -470,7 +475,7 @@ function setUpFiles() {
   drop.addEventListener("dragleave", over(false));
   drop.addEventListener("drop", (event) => {
     over(false)(event);
-    takeFile(event.dataTransfer.files[0]);
+    takeFiles(Array.from(event.dataTransfer.files));
   });
   // A file dropped beside the field must not replace the page.
   for (const type of ["dragover", "drop"]) document.addEventListener(type, (event) => event.preventDefault());

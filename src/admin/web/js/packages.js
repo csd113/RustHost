@@ -23,6 +23,7 @@ const discard = (plan) => run("discard-app", { plan }).catch(() => {});
 export async function review(shown, { plan, permissions, publisher }, approved) {
   const boxes = new Map();
   const item = plan.package;
+  const digest = item?.digest ?? plan.installed?.digest;
   // What was not allowed before stays off until somebody allows it.
   const before = !item && approved?.id === plan.id ? new Set([...approved.capabilities, ...approved.plugins]) : null;
   const choice = (name, { required, declined }, text, sub) => {
@@ -41,9 +42,9 @@ export async function review(shown, { plan, permissions, publisher }, approved) 
     item?.from && h("p", {}, h("strong", {}, `From ${item.from} to ${plan.version}`)),
     plan.description && h("p", {}, quoted(plan.description)),
     h("p", { class: "quiet" }, `${plan.id}. ${plan.license ? `License: ${plan.license}. ` : ""}`,
-      item ? `${bytes(item.size)} on disk. ${publisher ? `The package is ${item.trust}.` : ""}` : "It is unpacked in the site folder, and nobody signed it."),
+      item ? `${bytes(item.size)} on disk. ${publisher ? `The package is ${item.trust}.` : ""}` : plan.installed ? (publisher ? "Installed from a signed package." : "Installed from an unsigned package.") : "It is unpacked in the site folder, and nobody signed it."),
     publisher && h("p", { class: "quiet" }, "Signed with ", h("code", {}, publisher)),
-    item && h("p", { class: "quiet" }, "Package digest ", h("code", {}, item.digest)),
+    digest && h("p", { class: "quiet" }, "Package digest ", h("code", {}, digest)),
 
     section("New permissions", item?.added ?? []),
     section("No longer there", item?.removed ?? []),

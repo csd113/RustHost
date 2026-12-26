@@ -18,7 +18,9 @@ pub struct InstanceLock {
 /// # Errors
 /// Fails if the lock file cannot be created or locked.
 pub fn acquire(data_dir: &Path) -> io::Result<Option<InstanceLock>> {
+    files::check_dir(&layout::runtime_root(data_dir))?;
     files::create_dir_all(&layout::runtime_root(data_dir))?;
+    files::check_private_file(&layout::instance_lock(data_dir))?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

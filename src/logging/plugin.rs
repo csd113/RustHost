@@ -22,6 +22,7 @@ impl PluginLog {
     pub fn open(path: &Path) -> Self {
         let open = || {
             if let Some(folder) = path.parent() {
+                files::check_dirs(folder, 3)?;
                 files::create_dir_all(folder)?;
                 restrict_to_owner(folder)?;
             }

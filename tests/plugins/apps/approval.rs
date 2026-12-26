@@ -62,7 +62,7 @@ fn refusal(result: TestResult) -> TestResult<String> {
 #[test]
 fn only_its_removal_ends_an_installed_package() -> TestResult {
     let scratch = empty_site()?;
-    let instance = Instance::start(&scratch)?;
+    let mut instance = Instance::start(&scratch)?;
     scratch.ok(&install("install", &pages(&scratch, "pages", "1.0.0")?))?;
     let is_as_before = || -> TestResult {
         assert_eq!(instance.get("/")?, "page pages 1.0.0");
@@ -82,15 +82,42 @@ fn only_its_removal_ends_an_installed_package() -> TestResult {
         assert!(refused.contains("app remove pages"), "{refused}");
         is_as_before()?;
     }
-    // Without a readable record, its own list of files says what it was.
+    // Neither a damaged record nor a partial restore can reclassify the
+    // installed package as an unpacked site for approval or cancellation.
     let record = "data/runtime/app/deployment.toml";
     let good = scratch.read(record)?;
-    scratch.write(record, "damaged")?;
-    let publish_files = true;
-    assert!(operator.ask(Request::CancelApp { publish_files }).is_err());
+    for changed in ["damaged", "state = \"active\"", "state = \"requested\""] {
+        scratch.write(record, changed)?;
+        let publish_files = true;
+        assert!(
+            operator.ask(Request::CancelApp { publish_files }).is_err(),
+            "{changed}"
+        );
+        assert!(preview(&operator).is_err(), "{changed}");
+        is_as_before()?;
+        assert_eq!(scratch.read(record)?, changed);
+    }
+    fs::remove_file(scratch.path(record))?;
+    assert!(preview(&operator).is_err());
     is_as_before()?;
+    drop(operator);
+    instance.stop()?;
+    scratch.write(record, "state = \"requested\"")?;
+    let instance = Instance::start(&scratch)?;
+    let operator = Operator::new(&scratch)?;
+    assert!(preview(&operator).is_err());
+    assert!(
+        operator
+            .ask(Request::CancelApp {
+                publish_files: true
+            })
+            .is_err()
+    );
+    assert!(instance.get("/assets/private.txt").is_err());
     scratch.write(record, &good)?;
+    operator.ask(Request::ReloadApp)?;
     assert_eq!(state(&scratch)?, ("active".to_owned(), "1.0.0".to_owned()));
+    assert_eq!(instance.get("/")?, "page pages 1.0.0");
     Ok(())
 }
 
@@ -241,4 +268,272 @@ fn a_version_without_a_handler_needs_the_same_schema() -> TestResult {
     // It is still there for a version that uses it.
     scratch.ok(&install("downgrade", &notes(&scratch, "0.1.0", &[])?))?;
     has_content(&scratch, &mut ann)
+}
+
+/// The guest requests this asset after startup. A stored path must not
+/// bypass the package check, even before the next explicit reload.
+fn check_private_asset(scratch: &Scratch, visitor: &mut Visitor) -> TestResult {
+    let file = "data/site/assets/page.html";
+    let original = scratch.read(file)?;
+    assert_eq!(visitor.get("/")?.status, 200);
+    scratch.write(file, "substituted page")?;
+    let response = visitor.get("/")?;
+    assert_ne!(response.status, 200);
+    assert!(!response.body.contains("substituted page"));
+    scratch.write(file, &original)?;
+    assert_eq!(visitor.get("/")?.status, 200);
+    Ok(())
+}
+
+/// A valid signed install must not lend its identity to a different live
+/// folder. Staging checks alone cannot catch edits after activation.
+#[test]
+#[ignore = "needs both applications, built for wasm32-wasip2"]
+fn installed_code_remains_bound_to_the_reviewed_package() -> TestResult {
+    let scratch = empty_site()?;
+    let package = notes(&scratch, "0.1.0", &[])?;
+    let publisher = scratch.key("publisher.key")?;
+    crate::support::sign(&package, &publisher)?;
+    let mut instance = Instance::start(&scratch)?;
+    scratch.ok(&[
+        "app",
+        "install",
+        &package,
+        "--trust-key",
+        &publisher.public,
+        "--yes",
+    ])?;
+    let mut visitor = Visitor::new(&scratch);
+    let mut operator = Operator::new(&scratch)?;
+    check_private_asset(&scratch, &mut visitor)?;
+    scratch.write("data/site/public/style.css", "local style")?;
+    operator.ask(Request::ReloadApp)?;
+    assert_eq!(instance.get("/style.css")?, "local style");
+    let manifest = scratch.read("data/site/app.toml")?;
+    let changed = manifest.replace("schema = 1", "schema = 2");
+    let module = fs::read(super::test_app("probe")?)?;
+    let site = |name: &str| scratch.path(&format!("data/site/{name}"));
+    let original = fs::read(site("handlers/app.wasm"))?;
+    let sums = scratch.read("data/site/package.sums")?;
+    let sha = rusthost_package::container::sums::sha256;
+    let other = sums.replace(&sha(&original), &sha(&module));
+    assert_ne!(sums, other);
+    let tests = [
+        ("handlers/app.wasm", module),
+        ("migrations/0001_init.sql", b"SELECT 1;".to_vec()),
+        ("assets/page.html", b"substituted page".to_vec()),
+        (
+            "app.toml",
+            manifest
+                .replace("id = \"notes\"", "id = \"other\"")
+                .into_bytes(),
+        ),
+        ("app.toml", manifest.replace("0.1.0", "0.1.1").into_bytes()),
+        ("app.toml", changed.into_bytes()),
+        ("package.sums", other.into_bytes()),
+        ("package.sums.minisig", b"unverified".to_vec()),
+    ];
+    for (name, replacement) in tests {
+        let pending = preview(&operator)?;
+        let path = site(name);
+        let before = fs::read(&path)?;
+        let migration = site("migrations/0002_added.sql");
+        let adds_sql = replacement != before && replacement.windows(10).any(|s| s == b"schema = 2");
+        if adds_sql {
+            fs::write(&migration, "CREATE TABLE unreviewed (id INTEGER);")?;
+        }
+        fs::write(&path, &replacement)?;
+        assert!(approve(&operator, &pending.plan).is_err(), "{name}");
+        assert!(operator.ask(Request::ReloadApp).is_err(), "{name}");
+        drop(operator);
+        instance.stop()?;
+        instance = Instance::start(&scratch)?;
+        operator = Operator::new(&scratch)?;
+        scratch.wait_for_text(&["app", "status"], "Problem")?;
+        assert!(preview(&operator).is_err(), "{name}");
+        assert!(
+            operator
+                .ask(Request::CancelApp {
+                    publish_files: true
+                })
+                .is_err()
+        );
+        assert_eq!(applied(&scratch)?, 1);
+        for url in ["/", "/app.toml", "/handlers/app.wasm", "/style.css"] {
+            assert_eq!(visitor.get(url)?.status, 503, "{url}");
+        }
+        assert_eq!(fs::read(&path)?, replacement);
+        fs::write(&path, before)?;
+        if adds_sql {
+            fs::remove_file(migration)?;
+        }
+        operator.ask(Request::ReloadApp)?;
+        assert_eq!(instance.get("/style.css")?, "local style");
+    }
+    let reviewed = preview(&operator)?;
+    let installed = reviewed.installed.ok_or("missing reviewed package")?;
+    assert_eq!(installed.publisher, Some(publisher.public.parse()?));
+    assert_eq!(installed.digest, sha(sums.as_bytes()));
+    approve(&operator, &reviewed.plan)?;
+    assert_eq!(applied(&scratch)?, 1);
+    assert_eq!(instance.get("/style.css")?, "local style");
+
+    // Resuming the very same signed bytes needs only the deployment record.
+    // Admitting a new signed build still needs the revocation state.
+    drop(operator);
+    instance.stop()?;
+    let update = notes(&scratch, "0.1.1", &[])?;
+    crate::support::sign(&update, &publisher)?;
+    check_signed_replacement(&scratch, &package, &update)
+}
+
+fn check_signed_replacement(scratch: &Scratch, package: &str, update: &str) -> TestResult {
+    scratch.write("data/runtime/plugins/sources.toml", "damaged")?;
+    let mut instance = Instance::start(scratch)?;
+    scratch.wait_for_text(&["app", "status"], "active")?;
+    assert_eq!(instance.get("/style.css")?, "local style");
+    scratch.refused(&install("update", update), "sources.toml")?;
+    assert_eq!(instance.get("/style.css")?, "local style");
+    instance.stop()?;
+
+    // After repairing the source state, this publisher may replace the
+    // restored package in either direction, preserving the operator's edit.
+    fs::remove_file(scratch.path("data/runtime/plugins/sources.toml"))?;
+    let instance = Instance::start(scratch)?;
+    scratch.ok(&install("update", update))?;
+    assert_eq!(
+        versions(scratch)?,
+        ("0.1.1".to_owned(), "0.1.1".to_owned(), 1)
+    );
+    let aside = names(&scratch.path("data/runtime/app/removed"))?;
+    let aside = aside.first().ok_or("missing saved public edit")?;
+    let kept = format!("data/runtime/app/removed/{aside}/public/style.css");
+    assert_eq!(scratch.read(&kept)?, "local style");
+    scratch.ok(&install("downgrade", package))?;
+    assert_eq!(
+        versions(scratch)?,
+        ("0.1.0".to_owned(), "0.1.0".to_owned(), 1)
+    );
+    assert_eq!(scratch.read(&kept)?, "local style");
+    assert_ne!(instance.get("/style.css")?, "local style");
+    assert_eq!(Visitor::new(scratch).get("/")?.status, 200);
+    Ok(())
+}
+
+/// A plan must not authorize previously undisclosed retained data. The
+/// ordinary reinstall test leaves owner.toml intact throughout the review.
+#[test]
+fn a_waiting_package_cannot_adopt_unverified_data() -> TestResult {
+    const OWNER: &str = "data/app-data/asking/owner.toml";
+    const TITLE: &str = "data/app-data/asking/settings.toml";
+    const VALID: &str = "id = \"asking\"\nversion = \"1.0.0\"\n";
+    let scratch = empty_site()?;
+    let instance = Instance::start(&scratch)?;
+    let operator = Operator::new(&scratch)?;
+    scratch.write("asking/schemas/settings.json", SCHEMA)?;
+    let package = asking(&scratch, "settings = \"schemas/settings.json\"\n")?;
+    let plan = operator.prepare_app(&package, "install")?;
+    assert!(!preview(&operator)?.keeps_data);
+    // A different installation turns up after the preview.
+    scratch.write(OWNER, VALID)?;
+    scratch.write(TITLE, "[settings]\ntitle = \"retained\"\n")?;
+    let settings = scratch.read(TITLE)?;
+    let secret = "data/app-data/asking/secrets.toml";
+    scratch.write(secret, "token = \"stored\"\n")?;
+    let protected = scratch.read(secret)?;
+    let marker = "data/app-data/asking/files/keep";
+    scratch.write(marker, "saved")?;
+    assert!(operator.ask(Request::AppSettings).is_err());
+    assert!(approve(&operator, &plan).is_err());
+    let other = scratch.key("other.key")?;
+    let signed = format!("{VALID}publisher = \"{}\"\n", other.public);
+    let wrong = VALID.replace("asking", "another");
+    for owner in [None, Some("damaged"), Some(&wrong), Some(&signed)] {
+        if let Some(text) = owner {
+            scratch.write(OWNER, text)?;
+        } else {
+            fs::remove_file(scratch.path(OWNER))?;
+        }
+        assert!(operator.prepare_app(&package, "install").is_err());
+        assert!(operator.ask(Request::AppSettings).is_err());
+        assert_eq!(
+            fs::read_to_string(scratch.path(OWNER)).ok().as_deref(),
+            owner
+        );
+        assert_eq!(scratch.read(TITLE)?, settings);
+        assert_eq!(scratch.read(secret)?, protected);
+    }
+    fs::remove_file(scratch.path(OWNER))?;
+    fs::create_dir(scratch.path(OWNER))?;
+    assert!(operator.prepare_app(&package, "install").is_err());
+    fs::remove_dir(scratch.path(OWNER))?;
+    scratch.write(OWNER, VALID)?;
+    let plan = operator.prepare_app(&package, "install")?;
+    let shown = preview(&operator)?;
+    assert!(shown.keeps_data);
+    assert!(
+        shown
+            .package
+            .ok_or("no package")?
+            .warnings
+            .iter()
+            .any(|w| w.contains("earlier installation"))
+    );
+    scratch.write(OWNER, &signed)?;
+    assert!(operator.ask(Request::AppSettings).is_err());
+    assert!(
+        operator
+            .ask(Request::SetAppSecret {
+                name: "token".into(),
+                value: None
+            })
+            .is_err()
+    );
+    assert!(approve(&operator, &plan).is_err());
+    assert_eq!(scratch.read(OWNER)?, signed);
+    assert_eq!(scratch.read(TITLE)?, settings);
+    assert_eq!(scratch.read(secret)?, protected);
+    scratch.write(OWNER, VALID)?;
+    let plan = operator.prepare_app(&package, "install")?;
+    approve(&operator, &plan)?;
+    assert_eq!(instance.get("/")?, "it runs");
+    assert_eq!(scratch.read(marker)?, "saved");
+    Ok(())
+}
+
+/// A malformed key must never compare equal to an unsigned installation,
+/// or be treated as absent when the dependency is signed.
+#[test]
+fn a_malformed_publisher_never_means_unsigned() -> TestResult {
+    let scratch = empty_site()?;
+    let _instance = Instance::start(&scratch)?;
+    install_thing(&scratch)?;
+    let manifest = format!(
+        "{}\n{}publisher = \"wrong\"\n",
+        super::MINIMAL,
+        needs("thing", true)
+    );
+    scratch.write("data/site/app.toml", &manifest)?;
+    let command = ["app", "approve", "--yes"];
+    scratch.refused(&command, "public key")?;
+    let key = scratch.key("fixture.key")?;
+    scratch.ok(&["plugin", "remove", "thing", "--yes"])?;
+    let signed = scratch.build(&Package::new("thing", "0.1.1", &["bops"]))?;
+    crate::support::sign(&signed, &key)?;
+    scratch.ok(&[
+        "plugin",
+        "install",
+        &signed,
+        "--trust-key",
+        &key.public,
+        "--yes",
+        "--reuse-data",
+    ])?;
+    scratch.refused(&command, "public key")?;
+    scratch.write(
+        "data/site/app.toml",
+        &manifest.replace("wrong", &key.public),
+    )?;
+    scratch.ok(&command)?;
+    Ok(())
 }

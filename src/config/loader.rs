@@ -67,7 +67,8 @@ pub fn load(path: &Path) -> Result<Config> {
 /// # Errors
 /// Fails as [`load`] does.
 pub fn load_with_origins(path: &Path) -> Result<(Config, Origins)> {
-    let raw = std::fs::read_to_string(path)
+    let raw = crate::storage::files::open_regular(path, true)
+        .and_then(|(file, _)| std::io::read_to_string(file))
         .map_err(|e| AppError::ConfigLoad(format!("Cannot read {}: {e}", path.display())))?;
 
     let config: Config = toml::from_str(&raw)
@@ -155,8 +156,8 @@ fn validate_server(cfg: &Config, errors: &mut Vec<String>) {
 }
 
 fn validate_site(cfg: &Config, errors: &mut Vec<String>) {
-    if cfg.site.directory.is_empty() {
-        errors.push("[site] directory must not be empty".into());
+    if !crate::storage::managed::site_name(&cfg.site.directory) {
+        errors.push("[site] directory must be one non-reserved directory name".into());
     }
     if cfg.site.index_file.is_empty() {
         errors.push("[site] index_file must not be empty".into());
@@ -164,20 +165,6 @@ fn validate_site(cfg: &Config, errors: &mut Vec<String>) {
         || Path::new(&cfg.site.index_file).file_name() != Some(cfg.site.index_file.as_ref())
     {
         errors.push("[site] index_file must be a filename only, not a path".into());
-    }
-
-    {
-        let dir_path = Path::new(&cfg.site.directory);
-        check_relative("[site] directory", &cfg.site.directory, errors);
-        // Allow at most one Normal component (simple directory name only).
-        if dir_path
-            .components()
-            .filter(|c| matches!(c, std::path::Component::Normal(_)))
-            .count()
-            > 1
-        {
-            errors.push("[site] directory must be a directory name only, not a path".into());
-        }
     }
 
     if let Some(error_404) = &cfg.site.error_404 {

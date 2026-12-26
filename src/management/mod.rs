@@ -243,7 +243,15 @@ struct Phase {
     fraction: Option<f64>,
 }
 
-type Opened = Option<Result<Arc<Manager>>>;
+/// The application host and scheduler remain available when plugin trust or
+/// storage cannot be opened. Only the plugin manager requires both.
+struct Services {
+    engine: Arc<Engine>,
+    app: Arc<Host>,
+    plugins: Result<Arc<Manager>>,
+}
+
+type Opened = Option<Result<Arc<Services>>>;
 
 /// A handle to the service. Cheap to clone.
 #[derive(Clone)]
@@ -255,7 +263,7 @@ pub struct Management {
 
 impl Management {
     /// The manager, once the installed packages have been checked.
-    async fn manager(&self) -> Result<Arc<Manager>> {
+    async fn manager(&self) -> Result<Arc<Services>> {
         let mut manager = self.manager.clone();
         let opened = manager.wait_for(Option::is_some).await;
         opened
@@ -361,6 +369,13 @@ const fn affects_app(request: &Request) -> bool {
         request,
         Request::Commit(_)
             | Request::Enable(_)
+            | Request::Restart(_)
+            | Request::RemoveSource(_)
+            | Request::ChangeSourceKey {
+                name: _,
+                old: _,
+                key: _
+            }
             | Request::Disable {
                 id: _,
                 confirmed: _
@@ -383,7 +398,7 @@ const fn affects_app(request: &Request) -> bool {
 }
 
 async fn handle(
-    manager: &Arc<Manager>,
+    manager: &Arc<Services>,
     request: Request,
     progress: ProgressSink,
     cancel: CancellationToken,
@@ -398,7 +413,7 @@ async fn handle(
 
 /// What concerns the application, and [`answer`] for everything else.
 async fn handle_app(
-    manager: &Arc<Manager>,
+    manager: &Arc<Services>,
     request: Request,
     progress: ProgressSink,
     cancel: CancellationToken,
@@ -443,7 +458,15 @@ async fn handle_app(
         } => app.change_settings(changes, check_only).await.map(done),
         Request::SetAppSecret { name, value } => app.set_secret(name, value).await.map(done),
         Request::App => blocking(move || Ok(host.view())).await.map(Response::App),
-        request => answer(manager, request, progress, cancel).await,
+        request => {
+            answer(
+                manager.plugins.as_ref().map_err(Clone::clone)?,
+                request,
+                progress,
+                cancel,
+            )
+            .await
+        }
     }
 }
 
@@ -619,10 +642,15 @@ impl Running {
     }
 }
 
-async fn open(environment: Environment, gate: Gate) -> Result<Arc<Manager>> {
+async fn open(environment: Environment, gate: Gate) -> Result<Arc<Services>> {
     let engine = spawn_blocking(move || Engine::open(environment))
         .await
         .map_err(failed("Loading the plugins failed"))??;
-    let app = Host::new(Arc::clone(&engine), gate);
-    Ok(Manager::new(engine, Arc::new(app)))
+    let app = Arc::new(Host::new(Arc::clone(&engine), gate));
+    let plugins = Manager::new(Arc::clone(&engine), Arc::clone(&app));
+    Ok(Arc::new(Services {
+        engine,
+        app,
+        plugins,
+    }))
 }

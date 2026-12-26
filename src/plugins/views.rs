@@ -50,6 +50,7 @@ pub struct DependencyView {
     pub id: PackageId,
     /// The plugin that needs it.
     pub by: PackageId,
+    pub publisher: Option<PublisherKey>,
     pub requirement: String,
     pub required: bool,
     pub reason: String,

@@ -186,7 +186,7 @@ function offer() {
   }
   return h("div", { class: "inner" },
     h("p", {}, h("strong", {}, "Install Arti plugin to enable Tor hosting (recommended)")),
-    h("p", { class: "quiet" }, "Your site gets a .onion address as well, without a public server or domain. The plugin is a separate program with its own updates. Nothing is downloaded before you ask for it, and you see what it may do before you decide. Without a network, install its file under Plugins."),
+    h("p", { class: "quiet" }, "Your site gets a .onion address as well, without a public server or domain. The plugin is a separate program with its own updates. Download and review checks the official source for the latest compatible stable version. You decide whether to install it. Skip stays offline. Use Plugins to install a file or choose a custom source."),
     h("div", { class: "buttons" }, start, button("Skip", () => skip(true))));
 }
 

@@ -29,7 +29,6 @@ use crate::{
         failure::{CONFLICT, CallError, NOT_FOUND, Result, code, failed, refuse},
         jobs::JobState,
     },
-    storage,
 };
 
 type Answer<T> = Result<T, types::Error>;
@@ -400,7 +399,7 @@ impl Call {
                     file_name: upload.file_name,
                     media_type: upload.media,
                     size: upload.file.size(),
-                    file: upload.file.id.clone(),
+                    file: upload.file.id().to_owned(),
                 };
                 self.uploads.insert(file.file.clone(), upload.file);
                 file
@@ -752,18 +751,16 @@ impl sessions::Host for Call {
 impl assets::Host for Call {
     async fn read(&mut self, path: String) -> Answer<Vec<u8>> {
         self.wait(async |call| {
-            let file = call
-                .app()?
-                .folder
-                .asset(&path)
-                .ok_or_else(|| refuse(NOT_FOUND, format!("there is no assets/{path}")))?;
+            let app = Arc::clone(call.app()?);
             let unreadable = "The asset could not be read";
             tokio::task::spawn_blocking(move || {
-                storage::files::read_bounded(&file, MAX_ASSET_BYTES)
+                app.folder
+                    .read_asset(&path, MAX_ASSET_BYTES)
+                    .map_err(failed(unreadable))?
+                    .ok_or_else(|| refuse(NOT_FOUND, format!("there is no assets/{path}")))
             })
             .await
             .map_err(failed(unreadable))?
-            .map_err(failed(unreadable))
         })
         .await
     }

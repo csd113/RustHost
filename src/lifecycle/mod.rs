@@ -61,7 +61,6 @@ pub async fn run(args: CliArgs) -> Result<()> {
         let (launch, lock) = managed_launch(&args)?;
         (launch, Some(lock))
     };
-    crate::storage::files::create_dir_all(&crate::storage::layout::runtime_root(&launch.data_dir))?;
     logging::init(&launch.config.logging, &launch.data_dir)?;
     let Signals { stop, reload } = signals;
     instance::serve_until(launch, stop, reload).await
@@ -75,6 +74,16 @@ fn managed_launch(args: &CliArgs) -> Result<(Launch, InstanceLock)> {
             settings_path.display()
         ))
     })?;
+    // Refuse overlaps before even the instance lock or placeholder can be written.
+    let initial = if exists {
+        config::loader::load(&settings_path)?
+    } else {
+        Config::default()
+    };
+    crate::storage::managed::site(&data_dir, &initial, &settings_path)?;
+    let setup = (!exists)
+        .then(|| first_run::detect_install_kind(&data_dir))
+        .transpose()?;
     let lock = instance_lock::acquire(&data_dir)?.ok_or_else(|| {
         AppError::ConfigLoad(format!(
             "RustHost is already running with the data directory {}",
@@ -82,10 +91,11 @@ fn managed_launch(args: &CliArgs) -> Result<(Launch, InstanceLock)> {
         ))
     })?;
     let has_tor = crate::plugins::tor::is_known(&data_dir);
-    if !exists {
-        first_run::set_up(&data_dir, &settings_path, args.headless)?;
+    if let Some(kind) = setup {
+        first_run::set_up(&data_dir, &settings_path, args.headless, kind)?;
     }
     let (mut config, mut origins) = config::loader::load_with_origins(&settings_path)?;
+    crate::storage::managed::site(&data_dir, &config, &settings_path)?;
     if args.headless {
         config.console.interactive = false;
         origins.set_by_command_line("console.interactive");

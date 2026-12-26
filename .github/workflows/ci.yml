@@ -1,4 +1,5 @@
 name: CI
+run-name: CI · ${{ github.event_name }} · ${{ github.ref }} @ ${{ github.sha }}${{ inputs.skip_macos && ' · hosted Mac skipped' || '' }}
 
 # Validate each candidate once: on its pull request, then on main after merging.
 # Development branches run only on request:
@@ -48,7 +49,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v6.0.1
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
       - name: Check that compiler pins agree
         run: |
           pin=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
@@ -79,7 +82,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v6.0.1
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
@@ -94,10 +99,18 @@ jobs:
             cargo build --locked --release --target wasm32-wasip2 \
               --manifest-path "$app/Cargo.toml" --target-dir target/apps
           done
-      - name: Run applications end to end
-        run: &apps >-
-          cargo test --locked --workspace --all-features --test plugins --
-          --ignored apps::
+      - name: Run Wasm guests end to end
+        run: &apps |
+          set -euo pipefail
+          cargo test --locked --workspace --all-features --test plugins -- --ignored apps:: --color never |
+            tee "$RUNNER_TEMP/guest-tests.txt"
+          passed=$(sed -nE 's/^test result: ok\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;.*/\1/p' "$RUNNER_TEMP/guest-tests.txt")
+          if ! [[ $passed =~ ^[1-9][0-9]*$ ]]; then
+            echo "Expected one successful, nonempty Wasm guest suite" >&2
+            exit 1
+          fi
+          printf 'Wasm guest suite (notes and probe) passed %s tests on %s %s at %s.\n' \
+            "$passed" "$RUNNER_OS" "$RUNNER_ARCH" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   platform:
     name: Platform smoke (${{ matrix.name }})
@@ -112,7 +125,9 @@ jobs:
           - name: windows-x86_64
             runner: windows-latest
     steps:
-      - uses: actions/checkout@v6.0.1
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
@@ -125,11 +140,11 @@ jobs:
       - name: Run the native binary
         run: .github/scripts/smoke.sh target/debug/rusthost-engine
       # Processes, private sockets and file replacement differ by platform.
-      - name: Run plugins end to end
-        run: &plugins cargo test --locked --workspace --all-features --test packages --test plugins
+      - name: Run package and plugin tests
+        run: &plugins cargo test --locked --workspace --all-features --test applications --test packages --test plugins
       - name: Build the applications for the tests
         run: *guests
-      - name: Run applications end to end
+      - name: Run Wasm guests end to end
         run: *apps
 
   # One hosted Mac covers both architectures. Apple Silicon is linted, built and
@@ -141,7 +156,9 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v6.0.1
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
       - name: Confirm an Apple Silicon runner
         run: |
           sw_vers
@@ -162,9 +179,13 @@ jobs:
         run: |
           .github/scripts/check-macho.sh target/debug/rusthost-engine arm64
           .github/scripts/smoke.sh target/debug/rusthost-engine
-      - name: Run plugins end to end
+      - name: Run package and plugin tests
         run: *plugins
       - name: Cross-compile for Intel
         run: cargo build --locked --all-features --target x86_64-apple-darwin
       - name: Inspect the Intel binary (not executed)
         run: .github/scripts/check-macho.sh target/x86_64-apple-darwin/debug/rusthost-engine x86_64
+      - name: Identify the scope of this Mac run
+        run: |
+          printf 'Native package and plugin tests on %s %s at %s. Wasm guests are omitted here. Intel was cross-compiled and inspected only.\n' \
+            "$RUNNER_OS" "$RUNNER_ARCH" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

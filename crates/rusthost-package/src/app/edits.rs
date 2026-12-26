@@ -107,7 +107,7 @@ fn read_sums(root: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn digest_of(path: &Path) -> io::Result<String> {
+pub(super) fn digest_of(path: &Path) -> io::Result<String> {
     let mut hash = Hashing::new(io::sink());
     io::copy(&mut File::open(path)?, &mut hash)?;
     Ok(hash.finish().1)

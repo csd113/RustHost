@@ -7,6 +7,7 @@
 //! Files outside `incoming/` are never deleted without being asked for.
 
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -34,6 +35,30 @@ const INCOMING: &str = "incoming";
 pub const UNKNOWN_MEDIA: &str = "application/octet-stream";
 const MAX_MEDIA_BYTES: usize = 100;
 
+/// Only the exact names generated here may cross from a request, directory
+/// entry or restored SQLite row into either of the two file locations.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct FileId(String);
+
+impl FileId {
+    fn new() -> io::Result<Self> {
+        Ok(Self(format!("f_{}", random_name(16)?)))
+    }
+
+    fn parse(text: String) -> io::Result<Self> {
+        if text.strip_prefix("f_").is_some_and(|hex| {
+            hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }) {
+            Ok(Self(text))
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid stored file ID",
+            ))
+        }
+    }
+}
+
 pub struct FileStore {
     folder: PathBuf,
     max_bytes: u64,
@@ -52,7 +77,7 @@ pub struct Stored {
 /// A file that is deleted when this is dropped, unless it was kept.
 pub struct NewFile {
     store: Arc<FileStore>,
-    pub id: String,
+    id: FileId,
     pub media: String,
     size: u64,
     is_kept: AtomicBool,
@@ -73,30 +98,9 @@ impl FileStore {
             used: AtomicU64::new(0),
             folder,
         };
-        let recover = || -> io::Result<()> {
-            for folder in [store.folder.clone(), store.folder.join(INCOMING)] {
-                files::create_dir_all(&folder)?;
-                restrict_to_owner(&folder)?;
-            }
-            store.forget_deleted(link)?;
-            for entry in fs::read_dir(store.folder.join(INCOMING))? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let is_stored = match name.to_str() {
-                    Some(id) => find(link, id).map_err(io::Error::other)?.is_some(),
-                    None => false,
-                };
-                if is_stored {
-                    fs::rename(entry.path(), store.folder.join(name))?;
-                } else if entry.file_type()?.is_file() {
-                    fs::remove_file(entry.path())?;
-                }
-            }
-            #[cfg(unix)]
-            files::sync_parent(&store.folder.join(INCOMING))?;
-            Ok(())
-        };
-        recover().map_err(failed("The stored files could not be prepared"))?;
+        store
+            .recover(link)
+            .map_err(failed("The stored files could not be prepared"))?;
         let used: i64 = link
             .connection
             .query_row(
@@ -111,34 +115,103 @@ impl FileStore {
         Ok(Arc::new(store))
     }
 
-    /// Finish deletions that were recorded.
-    fn forget_deleted(&self, link: &Link) -> io::Result<()> {
-        let list = || -> rusqlite::Result<Vec<String>> {
-            link.connection
-                .prepare("SELECT id FROM _rusthost_files WHERE deleted = 1")?
-                .query_map((), |row| row.get(0))?
-                .collect()
-        };
-        for id in list().map_err(io::Error::other)? {
+    fn check_parents(&self) -> io::Result<()> {
+        // app-data/, the app directory, files/ and incoming/.
+        files::check_dirs(&self.folder.join(INCOMING), 4)
+    }
+
+    fn recover(&self, link: &Link) -> io::Result<()> {
+        self.check_parents()?;
+        let incoming = self.folder.join(INCOMING);
+        let mut deleted = BTreeSet::new();
+        let mut statement = link
+            .connection
+            .prepare("SELECT id, deleted FROM _rusthost_files WHERE deleted <> 0")
+            .map_err(io::Error::other)?;
+        let rows = statement
+            .query_map((), |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)))
+            .map_err(io::Error::other)?;
+        for row in rows {
+            let (name, flag) = row.map_err(io::Error::other)?;
+            if flag != 1 {
+                return Err(io::Error::other("invalid stored file deletion flag"));
+            }
+            let id = FileId::parse(name)?;
+            self.check_places(&id)?;
+            deleted.insert(id);
+        }
+        drop(statement);
+
+        // Preflight incoming files too. A bad destination must not be
+        // discovered after an unrelated deletion has already been applied.
+        let mut pending = Vec::new();
+        if files::check_dir(&incoming)? {
+            for entry in fs::read_dir(&incoming)? {
+                let name = entry?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_name| io::Error::other("invalid incoming filename"))?;
+                let id = FileId::parse(name)?;
+                if !deleted.contains(&id) {
+                    self.check_places(&id)?;
+                    let kept = find(link, &id).map_err(io::Error::other)?.is_some();
+                    pending.push((id, kept));
+                }
+            }
+        }
+
+        for folder in [&self.folder, &incoming] {
+            files::create_dir_all(folder)?;
+            restrict_to_owner(folder)?;
+        }
+        for id in deleted {
             self.erase(link, &id)?;
         }
+        for (id, kept) in pending {
+            let [stored, source] = self.check_places(&id)?;
+            if kept {
+                fs::rename(source, stored)?;
+            } else {
+                files::remove(&source)?;
+            }
+        }
+        #[cfg(unix)]
+        files::sync_parent(&incoming)?;
         Ok(())
     }
 
     /// Delete the content first: a row without a file can be finished later, a
     /// file without a row would stay for ever.
-    fn erase(&self, link: &Link, id: &str) -> io::Result<()> {
-        for path in self.places(id) {
+    fn erase(&self, link: &Link, id: &FileId) -> io::Result<()> {
+        for path in self.check_places(id)? {
             files::remove(&path)?;
         }
         link.connection
-            .execute("DELETE FROM _rusthost_files WHERE id = ?1", [id])
+            .execute(
+                "DELETE FROM _rusthost_files WHERE id = ?1 AND deleted = 1",
+                [&id.0],
+            )
             .map(drop)
             .map_err(io::Error::other)
     }
 
-    fn places(&self, id: &str) -> [PathBuf; 2] {
-        [self.folder.join(id), self.folder.join(INCOMING).join(id)]
+    fn places(&self, id: &FileId) -> [PathBuf; 2] {
+        [
+            self.folder.join(&id.0),
+            self.folder.join(INCOMING).join(&id.0),
+        ]
+    }
+
+    fn check_places(&self, id: &FileId) -> io::Result<[PathBuf; 2]> {
+        self.check_parents()?;
+        let paths = self.places(id);
+        let [stored, incoming] = &paths;
+        files::reject_special(stored)?;
+        files::reject_special(incoming)?;
+        if incoming.try_exists()? && stored.try_exists()? {
+            return Err(io::Error::other("both copies of a stored file are present"));
+        }
+        Ok(paths)
     }
 
     fn reserve(&self, bytes: u64) -> Result<()> {
@@ -169,10 +242,12 @@ impl FileStore {
     }
 
     fn new_file(self: &Arc<Self>, media: &str) -> Result<NewFile> {
-        let name = random_name(16).map_err(failed("A file could not be named"))?;
+        let id = FileId::new().map_err(failed("A file could not be named"))?;
+        self.check_places(&id)
+            .map_err(failed("Invalid file store"))?;
         Ok(NewFile {
             store: Arc::clone(self),
-            id: format!("f_{name}"),
+            id,
             media: clean_media(media),
             size: 0,
             is_kept: AtomicBool::new(false),
@@ -215,9 +290,12 @@ impl FileStore {
 
     /// The path of a stored file, for reading.
     pub fn locate(&self, id: &str) -> io::Result<PathBuf> {
-        let [stored, incoming] = self.places(id);
+        let id = FileId::parse(id.to_owned())?;
+        self.check_parents()?;
+        let [stored, incoming] = self.places(&id);
         // It may move from one place to the other between two looks.
         for path in [&stored, &incoming, &stored] {
+            files::reject_special(path)?;
             if path.try_exists()? {
                 return Ok(path.clone());
             }
@@ -231,12 +309,12 @@ impl FileStore {
         cancel: &CancellationToken,
         id: &str,
     ) -> Result<Stored> {
-        let id = id.to_owned();
+        let id = FileId::parse(id.to_owned()).map_err(|_error| no_file(id))?;
         database
             .read(cancel, move |link| {
                 find(link, &id)
                     .map_err(|error| link.explain(&error))?
-                    .ok_or_else(|| no_file(&id))
+                    .ok_or_else(|| no_file(&id.0))
             })
             .await
     }
@@ -247,16 +325,20 @@ impl FileStore {
         cancel: &CancellationToken,
         id: &str,
     ) -> Result<()> {
-        let (store, id) = (Arc::clone(self), id.to_owned());
+        let store = Arc::clone(self);
+        let id = FileId::parse(id.to_owned()).map_err(|_error| no_file(id))?;
         database
             .write(cancel, move |link| {
                 let found = find(link, &id)
                     .map_err(|error| link.explain(&error))?
-                    .ok_or_else(|| no_file(&id))?;
+                    .ok_or_else(|| no_file(&id.0))?;
+                store
+                    .check_places(&id)
+                    .map_err(failed("Invalid file store"))?;
                 link.connection
                     .execute(
                         "UPDATE _rusthost_files SET deleted = 1 WHERE id = ?1",
-                        [&id],
+                        [&id.0],
                     )
                     .map_err(|error| link.explain(&error))?;
                 store.release(found.size);
@@ -276,18 +358,11 @@ pub fn no_file(id: &str) -> crate::plugins::failure::CallError {
     refuse(NOT_FOUND, format!("there is no file {shown}"))
 }
 
-fn find(link: &Link, id: &str) -> rusqlite::Result<Option<Stored>> {
-    // It becomes the name of a file, so nothing else may ever pass.
-    let is_id = id
-        .strip_prefix("f_")
-        .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-    if !is_id {
-        return Ok(None);
-    }
+fn find(link: &Link, id: &FileId) -> rusqlite::Result<Option<Stored>> {
     link.connection
         .query_row(
             "SELECT id, size, media FROM _rusthost_files WHERE id = ?1 AND deleted = 0",
-            [id],
+            [&id.0],
             |row| {
                 Ok(Stored {
                     id: row.get(0)?,
@@ -300,12 +375,16 @@ fn find(link: &Link, id: &str) -> rusqlite::Result<Option<Stored>> {
 }
 
 impl NewFile {
+    pub fn id(&self) -> &str {
+        &self.id.0
+    }
+
     pub const fn size(&self) -> u64 {
         self.size
     }
 
     fn incoming(&self) -> PathBuf {
-        self.store.folder.join(INCOMING).join(&self.id)
+        self.store.folder.join(INCOMING).join(self.id())
     }
 
     pub fn is_kept(&self) -> bool {
@@ -331,7 +410,7 @@ impl NewFile {
             .execute(
                 "INSERT OR IGNORE INTO _rusthost_files (id, size, media, created) \
                  VALUES (?1, ?2, ?3, unixepoch())",
-                (&self.id, size, &self.media),
+                (self.id(), size, &self.media),
             )
             .map(drop)
             .map_err(|error| link.explain(&error))
@@ -340,8 +419,12 @@ impl NewFile {
     /// Its row is committed, so it stays.
     pub fn committed(&self) {
         self.is_kept.store(true, Ordering::SeqCst);
-        let target = self.store.folder.join(&self.id);
-        if let Err(error) = fs::rename(self.incoming(), target) {
+        let target = self.store.folder.join(self.id());
+        if let Err(error) = self
+            .store
+            .check_places(&self.id)
+            .and_then(|_| fs::rename(self.incoming(), target))
+        {
             log::warn!("A stored file will be moved at the next start: {error}");
         }
     }
@@ -353,7 +436,11 @@ impl Drop for NewFile {
             return;
         }
         self.store.release(self.size);
-        match fs::remove_file(self.incoming()) {
+        match self
+            .store
+            .check_parents()
+            .and_then(|()| fs::remove_file(self.incoming()))
+        {
             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                 log::warn!("A temporary file will be deleted at the next start: {error}");
             }

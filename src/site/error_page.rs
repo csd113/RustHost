@@ -29,7 +29,9 @@ impl fmt::Display for ErrorPageProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Missing => f.write_str("the file does not exist"),
-            Self::OutsideSite => f.write_str("it resolves outside the site directory"),
+            Self::OutsideSite => {
+                f.write_str("it resolves outside the public site or to a dropped package")
+            }
             Self::NotAFile => f.write_str("it is not a regular file"),
             Self::TooLarge(bytes) => {
                 write!(f, "it is {bytes} bytes and the limit is {MAX_BYTES}")
@@ -62,7 +64,7 @@ pub fn load(
     status: StatusCode,
 ) -> Result<CustomErrorPage, ErrorPageProblem> {
     let resolved = root.join(relative).canonicalize()?;
-    if !resolved.starts_with(root) {
+    if !super::is_public_path(&resolved, root) {
         return Err(ErrorPageProblem::OutsideSite);
     }
     let metadata = resolved.metadata()?;

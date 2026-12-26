@@ -9,22 +9,30 @@ use std::{
 };
 
 use futures::future::{BoxFuture, join_all};
-use rusthost_package::{id::PackageId, manifest::HostCapability};
+use rusthost_package::{
+    id::PackageId,
+    manifest::{CallerKind, HostCapability},
+};
 use rusthost_plugin::protocol::StreamAccess;
 use tokio::{
     task::JoinSet,
     time::{Instant, sleep},
 };
 
+use tokio_util::sync::CancellationToken;
+
 use super::{
-    calls::PluginHost,
+    calls::{PluginHost, cancelled},
     endpoint::{Endpoint, LocalStream, admit, is_authorized, is_passing},
     failure::{CallError, Result, code, failed, refuse},
+    generation::{self, Generation},
+    grant::PluginGrant,
+    install::blocking,
     jobs::Jobs,
     monitor::Monitor,
     plugin::{Activation, Plugin, PluginState, lock},
     process::{Launch, Process},
-    resolve::{describe_cycle, find_cycle},
+    resolve::check_graph,
     scheduler::Scheduler,
     service,
     sources::Sources,
@@ -33,7 +41,7 @@ use super::{
 use crate::{
     config::{Config, package::SettingsFile},
     logging::PluginLog,
-    storage::layout,
+    storage::{files, layout},
 };
 
 /// How long running calls may finish when their plugin is stopped, before they
@@ -74,7 +82,9 @@ pub struct Environment {
 pub struct Engine {
     pub environment: Environment,
     pub store: Store,
-    pub sources: Mutex<Sources>,
+    /// Trust may still be readable when only the native plugin store failed.
+    pub sources: Result<Arc<Mutex<Sources>>>,
+    available: Result<()>,
     pub scheduler: Arc<Scheduler>,
     pub jobs: Jobs,
     /// Calls between plugins open in the whole instance.
@@ -96,18 +106,23 @@ impl Engine {
         let data_dir = &environment.data_dir;
         let config = &environment.config;
         let cache = layout::plugin_cache(data_dir);
-        // Leftovers of a crash. Nothing in these folders is worth keeping.
-        for folder in [
-            layout::jobs(data_dir),
-            cache.join("staging"),
-            cache.join("run"),
-        ] {
-            remove_dir(&folder).map_err(failed("Temporary plugin files could not be deleted"))?;
-        }
-        let store = Store::open(layout::plugins(data_dir), config.packages.plugin_limits())
-            .map_err(failed("The plugins folder could not be prepared"))?;
+        let sources = files::check_dirs(&cache, 2)
+            .map_err(failed("The plugin cache is not a directory"))
+            .and_then(|()| Sources::load(cache.clone()))
+            .map(|sources| Arc::new(Mutex::new(sources)));
+        let store = Store::new(layout::plugins(data_dir), config.packages.plugin_limits());
+        let records = sources.as_ref().map_err(Clone::clone).and_then(|_| {
+            generation::discard(&cache.join("run"))
+                .map_err(failed("The last plugin run could not be cleared"))?;
+            for folder in [layout::jobs(data_dir), cache.join("staging")] {
+                remove_dir(&folder)
+                    .map_err(failed("Temporary plugin files could not be deleted"))?;
+            }
+            store.records()
+        });
         let engine = Arc::new(Self {
-            sources: Mutex::new(Sources::load(cache)?),
+            available: records.as_ref().map(|_| ()).map_err(Clone::clone),
+            sources,
             scheduler: Scheduler::new(&config.plugins),
             jobs: Jobs::default(),
             nested_open: Arc::new(AtomicU32::new(0)),
@@ -116,15 +131,23 @@ impl Engine {
             store,
             environment,
         });
-        for record in engine.store.records()? {
-            engine.load(record);
+        match records {
+            Ok(records) => {
+                for record in records {
+                    engine.load(record);
+                }
+            }
+            Err(error) => log::error!("Plugins are unavailable: {}", error.message),
         }
         Ok(engine)
     }
 
     /// Load the files of a record into a new, stopped activation. Blocking.
     pub fn load(&self, record: Record) -> Entry {
-        let plugin = if record.installed {
+        let saved = self.store.check_record(&record.id, Some(&record));
+        let plugin = if let Err(error) = saved {
+            Err(error)
+        } else if record.installed {
             self.store
                 .recover(&record)
                 .and_then(|()| self.activate(&record))
@@ -152,11 +175,27 @@ impl Engine {
     pub fn activate(&self, record: &Record) -> Result<Arc<Plugin>> {
         let id = &record.id;
         let package = self.store.open_package(id)?;
-        if package.manifest.id != *id || package.digest() != record.digest {
+        super::platform::check(&package.manifest)?;
+        if package.manifest.id != *id
+            || package.manifest.version != record.version
+            || package.digest() != record.digest
+        {
             return Err(refuse(
                 code::INCOMPATIBLE,
                 "the package is not the one that was installed",
             ));
+        }
+        match &record.publisher {
+            Some(key) => package
+                .verify_signature(key)
+                .map_err(|problem| refuse(super::failure::NOT_TRUSTED, problem.to_string()))?,
+            None if package.is_signed() || record.source.is_some() => {
+                return Err(refuse(
+                    super::failure::NOT_TRUSTED,
+                    "the recorded publisher is missing",
+                ));
+            }
+            None => {}
         }
         let settings = self.store.settings(id)?.unwrap_or_default();
         let secrets = self.store.secrets(id)?;
@@ -164,7 +203,9 @@ impl Engine {
         Ok(Plugin::new(Activation {
             values: settings.effective(&package, &secrets),
             approved: record.approved.clone(),
-            package_dir: self.store.package_dir(id),
+            publisher: record.publisher.clone(),
+            source: record.source.clone(),
+            generation: Generation::new(self.store.package_dir(id), &package)?,
             state_dir: self.store.state_dir(id),
             log: Arc::new(PluginLog::open(&layout::plugin_log(
                 &self.environment.data_dir,
@@ -203,8 +244,22 @@ impl Engine {
             .remove(id);
     }
 
+    pub fn available(&self) -> Result<()> {
+        self.available.clone()
+    }
+
+    pub fn sources(&self) -> Result<std::sync::MutexGuard<'_, Sources>> {
+        Ok(lock(self.sources.as_ref().map_err(Clone::clone)?))
+    }
+
     /// The entry of an installed plugin.
     pub fn installed(&self, id: &PackageId) -> Result<Entry> {
+        self.available().map_err(|error| {
+            refuse(
+                code::UNAVAILABLE,
+                format!("{id} is unavailable: {}", error.message),
+            )
+        })?;
         self.entry(id)
             .filter(|entry| entry.record.installed)
             .ok_or_else(|| not_installed(id))
@@ -221,11 +276,93 @@ impl Engine {
         Ok(plugin)
     }
 
+    /// A call may have waited for a slot since the operator approved it.
+    /// A replacement with the same ID must not inherit queued work.
+    pub(super) fn check_current(&self, plugin: &Arc<Plugin>) -> Result<()> {
+        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        let current = entries.get(&plugin.id).is_some_and(|entry| {
+            entry.record.installed
+                && entry.record.enabled
+                && entry
+                    .plugin
+                    .as_ref()
+                    .is_ok_and(|active| Arc::ptr_eq(active, plugin))
+        });
+        drop(entries);
+        if !current || plugin.retiring.is_cancelled() {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                format!("{} is stopping or has been replaced", plugin.id),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Keep exactly the validated activations, including indirect requirements.
+    /// Requests then need only a health check, without reading settings or
+    /// repeating the graph walk for every visitor.
+    pub(crate) fn app_requirements(
+        &self,
+        roots: &[(&PackageId, &PluginGrant)],
+    ) -> Result<Vec<Arc<Plugin>>> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.available()?;
+        let entries = self.entries();
+        let mut dependencies = Vec::new();
+        let installed = |id: &PackageId| {
+            let entry = entries
+                .get(id)
+                .filter(|entry| entry.record.installed)
+                .ok_or_else(|| not_installed(id))?;
+            if !entry.record.enabled {
+                return Err(refuse(code::DISABLED, format!("{id} is disabled")));
+            }
+            entry.plugin.as_ref().map_err(Clone::clone)
+        };
+        for &(id, grant) in roots {
+            self.check_recipient(grant, installed(id)?, CallerKind::App)?;
+        }
+        check_graph(roots.iter().map(|(id, _)| *id), |id| {
+            let plugin = installed(id)?;
+            self.check_settings(plugin)?;
+            dependencies.push(Arc::clone(plugin));
+            self.required_children(plugin, &entries)
+        })?;
+        Ok(dependencies)
+    }
+
     /// Whether settings and required dependencies let this plugin run.
     ///
     /// # Errors
     /// Names what the operator has to do.
     pub fn check_ready(&self, plugin: &Plugin) -> Result<()> {
+        self.check_settings(plugin)?;
+        if !plugin
+            .package
+            .manifest
+            .plugins
+            .iter()
+            .any(|need| need.required)
+        {
+            return Ok(());
+        }
+        let entries = self.entries();
+        check_graph([&plugin.id], |id| {
+            let parent = if *id == plugin.id {
+                plugin
+            } else {
+                let entry = entries.get(id).ok_or_else(|| not_installed(id))?;
+                let found = entry.plugin.as_ref().map_err(Clone::clone)?;
+                self.check_settings(found)?;
+                found
+            };
+            self.required_children(parent, &entries)
+        })
+    }
+
+    fn check_settings(&self, plugin: &Plugin) -> Result<()> {
         let settings = self.settings(plugin)?;
         let problems = settings.problems(&plugin.package, &self.store.secrets(&plugin.id)?);
         if !problems.is_empty() {
@@ -238,7 +375,7 @@ impl Engine {
                 format!("settings of {}: {}", plugin.id, problems.join("; ")),
             ));
         }
-        self.check_dependencies(plugin)
+        Ok(())
     }
 
     /// Settings as saved, or none if there is no file.
@@ -246,57 +383,44 @@ impl Engine {
         Ok(self.store.settings(&plugin.id)?.unwrap_or_default())
     }
 
-    fn check_dependencies(&self, plugin: &Plugin) -> Result<()> {
-        let entries = self.entries();
-        let graph: BTreeMap<PackageId, Vec<PackageId>> = entries
-            .values()
-            .filter_map(|entry| {
-                let plugin = entry.plugin.as_ref().ok()?;
-                let needs = plugin.package.manifest.plugins.iter();
-                Some((
-                    plugin.id.clone(),
-                    needs.map(|need| need.id.clone()).collect(),
-                ))
-            })
-            .collect();
-        if let Some(cycle) = find_cycle(&graph).filter(|cycle| cycle.contains(&plugin.id)) {
-            return Err(refuse(super::failure::DEPENDENCY, describe_cycle(&cycle)));
+    fn required_children<'a>(
+        &self,
+        plugin: &'a Plugin,
+        entries: &BTreeMap<PackageId, Entry>,
+    ) -> Result<Vec<&'a PackageId>> {
+        let mut children = Vec::new();
+        for need in plugin
+            .package
+            .manifest
+            .plugins
+            .iter()
+            .filter(|need| need.required)
+        {
+            let found = entries.get(&need.id).filter(|entry| entry.record.installed);
+            let problem = match found {
+                None => "is not installed",
+                Some(entry) if !entry.record.enabled => "is disabled",
+                Some(entry) => match &entry.plugin {
+                    Err(_) => "cannot be used",
+                    Ok(found) if !need.version.matches(&found.package.manifest.version) => {
+                        "has another version"
+                    }
+                    Ok(found) => {
+                        self.check_dependency(plugin, need, found)?;
+                        children.push(&need.id);
+                        continue;
+                    }
+                },
+            };
+            return Err(CallError::retryable(
+                code::UNAVAILABLE,
+                format!(
+                    "{} needs {} {}, which {problem}",
+                    plugin.id, need.id, need.version
+                ),
+            ));
         }
-        // Without a cycle this ends.
-        let mut waiting = vec![plugin];
-        while let Some(plugin) = waiting.pop() {
-            for need in plugin
-                .package
-                .manifest
-                .plugins
-                .iter()
-                .filter(|need| need.required)
-            {
-                let found = entries.get(&need.id).filter(|entry| entry.record.installed);
-                let problem = match found {
-                    None => "is not installed",
-                    Some(entry) if !entry.record.enabled => "is disabled",
-                    Some(entry) => match &entry.plugin {
-                        Err(_) => "cannot be used",
-                        Ok(found) if !need.version.matches(&found.package.manifest.version) => {
-                            "has another version"
-                        }
-                        Ok(found) => {
-                            waiting.push(found);
-                            continue;
-                        }
-                    },
-                };
-                return Err(CallError::retryable(
-                    code::UNAVAILABLE,
-                    format!(
-                        "{} needs {} {}, which {problem}",
-                        plugin.id, need.id, need.version
-                    ),
-                ));
-            }
-        }
-        Ok(())
+        Ok(children)
     }
 
     /// State as shown to the operator, and why.
@@ -345,6 +469,9 @@ impl Engine {
     pub fn start_service(self: &Arc<Self>, plugin: &Arc<Plugin>) {
         let ready = self.check_ready(plugin);
         let mut service = lock(&plugin.service);
+        if plugin.retiring.is_cancelled() {
+            return;
+        }
         match ready {
             Err(error) => log::warn!("Plugin {} was not started: {}", plugin.id, error.message),
             Ok(()) if service.is_none() => *service = Some(service::spawn(self, plugin)),
@@ -378,6 +505,7 @@ impl Engine {
     }
 
     async fn stop_within(&self, plugin: &Plugin, drain: Duration) {
+        plugin.retiring.cancel();
         self.scheduler.close(&plugin.id);
         if !plugin.is_persistent() || plugin.current.borrow().is_some() {
             plugin.set_state(PluginState::Stopping, None);
@@ -396,6 +524,10 @@ impl Engine {
                 log::error!("The supervisor of plugin {} failed", plugin.id);
             }
         }
+        // A cancelled async start can still have a blocking copy in flight.
+        // Do not let the manager move the installation until it has left.
+        let launches = plugin.launches.write().await;
+        drop(launches);
         plugin.stop_processes(STOP_GRACE).await;
         plugin.set_state(PluginState::Idle, None);
     }
@@ -412,7 +544,77 @@ impl Engine {
     }
 
     /// Start one process of a plugin and hand it its streams.
-    pub async fn start_process(self: &Arc<Self>, plugin: &Arc<Plugin>) -> Result<Arc<Process>> {
+    pub async fn start_process(
+        self: &Arc<Self>,
+        plugin: &Arc<Plugin>,
+        cancel: &CancellationToken,
+    ) -> Result<Arc<Process>> {
+        self.check_current(plugin)?;
+        self.check_ready(plugin)?;
+        let record = self.installed(&plugin.id)?.record;
+        let started = self.launch(plugin, cancel, Some(record)).await;
+        // A required on-demand dependency has no supervisor to report a
+        // failed launch. Keep the application closed until a successful start.
+        if !plugin.is_persistent() && !plugin.retiring.is_cancelled() {
+            match &started {
+                Ok(_) => plugin.set_state(PluginState::Idle, None),
+                Err(error) if error.code != code::CANCELLED => {
+                    plugin.set_state(PluginState::Unusable, Some(error.message.clone()));
+                }
+                Err(_) => {}
+            }
+        }
+        started
+    }
+
+    /// Before the record is installed, the manager holds its change lock
+    /// through this probe and any rollback. Use the same verified launch.
+    pub(super) async fn probe(self: &Arc<Self>, plugin: &Arc<Plugin>) -> Result<Arc<Process>> {
+        self.launch(plugin, &plugin.retiring, None).await
+    }
+
+    async fn launch(
+        self: &Arc<Self>,
+        plugin: &Arc<Plugin>,
+        cancel: &CancellationToken,
+        expected: Option<Record>,
+    ) -> Result<Arc<Process>> {
+        let guard = Arc::clone(&plugin.launches).read_owned().await;
+        let check = || {
+            if cancel.is_cancelled() {
+                Err(cancelled())
+            } else if plugin.retiring.is_cancelled() {
+                Err(refuse(code::UNAVAILABLE, "the plugin is stopping"))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let run = layout::plugin_cache(&self.environment.data_dir).join("run");
+        let owner = Arc::clone(plugin);
+        let store = self.store.clone();
+        let prepare = blocking(move || {
+            if let Some(record) = &expected {
+                store.check_record(&owner.id, Some(record))?;
+            }
+            let image = owner
+                .generation
+                .image(&run, &owner.package, store.limits())?;
+            Ok((guard, image))
+        });
+        let (guard, image) = tokio::select! {
+            result = prepare => result?,
+            () = cancel.cancelled() => return Err(cancelled()),
+        };
+        check()?;
+        files::check_dirs(&plugin.state_dir, 3)
+            .map_err(failed("Invalid plugin state directory"))?;
+        if !files::check_dir(&plugin.state_dir).map_err(failed("Invalid plugin state directory"))? {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                "the plugin state directory is missing",
+            ));
+        }
         let mut hello = plugin.hello();
         let wanted = plugin.approved.host.contains(&HostCapability::SiteIngress);
         let endpoint = match &self.environment.ingress {
@@ -431,14 +633,19 @@ impl Engine {
             }
             _ => None,
         };
-        let process = Process::start(Launch {
-            executable: plugin.executable(),
-            hello,
-            log: Arc::clone(&plugin.log),
-            host: Arc::new(PluginHost::new(self, plugin)),
-        })
+        let process = Process::start(
+            Launch {
+                executable: image.program()?,
+                hello,
+                log: Arc::clone(&plugin.log),
+                host: Arc::new(PluginHost::new(self, plugin)),
+            },
+            cancel,
+            || image.check_program(),
+        )
         .await?;
         plugin.remember(&process);
+        drop(guard);
         if let Some((endpoint, ingress)) = endpoint {
             let process = Arc::clone(&process);
             tokio::spawn(async move {

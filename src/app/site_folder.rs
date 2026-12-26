@@ -44,6 +44,14 @@ pub fn is_package(name: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
 }
 
+/// A portable leaf name, for both the original drop and any restored journal.
+pub fn drop_name(name: &str) -> bool {
+    is_package(name)
+        && Path::new(name).file_name() == Some(name.as_ref())
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+}
+
 /// Package files directly in the folder.
 pub fn packages(root: &Path) -> io::Result<Vec<String>> {
     let mut found = Vec::new();
@@ -156,9 +164,92 @@ impl Places<'_> {
         self.runtime.join("imported").join(&dropped.kept_as)
     }
 
+    pub fn drop_location(&self, dropped: &Dropped) -> io::Result<PathBuf> {
+        let old = self.rollback().join(OLD);
+        let original = if exists(&old)? { &old } else { self.site };
+        let source = self.imported(dropped);
+        let destination = original.join(&dropped.name);
+        files::check_private_file(&source)?;
+        files::check_private_file(&destination)?;
+        match (exists(&source)?, exists(&destination)?) {
+            (true, false) => Ok(source),
+            (false, true) => Ok(destination),
+            _ => Err(io::Error::other("ambiguous dropped package in the journal")),
+        }
+    }
+
+    fn check_folders(&self) -> io::Result<()> {
+        for path in [
+            self.runtime.to_owned(),
+            self.rollback(),
+            self.rollback().join(OLD),
+            self.rollback().join(DISPLACED),
+            self.runtime.join("imported"),
+            self.runtime.join("removed"),
+            self.site.to_owned(),
+        ] {
+            files::check_dir(&path)?;
+        }
+        Ok(())
+    }
+
+    /// Check both ends of every possible move *before* undo restores any
+    /// database or owner. A crash can leave either end of a rename present.
+    /// Returns whether a site swap has been reached, which requires any
+    /// database snapshot to have finished first.
+    pub fn preflight(&self, step: &SiteStep, new: &OldCode, committed: bool) -> io::Result<bool> {
+        self.check_folders()?;
+        let old = self.rollback().join(OLD);
+        let displaced = self.rollback().join(DISPLACED);
+        let has_old = exists(&old)?;
+        if has_old {
+            step.original.verify(&old)?;
+        } else if !committed {
+            // Without this check, a missing rollback copy can turn a new
+            // application into a static folder with all its private files.
+            step.original.verify(self.site)?;
+        }
+        if committed {
+            if exists(&displaced)? {
+                return Err(io::Error::other("unexpected discarded site after commit"));
+            }
+            return Ok(true);
+        }
+        for folder in [Some(displaced.as_path()), has_old.then_some(self.site)]
+            .into_iter()
+            .flatten()
+        {
+            if exists(folder)? {
+                let edits = changes(folder, new)?;
+                vacant(&self.runtime.join("removed"), &step.aside, edits.as_deref())?;
+            }
+        }
+        Ok(has_old || exists(&displaced)?)
+    }
+
+    pub fn check_rollback(&self, has_site: bool, has_snapshot: bool) -> io::Result<()> {
+        for entry in fs::read_dir(self.rollback())? {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(io::Error::other("unexpected file in the rollback folder"));
+            };
+            let expected = name == super::record::RECEIPT
+                || (has_site && matches!(name, OLD | DISPLACED))
+                || (has_snapshot && super::database::snapshot::is_snapshot(name));
+            if !expected {
+                return Err(io::Error::other("unexpected file in the rollback folder"));
+            }
+        }
+        Ok(())
+    }
+
     /// Put `new` in the place of `site/`, which moves into the rollback folder.
     pub fn replace(&self, new: &Path, step: &SiteStep) -> io::Result<()> {
+        step.original.verify(self.site)?;
+        files::check_dir(&self.rollback())?;
         if let Some(dropped) = &step.dropped {
+            files::check_dir(&self.runtime.join("imported"))?;
+            files::check_private_file(&self.site.join(&dropped.name))?;
             let imported = self.imported(dropped);
             if let Some(folder) = imported.parent() {
                 files::create_dir_all(folder)?;
@@ -308,6 +399,9 @@ fn is_free(root: &Path, path: &Path) -> io::Result<bool> {
         match fs::symlink_metadata(&place) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(error) => return Err(error),
+            Ok(found) if files::is_link(&found) => {
+                return Err(io::Error::other("a set-aside path is a link"));
+            }
             Ok(found) if found.is_dir() && parts.peek().is_some() => {}
             Ok(_) => return Ok(false),
         }
@@ -343,6 +437,12 @@ pub fn create_placeholder(folder: &Path) -> io::Result<()> {
 
 /// Rename, and make it last.
 fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    if exists(to)? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "a move would replace existing data",
+        ));
+    }
     move_entry(from, to)?;
     #[cfg(unix)]
     {

@@ -9,6 +9,7 @@ use crate::platform::windows_identity::current_windows_identity;
 #[cfg(unix)]
 pub fn restrict_to_owner(directory: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
+    super::files::check_dir(directory)?;
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
 }
 
@@ -18,6 +19,7 @@ pub fn restrict_to_owner(directory: &Path) -> std::io::Result<()> {
 /// `USERDOMAIN` environment variables and is validated before use.
 #[cfg(windows)]
 pub fn restrict_to_owner(directory: &Path) -> std::io::Result<()> {
+    super::files::check_dir(directory)?;
     let (userdomain, username) = current_windows_identity()?;
     // One argument, no shell: names with spaces need no quoting here.
     let grant = format!("{userdomain}\\{username}:(OI)(CI)F");

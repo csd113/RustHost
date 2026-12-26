@@ -1,8 +1,10 @@
 //! The container shared by `.rhp` and `.rha`: a strict ZIP archive whose
 //! `package.sums` covers every file.
 
-mod path;
+pub(crate) mod path;
+pub(crate) mod stage;
 pub mod sums;
+pub(crate) mod tree;
 pub(crate) mod work;
 pub(crate) mod writer;
 mod zip_rules;
@@ -21,6 +23,7 @@ use crate::{
     units::format_size,
 };
 use sums::{Hashing, SIGNATURE, SUMS, Sums};
+use tree::{Kind, Tree};
 use work::Watched;
 pub use work::Work;
 use zip_rules::Entry;
@@ -82,14 +85,34 @@ impl Contents {
     /// # Errors
     /// Returns the violated rules, or an I/O error.
     pub fn open(path: &Path, limits: &ContainerLimits) -> Result<Self, Error> {
-        let (source, files) = if fs::symlink_metadata(path)?.is_dir() {
-            (
+        if fs::symlink_metadata(path)?.is_dir() {
+            Self::from_parts(
                 Source::Folder(path.to_owned()),
                 folder_files(path, limits, |_| false)?,
             )
         } else {
-            open_archive(path, limits)?
-        };
+            Self::archive(tree::open_regular(path)?, limits)
+        }
+    }
+
+    /// Scan the handle already selected by the caller. Staging, signing and
+    /// catalogue generation never have to look up the source name again.
+    pub(crate) fn archive(file: File, limits: &ContainerLimits) -> Result<Self, Error> {
+        let (source, files) = open_archive(file, limits)?;
+        Self::from_parts(source, files)
+    }
+
+    pub(crate) const fn is_archive(&self) -> bool {
+        matches!(
+            self.source,
+            Source::Archive {
+                file: _,
+                entries: _
+            }
+        )
+    }
+
+    fn from_parts(source: Source, files: BTreeMap<String, u64>) -> Result<Self, Error> {
         check_tree(&files)?;
         let mut contents = Self {
             source,
@@ -186,7 +209,8 @@ impl Contents {
                 .map_or_else(|| Ok(Vec::new()), |entry| entry.head(file, max)),
             Source::Folder(folder) => {
                 let mut head = Vec::new();
-                File::open(folder.join(name))?
+                Tree::open(folder)?
+                    .file(Path::new(name))?
                     .take(max)
                     .read_to_end(&mut head)
                     .map(|_count| head)
@@ -301,7 +325,9 @@ impl Contents {
                 .map_or(Ok(()), |entry| entry.copy(file, &mut output)),
             Source::Folder(folder) => {
                 let size = self.files.get(name).copied().unwrap_or_default();
-                let mut file = File::open(folder.join(name))?.take(size.saturating_add(1));
+                let mut file = Tree::open(folder)?
+                    .file(Path::new(name))?
+                    .take(size.saturating_add(1));
                 io::copy(&mut file, &mut output).and_then(|copied| {
                     if copied == size {
                         Ok(())
@@ -350,10 +376,9 @@ fn private_file(path: &Path) -> io::Result<File> {
 }
 
 fn open_archive(
-    path: &Path,
+    mut file: File,
     limits: &ContainerLimits,
 ) -> Result<(Source, BTreeMap<String, u64>), Error> {
-    let mut file = File::open(path)?;
     let length = file.metadata()?.len();
     if length > limits.compressed {
         return Err(Problems::one(
@@ -416,6 +441,17 @@ fn check_expanded(
     }
 }
 
+pub(crate) fn check_file_count(count: usize, limit: u64) -> Result<(), Problems> {
+    if u64::try_from(count).unwrap_or(u64::MAX) > limit {
+        return Err(Problems::one(
+            "limit-files",
+            "package",
+            format!("there are more than {limit} files"),
+        ));
+    }
+    Ok(())
+}
+
 /// List a folder by the rules of an archive, without the names that `ignored`
 /// accepts. Links are refused, not followed.
 pub(crate) fn folder_files(
@@ -425,35 +461,28 @@ pub(crate) fn folder_files(
 ) -> Result<BTreeMap<String, u64>, Error> {
     let mut files = BTreeMap::new();
     let mut problems = Problems::new();
-    let mut waiting = vec![(root.to_owned(), String::new())];
-    while let Some((folder, prefix)) = waiting.pop() {
-        for entry in fs::read_dir(&folder)? {
-            let entry = entry?;
-            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            if ignored(&name) {
-                continue;
+    let tree = Tree::open(root)?;
+    let mut waiting = vec![String::new()];
+    while let Some(prefix) = waiting.pop() {
+        tree.visit(Path::new(&prefix), |leaf, kind, size| {
+            let name = format!("{prefix}{leaf}");
+            if kind == Kind::File && ignored(&name) {
+                return Ok(());
             }
             if let Some(problem) = path::problem(&name) {
                 problems.push("path-unsafe", name, problem);
-                continue;
+                return Ok(());
             }
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                waiting.push((entry.path(), format!("{name}/")));
-            } else if kind.is_file() {
-                files.insert(name, entry.metadata()?.len());
+            if kind == Kind::Directory {
+                waiting.push(format!("{name}/"));
+            } else if kind == Kind::File {
+                files.insert(name, size);
+                check_file_count(files.len(), limits.files)?;
             } else {
                 problems.push("archive-entry", name, "only regular files are allowed");
             }
-        }
-        if u64::try_from(files.len()).unwrap_or(u64::MAX) > limits.files {
-            return Err(Problems::one(
-                "limit-files",
-                "package",
-                format!("there are more than {} files", limits.files),
-            )
-            .into());
-        }
+            Ok(())
+        })?;
     }
     check_expanded(&files, limits, &mut problems);
     Ok(problems.into_result(files)?)

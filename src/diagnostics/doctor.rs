@@ -30,7 +30,15 @@ use crate::{
 #[must_use]
 pub fn run_offline(data_dir: &Path, settings_path: &Path) -> DoctorReport {
     let mut section = Section::new("Config");
-    let config = check_config(&mut section, settings_path);
+    let config = check_config(&mut section, settings_path).and_then(|config| {
+        match crate::storage::managed::site(data_dir, &config, settings_path) {
+            Ok(_) => Some(config),
+            Err(error) => {
+                section.fail(error.to_string());
+                None
+            }
+        }
+    });
     let mut sections = vec![section];
     let Some(config) = config else {
         for name in ["Paths", "Network", "TLS", "Favicon", "Logs"] {
@@ -60,6 +68,12 @@ pub fn run_live(
     settings_path: Option<&Path>,
 ) -> DoctorReport {
     let mut section = Section::new("Config");
+    if let Some(path) = settings_path
+        && let Err(error) = crate::storage::managed::site(data_dir, config, path)
+    {
+        section.fail(error.to_string());
+        return DoctorReport::new(data_dir, settings_path, vec![section]);
+    }
     section.pass(settings_path.map_or_else(
         || "in-memory one-shot configuration is active".to_owned(),
         |path| format!("settings.toml was loaded from {}", path.display()),

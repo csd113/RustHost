@@ -119,13 +119,14 @@ async fn operate(
         Arc::new(watch::Sender::new(Mode::Static))
     };
     let is_static = matches!(*gate.borrow(), Mode::Static);
-    let site = match prepare_site(Arc::clone(&config), data_dir.clone()).await {
-        Err(error) if !is_static => {
-            log::warn!("The site folder cannot be served as it is: {error}");
-            SiteSnapshot::unprepared(&config, &data_dir)
-        }
-        site => site?,
-    };
+    let site =
+        match prepare_site(Arc::clone(&config), data_dir.clone(), settings_path.clone()).await {
+            Err(error) if !is_static => {
+                log::warn!("The site folder cannot be served as it is: {error}");
+                SiteSnapshot::unprepared(&config, &data_dir)
+            }
+            site => site?,
+        };
     runtime.set_site(site.active());
     if let Err(error) = logging::init_access_log(&config.logging, &data_dir) {
         log::warn!("Could not initialise access log: {error}");
@@ -185,7 +186,7 @@ async fn operate(
         console,
         runtime,
         keys,
-        reloads: site_reloads(&context.config, &context.data_dir),
+        reloads: site_reloads(&context.config, &context.data_dir, settings_path.clone()),
         reports: ReportJobs::new(
             &context,
             settings_path,
@@ -215,17 +216,23 @@ async fn open_access(data_dir: PathBuf) -> Result<Arc<Access>> {
         .map_err(|error| AppError::ServerStartup(error.message))
 }
 
-fn site_reloads(config: &Arc<Config>, data_dir: &Path) -> SiteReloads {
+fn site_reloads(config: &Arc<Config>, data_dir: &Path, settings: Option<PathBuf>) -> SiteReloads {
     let (config, data_dir) = (Arc::clone(config), data_dir.to_owned());
     SiteReloads::new(config.site.rescan_interval_secs, move || {
-        SiteSnapshot::prepare(&config, &data_dir)
+        SiteSnapshot::prepare(&config, &data_dir, settings.as_deref())
     })
 }
 
-async fn prepare_site(config: Arc<Config>, data_dir: PathBuf) -> Result<Arc<SiteSnapshot>> {
-    tokio::task::spawn_blocking(move || SiteSnapshot::prepare(&config, &data_dir))
-        .await
-        .map_err(|error| AppError::ConfigLoad(format!("site preparation task failed: {error}")))?
+async fn prepare_site(
+    config: Arc<Config>,
+    data_dir: PathBuf,
+    settings: Option<PathBuf>,
+) -> Result<Arc<SiteSnapshot>> {
+    tokio::task::spawn_blocking(move || {
+        SiteSnapshot::prepare(&config, &data_dir, settings.as_deref())
+    })
+    .await
+    .map_err(|error| AppError::ConfigLoad(format!("site preparation task failed: {error}")))?
 }
 
 fn open_local_site(runtime: &RuntimeState) {

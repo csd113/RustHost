@@ -131,6 +131,7 @@ impl App {
         let Ok(Ok(place)) = place.await else {
             return Err(Refusal::Busy);
         };
+        self.check_required().map_err(|_lost| Refusal::Busy)?;
         let cancel = self.stopping.child_token();
         let mut leaving = Leaving(Some(cancel.clone()));
         let app = Arc::clone(self);
@@ -261,12 +262,17 @@ impl App {
     }
 
     /// Run a task of the application.
-    pub async fn run_task(
+    pub(super) async fn run_task(
         self: &Arc<Self>,
         name: &str,
         payload: &str,
+        scheduled: bool,
         cancel: CancellationToken,
     ) -> Result<()> {
+        // The queue and retry records can outlive both the approval and the
+        // task declaration. Check before creating any guest state.
+        self.check_task(name, scheduled)?;
+        self.check_required()?;
         // The job may be cancelled, but its record must not be.
         let call = Call::new(Some(Arc::clone(self)), None, cancel.child_token());
         let ended = self

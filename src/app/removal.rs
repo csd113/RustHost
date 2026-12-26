@@ -6,6 +6,7 @@
 
 use std::{
     fs, io,
+    io::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -17,6 +18,7 @@ use super::{
     activate::Host,
     data::AppData,
     database, files as stored,
+    record::{Deletion, is_hex},
     switch::DRAIN,
     views::{KeptData, SetAside},
 };
@@ -28,11 +30,49 @@ use crate::{
         plugin::lock,
         remove_dir,
     },
-    storage::layout,
+    storage::{files, layout},
 };
 
 /// Start of the name of a folder whose deletion has begun. No ID has a dot.
 const DELETED: &str = ".deleted-";
+const MARKER: &str = ".rusthost-deletion";
+const INCOMPLETE: &str = "The pending application data deletion could not be verified";
+
+impl Deletion {
+    fn binding(&self) -> String {
+        format!("id = \"{}\"\ntoken = \"{}\"\n", self.id, self.token)
+    }
+
+    fn mark(&self, original: &Path) -> io::Result<()> {
+        let marker = original.join(MARKER);
+        let mut file = files::create_new_private(&marker)?;
+        file.write_all(self.binding().as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        files::sync_parent(&marker)?;
+        Ok(())
+    }
+
+    /// Keep the binding until every other entry is gone. Recovery can resume
+    /// after any individual removal without trusting a directory name.
+    fn empty(retired: &Path) -> io::Result<()> {
+        for entry in fs::read_dir(retired)? {
+            let entry = entry?;
+            if entry.file_name() == MARKER {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.is_dir() && !files::is_link(&metadata) {
+                remove_dir(&entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        #[cfg(unix)]
+        files::sync_parent(&retired.join(MARKER))?;
+        Ok(())
+    }
+}
 
 impl Host {
     /// Stop the application, take its code out of the site and put the
@@ -71,11 +111,12 @@ impl Host {
 
     /// Data of applications that are not installed. Blocking.
     pub fn kept_data(&self) -> Result<Vec<KeptData>> {
-        let installed = match self.records.load()? {
+        let installed = match self.current_record()? {
             Some(record) => record.app.map(|app| app.id),
             None => None,
         };
         let all = self.app_data_root();
+        files::check_dir(&all).map_err(failed("Unsafe application data folder"))?;
         let entries = match fs::read_dir(&all) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -106,9 +147,9 @@ impl Host {
         let _changes = self.changes.lock().await;
         let (host, id) = (Arc::clone(self), id.clone());
         blocking(move || {
-            // The cleanup of a completed change needs nothing of this data.
-            host.settle()?;
-            let record = host.records.load()?;
+            host.recover()?;
+            host.finish_deletions()?;
+            let record = host.current_record()?;
             if record
                 .and_then(|record| record.app)
                 .is_some_and(|app| app.id == id)
@@ -121,45 +162,115 @@ impl Host {
             // A waiting package was checked with this data.
             drop(lock(&host.shown).take_if(|shown| shown.plan.id == id));
             let folder = layout::app_data(host.data_dir(), id.as_str());
-            let is_folder = fs::symlink_metadata(&folder).is_ok_and(|found| found.is_dir());
-            if !is_folder {
+            files::check_dir(&host.app_data_root()).map_err(failed(INCOMPLETE))?;
+            if !files::check_dir(&folder).map_err(failed(INCOMPLETE))? {
                 return Err(refuse(NOT_FOUND, format!("{id} has no data here")));
             }
-            // First out of the way as a whole, so that no half is left.
-            let name = random_name(6).map_err(failed("The deletion could not be named"))?;
-            let deleted = host.app_data_root().join(format!("{DELETED}{name}"));
-            fs::rename(&folder, &deleted).map_err(failed("The data could not be deleted"))?;
-            log::info!("The data of {id} was deleted");
+            let deletion = Deletion {
+                id,
+                target: files::DirectoryId::read(&folder).map_err(failed(INCOMPLETE))?,
+                token: random_name(16).map_err(failed("The deletion could not be named"))?,
+                cleared: false,
+            };
+            let retired = host
+                .app_data_root()
+                .join(format!("{DELETED}{}", deletion.token));
+            if files::check_dir(&retired).map_err(failed(INCOMPLETE))?
+                || folder
+                    .join(MARKER)
+                    .try_exists()
+                    .map_err(failed(INCOMPLETE))?
+            {
+                return Err(refuse(CONFLICT, INCOMPLETE));
+            }
+            host.records.save_deletion(&deletion)?;
+            deletion.mark(&folder).map_err(failed(INCOMPLETE))?;
             host.finish_deletions()
         })
         .await
     }
 
-    /// Delete folders whose deletion was interrupted. Blocking.
+    /// Only the recorded operation may resume. Never enumerate private
+    /// directories by prefix, or adopt a restored copy at the original path.
     pub(super) fn finish_deletions(&self) -> Result<()> {
-        let entries = match fs::read_dir(self.app_data_root()) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(failed("The folder app-data could not be read")(error)),
+        let Some(mut deletion) = self.records.deletion()? else {
+            return Ok(());
         };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_str().is_some_and(|name| name.starts_with(DELETED)) {
-                remove_dir(&entry.path()).map_err(failed("Deleted data is not gone completely"))?;
-            }
+        let conflict = || refuse(CONFLICT, INCOMPLETE);
+        if !is_hex(&deletion.token, 32)
+            || self.records.journal()?.is_some()
+            || self
+                .current_record()?
+                .and_then(|record| record.app)
+                .is_some_and(|app| app.id == deletion.id)
+        {
+            return Err(conflict());
         }
+        let root = self.app_data_root();
+        let original = root.join(deletion.id.as_str());
+        let retired = root.join(format!("{DELETED}{}", deletion.token));
+        files::check_dir(&root).map_err(failed(INCOMPLETE))?;
+        let live = files::check_dir(&original).map_err(failed(INCOMPLETE))?;
+        let moved = files::check_dir(&retired).map_err(failed(INCOMPLETE))?;
+        if live && moved {
+            return Err(conflict());
+        }
+        if !moved && (!live || deletion.cleared) {
+            return self.records.clear_deletion();
+        }
+        let target = if moved { &retired } else { &original };
+        deletion.target.verify(target).map_err(failed(INCOMPLETE))?;
+        let marker = target.join(MARKER);
+        let bound = match files::read_bounded(&marker, 512) {
+            Ok(bytes) if bytes == deletion.binding().as_bytes() => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            _ => return Err(conflict()),
+        };
+        if !bound && !moved {
+            // Interrupted before the directory was marked. Cancel without
+            // touching whatever is at the original path now.
+            return self.records.clear_deletion();
+        }
+        if !deletion.cleared {
+            if !bound {
+                return Err(conflict());
+            }
+            if !moved {
+                fs::rename(&original, &retired).map_err(failed(INCOMPLETE))?;
+                #[cfg(unix)]
+                files::sync_parent(&retired).map_err(failed(INCOMPLETE))?;
+            }
+            deletion
+                .target
+                .verify(&retired)
+                .map_err(failed(INCOMPLETE))?;
+            Deletion::empty(&retired).map_err(failed(INCOMPLETE))?;
+            deletion.cleared = true;
+            self.records.save_deletion(&deletion)?;
+        }
+        // After this point a restored, nonempty directory can never be
+        // recursively removed, even if cleanup of the receipt was interrupted.
+        if bound {
+            files::remove(&retired.join(MARKER)).map_err(failed(INCOMPLETE))?;
+        }
+        fs::remove_dir(&retired).map_err(failed(INCOMPLETE))?;
+        #[cfg(unix)]
+        files::sync_parent(&retired).map_err(failed(INCOMPLETE))?;
+        self.records.clear_deletion()?;
+        log::info!("The data of {} was deleted", deletion.id);
         Ok(())
     }
 }
 
 impl AppData {
     fn summary(&self, id: &PackageId) -> Result<KeptData> {
+        let version = self.last_version()?;
         let size = |path: &Path| fs::metadata(path).map_or(0, |found| found.len());
         let (files, file_bytes) = count(&self.folder.join(stored::FOLDER))
             .map_err(failed("The stored files could not be counted"))?;
         Ok(KeptData {
             id: id.clone(),
-            version: self.last_version(),
+            version,
             database: size(&database::file(&self.folder)),
             files,
             file_bytes,

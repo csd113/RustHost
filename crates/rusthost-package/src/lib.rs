@@ -25,7 +25,6 @@ pub mod container;
 pub mod package;
 #[cfg(feature = "container")]
 pub mod plugin;
-#[cfg(feature = "container")]
 pub mod signature;
 #[cfg(feature = "container")]
 mod target;

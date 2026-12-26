@@ -43,7 +43,8 @@ async fn body(response: Response<BoxBody>) -> io::Result<Vec<u8>> {
 }
 
 pub fn handler(site: &TestSite, config: &Config) -> crate::Result<HandlerConfig> {
-    let snapshot = SiteSnapshot::prepare(config, site.data_dir())?;
+    let settings = site.data_dir().join("settings.toml");
+    let snapshot = SiteSnapshot::prepare(config, site.data_dir(), Some(&settings))?;
     let (_sender, site_watch) = watch::channel(snapshot);
     Ok(HandlerConfig {
         site_watch,
@@ -53,7 +54,7 @@ pub fn handler(site: &TestSite, config: &Config) -> crate::Result<HandlerConfig>
         flags: FeatureFlags {
             dir_listing: config.site.enable_directory_listing,
             expose_dotfiles: false,
-            spa_routing: false,
+            spa_routing: config.site.spa_routing,
             is_https: false,
         },
         state: RuntimeState::default(),
@@ -120,6 +121,32 @@ async fn every_request_has_exactly_one_counted_outcome() -> TestResult {
     Ok(())
 }
 
+/// A drop is private even when an indirect route selects it. Direct URL
+/// coverage does not exercise the separate SPA and error-page loaders.
+#[tokio::test]
+async fn a_dropped_package_is_never_a_fallback_page() -> TestResult {
+    let site = TestSite::new()?;
+    site.write("waiting.RHA", "private package")?;
+    let mut config = Config::default();
+    config.site.spa_routing = true;
+    config.site.index_file = "waiting.RHA".to_owned();
+    let app = handler(&site, &config)?;
+    let request = request(Method::GET, "/missing", &[("host", "localhost")])?;
+    let settings = RouteConfig::for_request(&app, &Arc::default());
+    let response = route(&request, nothing(), &settings, &Arc::new(Metrics::new())).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    config.site.error_404 = Some("waiting.RHA".to_owned());
+    assert!(handler(&site, &config).is_err());
+    site.write("fallback.html", "public fallback")?;
+    config.site.error_404 = Some("fallback.html".to_owned());
+    config.site.index_file = "fallback.html".to_owned();
+    let app = handler(&site, &config)?;
+    let settings = RouteConfig::for_request(&app, &Arc::default());
+    let response = route(&request, nothing(), &settings, &Arc::new(Metrics::new())).await;
+    assert_eq!(body(response).await?, b"public fallback");
+    Ok(())
+}
+
 /// Detects a file that vanishes or becomes unreadable between lookup and open
 /// ending the connection instead of producing the site's normal error response.
 #[tokio::test]
@@ -128,9 +155,12 @@ async fn failures_before_the_body_share_one_policy() -> TestResult {
     site.write("sorry.html", "sorry")?;
     let request = request(Method::GET, "/favicon.ico", &[])?;
     let gone = site.path("gone.ico");
+    let linked = site.path("linked.ico");
+    std::fs::hard_link(site.path("sorry.html"), &linked)?;
     let file_request = FileRequest {
         req: &request,
         is_head: false,
+        managed: true,
         canonical_root: site.data_dir(),
         csp: "",
     };
@@ -138,9 +168,10 @@ async fn failures_before_the_body_share_one_policy() -> TestResult {
     // and for every account, unlike a file with its permissions removed.
     for (path, kind) in [
         (gone.as_path(), io::ErrorKind::NotFound),
+        (linked.as_path(), io::ErrorKind::PermissionDenied),
         (site.data_dir(), io::ErrorKind::PermissionDenied),
     ] {
-        let favicon = serve_favicon(path, &request, false, "", "/favicon.ico").await;
+        let favicon = serve_favicon(path, &file_request, "/favicon.ico").await;
         assert_eq!(favicon.err().map(|error| error.kind()), Some(kind));
         let file = serve_file(path, &file_request).await;
         assert_eq!(file.err().map(|error| error.kind()), Some(kind));
@@ -148,7 +179,9 @@ async fn failures_before_the_body_share_one_policy() -> TestResult {
 
     let mut config = Config::default();
     config.site.error_503 = Some("sorry.html".to_owned());
-    let page = SiteSnapshot::prepare(&config, site.data_dir())?
+    assert!(SiteSnapshot::prepare(&config, site.data_dir(), None).is_err());
+    std::fs::remove_file(linked)?;
+    let page = SiteSnapshot::prepare(&config, site.data_dir(), None)?
         .error_503_page
         .clone();
     let status =
@@ -180,6 +213,7 @@ async fn only_fresh_sidecars_inside_the_site_replace_the_source() -> TestResult 
             &FileRequest {
                 req: &request,
                 is_head: false,
+                managed: true,
                 canonical_root: root,
                 csp: "",
             },
@@ -229,14 +263,25 @@ async fn only_fresh_sidecars_inside_the_site_replace_the_source() -> TestResult 
         std::fs::create_dir(&sidecar)?;
         assert_eq!(served(&source, &root, &[accept]).await?.2, b"source");
         std::fs::remove_dir(&sidecar)?;
+        let outside = site.data_dir().join("outside");
+        std::fs::write(&outside, "outside")?;
+        File::options()
+            .write(true)
+            .open(&outside)?
+            .set_modified(modified.checked_add(hour).ok_or("time out of range")?)?;
+        std::fs::hard_link(&outside, &sidecar)?;
+        assert_eq!(served(&source, &root, &[accept]).await?.2, b"source");
+        std::fs::remove_file(&sidecar)?;
         #[cfg(unix)]
         {
-            let outside = site.data_dir().join("outside");
-            std::fs::write(&outside, "outside")?;
+            let drop = site.write("waiting.rha", "private")?;
             File::options()
                 .write(true)
-                .open(&outside)?
+                .open(&drop)?
                 .set_modified(modified.checked_add(hour).ok_or("time out of range")?)?;
+            std::os::unix::fs::symlink(drop, &sidecar)?;
+            assert_eq!(served(&source, &root, &[accept]).await?.2, b"source");
+            std::fs::remove_file(&sidecar)?;
             std::os::unix::fs::symlink(&outside, &sidecar)?;
             assert_eq!(served(&source, &root, &[accept]).await?.2, b"source");
             std::fs::remove_file(&sidecar)?;

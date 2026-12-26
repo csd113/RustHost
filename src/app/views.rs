@@ -153,7 +153,9 @@ pub struct AppPlan {
     pub keeps_data: bool,
     /// What has to be solved before it can be approved.
     pub problems: Vec<String>,
-    /// `None` for an application that is unpacked in `site/`.
+    /// A reapproval of a verified package already in place.
+    pub installed: Option<super::record::FromPackage>,
+    /// A change involving a newly staged package.
     pub package: Option<PlannedPackage>,
 }
 

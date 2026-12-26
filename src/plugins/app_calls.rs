@@ -15,12 +15,12 @@ use super::{
     calls::{Finished, Place, Work, check_caller, check_inputs},
     engine::Engine,
     failure::{Result, code, refuse},
+    grant::PluginGrant,
     job_files::Source,
     plugin::Plugin,
     process::ProgressSink,
     scheduler::{Permit, Slot},
 };
-use crate::app::record::PluginGrant;
 
 /// A call that the application may make.
 pub struct AppCall {
@@ -39,37 +39,7 @@ impl Engine {
     /// Whether the plugin is there and is the one that the operator approved.
     pub fn check_grant(&self, id: &PackageId, grant: &PluginGrant) -> Result<Arc<Plugin>> {
         let plugin = self.usable(id)?;
-        let version = &plugin.package.manifest.version;
-        if !grant.version.matches(version) {
-            return Err(refuse(
-                code::INCOMPATIBLE,
-                format!(
-                    "the application needs {id} {}, not {version}",
-                    grant.version
-                ),
-            ));
-        }
-        if self.installed(id)?.record.publisher != grant.publisher {
-            return Err(refuse(
-                code::NOT_APPROVED,
-                format!("{id} now comes from another publisher; approve the application again"),
-            ));
-        }
-        for wanted in &grant.operations {
-            let operation = plugin
-                .package
-                .manifest
-                .operations
-                .iter()
-                .find(|operation| operation.id == *wanted)
-                .ok_or_else(|| {
-                    refuse(
-                        code::UNKNOWN_OPERATION,
-                        format!("{id} {version} has no operation {wanted}"),
-                    )
-                })?;
-            check_caller(operation, CallerKind::App)?;
-        }
+        self.check_recipient(grant, &plugin, CallerKind::App)?;
         Ok(plugin)
     }
 

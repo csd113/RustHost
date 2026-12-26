@@ -244,6 +244,11 @@ fn new_id() -> Result<String> {
 
 /// The task that runs once when `id` has ended.
 fn following(id: &str, request: &JobRequest) -> Result<Option<(String, JobRequest)>> {
+    // Only a plugin job has a follow-up. A restored task must not
+    // manufacture another one, including when dispatch was refused.
+    if request.is_task {
+        return Ok(None);
+    }
     let Some(task) = &request.next else {
         return Ok(None);
     };
@@ -310,7 +315,7 @@ impl App {
             .iter()
             .chain(request.is_task.then_some(&request.name))
         {
-            self.check_task(task)?;
+            self.check_task(task, request.is_scheduled)?;
         }
         let plugin = if request.is_task {
             None
@@ -361,14 +366,18 @@ impl App {
         }
     }
 
-    fn check_task(&self, name: &str) -> Result<()> {
+    pub(super) fn check_task(&self, name: &str, scheduled: bool) -> Result<()> {
         self.need(AppCapability::Tasks)?;
-        if self.manifest.task(name).is_some() {
+        if self
+            .manifest
+            .task(name)
+            .is_some_and(|task| !scheduled || task.every.is_some())
+        {
             return Ok(());
         }
         Err(refuse(
             code::UNKNOWN_OPERATION,
-            format!("app.toml has no task named {name}"),
+            format!("app.toml does not declare this task: {name}"),
         ))
     }
 
@@ -387,7 +396,7 @@ impl App {
         }
         let mut media = Vec::new();
         for input in inputs {
-            let upload = uploads.iter().find(|upload| upload.id == input.file);
+            let upload = uploads.iter().find(|upload| upload.id() == input.file);
             let kind = if let Some(upload) = upload {
                 upload.media.clone()
             } else {
@@ -453,11 +462,17 @@ impl App {
             .await?;
         if request.is_task {
             let result = self
-                .run_task(&request.name, &request.args, cancel.clone())
+                .run_task(
+                    &request.name,
+                    &request.args,
+                    request.is_scheduled,
+                    cancel.clone(),
+                )
                 .await;
             drop(permit);
             return result.map(|()| Finished::default());
         }
+        self.check_required()?;
         let media = self.input_media(&request.inputs, &[], cancel).await?;
         let call = self.plugins.check_app_call(
             &self.approved.plugins,
@@ -566,7 +581,7 @@ impl App {
                 let file = store.adopt(&output.path, &output.media)?;
                 outputs.push(JobOutput {
                     slot: output.slot.clone(),
-                    file: file.id.clone(),
+                    file: file.id().to_owned(),
                     media: file.media.clone(),
                     size: file.size(),
                 });

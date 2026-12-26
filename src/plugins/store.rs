@@ -10,7 +10,7 @@
 //! a copy, and the original waits in `state.before/` until that has succeeded.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -19,7 +19,7 @@ use rusthost_package::{
     Error as PackageError, Version,
     container::{
         ContainerLimits,
-        sums::{SUMS, sha256},
+        sums::{SUMS, is_sha256, sha256},
     },
     id::{OperationId, PackageId},
     manifest::HostCapability,
@@ -29,6 +29,7 @@ use rusthost_package::{
 use serde::{Deserialize, Serialize};
 
 use super::failure::{CONFLICT, Result, failed, invalid_package, refuse};
+use super::sources::SourceId;
 use crate::{
     config::package::{Secrets, SettingsFile, parse_secrets, render_secrets},
     storage::{files, private_dir::restrict_to_owner},
@@ -54,7 +55,7 @@ pub struct Approvals {
     pub operations: BTreeSet<OperationId>,
     pub host: BTreeSet<HostCapability>,
     /// Operations of other plugins that this one may call.
-    pub calls: BTreeSet<OperationId>,
+    pub calls: BTreeMap<PackageId, super::grant::PluginGrant>,
 }
 
 /// `install.toml`. It stays after a removal, to recognise the publisher of the
@@ -68,8 +69,8 @@ pub struct Record {
     pub digest: String,
     /// `None` for an unsigned package.
     pub publisher: Option<PublisherKey>,
-    /// Name of the catalogue source, or `None` for a local file.
-    pub source: Option<String>,
+    /// Registered catalogue source, or `None` for a local file.
+    pub source: Option<SourceId>,
     pub installed: bool,
     pub enabled: bool,
     pub monitor: bool,
@@ -83,10 +84,14 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn open(root: PathBuf, limits: ContainerLimits) -> io::Result<Self> {
-        files::create_dir_all(&root)?;
-        restrict_to_owner(&root)?;
-        Ok(Self { root, limits })
+    pub const fn new(root: PathBuf, limits: ContainerLimits) -> Self {
+        Self { root, limits }
+    }
+
+    fn prepare(&self) -> io::Result<()> {
+        files::check_dir(&self.root)?;
+        files::create_dir_all(&self.root)?;
+        restrict_to_owner(&self.root)
     }
 
     pub const fn limits(&self) -> &ContainerLimits {
@@ -109,9 +114,12 @@ impl Store {
     pub fn prepare_folder(&self, id: &PackageId) -> Result<()> {
         let folder = self.folder(id);
         let create = || {
+            files::check_dir(&self.root)?;
+            files::check_dir(&folder)?;
             files::create_dir_all(&folder)?;
             restrict_to_owner(&folder)?;
             let state = folder.join(STATE);
+            files::check_dir(&state)?;
             files::create_dir_all(&state)?;
             restrict_to_owner(&state)
         };
@@ -120,6 +128,8 @@ impl Store {
 
     /// Every plugin that has a record, removed ones included.
     pub fn records(&self) -> Result<Vec<Record>> {
+        self.prepare()
+            .map_err(failed("The plugins folder could not be prepared"))?;
         let mut records = Vec::new();
         for id in self.folders()? {
             match self.record(&id) {
@@ -153,12 +163,22 @@ impl Store {
 
     /// Packages that somebody put into the plugins folder: `.rhp` files, and
     /// unpacked packages without a record.
-    pub fn found(&self) -> Result<Vec<PathBuf>> {
+    pub fn found(&self) -> Result<(Vec<PathBuf>, Vec<super::views::FoundPackage>)> {
         let mut found = Vec::new();
+        let mut damaged = Vec::new();
         for id in self.folders()? {
-            let installed = self.record(&id)?.is_some_and(|record| record.installed);
-            if !installed && self.package_dir(&id).is_dir() {
-                found.push(self.package_dir(&id));
+            match self.record(&id) {
+                Err(error) => damaged.push(super::views::FoundPackage {
+                    path: self.folder(&id).join(RECORD),
+                    package: Err(format!("{id}: {}", error.message)),
+                }),
+                Ok(record)
+                    if !record.as_ref().is_some_and(|record| record.installed)
+                        && self.package_dir(&id).is_dir() =>
+                {
+                    found.push(self.package_dir(&id));
+                }
+                Ok(_) => {}
             }
         }
         let list = || -> io::Result<Vec<PathBuf>> {
@@ -175,10 +195,13 @@ impl Store {
         });
         packages.sort();
         found.append(&mut packages);
-        Ok(found)
+        Ok((found, damaged))
     }
 
     fn read(&self, id: &PackageId, name: &str) -> Result<Option<String>> {
+        files::check_dir(&self.root)
+            .and_then(|_| files::check_dir(&self.folder(id)))
+            .map_err(failed("A plugin directory is unsafe"))?;
         match files::read_bounded(&self.folder(id).join(name), MAX_FILE_BYTES) {
             Ok(bytes) => String::from_utf8(bytes)
                 .map(Some)
@@ -189,6 +212,7 @@ impl Store {
     }
 
     fn write(&self, id: &PackageId, name: &str, text: &str) -> Result<()> {
+        files::check_dir(&self.root).map_err(failed("The plugins folder is unsafe"))?;
         files::Directory::open(&self.folder(id))
             .and_then(|folder| folder.write(name, text.as_bytes()))
             .map_err(failed("A plugin file could not be saved"))
@@ -197,15 +221,31 @@ impl Store {
     pub fn record(&self, id: &PackageId) -> Result<Option<Record>> {
         self.read(id, RECORD)?
             .map(|text| {
-                let record: Record =
-                    toml::from_str(&text).map_err(failed("install.toml is damaged"))?;
-                if record.id == *id {
-                    Ok(record)
-                } else {
-                    Err(refuse(CONFLICT, "install.toml belongs to another plugin"))
+                let record: Record = toml::from_str(&text)
+                    .map_err(|_invalid| refuse(CONFLICT, "install.toml is damaged"))?;
+                if record.id != *id {
+                    return Err(refuse(CONFLICT, "install.toml belongs to another plugin"));
                 }
+                if !is_sha256(&record.digest)
+                    || (record.source.is_some() && record.publisher.is_none())
+                    || (!record.installed && record.enabled)
+                {
+                    return Err(refuse(CONFLICT, "install.toml is inconsistent"));
+                }
+                Ok(record)
             })
             .transpose()
+    }
+
+    /// An unreadable record never means the ID is free to take over.
+    pub fn check_record(&self, id: &PackageId, expected: Option<&Record>) -> Result<()> {
+        if self.record(id)?.as_ref() != expected {
+            return Err(refuse(
+                CONFLICT,
+                format!("install.toml of {id} changed; restart RustHost"),
+            ));
+        }
+        Ok(())
     }
 
     pub fn save_record(&self, record: &Record) -> Result<()> {

@@ -120,18 +120,21 @@ RustHost does not request or renew certificates. Get one with a separate certifi
 
 This is optional and needs the Arti plugin, a separate program. The first start of the dashboard offers it: **Install Arti plugin to enable Tor hosting (recommended)**. Press `Y` to look for it or `N` to skip. Skipping contacts nobody, and the offer stays in the menu under Tor. The [administration page](#manage-rusthost-in-the-browser) has the same offer.
 
-There is no official release of the plugin yet, so `Y` currently ends with that explanation. With a signed catalogue from a publisher you trust, or a package file, you can install it already:
+The recommendation and `tor install` check only the official source. This build has no official signing key yet, so the recommendation stops there even if a custom source offers the same ID. To choose a different publisher yourself, compare its public key, add its source and request its package explicitly.
 
 ```sh
-./rusthost-engine source add <owner/repo> --key <public key>
-./rusthost-engine tor install
+./rusthost-engine source add <owner/repo> --name custom --key <public key>
+./rusthost-engine plugin check-updates --source custom
+./rusthost-engine plugin install rusthost-arti --source custom
 ```
+
+For an offline installation, supply the local package and any required dependencies together.
 
 ```sh
 ./rusthost-engine plugin install ./rusthost-arti-<version>-<target>.rhp
 ```
 
-The second way needs no network. Both show what the plugin may do and ask before they install it, also while RustHost runs. Then watch the first connection, which usually takes a minute or two:
+Both paths show the publisher and permissions and ask before installation. After enabling the plugin, use the status command to follow its first connection.
 
 ```sh
 ./rusthost-engine tor status

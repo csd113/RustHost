@@ -10,6 +10,49 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A rename keeps this identity. A restored or unrelated folder at the same
+/// path is not evidence that a pending move or deletion should continue.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirectoryId(String);
+
+impl DirectoryId {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        let (metadata, volume, index) = {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = path.symlink_metadata()?;
+            let (volume, index) = (metadata.dev(), metadata.ino());
+            (metadata, volume, index)
+        };
+        #[cfg(windows)]
+        let (metadata, volume, index) = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let file = File::options()
+                .read(true)
+                // BACKUP_SEMANTICS for directories, OPEN_REPARSE_POINT for links.
+                .custom_flags(0x0200_0000 | 0x0020_0000)
+                .open(path)?;
+            let info = winapi_util::file::information(&file)?;
+            (
+                file.metadata()?,
+                info.volume_serial_number(),
+                info.file_index(),
+            )
+        };
+        if is_link(&metadata) || !metadata.is_dir() {
+            return Err(io::Error::other("a plain directory is required"));
+        }
+        Ok(Self(format!("{volume:016x}{index:016x}")))
+    }
+
+    pub fn verify(&self, path: &Path) -> io::Result<()> {
+        if Self::read(path)? != *self {
+            return Err(io::Error::other("the directory has been replaced"));
+        }
+        Ok(())
+    }
+}
+
 pub struct Directory {
     path: PathBuf,
     _lock: File,
@@ -17,6 +60,7 @@ pub struct Directory {
 
 impl Directory {
     pub fn open(path: &Path) -> io::Result<Self> {
+        check_dir(path)?;
         create_dir_all(path)?;
         #[cfg(unix)]
         for ancestor in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
@@ -92,9 +136,109 @@ fn private_options() -> OpenOptions {
     options
 }
 
-fn reject_special(path: &Path) -> io::Result<()> {
+/// Never follow links or Windows junctions in managed directories.
+pub fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        // FILE_ATTRIBUTE_REPARSE_POINT includes directory junctions.
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
+/// Return false only for an absent path. Broken links are present and invalid.
+pub fn check_dir(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => Ok(true),
+        Ok(_) => Err(io::Error::other(format!(
+            "{} is not a plain directory",
+            path.display()
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Check a managed directory and each private parent below the data root.
+/// The data root itself may be an operator-provided alias.
+pub fn check_dirs(path: &Path, levels: usize) -> io::Result<()> {
+    for dir in path.ancestors().take(levels) {
+        check_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn require_single_link(count: u64) -> io::Result<()> {
+    if count != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file has other names",
+        ));
+    }
+    Ok(())
+}
+
+/// Check the handle that will supply the bytes. A second name in the managed
+/// site could otherwise expose a file from outside it, even after canonicalization.
+pub fn open_regular(path: &Path, single_link: bool) -> io::Result<(File, std::fs::Metadata)> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "only regular files can be read",
+        ));
+    }
+    if single_link {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            require_single_link(metadata.nlink())?;
+        }
+        #[cfg(windows)]
+        require_single_link(winapi_util::file::information(&file)?.number_of_links())?;
+    }
+    Ok((file, metadata))
+}
+
+pub fn check_private_file(path: &Path) -> io::Result<()> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() && !is_link(&metadata) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                require_single_link(metadata.nlink())?;
+            }
+            #[cfg(windows)]
+            open_regular(path, true)?;
+            Ok(())
+        }
+        Ok(_) => Err(io::Error::other(format!(
+            "{} is not a plain file",
+            path.display()
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn reject_special(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(metadata) if metadata.is_file() && !is_link(&metadata) => Ok(()),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "persistent path is not a regular file",
@@ -106,20 +250,7 @@ fn reject_special(path: &Path) -> io::Result<()> {
 
 pub fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     reject_special(path)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "persistent path is not a regular file",
-        ));
-    }
+    let (file, _) = open_regular(path, true)?;
     let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).map_err(io::Error::other)? > limit {

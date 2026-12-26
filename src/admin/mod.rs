@@ -200,18 +200,14 @@ async fn listen(
     shutdown: &mut Shutdown,
 ) -> std::result::Result<(), String> {
     let entrance = Entrance::new(&admin.config)?;
-    if entrance.is_remote && admin.access.has_factory_password() {
-        return Err(
-            "other computers may connect only after the password admin was replaced: run \
-             rusthost-engine admin set-login <username>, or set bind = \"127.0.0.1\" in [admin] \
-             and restart"
-                .to_owned(),
-        );
-    }
-    let acceptor = if entrance.is_remote {
-        Some(certificate(&admin.config, data_dir).await?)
+    let (account, acceptor) = if entrance.is_remote {
+        let account = admin.access.remote_bind().await?;
+        (
+            Some(account),
+            Some(certificate(&admin.config, data_dir).await?),
+        )
     } else {
-        None
+        (None, None)
     };
     let listener = TcpListener::bind(entrance.address).await.map_err(|error| {
         format!(
@@ -219,6 +215,7 @@ async fn listen(
             entrance.address
         )
     })?;
+    drop(account);
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     admin
         .access

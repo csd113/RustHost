@@ -1,6 +1,20 @@
 //! Which packages run on this computer.
 
+use rusthost_package::manifest::PluginManifest;
 use rusthost_plugin::protocol::PROTOCOL;
+
+use super::failure::{Result, code, refuse};
+
+/// A catalogue match never takes the place of checking the program's own manifest.
+pub fn check(manifest: &PluginManifest) -> Result<()> {
+    if let Some(problem) = problem(&manifest.target, &manifest.protocol) {
+        return Err(refuse(
+            code::INCOMPATIBLE,
+            format!("{} cannot be used: {problem}", manifest.id),
+        ));
+    }
+    Ok(())
+}
 
 /// Rust targets that run here, the best one first.
 ///

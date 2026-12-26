@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::{
     app_actions::AppAction,
     operations::{About, Lane, Operation},
-    uploads::Uploads,
+    uploads::{MAX_KEPT, Uploads},
     watch::Topic,
 };
 use crate::{
@@ -159,6 +159,8 @@ pub enum EngineAction {
     PrepareUpload {
         upload: String,
         #[serde(default)]
+        additional_uploads: Vec<String>,
+        #[serde(default)]
         with: BTreeSet<PackageId>,
         trust_key: Option<TypedKey>,
     },
@@ -229,9 +231,9 @@ enum Work {
         with: BTreeSet<PackageId>,
         trust_key: Option<PublisherKey>,
     },
-    /// Keep the file until it has been read.
+    /// Keep every file until the whole local set has been reviewed.
     PrepareUpload {
-        upload: String,
+        ids: Vec<String>,
         with: BTreeSet<PackageId>,
         trust_key: Option<PublisherKey>,
     },
@@ -258,6 +260,7 @@ impl EngineAction {
             }
             | Self::PrepareUpload {
                 upload: _,
+                additional_uploads: _,
                 with: _,
                 trust_key: _,
             }
@@ -340,11 +343,18 @@ impl EngineAction {
             }),
             Self::PrepareUpload {
                 upload,
+                additional_uploads,
                 with,
                 trust_key,
             } => {
+                if additional_uploads.len() >= MAX_KEPT {
+                    return Err(refuse(
+                        code::INVALID_ARGUMENTS,
+                        format!("Choose at most {MAX_KEPT} files together"),
+                    ));
+                }
                 return Ok(Work::PrepareUpload {
-                    upload,
+                    ids: std::iter::once(upload).chain(additional_uploads).collect(),
                     with,
                     trust_key: trust_key.as_ref().map(TypedKey::read).transpose()?,
                 });
@@ -407,9 +417,9 @@ impl EngineAction {
     async fn run(self, context: Context<'_>) -> Result<Value> {
         let (uploads, operation) = (context.uploads, context.operation);
         let ask = |request| context.ask(request);
-        let prepare = |path, with, trust_key| {
+        let prepare = |wanted, with, trust_key| {
             ask(Request::Prepare(PrepareRequest {
-                wanted: vec![Wanted::File(path)],
+                wanted,
                 with,
                 refresh: false,
                 trust_key,
@@ -433,14 +443,20 @@ impl EngineAction {
             }
             Work::Ask(request) => ask(request).await?,
             Work::PrepareUpload {
-                upload,
+                ids,
                 with,
                 trust_key,
             } => {
-                let file = uploads.open(&upload)?;
-                let response = prepare(file.path(), with, trust_key).await?;
+                let files = ids
+                    .iter()
+                    .map(|id| uploads.open(id))
+                    .collect::<Result<Vec<_>>>()?;
+                let wanted = files.iter().map(|file| Wanted::File(file.path())).collect();
+                let response = prepare(wanted, with, trust_key).await?;
                 if let Response::Plan(plan) = &response {
-                    file.keep_for(&plan.id);
+                    for file in files {
+                        file.keep_for(&plan.id);
+                    }
                 }
                 response
             }
@@ -461,7 +477,7 @@ impl EngineAction {
                     .into_iter()
                     .find(|found| found_name(&found.path) == name)
                     .ok_or_else(gone)?;
-                prepare(package.path, with, trust_key).await?
+                prepare(vec![Wanted::File(package.path)], with, trust_key).await?
             }
             Work::CheckSources => Response::Checked(check_sources(ask, operation).await?),
         };
@@ -551,7 +567,14 @@ pub fn describe(response: Response) -> Result<Value> {
                 .map(|item| item.capability.permission())
                 .collect();
             let package = plan.package.as_ref();
-            let publisher = package.and_then(|package| package.publisher.as_ref());
+            let publisher = package.map_or_else(
+                || {
+                    plan.installed
+                        .as_ref()
+                        .and_then(|installed| installed.publisher.as_ref())
+                },
+                |package| package.publisher.as_ref(),
+            );
             json!({
                 "plan": plan,
                 "permissions": permissions,

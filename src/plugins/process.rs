@@ -35,6 +35,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    calls::cancelled,
     failure::{CallError, Result, code, failed, refuse},
     tree::CallContext,
 };
@@ -102,32 +103,46 @@ impl Process {
     /// # Errors
     /// Fails if it cannot start or does not accept the protocol in time. It is
     /// then no longer running.
-    pub async fn start(launch: Launch) -> Result<Arc<Self>> {
+    pub(super) async fn start(
+        launch: Launch,
+        cancel: &CancellationToken,
+        before_greeting: impl FnOnce() -> Result<()>,
+    ) -> Result<Arc<Self>> {
         let Launch {
             executable,
             hello,
             log,
             host,
         } = launch;
-        let mut child = spawn(&executable, &hello)?;
+        let mut tree = ChildTree {
+            child: spawn(&executable, &hello)?,
+            signalled: false,
+        };
+        if let Err(error) = before_greeting() {
+            tree.terminate().await;
+            return Err(error);
+        }
+        let child = &mut tree.child;
         let pipes = (
             child.stdin().take(),
             child.stdout().take(),
             child.stderr().take(),
         );
         let (Some(mut stdin), Some(mut stdout), Some(stderr)) = pipes else {
+            tree.terminate().await;
             return Err(refuse(code::INTERNAL, "the plugin has no pipes"));
         };
         tokio::spawn(async move { log.copy_from(stderr).await });
         let greeting = timeout(START_TIMEOUT, greet(&mut stdin, &mut stdout, hello));
-        let accepted = greeting.await.unwrap_or_else(|_elapsed| {
-            Err(refuse(
-                code::TIMED_OUT,
-                "the plugin did not become ready in time",
-            ))
-        });
+        let accepted = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(cancelled()),
+            result = greeting => result.unwrap_or_else(|_elapsed| {
+                Err(refuse(code::TIMED_OUT, "the plugin did not become ready in time"))
+            }),
+        };
         if let Err(error) = accepted {
-            kill_tree(child).await;
+            tree.terminate().await;
             return Err(error);
         }
         let (outgoing, messages) = mpsc::channel(SEND_QUEUE);
@@ -150,7 +165,7 @@ impl Process {
         };
         tokio::spawn(write_messages(stdin, messages, process.ended.clone()));
         tokio::spawn(read_messages(stdout, sender));
-        tokio::spawn(connection.run(child, received));
+        tokio::spawn(connection.run(tree, received));
         Ok(process)
     }
 
@@ -377,12 +392,35 @@ async fn read_messages(
     }
 }
 
-/// Kill the whole tree and reap the program.
-async fn kill_tree(mut child: Box<dyn ChildWrapper>) {
-    // Fails only if everything is gone already.
-    drop(child.start_kill());
-    if let Err(error) = child.wait().await {
-        log::warn!("A plugin process could not be reaped: {error}");
+/// Tokio's kill-on-drop applies to the leader on Unix. Keep the group
+/// protected as well, including when the caller of a nested start vanishes.
+struct ChildTree {
+    child: Box<dyn ChildWrapper>,
+    signalled: bool,
+}
+
+impl ChildTree {
+    fn kill(&mut self) {
+        if !self.signalled {
+            self.signalled = true;
+            if let Err(error) = self.child.start_kill() {
+                // A clean exit may already have emptied the group.
+                log::debug!("Could not signal the plugin process group: {error}");
+            }
+        }
+    }
+
+    async fn terminate(mut self) {
+        self.kill();
+        if let Err(error) = self.child.wait().await {
+            log::warn!("A plugin process could not be reaped: {error}");
+        }
+    }
+}
+
+impl Drop for ChildTree {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -397,7 +435,7 @@ struct Connection {
 impl Connection {
     async fn run(
         mut self,
-        mut child: Box<dyn ChildWrapper>,
+        mut tree: ChildTree,
         mut messages: mpsc::Receiver<std::io::Result<PluginMessage>>,
     ) {
         let kill = self.process.kill.clone();
@@ -422,7 +460,7 @@ impl Connection {
                     }
                     None => break,
                 },
-                _ = child.wait(), if !exited => {
+                _ = tree.child.wait(), if !exited => {
                     // A helper may keep the pipe open after the program ended.
                     exited = true;
                     let kill = kill.clone();
@@ -435,7 +473,7 @@ impl Connection {
         }
         // Refuse new work before the open calls are failed.
         kill.cancel();
-        kill_tree(child).await;
+        tree.terminate().await;
         for (_, open) in self.process.open().drain() {
             drop(open.reply);
             open.context.cancel.cancel();

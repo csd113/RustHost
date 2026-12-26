@@ -16,7 +16,7 @@ pub const EXTENSION: &str = "rha";
 
 /// A checked package. Nothing of it was written to the disk.
 pub struct AppPackage {
-    contents: Contents,
+    pub(crate) contents: Contents,
     pub manifest: AppManifest,
     pub settings: Option<Schema>,
     /// In order, numbered from 1 without gaps.
@@ -43,7 +43,7 @@ impl AppPackage {
     }
 
     /// Like [`Self::open`], for work that was announced already.
-    pub(super) fn check(contents: Contents, work: &mut Work<'_>) -> Result<Self, Error> {
+    pub(crate) fn check(contents: Contents, work: &mut Work<'_>) -> Result<Self, Error> {
         let mut problems = Problems::new();
         // First, so that a changed file is reported once and as that.
         if let Err(found) = contents.verify(work) {

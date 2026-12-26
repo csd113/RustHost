@@ -26,7 +26,7 @@ use crate::{
 
 /// As long as a prepared installation waits for its confirmation.
 const MAX_AGE: Duration = Duration::from_mins(10);
-const MAX_KEPT: usize = 4;
+pub(super) const MAX_KEPT: usize = 4;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 /// The browser asks for a built file in parts, so that no answer is large.
 pub const PART_BYTES: u64 = 4 * 1024 * 1024;
@@ -101,6 +101,12 @@ impl Drop for InUse<'_> {
     }
 }
 
+fn prepare_folder(folder: &Path) -> std::io::Result<()> {
+    files::check_dirs(folder, 3)?;
+    files::create_dir_all(folder)?;
+    restrict_to_owner(folder)
+}
+
 impl Uploads {
     pub fn new(data_dir: &Path) -> Self {
         Self {
@@ -119,7 +125,9 @@ impl Uploads {
     /// Delete what an earlier run left. Blocking.
     pub fn clear(&self) {
         lock(&self.known).clear();
-        match std::fs::remove_dir_all(&self.folder) {
+        match files::check_dirs(&self.folder, 3)
+            .and_then(|()| std::fs::remove_dir_all(&self.folder))
+        {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 log::warn!("Old uploads could not be deleted: {error}");
             }
@@ -171,8 +179,8 @@ impl Uploads {
         let (folder, target) = (self.folder.clone(), receipt.path());
         let made = blocking(move || {
             let work = target.with_extension("folder");
-            files::create_dir_all(&work)
-                .and_then(|()| restrict_to_owner(&folder))
+            prepare_folder(&folder)
+                .and_then(|()| std::fs::create_dir(&work))
                 .map_err(failed("The file could not be saved"))?;
             let made = build(&work).and_then(|(file, rest)| {
                 std::fs::rename(file, &target).map_err(failed("The file could not be saved"))?;
@@ -232,8 +240,7 @@ impl Uploads {
     async fn write(&self, mut body: Incoming, path: &Path, limit: Limit) -> Result<()> {
         let (folder, target) = (self.folder.clone(), path.to_owned());
         let mut file = blocking(move || {
-            files::create_dir_all(&folder)
-                .and_then(|()| restrict_to_owner(&folder))
+            prepare_folder(&folder)
                 .and_then(|()| files::create_new_private(&target))
                 .map_err(failed("The file could not be saved"))
         })
@@ -334,7 +341,9 @@ impl Uploads {
         if unwanted.is_empty() {
             return;
         }
+        let folder = self.folder.clone();
         let deleted = blocking(move || {
+            files::check_dirs(&folder, 3).map_err(failed("Unsafe upload directory"))?;
             unwanted.retain(|(_, path)| {
                 let removed = files::remove(path);
                 if let Err(error) = &removed {

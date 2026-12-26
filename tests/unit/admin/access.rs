@@ -82,6 +82,7 @@ async fn a_chosen_sign_in_replaces_the_factory_one_everywhere() -> TestResult {
     // A damaged file must not bring the factory password back.
     fs::write(&file, "username = 1")?;
     let damaged = open(&site)?;
+    assert!(damaged.remote_bind().await.is_err());
     let refused = sign_in(&damaged, HERE, FACTORY, FACTORY).await;
     assert_eq!(refused, Err(code::UNAVAILABLE.to_owned()));
     damaged.reset().await.map_err(|error| error.message)?;
@@ -152,5 +153,71 @@ async fn only_cookie_and_token_together_prolong_a_session() -> TestResult {
     assert!(used(None) > Some(before));
     used(Some(now().saturating_sub(super::MAX_IDLE_SECS)));
     assert_eq!(access.check(&new.cookie, token), Check::SignedOut);
+    Ok(())
+}
+
+/// The ordinary account writer always derives the flag. Restore a mismatched
+/// copy and test a nonlocal peer without opening a nonlocal listener.
+#[tokio::test]
+async fn a_restored_flag_cannot_open_remote_access() -> TestResult {
+    let site = TestSite::new()?;
+    let access = open(&site)?;
+    let file = layout::admin(site.data_dir()).join(FILE);
+    access
+        .set("owner".to_owned(), FACTORY.to_owned())
+        .await
+        .map_err(|error| error.message)?;
+    let original = fs::read_to_string(&file)?;
+    let altered = original.replace("factory_password = true", "factory_password = false");
+    assert_ne!(altered, original);
+    fs::write(&file, &altered)?;
+    let restored = open(&site)?;
+    let refused = sign_in(&restored, ELSEWHERE, "owner", FACTORY).await;
+    assert!(matches!(refused, Err(code) if code == LOCAL_ONLY));
+    assert_eq!(restored.view().sessions, 0);
+    assert!(restored.remote_bind().await.is_err());
+    let session = sign_in(&restored, HERE, "owner", FACTORY).await?;
+    let action = super::Protected::RemoveApp("probe".parse()?);
+    let approval = restored
+        .authorize(Some((ELSEWHERE, &session)), FACTORY.to_owned(), action)
+        .await;
+    assert!(approval.is_err_and(|error| error.code == LOCAL_ONLY));
+    let change = restored
+        .change(ELSEWHERE, FACTORY.to_owned(), "owner".to_owned(), None)
+        .await;
+    assert!(change.is_err_and(|error| error.code == LOCAL_ONLY));
+    let mut bad: super::Account = toml::from_str(&altered)?;
+    bad.password_hash = bad
+        .password_hash
+        .rsplit_once('$')
+        .ok_or("missing verifier")?
+        .0
+        .to_owned();
+    fs::write(&file, toml::to_string(&bad)?)?;
+    assert!(open(&site)?.remote_bind().await.is_err());
+    restored.reset().await.map_err(|error| error.message)?;
+    assert!(restored.remote_bind().await.is_err());
+    let cookie = sign_in(&restored, HERE, FACTORY, FACTORY).await?;
+    restored
+        .set("owner".to_owned(), PASSWORD.to_owned())
+        .await
+        .map_err(|error| error.message)?;
+    assert_eq!(restored.check(&cookie, None), Check::SignedOut);
+    let corrected = open(&site)?;
+    assert!(corrected.remote_bind().await.is_ok());
+    // Binding may be retried after a restore, without a new Access object.
+    let chosen = fs::read(&file)?;
+    fs::write(&file, &altered)?;
+    assert!(corrected.remote_bind().await.is_err());
+    fs::write(&file, &chosen)?;
+    assert!(corrected.remote_bind().await.is_ok());
+    assert!(
+        matches!(sign_in(&corrected, ELSEWHERE, "owner", FACTORY).await, Err(code) if code == LOCAL_ONLY)
+    );
+    assert!(
+        sign_in(&corrected, ELSEWHERE, "owner", PASSWORD)
+            .await
+            .is_ok()
+    );
     Ok(())
 }

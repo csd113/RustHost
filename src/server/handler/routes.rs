@@ -152,6 +152,7 @@ async fn route_request(
     let redirect = cfg.redirects.iter().find(|rule| decoded == rule.from);
     match &cfg.mode {
         Mode::Closed => return Ok(unavailable(cfg)),
+        Mode::Active(app) if app.check_required().is_err() => return Ok(unavailable(cfg)),
         Mode::Active(app) if redirect.is_none() || !is_read => {
             if let Some(response) = route_app(app, req, body, cfg).await? {
                 return Ok(response);
@@ -175,6 +176,16 @@ async fn route_request(
     route_static(req, cfg, decoded).await
 }
 
+fn file_request<'a>(req: &'a Request<()>, cfg: &'a RouteConfig) -> FileRequest<'a> {
+    FileRequest {
+        req,
+        is_head: req.method() == Method::HEAD,
+        managed: cfg.site.managed,
+        canonical_root: &cfg.site.canonical_root,
+        csp: &cfg.csp,
+    }
+}
+
 async fn route_favicon(
     req: &Request<()>,
     cfg: &RouteConfig,
@@ -192,7 +203,7 @@ async fn route_favicon(
         })?;
     let response = match resolution {
         FaviconResolution::File(path) => {
-            serve_favicon(&path, req, req.method() == Method::HEAD, &cfg.csp, decoded).await?
+            serve_favicon(&path, &file_request(req, cfg), decoded).await?
         }
         FaviconResolution::NotFound => {
             text_response(StatusCode::NOT_FOUND, "Not Found", &cfg.csp, decoded)
@@ -384,18 +395,7 @@ async fn dispatch_resolved(
 ) -> std::io::Result<Response<BoxBody>> {
     let is_head = req.method() == Method::HEAD;
     Ok(match resolved {
-        Resolved::File(abs_path) => {
-            serve_file(
-                &abs_path,
-                &FileRequest {
-                    req,
-                    is_head,
-                    canonical_root: &cfg.site.canonical_root,
-                    csp: &cfg.csp,
-                },
-            )
-            .await?
-        }
+        Resolved::File(abs_path) => serve_file(&abs_path, &file_request(req, cfg)).await?,
         Resolved::NotFound => text_response(StatusCode::NOT_FOUND, "Not Found", &cfg.csp, ""),
         Resolved::Redirect(mut location) => {
             if let Some(query) = req.uri().query() {

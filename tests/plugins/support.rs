@@ -133,6 +133,11 @@ impl Package {
         self
     }
 
+    pub fn optional(mut self) -> Self {
+        self.manifest = self.manifest.replace("required = true", "required = false");
+        self
+    }
+
     /// Runs all the time and reads the public site.
     pub fn persistent(mut self) -> Self {
         self.process.push_str("lifecycle = \"persistent\"\n");
@@ -166,7 +171,7 @@ impl Package {
 }
 
 /// The Rust target of this test, which is also that of its programs.
-fn target() -> String {
+pub fn target() -> String {
     let system = match std::env::consts::OS {
         "macos" => "apple-darwin",
         "windows" if cfg!(target_env = "gnu") => "pc-windows-gnu",
@@ -256,10 +261,17 @@ impl Scratch {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("rusthost-plugins-{}-{number}", std::process::id());
+        let port = free_port()?;
+        let admin_port = free_port()?;
+        let folder = std::env::temp_dir().join(name);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&folder)?;
         let scratch = Self {
-            folder: std::env::temp_dir().join(name),
-            port: free_port()?,
-            admin_port: free_port()?,
+            folder,
+            port,
+            admin_port,
             authority: None,
         };
         let settings = format!(
@@ -303,6 +315,10 @@ impl Scratch {
     }
 
     pub fn build(&self, package: &Package) -> TestResult<String> {
+        self.build_for(package, &target())
+    }
+
+    pub fn build_for(&self, package: &Package, target: &str) -> TestResult<String> {
         let manifest = self.write("source/plugin.toml", &package.manifest())?;
         let settings = SETTINGS.replace("LIMIT", &package.longest_greeting.to_string());
         for (name, content) in [
@@ -315,7 +331,7 @@ impl Scratch {
         }
         self.write("source/README.md", "A test plugin")?;
         self.write("source/LICENSE", "MIT")?;
-        let (binary, target) = (built("examples/test-plugin")?, target());
+        let binary = built("examples/test-plugin")?;
         let out = self.path("packages");
         let built = pack(&[
             "plugin",
@@ -324,7 +340,7 @@ impl Scratch {
             "--binary",
             &binary,
             "--target",
-            &target,
+            target,
             "--out",
             &out,
         ])?;
@@ -440,9 +456,40 @@ impl Scratch {
     }
 }
 
+/// Killing an instance can leave read-only launch directories. Only make
+/// directories in this test's exclusive scratch writable, never link targets.
+#[cfg(unix)]
+fn unlock_images(folder: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let mut paths = vec![folder.to_owned()];
+    while let Some(path) = paths.pop() {
+        let dir = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)?;
+        if dir.metadata()?.permissions().readonly() {
+            dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                paths.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.folder);
+        #[cfg(unix)]
+        if let Err(error) = unlock_images(&self.folder) {
+            eprintln!("Could not unlock test directories: {error}");
+        }
+        if let Err(error) = fs::remove_dir_all(&self.folder) {
+            eprintln!("Could not clean up test directories: {error}");
+        }
     }
 }
 
@@ -540,7 +587,7 @@ impl Drop for Operator<'_> {
     }
 }
 
-fn printed(output: &Output) -> String {
+pub fn printed(output: &Output) -> String {
     format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -702,6 +749,34 @@ fn find_certificate(folder: &Path) -> TestResult<Option<PathBuf>> {
 }
 
 impl CatalogueHost {
+    pub const fn server(&self) -> &Scratch {
+        &self.scratch
+    }
+
+    /// Sign the fixture catalogue with deliberately different release claims.
+    pub fn advertise(&self, version: &str, protocol: &[u32], key: &Key) -> TestResult {
+        let path = self.scratch.path("data/site/catalogue.json");
+        let mut catalogue: rusthost_package::catalogue::Catalogue =
+            serde_json::from_slice(&fs::read(&path)?)?;
+        let release = catalogue
+            .plugins
+            .iter_mut()
+            .flat_map(|p| &mut p.releases)
+            .find(|release| release.version.to_string() == version)
+            .ok_or("no fixture release")?;
+        release.protocol = protocol.to_vec();
+        for artifact in &mut release.artifacts {
+            artifact.target = target();
+        }
+        let bytes = serde_json::to_vec(&catalogue)?;
+        let secret = minisign::SecretKeyBox::from_string(&fs::read_to_string(&key.path)?)?
+            .into_unencrypted_secret_key()?;
+        let signature = minisign::sign(None, &secret, bytes.as_slice(), None, None)?;
+        fs::write(&path, bytes)?;
+        fs::write(format!("{path}.minisig"), signature.into_string())?;
+        Ok(())
+    }
+
     pub fn url(&self) -> String {
         format!("https://localhost:{}/catalogue.json", self.port)
     }

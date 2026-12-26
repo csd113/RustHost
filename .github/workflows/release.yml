@@ -34,13 +34,14 @@ jobs:
       tag: ${{ steps.check.outputs.tag }}
       commit: ${{ steps.check.outputs.commit }}
     steps:
-      - uses: actions/checkout@v6.0.1
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Check version, changelog and commit
         id: check
         run: .github/scripts/release-metadata.sh release-notes.md
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: release-notes
           path: release-notes.md
@@ -77,12 +78,14 @@ jobs:
       RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
       RUSTHOST_GIT_COMMIT: ${{ needs.metadata.outputs.commit }}
     steps:
-      - uses: actions/checkout@v6.0.1
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
       - name: Install Rust
         run: |
           rustup toolchain install
           rustup target add $TARGETS
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         if: matrix.cross
         with:
           tool: cross@0.2.5
@@ -99,7 +102,7 @@ jobs:
           for target in $TARGETS; do
             .github/scripts/package.sh "$target"
           done
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: rusthost-engine-${{ matrix.name }}
           path: dist/*.zip
@@ -113,8 +116,10 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6.0.1
-      - uses: actions/download-artifact@v5
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           name: rusthost-engine-linux-arm64
           path: package
@@ -130,7 +135,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           pattern: rusthost-engine-*
           path: release-assets
@@ -143,7 +148,7 @@ jobs:
           LC_ALL=C ls -1 | diff ../expected.txt -
           xargs sha256sum --binary < ../expected.txt > SHA256SUMS.txt
           sha256sum --check --strict SHA256SUMS.txt
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: release-assets
           path: release-assets
@@ -159,17 +164,17 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           name: release-assets
           path: release-assets
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with:
           name: release-notes
       - name: Verify checksums after transfer
         working-directory: release-assets
         run: sha256sum --check --strict SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2.5.0
+      - uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b # v2.5.0
         with:
           tag_name: ${{ github.ref_name }}
           name: Release ${{ github.ref_name }}

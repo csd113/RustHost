@@ -4,9 +4,9 @@
 //! handles a private key.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io,
+    io::{self, Read as _, Seek as _},
     path::{Path, PathBuf},
 };
 
@@ -15,11 +15,13 @@ use toml::{Table, Value};
 
 use crate::{
     FORMAT,
-    catalogue::{Artifact, CATALOGUE, Catalogue, Entry, Publisher, Release},
+    catalogue::{Artifact, CATALOGUE, Catalogue, Entry, MAX_CATALOGUE_BYTES, Publisher, Release},
     container::{
-        ContainerLimits, Work,
+        ContainerLimits, Contents, Work,
+        stage::Stage,
         sums::{Hashing, SIGNATURE, SUMS},
-        writer::{Input, write_archive},
+        tree::{Identity, Kind, Tree, open_regular},
+        writer::{Input, archive_inputs, write_archive},
     },
     manifest::{PLUGIN_MANIFEST, PluginManifest},
     package::Package,
@@ -107,13 +109,26 @@ pub fn build_plugin(build: &PluginBuild<'_>) -> Result<(PathBuf, String), Error>
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let text = fs::read_to_string(build.manifest)?;
+    let tree = Tree::open(source)?;
+    let name = build
+        .manifest
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing manifest name"))?;
+    let mut text = String::new();
+    tree.file(Path::new(name))?
+        .take(crate::MAX_MANIFEST_BYTES.saturating_add(1))
+        .read_to_string(&mut text)?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > crate::MAX_MANIFEST_BYTES {
+        return Err(
+            Problems::one("file-too-large", PLUGIN_MANIFEST, "manifest is too large").into(),
+        );
+    }
     let text = manifest_for_target(&text, build.target)?;
     let manifest = PluginManifest::parse(&text)?;
-    let mut files = package_files(source)?;
+    let mut files = all_files(&tree)?;
     files.insert(
         manifest.process.executable.clone(),
-        file_input(build.binary.to_owned())?,
+        binary_input(build.binary)?,
     );
     files.insert(PLUGIN_MANIFEST.to_owned(), Input::Bytes(text.into_bytes()));
     let name = format!(
@@ -122,11 +137,12 @@ pub fn build_plugin(build: &PluginBuild<'_>) -> Result<(PathBuf, String), Error>
     );
     fs::create_dir_all(build.out)?;
     let path = build.out.join(name);
-    let staged = write_beside(&path, files, None)?;
-    // The installer's own checks decide whether the result is valid.
-    let digest =
-        PluginPackage::open(&staged, &ContainerLimits::PLUGIN).map(|package| package.digest());
-    publish(&staged, &path, digest)
+    let staged = Stage::new(&path)?;
+    write_archive(staged.file()?, files, None, &mut Work::unwatched())?;
+    let contents = Contents::archive(staged.file()?, &ContainerLimits::PLUGIN)?;
+    let digest = PluginPackage::check(contents)?.digest();
+    staged.publish(&path)?;
+    Ok((path, digest))
 }
 
 /// Add or replace the signature of a package of either kind. Its digest does
@@ -135,52 +151,37 @@ pub fn build_plugin(build: &PluginBuild<'_>) -> Result<(PathBuf, String), Error>
 /// # Errors
 /// Fails if the package is not valid or cannot be replaced.
 pub fn sign_package(path: &Path, key: &SigningKey) -> Result<String, Error> {
-    let open = |path: &Path| {
-        Package::open(
-            path,
+    let open = |file: &File| {
+        Package::read(
+            |limits| Contents::archive(file.try_clone()?, limits),
             &ContainerLimits::APP,
             &ContainerLimits::PLUGIN,
             &mut Work::unwatched(),
         )
     };
-    let package = open(path)?;
+    let original = open_regular(path)?;
+    let before = Revision::read(&original)?;
+    let package = open(&original)?;
     let digest = package.digest();
     let signature = key.sign(package.signed_bytes(), SUMS)?;
-    let unpacked = path.with_extension("unpacked.tmp");
-    if unpacked.exists() {
-        fs::remove_dir_all(&unpacked)?;
+    let files = archive_inputs(match package {
+        Package::App(app) => app.contents,
+        Package::Plugin(plugin) => plugin.contents,
+    })?;
+    let stage = Stage::new(path)?;
+    write_archive(
+        stage.file()?,
+        files,
+        Some(signature),
+        &mut Work::unwatched(),
+    )?;
+    let signed = open(&stage.file()?)?;
+    signed.verify_signature(&key.public()?)?;
+    if signed.digest() != digest || Revision::read(&open_regular(path)?)? != before {
+        return Err(io::Error::other("the package changed while signing").into());
     }
-    let staged = package
-        .unpack(&unpacked)
-        .and_then(|()| write_beside(path, all_files(&unpacked, |_| true)?, Some(signature)));
-    fs::remove_dir_all(&unpacked)?;
-    let staged = staged?;
-    let checked = open(&staged).and_then(|signed| {
-        signed.verify_signature(&key.public()?)?;
-        if signed.digest() != digest {
-            return Err(io::Error::other("the package digest changed while signing").into());
-        }
-        Ok(digest)
-    });
-    Ok(publish(&staged, path, checked)?.1)
-}
-
-/// Move a checked file to its final name, or remove it.
-fn publish(
-    staged: &Path,
-    path: &Path,
-    checked: Result<String, Error>,
-) -> Result<(PathBuf, String), Error> {
-    match checked {
-        Ok(digest) => {
-            fs::rename(staged, path)?;
-            Ok((path.to_owned(), digest))
-        }
-        Err(error) => {
-            fs::remove_file(staged)?;
-            Err(error)
-        }
-    }
+    stage.publish(path)?;
+    Ok(digest)
 }
 
 /// Set the target, and give programs their Windows extension.
@@ -212,55 +213,76 @@ fn add_exe(program: &mut Value) {
     }
 }
 
-fn file_input(path: PathBuf) -> io::Result<Input> {
-    let size = fs::metadata(&path)?.len();
-    Ok(Input::File { path, size })
+/// The opened file is kept alive while its name is being checked.
+#[derive(PartialEq, Eq)]
+struct Revision {
+    id: Identity,
+    size: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
 }
 
-/// Everything in `source` that belongs in a plugin package. Other files, such
-/// as the plugin's own source code, are left out.
-fn package_files(source: &Path) -> io::Result<BTreeMap<String, Input>> {
-    all_files(source, is_known_place)
+impl Revision {
+    fn read(file: &File) -> io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = file.metadata()?;
+        Ok(Self {
+            id: Identity::of(file)?,
+            size: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
 }
 
-/// The files of a folder in places that `is_wanted` accepts, without the ones
-/// that are made for each archive.
-fn all_files(
-    source: &Path,
-    is_wanted: impl Fn(&str) -> bool,
-) -> io::Result<BTreeMap<String, Input>> {
+fn binary_input(path: &Path) -> io::Result<Input> {
+    let file = open_regular(path)?;
+    let size = file.metadata()?.len();
+    Ok(Input::Binary { file, size })
+}
+
+/// Only include the plugin source locations. Enforce the package file
+/// count as entries arrive, before staging or compressing anything.
+fn all_files(source: &Tree) -> Result<BTreeMap<String, Input>, Error> {
     let mut files = BTreeMap::new();
-    let mut waiting = vec![(source.to_owned(), String::new())];
-    while let Some((folder, prefix)) = waiting.pop() {
-        for entry in fs::read_dir(folder)? {
-            let entry = entry?;
-            let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-            let hidden = name.rsplit('/').next().is_some_and(|name| {
-                // The only one that a package may contain.
-                name.starts_with('.') && name != ".well-known"
-            });
-            if entry.path().is_dir() {
-                if !hidden && is_wanted(&format!("{name}/")) {
-                    waiting.push((entry.path(), format!("{name}/")));
-                }
-            } else if !hidden && is_wanted(&name) && !matches!(name.as_str(), SUMS | SIGNATURE) {
-                files.insert(name, file_input(entry.path())?);
+    let mut waiting = vec![String::new()];
+    while let Some(prefix) = waiting.pop() {
+        source.visit(Path::new(&prefix), |leaf, kind, size| {
+            if leaf.starts_with('.') && leaf != ".well-known" {
+                return Ok(());
             }
-        }
+            let name = format!("{prefix}{leaf}");
+            let directory = format!("{name}/");
+            if !is_known_place(&name) && !is_known_place(&directory) {
+                return Ok(());
+            }
+            if let Some(problem) = crate::container::path::problem(&name) {
+                return Err(io::Error::other(problem).into());
+            }
+            match kind {
+                Kind::Directory if is_known_place(&directory) => waiting.push(directory),
+                Kind::File
+                    if is_known_place(&name) && !matches!(name.as_str(), SUMS | SIGNATURE) =>
+                {
+                    let input = Input::source(source, &name, size)?;
+                    files.insert(name, input);
+                    crate::container::check_file_count(files.len(), ContainerLimits::PLUGIN.files)?;
+                }
+                Kind::Other => {
+                    return Err(io::Error::other(
+                        "package inputs must be regular files and directories without links",
+                    )
+                    .into());
+                }
+                Kind::Directory | Kind::File => {}
+            }
+            Ok(())
+        })?;
     }
     Ok(files)
-}
-
-/// Write a reproducible archive beside `path` and return its temporary name.
-fn write_beside(
-    path: &Path,
-    files: BTreeMap<String, Input>,
-    signature: Option<String>,
-) -> Result<PathBuf, Error> {
-    let staged = path.with_extension("package.tmp");
-    let file = File::create(&staged)?;
-    write_archive(file, files, signature, &mut Work::unwatched())?;
-    Ok(staged)
 }
 
 /// `catalogue.toml`, written by the publisher.
@@ -289,23 +311,45 @@ pub fn build_catalogue(
     generated: String,
     key: &SigningKey,
 ) -> Result<PathBuf, Error> {
-    let source = fs::read_to_string(folder.join(CATALOGUE_SOURCE))?;
-    let source: CatalogueSource = toml::from_str(&source)
+    let tree = Tree::open(folder)?;
+    // Cooperating builders serialize on the existing input, never on a
+    // predictable adjacent temporary file.
+    let lock = tree.file(Path::new(CATALOGUE_SOURCE))?;
+    lock.try_lock().map_err(io::Error::from)?;
+    let mut text = String::new();
+    (&lock)
+        .take(MAX_CATALOGUE_BYTES.saturating_add(1))
+        .read_to_string(&mut text)?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_CATALOGUE_BYTES {
+        return Err(Problems::one(
+            "file-too-large",
+            CATALOGUE_SOURCE,
+            "catalogue source is too large",
+        )
+        .into());
+    }
+    let source: CatalogueSource = toml::from_str(&text)
         .map_err(|error| Problems::one("catalogue-source", CATALOGUE_SOURCE, error.to_string()))?;
     let publisher_key = key.public()?;
-    let mut packages: Vec<PathBuf> = fs::read_dir(folder)?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<io::Result<_>>()?;
-    packages.retain(|path| {
-        path.extension()
+    let mut packages = Vec::new();
+    tree.visit(Path::new(""), |name, kind, _size| {
+        if Path::new(name)
+            .extension()
             .is_some_and(|extension| extension == EXTENSION)
-    });
+        {
+            if kind != Kind::File {
+                return Err(
+                    io::Error::other("only regular package files belong in a catalogue").into(),
+                );
+            }
+            packages.push(name.to_owned());
+        }
+        Ok(())
+    })?;
     packages.sort();
-    let mut plugins: BTreeMap<String, Entry> = BTreeMap::new();
-    for path in packages {
-        let package = PluginPackage::open(&path, &ContainerLimits::PLUGIN)?;
-        package.verify_signature(&publisher_key)?;
-        add_release(&mut plugins, &path, &package.manifest, &source)?;
+    let mut plugins = BTreeMap::new();
+    for name in packages {
+        add_release(&mut plugins, &tree, &name, &publisher_key, &source)?;
     }
     let mut catalogue = Catalogue {
         format: FORMAT,
@@ -321,26 +365,53 @@ pub fn build_catalogue(
     }
     let mut text = serde_json::to_string_pretty(&catalogue).map_err(io::Error::other)?;
     text.push('\n');
-    let (_, skipped) = Catalogue::parse(text.as_bytes())?;
-    skipped.into_result(())?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_CATALOGUE_BYTES {
+        return Err(Problems::one("file-too-large", CATALOGUE, "catalogue is too large").into());
+    }
     let signature = key.sign(text.as_bytes(), CATALOGUE)?;
+    let (_, skipped) = Catalogue::verify(text.as_bytes(), &signature, &publisher_key)?;
+    skipped.into_result(())?;
     let path = folder.join(CATALOGUE);
-    fs::write(&path, text)?;
-    fs::write(folder.join(format!("{CATALOGUE}.minisig")), signature)?;
+    let signature_file = format!("{CATALOGUE}.minisig");
+    let sidecar = folder.join(&signature_file);
+    let catalogue = Stage::written(&path, text.as_bytes())?;
+    let signed = Stage::written(&sidecar, signature.as_bytes())?;
+    if tree.identity()? != Tree::open(folder)?.identity()? {
+        return Err(io::Error::other("the catalogue folder changed").into());
+    }
+    // Preflight both names. Never truncate a symlink or a hard-linked neighbour.
+    let existing = |name: &Path| match tree.file(name) {
+        Ok(file) => Identity::of(&file).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    existing(Path::new(CATALOGUE))?;
+    let previous = existing(Path::new(&signature_file))?;
+    catalogue.publish_pair(&path, &signed, &sidecar, previous.as_ref())?;
+    drop(lock);
     Ok(path)
 }
 
 fn add_release(
     plugins: &mut BTreeMap<String, Entry>,
-    path: &Path,
-    manifest: &PluginManifest,
+    tree: &Tree,
+    file: &str,
+    key: &PublisherKey,
     source: &CatalogueSource,
 ) -> Result<(), Error> {
-    let file = path
-        .file_name()
-        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let path = Path::new(file);
+    let mut handle = tree.file(path)?;
+    let before = Revision::read(&handle)?;
+    let contents = Contents::archive(handle.try_clone()?, &ContainerLimits::PLUGIN)?;
+    let package = PluginPackage::check(contents)?;
+    package.verify_signature(key)?;
+    let manifest = &package.manifest;
+    handle.rewind()?;
     let mut hash = Hashing::new(io::sink());
-    io::copy(&mut File::open(path)?, &mut hash)?;
+    let read = io::copy(&mut handle.take(before.size), &mut hash)?;
+    if read != before.size || Revision::read(&tree.file(path)?)? != before {
+        return Err(io::Error::other("an archive changed during catalogue generation").into());
+    }
     let (_, digest, size) = hash.finish();
     let artifact = Artifact {
         target: manifest.target.clone(),
@@ -348,7 +419,7 @@ fn add_release(
             .url
             .replace("<id>", manifest.id.as_str())
             .replace("<version>", &manifest.version.to_string())
-            .replace("<file>", &file),
+            .replace("<file>", file),
         size,
         sha256: digest,
     };
@@ -366,7 +437,10 @@ fn add_release(
         .find(|release| release.version == manifest.version)
     {
         // Builds of one version for several platforms must describe the same thing.
-        if release.host != manifest.host || release.plugins != manifest.plugins {
+        if release.host != manifest.host
+            || release.plugins != manifest.plugins
+            || BTreeSet::from_iter(&release.protocol) != BTreeSet::from_iter(&manifest.protocol)
+        {
             return Err(Problems::one(
                 "catalogue-source",
                 file,

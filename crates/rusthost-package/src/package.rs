@@ -28,15 +28,38 @@ impl Package {
         plugin: &ContainerLimits,
         work: &mut Work<'_>,
     ) -> Result<Self, Error> {
+        Self::read(|limits| Contents::open(path, limits), app, plugin, work)
+    }
+
+    pub(crate) fn read(
+        read: impl Fn(&ContainerLimits) -> Result<Contents, Error>,
+        app: &ContainerLimits,
+        plugin: &ContainerLimits,
+        work: &mut Work<'_>,
+    ) -> Result<Self, Error> {
         let larger = if app.compressed > plugin.compressed {
             app
         } else {
             plugin
         };
-        if Contents::open(path, larger)?.contains(APP_MANIFEST) {
-            AppPackage::open(path, app, work).map(|package| Self::App(Box::new(package)))
+        let contents = read(larger)?;
+        let is_app = contents.contains(APP_MANIFEST);
+        let selected = |limits: &ContainerLimits| {
+            if limits == larger {
+                Ok(contents)
+            } else {
+                read(limits)
+            }
+        };
+        if is_app {
+            let contents = selected(app)?;
+            if !contents.is_archive() {
+                return Err(Problems::one("archive-structure", "archive", "is a folder").into());
+            }
+            work.expect(contents.size());
+            AppPackage::check(contents, work).map(|package| Self::App(Box::new(package)))
         } else {
-            PluginPackage::open(path, plugin).map(|package| Self::Plugin(Box::new(package)))
+            PluginPackage::check(selected(plugin)?).map(|package| Self::Plugin(Box::new(package)))
         }
     }
 

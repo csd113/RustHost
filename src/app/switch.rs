@@ -22,7 +22,7 @@ use super::{
     data::AppData,
     database::{self, Link, migrations, snapshot},
     limits::AppLimit,
-    record::{Approved, DataStep, Deployment, Journal, OldCode, SiteStep, State},
+    record::{Approved, DataStep, DatabaseStep, Deployment, Journal, OldCode, SiteStep, State},
     site_folder::{self, Places},
     views::SetAside,
 };
@@ -128,12 +128,15 @@ impl Host {
         *lock(&self.problem) = Some(error.message.clone());
         self.gate.send_replace(Mode::Closed);
         let save = || {
-            if let Some(journal) = self.records.journal()?
-                && journal.site.is_none()
-                && self.records.is_committed(&journal)?
-            {
-                // That activation succeeded, and nothing of it is left to do.
-                self.records.clear_journal()?;
+            if let Some(journal) = self.records.journal()? {
+                // Recovery needs the original record intact, including its
+                // state. Failure to validate is never a new commit point.
+                if !self.records.is_committed(&journal)? {
+                    return Ok(());
+                }
+                if journal.site.is_none() {
+                    self.finish(&journal)?;
+                }
             }
             let app = match approved {
                 Some(app) => Some(app),
@@ -213,6 +216,7 @@ impl Host {
         let Ready {
             mut folder,
             approved: _,
+            owner,
             mut site,
             values,
             program,
@@ -222,23 +226,44 @@ impl Host {
             .app
             .clone()
             .ok_or_else(|| refuse(code::INTERNAL, "there is nothing to start"))?;
+        // Compilation and draining the old guest take time. Recheck the
+        // recipients and any new signed deployment before touching its data.
+        let required = self.check_approval(&folder, &approved)?;
+        if staged.is_some()
+            && let Some(key) = approved.publisher()
+        {
+            self.engine.sources()?.check_signer(&approved.id, key)?;
+        }
         let data = self.data(&approved.id);
+        data.recheck(owner.as_ref())?;
         let mut link = None;
-        let had_database = if program.is_some() {
+        let database = if program.is_some() {
             let exists = database::file(&data.folder)
                 .try_exists()
                 .map_err(failed("The database could not be found"))?;
             if exists {
                 let open = open_database(&data, &values)?;
                 let pending = migrations::pending(&open, &folder.migrations).map_err(unusable)?;
+                approved.check_migrations(pending.len())?;
                 // Dropping the only connection closes the database cleanly.
-                link = pending.is_empty().then_some(open);
+                if pending.is_empty() {
+                    link = Some(open);
+                    None
+                } else {
+                    drop(open);
+                    Some(
+                        snapshot::migration(&data.folder)
+                            .map_err(failed("The database could not be checked"))?,
+                    )
+                }
+            } else {
+                approved.check_migrations(folder.migrations.len())?;
+                Some(DatabaseStep::Create)
             }
-            link.is_none().then_some(exists)
         } else {
             None
         };
-        if had_database.is_some() || staged.is_some() {
+        if database.is_some() || staged.is_some() {
             if staged.is_none() {
                 // Not active in between, so that a crash cannot look like success.
                 self.records.save(&Deployment {
@@ -247,10 +272,11 @@ impl Host {
                 })?;
             }
             let entry = Journal {
+                before: self.records.load()?,
                 data: Some(DataStep {
                     id: approved.id.clone(),
                     owner: data.owner()?,
-                    had_database,
+                    database,
                 }),
                 site: staged.as_ref().map(|staged| staged.step.clone()),
                 new: Some(new.clone()),
@@ -258,17 +284,13 @@ impl Host {
             self.begin(&entry)?;
             *journal = Some(entry);
         }
-        data.claim(&approved.version, approved.publisher())?;
-        if let Some(exists) = had_database {
-            if exists {
-                snapshot::take(&data.folder, &self.rollback()).map_err(failed(
-                    "The database could not be copied before its migration",
-                ))?;
-            }
-            let open = open_database(&data, &values)?;
-            let pending = migrations::pending(&open, &folder.migrations).map_err(unusable)?;
-            migrations::apply(&open, pending).map_err(unusable)?;
-            link = Some(open);
+        let claimed = data.claim(owner.as_ref(), &approved.version, approved.publisher())?;
+        if let Some(step) = journal
+            .as_ref()
+            .and_then(|entry| entry.data.as_ref())
+            .and_then(|data| data.database.as_ref())
+        {
+            link = Some(self.migrate(&data, &values, &folder, &approved, step)?);
         }
         if let Some(staged) = &staged {
             self.with_places(|places| places.replace(&staged.code, &staged.step))
@@ -276,8 +298,10 @@ impl Host {
             folder = folder.moved_to(&self.site_root());
             site = self.snapshot_site(&folder)?;
         }
+        data.recheck(Some(&claimed))?;
         let parts = Parts {
             approved,
+            required,
             folder,
             site,
             values,
@@ -287,8 +311,37 @@ impl Host {
         App::start(parts, &data.folder)
     }
 
+    /// The journal already identifies the closed database. Check both it
+    /// and the effective grant before running any application SQL.
+    fn migrate(
+        &self,
+        data: &AppData,
+        values: &Effective<AppLimit>,
+        folder: &AppFolder,
+        approved: &Approved,
+        step: &DatabaseStep,
+    ) -> Result<Link> {
+        if let DatabaseStep::Migrate(expected) = step {
+            snapshot::take(&data.folder, &self.rollback(), expected).map_err(failed(
+                "The database could not be copied before its migration",
+            ))?;
+        }
+        let open = open_database(data, values)?;
+        let pending = migrations::pending(&open, &folder.migrations).map_err(unusable)?;
+        approved.check_migrations(pending.len())?;
+        if !pending.is_empty() {
+            migrations::apply(&open, pending).map_err(unusable)?;
+        }
+        Ok(open)
+    }
+
     /// Prepare the rollback folder and write the journal.
     fn begin(&self, journal: &Journal) -> Result<()> {
+        if let Some(step) = &journal.site {
+            step.original
+                .verify(&self.site_root())
+                .map_err(failed("The site folder changed after the preview"))?;
+        }
         if self.records.journal()?.is_some() {
             return Err(refuse(
                 CONFLICT,
@@ -297,8 +350,20 @@ impl Host {
             ));
         }
         let rollback = self.rollback();
-        remove_dir(&rollback)
-            .and_then(|()| files::create_dir_all(&rollback))
+        files::check_dir(&rollback)
+            .and_then(|exists| {
+                if exists {
+                    // Never clear an unrecognized or partially restored backup.
+                    let receipt = rollback.join(super::record::RECEIPT);
+                    if std::fs::read_dir(&rollback)?
+                        .all(|entry| entry.is_ok_and(|e| e.path() == receipt))
+                    {
+                        files::remove(&receipt)?;
+                    }
+                    std::fs::remove_dir(&rollback)?;
+                }
+                files::create_dir_all(&rollback)
+            })
             .and_then(|()| restrict_to_owner(&rollback))
             .map_err(failed("The rollback folder could not be prepared"))?;
         self.records.save_journal(journal)
@@ -364,10 +429,78 @@ impl Host {
         }
     }
 
+    fn preflight(&self, journal: &Journal, committed: bool) -> Result<()> {
+        if self.records.journal()?.as_ref() != Some(journal) {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                "the application journal changed during recovery",
+            ));
+        }
+        let rollback = self.rollback();
+        let next = journal.new.as_ref().and_then(|new| new.app.as_ref());
+        let fail = "files of the application journal could not be moved safely";
+        let has_snapshot = journal
+            .data
+            .as_ref()
+            .is_some_and(|data| matches!(data.database, Some(DatabaseStep::Migrate(_))));
+        self.with_places(|places| places.check_rollback(journal.site.is_some(), has_snapshot))
+            .map_err(failed(fail))?;
+        let mut swap_started = false;
+        if let Some(step) = &journal.site {
+            swap_started = self
+                .with_places(|places| places.preflight(step, &OldCode::of(next), committed))
+                .map_err(failed(fail))?;
+            if !committed && let Some(dropped) = &step.dropped {
+                let location = self
+                    .with_places(|places| places.drop_location(dropped))
+                    .map_err(failed(fail))?;
+                let package = rusthost_package::app::AppPackage::open(
+                    &location,
+                    &self.limits(),
+                    &mut rusthost_package::container::Work::unwatched(),
+                )
+                .map_err(failed(fail))?;
+                if next
+                    .and_then(|app| app.package.as_ref())
+                    .is_none_or(|expected| package.digest() != expected.digest)
+                {
+                    return Err(refuse(
+                        CONFLICT,
+                        "the dropped package no longer matches its journal",
+                    ));
+                }
+            }
+        }
+        if let Some(step) = &journal.data {
+            let data = self.data(&step.id);
+            files::check_dir(&self.data_dir().join("app-data")).map_err(failed(fail))?;
+            files::check_dir(&data.folder).map_err(failed(fail))?;
+            let next = next.ok_or_else(|| refuse(code::UNAVAILABLE, "missing journal identity"))?;
+            let prior = journal
+                .before
+                .as_ref()
+                .and_then(|record| record.app.as_ref());
+            data.check_restore(
+                step.owner.as_deref(),
+                prior.unwrap_or(next).publisher(),
+                next,
+            )?;
+            snapshot::preflight(
+                &data.folder,
+                &rollback,
+                step.database.as_ref(),
+                committed || swap_started,
+            )
+            .map_err(failed(fail))?;
+        }
+        Ok(())
+    }
+
     /// The change is recorded, so what could undo it can go. The operator's own
     /// files are moved first. After an error or a crash, this can be repeated:
     /// it goes on with the files that are left.
     fn finish(&self, journal: &Journal) -> Result<Option<SetAside>> {
+        self.preflight(journal, true)?;
         let aside = if let Some(step) = &journal.site {
             self.with_places(|places| places.set_aside(step))
                 .map_err(|error| {
@@ -428,10 +561,11 @@ impl Host {
                 "a completed change of the application cannot be undone",
             ));
         }
+        self.preflight(journal, false)?;
         if let Some(step) = &journal.data {
             let data = self.data(&step.id);
-            if let Some(had_database) = step.had_database {
-                snapshot::restore(&data.folder, &self.rollback(), had_database)
+            if let Some(database) = &step.database {
+                snapshot::restore(&data.folder, &self.rollback(), database)
                     .map_err(failed("The database from before could not be restored"))?;
             }
             // Code that was not replaced still wants this folder.
@@ -504,8 +638,9 @@ impl Host {
             .map_err(|problem| refuse(code::UNAVAILABLE, problem))?;
         site_folder::create_placeholder(&code)
             .map_err(failed("The placeholder page could not be written"))?;
-        let step = site_step(Some(app))?;
+        let step = site_step(Some(app), &self.site_root())?;
         let journal = Journal {
+            before: self.records.load()?,
             data: None,
             site: Some(step.clone()),
             new: None,
@@ -523,13 +658,11 @@ impl Host {
 }
 
 /// How the old code in `site/` will be treated when it is replaced.
-pub(super) fn site_step(before: Option<&Approved>) -> Result<SiteStep> {
+pub(super) fn site_step(before: Option<&Approved>, site: &Path) -> Result<SiteStep> {
     let name = random_name(4).map_err(failed("The change could not be named"))?;
-    let app = before.map_or_else(
-        || "site".to_owned(),
-        |app| format!("{}-{}", app.id, app.version),
-    );
+    let app = SiteStep::prefix(before);
     Ok(SiteStep {
+        original: files::DirectoryId::read(site).map_err(failed("The site folder is unsafe"))?,
         old: OldCode::of(before),
         aside: format!("{app}-{name}"),
         dropped: None,

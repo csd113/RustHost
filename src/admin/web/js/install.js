@@ -102,6 +102,7 @@ function review({ plan, consents }, canAdd, chosen) {
     if (box) added.set(need.id, box);
     const text = [
       h("span", {}, h("strong", {}, need.id), ` ${need.requirement}, ${need.required ? "required" : "optional"} for ${need.by}`),
+      need.publisher && h("span", { class: "sub" }, "Publisher for calls ", h("code", {}, need.publisher)),
       h("span", { class: "sub" }, quoted(need.reason)),
       h("span", { class: "sub" }, [need.state, need.version && `version ${need.version}`, need.source && `from ${need.source}`, need.size !== null && bytes(need.size)].filter(Boolean).join(", ")),
     ];
@@ -156,13 +157,13 @@ function review({ plan, consents }, canAdd, chosen) {
   const hasNewWish = () => [...added].some(([, box]) => box.checked);
   const hint = h("p", { class: "quiet", role: "status" });
   for (const box of added.values()) {
-    box.addEventListener("change", () => { hint.textContent = hasNewWish() ? "Use “Add the chosen plugins” to review them too." : ""; });
+    box.addEventListener("change", () => { hint.textContent = hasNewWish() ? "Download the chosen plugins to review them too." : ""; });
   }
   if (added.size) content.push(hint);
   const isReady = () => !isBlocked && [...accepted.values()].every((box) => box.checked) && !hasNewWish();
   return openDialog(`${word}: ${plan.items[plan.items.length - 1]?.name ?? "package"}`, content, [
     { text: "Cancel", value: null },
-    ...(added.size ? [{ text: "Add the chosen plugins", value: () => ({ again: wanted() }), ready: hasNewWish }] : []),
+    ...(added.size ? [{ text: "Download the chosen plugins", value: () => ({ again: wanted() }), ready: hasNewWish }] : []),
     {
       text: word,
       kind: isDowngrade ? "danger" : "primary",

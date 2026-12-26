@@ -88,8 +88,8 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
         origins: _,
         offer_tor: _,
     } = launch(&dir, 1, None)?;
-    let active = SiteSnapshot::prepare(&config, &data_dir)?;
-    let replacement = SiteSnapshot::prepare(&config, &data_dir)?;
+    let active = SiteSnapshot::prepare(&config, &data_dir, None)?;
+    let replacement = SiteSnapshot::prepare(&config, &data_dir, None)?;
     let (site, published) = watch::channel(Arc::clone(&active));
     let (_trigger, signal) = watch::channel(false);
     let runtime = RuntimeState::default();

@@ -401,6 +401,14 @@ impl Queue {
 /// Fails without changing the file if its reserved tables are not as expected.
 pub fn open_writer(folder: &Path, max_bytes: u64) -> Result<Link> {
     let path = file(folder);
+    let safe = || {
+        crate::storage::files::check_dir(folder)?;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            crate::storage::files::check_private_file(&folder.join(format!("{FILE}{suffix}")))?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    safe().map_err(failed("Unsafe database file"))?;
     crate::storage::files::create_private(&path)
         .map_err(failed("The database file could not be created"))?;
     let unusable = |problem: String| refuse(code::UNAVAILABLE, problem);

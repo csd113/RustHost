@@ -138,6 +138,10 @@ rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"
 # 0.6 needs a second line of the digest crates that Wasmtime uses.
 argon2   = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
 
+[target.'cfg(windows)'.dependencies]
+# Read hard-link counts from open file handles on stable Rust.
+winapi-util = "0.1.11"
+
 [dev-dependencies]
 # A controllable clock, so rescan schedule tests do not wait.
 tokio = { version = "1.54.2", features = ["test-util"] }

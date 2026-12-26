@@ -184,6 +184,9 @@ fn dependencies(out: &mut String, dependencies: &[DependencyView]) {
             need.requirement,
             need.by
         );
+        if let Some(key) = &need.publisher {
+            line!(out, "        Approved publisher for calls: {key}");
+        }
         line!(out, "        {}", need.reason);
     }
 }

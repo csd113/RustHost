@@ -30,7 +30,7 @@ pub(crate) fn is_known_place(name: &str) -> bool {
 }
 
 pub struct PluginPackage {
-    contents: Contents,
+    pub(crate) contents: Contents,
     pub manifest: PluginManifest,
     schemas: BTreeMap<String, Schema>,
 }
@@ -44,7 +44,10 @@ impl PluginPackage {
     /// # Errors
     /// Lists every problem that could be found, or returns an I/O error.
     pub fn open(path: &Path, limits: &ContainerLimits) -> Result<Self, Error> {
-        let contents = Contents::open(path, limits)?;
+        Self::check(Contents::open(path, limits)?)
+    }
+
+    pub(crate) fn check(contents: Contents) -> Result<Self, Error> {
         let mut problems = Problems::new();
         for name in contents.names().filter(|name| !is_known_place(name)) {
             problems.push_with_fix(
@@ -120,6 +123,28 @@ impl PluginPackage {
             Problems::one("signature-missing", SIGNATURE, "the package is not signed")
         })?;
         key.verify(self.contents.sums_text(), signature, SIGNATURE)
+    }
+
+    /// Relative paths verified by this package, including the signed inventory
+    /// and the signature if present. These names have passed container checks.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.contents.names()
+    }
+
+    /// Check an unpacked copy against this package, including its two
+    /// metadata files, which cannot be listed in their own inventory.
+    ///
+    /// # Errors
+    /// Fails on any difference or read error.
+    pub fn verify_copy(&self, path: &Path, limits: &ContainerLimits) -> Result<(), Error> {
+        let copy = Contents::open(path, limits)?;
+        if copy.sums_text() != self.signed_bytes() || copy.signature() != self.contents.signature()
+        {
+            return Err(
+                Problems::one("sums-mismatch", SUMS, "the package metadata changed").into(),
+            );
+        }
+        copy.verify(&mut Work::unwatched())
     }
 
     /// The bytes a signature covers.

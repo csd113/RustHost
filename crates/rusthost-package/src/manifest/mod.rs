@@ -17,6 +17,7 @@ use crate::{
     FORMAT,
     id::{OperationId, PackageId},
     problem::Problems,
+    signature::PublisherKey,
 };
 use fields::Fields;
 
@@ -147,8 +148,18 @@ pub struct PluginDependency {
     pub required: bool,
     pub reason: String,
     /// Full minisign public key. Without it, the declaring plugin's publisher.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub publisher: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "publisher"
+    )]
+    pub publisher: Option<PublisherKey>,
+}
+
+// Only an omitted publisher selects the default. Explicit null or malformed
+// text in a catalogue must never silently acquire the parent's identity.
+fn publisher<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<PublisherKey>, D::Error> {
+    PublisherKey::deserialize(input).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -585,7 +596,13 @@ fn read_plugins(
         });
         let required = fields.required_bool("required", problems);
         let reason = fields.required_text("reason", problems);
-        let publisher = fields.text("publisher", problems);
+        let publisher = fields.text("publisher", problems).and_then(|text| {
+            PublisherKey::try_from(text)
+                .map_err(|message| {
+                    problems.push("manifest-value", fields.place("publisher"), message);
+                })
+                .ok()
+        });
         if operations.is_empty() {
             fields.missing("operations", "the operation IDs it calls", problems);
         }

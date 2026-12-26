@@ -121,12 +121,11 @@ struct FileResponseContext<'a> {
 
 pub(super) async fn serve_favicon(
     abs_path: &Path,
-    req: &Request<()>,
-    is_head: bool,
-    csp: &str,
+    ctx: &FileRequest<'_>,
     url_path: &str,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
-    let (file, metadata) = open_regular_file(abs_path).await?;
+    let (file, metadata) = open_regular_file(abs_path, ctx.managed).await?;
+    let (req, is_head, csp) = (ctx.req, ctx.is_head, ctx.csp);
     let length = metadata.len();
     let extension = abs_path
         .extension()
@@ -177,25 +176,22 @@ pub(super) async fn serve_favicon(
 ///
 /// Returns the open handle together with its metadata so callers do not need a
 /// second (blocking-pool) `fstat` on the same descriptor.
-async fn open_regular_file(path: &Path) -> std::io::Result<(tokio::fs::File, std::fs::Metadata)> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    let file = options.open(path).await?;
-    let metadata = file.metadata().await?;
-    if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "only regular files can be served",
-        ));
-    }
-    Ok((file, metadata))
+async fn open_regular_file(
+    path: &Path,
+    managed: bool,
+) -> std::io::Result<(tokio::fs::File, std::fs::Metadata)> {
+    let path = path.to_owned();
+    let (file, metadata) =
+        tokio::task::spawn_blocking(move || crate::storage::files::open_regular(&path, managed))
+            .await
+            .map_err(std::io::Error::other)??;
+    Ok((tokio::fs::File::from_std(file), metadata))
 }
 
 pub(super) struct FileRequest<'a> {
     pub(super) req: &'a Request<()>,
     pub(super) is_head: bool,
+    pub(super) managed: bool,
     pub(super) canonical_root: &'a Path,
     pub(super) csp: &'a str,
 }
@@ -205,7 +201,7 @@ pub(super) async fn serve_file(
     abs_path: &std::path::Path,
     ctx: &FileRequest<'_>,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
-    let (file, metadata) = open_regular_file(abs_path).await?;
+    let (file, metadata) = open_regular_file(abs_path, ctx.managed).await?;
 
     let file_len = metadata.len();
     let ext = abs_path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -226,14 +222,8 @@ pub(super) async fn serve_file(
 
     // Sidecars are optional representations. If a candidate is stale or cannot
     // be prepared, skip it and let the request continue with the current source.
-    if let Some(sidecar) = open_precompressed_variant(
-        abs_path,
-        &metadata,
-        accepted_encoding,
-        content_type,
-        ctx.canonical_root,
-    )
-    .await
+    if let Some(sidecar) =
+        open_precompressed_variant(abs_path, &metadata, accepted_encoding, content_type, ctx).await
     {
         return respond_with_sidecar(sidecar, ctx, &response_ctx);
     }

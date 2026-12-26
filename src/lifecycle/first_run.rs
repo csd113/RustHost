@@ -52,23 +52,28 @@ fn default_data_dir() -> PathBuf {
 // ─── First Run ───────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InstallKind {
+pub(super) enum InstallKind {
     Fresh,
     RegeneratedSettings,
 }
 
-fn detect_install_kind(data_dir: &Path) -> InstallKind {
-    if data_dir.join("site").exists() || runtime_root(data_dir).exists() {
-        InstallKind::RegeneratedSettings
+/// Inspect before the instance lock creates the runtime directory.
+pub(super) fn detect_install_kind(data_dir: &Path) -> Result<InstallKind> {
+    if data_dir.join("site").try_exists()? || runtime_root(data_dir).try_exists()? {
+        Ok(InstallKind::RegeneratedSettings)
     } else {
-        InstallKind::Fresh
+        Ok(InstallKind::Fresh)
     }
 }
 
 /// Create the site folder, placeholder page and default settings. Existing files
 /// are never replaced.
-pub(super) fn set_up(data_dir: &Path, settings_path: &Path, headless: bool) -> Result<()> {
-    let install_kind = detect_install_kind(data_dir);
+pub(super) fn set_up(
+    data_dir: &Path,
+    settings_path: &Path,
+    headless: bool,
+    install_kind: InstallKind,
+) -> Result<()> {
     files::create_dir_all(&data_dir.join("site"))?;
     files::create_dir_all(&runtime_root(data_dir))?;
 

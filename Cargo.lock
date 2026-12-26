@@ -1751,6 +1751,7 @@ dependencies = [
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "wasmtime",
+ "winapi-util",
  "x509-cert",
 ]
 
@@ -1762,12 +1763,14 @@ dependencies = [
  "minisign",
  "minisign-verify",
  "ring",
+ "rustix",
  "semver",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "time",
  "toml 1.2.3+spec-1.1.0",
+ "winapi-util",
  "zip",
 ]
 

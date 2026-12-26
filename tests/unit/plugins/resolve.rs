@@ -34,7 +34,7 @@ fn situation(offers: Vec<Candidate>) -> Situation<'static> {
     Situation {
         installed: BTreeMap::new(),
         offers,
-        is_successor: &|_, _, _| false,
+        is_successor: &|_, _, _, _| false,
         target: "test",
     }
 }
@@ -124,5 +124,25 @@ fn refuses_updates_that_break_others_and_cycles() -> TestResult {
         &situation,
     );
     assert!(cycle.is_err_and(|problems| problems.join("").contains("base → user → base")));
+    Ok(())
+}
+
+/// Each successive pair shares both children. Counting expansions catches
+/// exponential work without relying on timings or leaving a stuck worker.
+#[test]
+fn a_shared_subtree_is_checked_once() -> TestResult {
+    let nodes = (0..64)
+        .map(|index| format!("node-{index}").parse())
+        .collect::<Result<Vec<PackageId>, _>>()?;
+    let mut seen = BTreeSet::new();
+    check_graph(nodes.iter().take(2), |id| {
+        assert!(seen.insert(id));
+        let position = nodes
+            .iter()
+            .position(|item| item == id)
+            .ok_or_else(|| super::super::failure::refuse("unknown", "unexpected dependency"))?;
+        Ok(nodes.iter().skip(position / 2 * 2 + 2).take(2).collect())
+    })?;
+    assert_eq!(seen.len(), nodes.len());
     Ok(())
 }

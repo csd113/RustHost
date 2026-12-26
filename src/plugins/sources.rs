@@ -42,28 +42,56 @@ struct Source {
     name: String,
     location: String,
     key: PublisherKey,
+    /// Removing and re-adding even the same address starts a different source.
+    instance: String,
+}
+
+/// A source's name is only a label. Its registration and location are part
+/// of the provenance of downloads, key changes and grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceId {
+    pub name: String,
+    fingerprint: String,
+}
+
+impl SourceId {
+    fn new(name: &str, location: &str, instance: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            fingerprint: sha256(format!("{name}\0{location}\0{instance}").as_bytes()),
+        }
+    }
+
+    fn official() -> Self {
+        Self::new(OFFICIAL, OFFICIAL_LOCATION, "")
+    }
 }
 
 /// The operator accepted `to` as the successor of `from`, for one source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeyChange {
-    source: String,
+    source: SourceId,
     from: PublisherKey,
     to: PublisherKey,
 }
 
 /// The last catalogue verified for a source.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Checked {
+    source: SourceId,
+    key: PublisherKey,
+    digest: String,
+    signature: String,
     serial: u64,
     /// Seconds since 1970.
     at: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(deny_unknown_fields)]
 struct SourcesFile {
     /// Publishers of local packages the operator trusts.
     trusted: BTreeSet<PublisherKey>,
@@ -96,7 +124,7 @@ pub struct SourceView {
 
 /// A verified catalogue and where it came from.
 pub struct Offer {
-    pub source: String,
+    pub source: SourceId,
     pub key: PublisherKey,
     pub catalogue: Catalogue,
 }
@@ -105,6 +133,8 @@ pub struct Offer {
 pub struct Sources {
     folder: PathBuf,
     file: SourcesFile,
+    /// The on-disk record from which this snapshot was opened.
+    revision: Option<String>,
     /// [`OFFICIAL_KEYS`], which tests replace by throwaway keys.
     official: Vec<(PublisherKey, bool)>,
 }
@@ -141,6 +171,10 @@ fn catalogue_url(location: &str) -> Result<String> {
     ))
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 200 && !name.contains(char::is_control)
+}
+
 /// A key as shown to people: the short ID to recognise it, the key to compare.
 #[must_use]
 pub fn show_key(key: &PublisherKey) -> String {
@@ -149,14 +183,39 @@ pub fn show_key(key: &PublisherKey) -> String {
 }
 
 impl Sources {
+    fn read(folder: &Path) -> Result<Option<Vec<u8>>> {
+        files::check_dirs(folder, 2).map_err(failed("The plugin cache is not a directory"))?;
+        match files::read_bounded(&folder.join(FILE), MAX_FILE_BYTES) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(failed("sources.toml could not be read")(error)),
+        }
+    }
+
     pub fn load(folder: PathBuf) -> Result<Self> {
-        let file = match files::read_bounded(&folder.join(FILE), MAX_FILE_BYTES) {
-            Ok(bytes) => {
-                let text = String::from_utf8(bytes).map_err(failed("sources.toml is damaged"))?;
-                toml::from_str(&text).map_err(failed("sources.toml is damaged"))?
+        let contents = Self::read(&folder)?;
+        let revision = contents.as_deref().map(sha256);
+        let file = match contents {
+            Some(bytes) => {
+                // A parser diagnostic can contain the original private line.
+                let damaged = || refuse(SOURCE_FAILED, "sources.toml is damaged");
+                let text = std::str::from_utf8(&bytes).map_err(|_invalid| damaged())?;
+                let file: SourcesFile = toml::from_str(text).map_err(|_invalid| damaged())?;
+                let mut names = BTreeSet::from([OFFICIAL]);
+                if !file.trusted.is_disjoint(&file.revoked)
+                    || file.sources.iter().any(|source| {
+                        !names.insert(&source.name)
+                            || !valid_name(&source.name)
+                            || catalogue_url(&source.location).is_err()
+                            || source.instance.len() != 32
+                            || !source.instance.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                {
+                    return Err(damaged());
+                }
+                file
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => SourcesFile::default(),
-            Err(error) => return Err(failed("sources.toml could not be read")(error)),
+            None => SourcesFile::default(),
         };
         let official = OFFICIAL_KEYS
             .iter()
@@ -165,13 +224,31 @@ impl Sources {
         Ok(Self {
             folder,
             file,
+            revision,
             official,
         })
     }
 
+    /// Do not use a stale snapshot after an external edit or a partial
+    /// restore, or replace that file using stale in-memory trust decisions.
+    pub(super) fn check_current(&self) -> Result<()> {
+        if Self::read(&self.folder)?.as_deref().map(sha256) == self.revision {
+            return Ok(());
+        }
+        Err(refuse(
+            CONFLICT,
+            "sources.toml changed on disk. Check it and restart RustHost",
+        ))
+    }
+
     fn save(&self, name: &str, content: &[u8]) -> Result<()> {
-        files::Directory::open(&self.folder)
-            .and_then(|folder| folder.write(name, content))
+        files::check_dirs(&self.folder, 2)
+            .map_err(failed("The plugin cache is not a directory"))?;
+        let folder = files::Directory::open(&self.folder)
+            .map_err(failed("The sources could not be saved"))?;
+        self.check_current()?;
+        folder
+            .write(name, content)
             .map_err(failed("The sources could not be saved"))
     }
 
@@ -180,7 +257,11 @@ impl Sources {
         let mut file = self.file.clone();
         change(&mut file);
         let text = toml::to_string(&file).map_err(failed("The sources could not be saved"))?;
+        if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+            return Err(refuse(SOURCE_FAILED, "sources.toml would be too large"));
+        }
         self.save(FILE, text.as_bytes())?;
+        self.revision = Some(sha256(text.as_bytes()));
         self.file = file;
         Ok(())
     }
@@ -208,10 +289,11 @@ impl Sources {
     }
 
     pub fn views(&self) -> Vec<SourceView> {
+        let current = self.check_current();
         self.all()
             .into_iter()
             .map(|(name, location, keys)| {
-                let offer = self.offer(&name);
+                let offer = current.clone().and_then(|()| self.cached(&name));
                 let checked = self.file.checked.get(&name);
                 SourceView {
                     url: catalogue_url(&location).unwrap_or(location),
@@ -232,17 +314,51 @@ impl Sources {
             .collect()
     }
 
+    pub fn identity(&self, name: &str) -> Result<SourceId> {
+        if name == OFFICIAL {
+            return Ok(SourceId::official());
+        }
+        let source = self.custom(name)?;
+        Ok(SourceId::new(name, &source.location, &source.instance))
+    }
+
     /// Verified catalogues that were downloaded earlier.
     pub fn offers(&self) -> Vec<Offer> {
+        if self.check_current().is_err() {
+            return Vec::new();
+        }
         self.names()
             .iter()
-            .filter_map(|name| self.offer(name).ok())
+            .filter_map(|name| self.cached(name).ok())
             .collect()
     }
 
-    fn offer(&self, name: &str) -> Result<Offer> {
+    pub(super) fn offer(&self, name: &str) -> Result<Offer> {
+        self.check_current()?;
+        self.cached(name)
+    }
+
+    fn cached(&self, name: &str) -> Result<Offer> {
         let (_, keys) = self.find(name)?;
-        let file = self.folder.join(cache_name(name));
+        let source = self.identity(name)?;
+        let stale = || {
+            refuse(
+                NOT_TRUSTED,
+                "the cached catalogue does not match the accepted source. Check for updates",
+            )
+        };
+        let checked = self
+            .file
+            .checked
+            .get(name)
+            .ok_or_else(|| refuse(NOT_FOUND, "not checked yet; run a check for updates"))?;
+        if checked.source != source
+            || !keys.contains(&checked.key)
+            || self.current_key(name, &keys).as_ref() != Some(&checked.key)
+        {
+            return Err(stale());
+        }
+        let file = self.folder.join(cache_name(checked));
         let read = |path: PathBuf, max| {
             files::read_bounded(&path, max).map_err(|_unreadable| {
                 refuse(NOT_FOUND, "not checked yet; run a check for updates")
@@ -250,9 +366,15 @@ impl Sources {
         };
         let bytes = read(file.clone(), MAX_CATALOGUE_BYTES)?;
         let signature = read(file.with_extension("json.minisig"), MAX_SIGNATURE_BYTES)?;
-        let (key, catalogue) = verify(&bytes, &signature, &keys)?;
+        if sha256(&bytes) != checked.digest || sha256(&signature) != checked.signature {
+            return Err(stale());
+        }
+        let (key, catalogue) = verify(&bytes, &signature, std::slice::from_ref(&checked.key))?;
+        if catalogue.serial != checked.serial {
+            return Err(stale());
+        }
         Ok(Offer {
-            source: name.to_owned(),
+            source,
             key,
             catalogue,
         })
@@ -287,6 +409,7 @@ impl Sources {
 
     /// Where to download the catalogue of a source.
     pub fn address(&self, name: &str) -> Result<String> {
+        self.check_current()?;
         self.find(name).map(|(url, _)| url)
     }
 
@@ -306,19 +429,64 @@ impl Sources {
                 ),
             ));
         }
-        let file = cache_name(name);
+        let source = self.identity(name)?;
+        if name == OFFICIAL
+            && self
+                .file
+                .official_key
+                .as_ref()
+                .is_some_and(|current| *current != key)
+        {
+            return Err(refuse(
+                NOT_TRUSTED,
+                "the catalogue must use the current official key",
+            ));
+        }
+        let checked = Checked {
+            source,
+            key: key.clone(),
+            digest: sha256(bytes),
+            signature: sha256(signature),
+            serial: catalogue.serial,
+            at: now(),
+        };
+        let previous = self.file.checked.get(name);
+        if previous.is_some_and(|old| old.serial == checked.serial && old.digest != checked.digest)
+        {
+            return Err(refuse(
+                NOT_TRUSTED,
+                "the catalogue changed without a new serial",
+            ));
+        }
+        // Each pair has its own filenames. Only the atomic source record
+        // commits either file. A torn write cannot displace the last pair.
+        let file = cache_name(&checked);
+        let old = previous
+            .filter(|old| old.source == checked.source)
+            .map(cache_name);
         self.save(&file, bytes)?;
         self.save(&format!("{file}.minisig"), signature)?;
         self.change(|file| {
-            let checked = Checked {
-                serial: catalogue.serial,
-                at: now(),
-            };
             file.checked.insert(name.to_owned(), checked);
             if name == OFFICIAL {
                 file.official_key.get_or_insert(key);
             }
-        })
+        })?;
+        if let Some(previous) = old.filter(|old| old != &file) {
+            self.discard_cache(&previous);
+        }
+        Ok(())
+    }
+
+    fn discard_cache(&self, name: &str) {
+        for path in [
+            self.folder.join(name),
+            self.folder.join(format!("{name}.minisig")),
+        ] {
+            if let Err(error) = files::remove(&path) {
+                log::warn!("An obsolete catalogue file could not be removed: {error}");
+            }
+        }
     }
 
     /// The official key of the first package that is installed is the accepted one
@@ -333,7 +501,7 @@ impl Sources {
     pub fn add(&mut self, name: Option<String>, location: String, key: PublisherKey) -> Result<()> {
         catalogue_url(&location)?;
         let name = name.unwrap_or_else(|| location.clone());
-        if name.is_empty() || name.len() > 200 || name.contains(char::is_control) {
+        if !valid_name(&name) {
             return Err(refuse(CONFLICT, "choose a shorter, printable name"));
         }
         if self.names().contains(&name) {
@@ -345,11 +513,14 @@ impl Sources {
         if self.is_revoked(&key) {
             return Err(refuse(NOT_TRUSTED, "this key is revoked"));
         }
+        let instance = super::endpoint::random_name(16)
+            .map_err(failed("The source could not be identified"))?;
         self.change(|file| {
             file.sources.push(Source {
                 name,
                 location,
                 key,
+                instance,
             });
         })
     }
@@ -357,10 +528,22 @@ impl Sources {
     /// Forget a source. Plugins installed from it stay.
     pub fn remove(&mut self, name: &str) -> Result<()> {
         self.custom(name)?;
+        let source = self.identity(name)?;
+        let old = self
+            .file
+            .checked
+            .get(name)
+            .filter(|checked| checked.source == source)
+            .map(cache_name);
         self.change(|file| {
             file.sources.retain(|source| source.name != name);
             file.checked.remove(name);
-        })
+            file.key_changes.retain(|change| change.source.name != name);
+        })?;
+        if let Some(file) = old {
+            self.discard_cache(&file);
+        }
+        Ok(())
     }
 
     fn custom(&self, name: &str) -> Result<&Source> {
@@ -413,6 +596,7 @@ impl Sources {
         if current == key {
             return Err(refuse(CONFLICT, format!("{name} uses this key already")));
         }
+        let source = self.identity(name)?;
         self.change(|file| {
             if name == OFFICIAL {
                 file.official_key = Some(key.clone());
@@ -423,7 +607,7 @@ impl Sources {
                 }
             }
             file.key_changes.push(KeyChange {
-                source: name.to_owned(),
+                source,
                 from: current,
                 to: key,
             });
@@ -475,10 +659,9 @@ impl Sources {
     }
 
     fn is_accepted_official(&self, key: &PublisherKey) -> bool {
-        self.file
-            .official_key
-            .as_ref()
-            .is_none_or(|accepted| self.is_successor(Some(OFFICIAL), key, accepted))
+        self.file.official_key.as_ref().is_none_or(|accepted| {
+            self.is_successor(Some(&SourceId::official()), None, key, accepted)
+        })
     }
 
     /// The key a source uses now, even if it is not trusted any more.
@@ -564,6 +747,7 @@ impl Sources {
     /// Refuses a revoked key, and an official one that the operator did not accept
     /// in place of the one used so far.
     pub fn check_signer(&self, id: &PackageId, key: &PublisherKey) -> Result<()> {
+        self.check_current()?;
         if self.is_revoked(key) {
             return Err(refuse(
                 NOT_TRUSTED,
@@ -587,10 +771,10 @@ impl Sources {
         &self,
         id: &PackageId,
         key: &PublisherKey,
-        source: Option<&str>,
+        source: Option<&SourceId>,
     ) -> Result<()> {
         let is_trusted = if let Some(source) = source {
-            self.find(source)?.1.contains(key)
+            self.identity(&source.name)? == *source && self.find(&source.name)?.1.contains(key)
         } else {
             self.check_signer(id, key)?;
             self.trusted().any(|trusted| trusted == *key)
@@ -625,31 +809,23 @@ impl Sources {
             .collect()
     }
 
-    /// Whether the operator replaced `from` with `to` for what came from `source`,
-    /// in one step or several. A local file has no source: its key alone says who
-    /// published it. That `RustHost` knows both keys is not enough.
+    /// One confirmation covers the named source and that exact pair. Files
+    /// have no source and may use a confirmed pair, never a chain across sources.
     pub fn is_successor(
         &self,
-        source: Option<&str>,
+        source: Option<&SourceId>,
+        replacement: Option<&SourceId>,
         from: &PublisherKey,
         to: &PublisherKey,
     ) -> bool {
-        let mut reached = BTreeSet::from([from]);
-        loop {
-            let before = reached.len();
-            for change in &self.file.key_changes {
-                let applies = source.is_none_or(|source| source == change.source);
-                if applies && reached.contains(&change.from) {
-                    reached.insert(&change.to);
-                }
-            }
-            if reached.contains(to) {
-                return true;
-            }
-            if reached.len() == before {
-                return false;
-            }
-        }
+        from == to
+            || self.file.key_changes.iter().any(|change| {
+                change.from == *from
+                    && change.to == *to
+                    && source.is_none_or(|source| *source == change.source)
+                    && replacement.is_none_or(|source| *source == change.source)
+                    && self.identity(&change.source.name).as_ref() == Ok(&change.source)
+            })
     }
 }
 
@@ -696,10 +872,16 @@ fn verify(
     ))
 }
 
-/// Source names are free text, so the file is named after a digest.
-fn cache_name(source: &str) -> String {
-    let digest = sha256(source.as_bytes());
-    format!("catalogue-{}.json", digest.get(..16).unwrap_or(&digest))
+/// No names or paths from a restored file are used as path components.
+fn cache_name(checked: &Checked) -> String {
+    let digest = sha256(
+        format!(
+            "{}\0{}\0{}",
+            checked.source.fingerprint, checked.digest, checked.signature
+        )
+        .as_bytes(),
+    );
+    format!("catalogue-{digest}.json")
 }
 
 fn now() -> u64 {

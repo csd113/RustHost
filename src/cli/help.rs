@@ -69,7 +69,7 @@ PLUGINS:
     plugin available                 What the downloaded catalogues offer
     plugin check-updates             Download the catalogues of all sources
            [--source <name>]
-    plugin install <file|id>...      Show what it may do, then install
+    plugin install <file|id>...      Files stay offline. IDs start downloads
            [--with <id>] [--without <service>] [--source <name>]
            [--no-enable] [--trust-key <key>] [--trust-unverified] [--reuse-data]
     plugin install <file|id@version> --downgrade
@@ -92,8 +92,8 @@ PLUGINS:
 
 TOR HOSTING (needs the optional Arti plugin):
     tor status                       Whether the site is published, and where
-    tor install                      Download the newest Arti plugin from your
-                                     sources, show what it may do, and install
+    tor install                      Review the latest compatible stable Arti
+                                     plugin from the official source and install
     The plugin is then managed with the plugin commands above.
 
 ADMINISTRATION PAGE (http://127.0.0.1:9080 unless [admin] in settings.toml differs):

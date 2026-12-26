@@ -71,6 +71,15 @@ fn only_a_running_plugin_that_says_so_is_published() -> Result<()> {
         let shown = view(PluginState::Running, Some(&report(state, phase, &address)))?;
         assert_eq!(shown.state, expected);
     }
+    let mut generic = report(ServiceState::Ready, "published", &address);
+    generic.data = None;
+    assert_eq!(
+        view(PluginState::Running, Some(&generic))?.state,
+        TorState::Running
+    );
+    let failed = report(ServiceState::Failed, "published", &address);
+    let failed = view(PluginState::Running, Some(&failed))?;
+    assert_eq!((failed.percent, failed.onion_address), (None, None));
     assert_eq!(view(PluginState::Running, None)?.state, TorState::Starting);
     Ok(())
 }

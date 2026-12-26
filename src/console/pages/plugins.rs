@@ -697,7 +697,7 @@ pub fn render(page: &mut PluginsPage, size: (u16, u16)) -> String {
     let controls = match &page.view {
         View::List => {
             render_list(&mut body, page, &mut row);
-            "[↑/↓] Select  [Enter] Open or install  [P] Package file\n\
+            "[↑/↓] Select  [Enter] Open or review  [P] Offline file\n\
              [C] Check for updates  [R] Refresh  [Esc] Back"
         }
         View::Details(details) => {
@@ -706,7 +706,7 @@ pub fn render(page: &mut PluginsPage, size: (u16, u16)) -> String {
                 push_row(&mut body, &line, is_selected, &mut row);
             }
             "[Enter] Change setting  [D] Default  [E] Enable/disable  [S] Restart\n\
-             [U] Update  [W] Watch usage  [X] Remove  [R] Refresh  [Esc] Back"
+             [U] Download update  [W] Watch usage  [X] Remove  [R] Refresh  [Esc] Back"
         }
         View::Plan(plan) => {
             body.push_str(&text::plan(plan));
@@ -748,7 +748,7 @@ fn render_list(body: &mut String, page: &PluginsPage, selected: &mut Option<usiz
     if rows.is_empty() {
         body.push_str(
             "No plugins are installed, and none are needed for a website.\n\n\
-             Press P to install a package file, or C to look at your sources.\n",
+             Press P to review a file offline, or C to download catalogues.\n",
         );
     }
     let mut heading = "";
@@ -776,13 +776,13 @@ fn render_list(body: &mut String, page: &PluginsPage, selected: &mut Option<usiz
                     Err(problem) => problem.clone(),
                 };
                 (
-                    "Found in the plugins folder",
+                    "Found in the plugins folder (offline)",
                     name.display().to_string(),
                     detail,
                 )
             }
             Row::Available(plugin) => (
-                "Available",
+                "Available to download for review",
                 format!(
                     "{:<28} from {} ({})",
                     plugin.id.as_str(),

@@ -39,16 +39,6 @@ fn resolved_path_has_dotfile(resolved: &Path, root: &Path) -> bool {
         })
 }
 
-/// Whether this is an application package directly in the site folder. One is
-/// there to be installed, and holds private files. Elsewhere it is a download.
-fn is_dropped_package(resolved: &Path, root: &Path) -> bool {
-    resolved.parent() == Some(root)
-        && resolved
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(is_package)
-}
-
 #[derive(Debug, PartialEq)]
 pub(super) enum Resolved {
     File(PathBuf),
@@ -140,7 +130,7 @@ pub(super) fn resolve_path(opts: &ResolveOptions<'_>) -> Resolved {
         };
     };
 
-    if !canonical.starts_with(canonical_root) || is_dropped_package(&canonical, canonical_root) {
+    if !crate::site::is_public_path(&canonical, canonical_root) {
         return Resolved::Forbidden;
     }
 
@@ -163,17 +153,14 @@ fn resolve_not_found(
         if spa_index.exists() {
             match spa_index.canonicalize() {
                 Ok(resolved)
-                    if resolved.starts_with(canonical_root)
+                    if crate::site::is_public_path(&resolved, canonical_root)
                         && (expose_dotfiles
                             || !resolved_path_has_dotfile(&resolved, canonical_root)) =>
                 {
                     return Resolved::File(resolved);
                 }
-                Ok(resolved) => {
-                    log::warn!(
-                        "Refusing SPA fallback outside the site root or into a hidden path: {}",
-                        resolved.display()
-                    );
+                Ok(_) => {
+                    log::warn!("Refusing a private or out-of-site SPA fallback");
                     return Resolved::Forbidden;
                 }
                 Err(_) => {

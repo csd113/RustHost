@@ -5,4 +5,5 @@ pub mod files;
 pub mod free_space;
 pub mod instance_lock;
 pub mod layout;
+pub mod managed;
 pub mod private_dir;

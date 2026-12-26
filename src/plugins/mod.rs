@@ -6,7 +6,7 @@
 //! | [`sources`], [`fetch`] | Catalogues, publisher keys and downloads |
 //! | [`resolve`], [`install`] | What to install, and activating it safely |
 //! | [`found`] | Showing the packages that wait in the plugins folder |
-//! | [`process`], [`service`], [`plugin`] | Running processes |
+//! | [`generation`], [`process`], [`service`], [`plugin`] | Verified launches and running processes |
 //! | [`calls`], [`scheduler`], [`tree`], [`job_files`] | Checking and running calls |
 //! | [`engine`] | All of the above for one data directory |
 //! | [`manage`], [`views`] | What an operator can do and see |
@@ -19,6 +19,8 @@ pub mod engine;
 pub mod failure;
 mod fetch;
 mod found;
+mod generation;
+pub mod grant;
 pub mod install;
 pub mod job_files;
 pub mod jobs;

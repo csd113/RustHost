@@ -8,7 +8,7 @@ use std::{
 use rusthost_package::{Version, app::AppFolder, id::PackageId, signature::PublisherKey};
 use serde::{Deserialize, Serialize};
 
-use super::limits::AppLimit;
+use super::{limits::AppLimit, record::Approved};
 use crate::{
     config::package::{Effective, Secrets, SettingsFile, parse_secrets, render_secrets},
     plugins::failure::{CONFLICT, Result, SETTINGS_INVALID, failed, refuse},
@@ -23,7 +23,7 @@ const MAX_BYTES: u64 = 1024 * 1024;
 /// Whose data this is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Owner {
+pub(super) struct Owner {
     id: PackageId,
     version: Version,
     /// `None` for an unpacked folder or an unsigned package.
@@ -44,12 +44,16 @@ impl AppData {
         }
     }
 
-    /// Whether an earlier activation left something here.
-    pub fn exists(&self) -> bool {
-        self.folder.join(OWNER).exists()
+    fn check_path(&self, name: &str) -> Result<()> {
+        let check = || {
+            files::check_dirs(&self.folder, 2)?;
+            files::check_private_file(&self.folder.join(name))
+        };
+        check().map_err(failed("Unsafe application data path"))
     }
 
     fn read(&self, name: &str) -> Result<Option<String>> {
+        self.check_path(name)?;
         match files::read_bounded(&self.folder.join(name), MAX_BYTES) {
             Ok(bytes) => String::from_utf8(bytes)
                 .map(Some)
@@ -62,6 +66,7 @@ impl AppData {
     }
 
     fn write(&self, name: &str, text: &str) -> Result<()> {
+        self.check_path(name)?;
         files::Directory::open(&self.folder)
             .and_then(|folder| folder.write(name, text.as_bytes()))
             .map_err(failed(&format!("{name} of {} could not be saved", self.id)))
@@ -72,12 +77,12 @@ impl AppData {
     /// # Errors
     /// Fails for data of anybody else. Without a signature, nothing can prove
     /// that an application comes from the publisher of the data.
-    pub fn check_owner(&self, publisher: Option<&PublisherKey>) -> Result<()> {
-        let Some(text) = self.read(OWNER)? else {
-            return Ok(());
-        };
-        let owner: Owner = toml::from_str(&text).map_err(failed("owner.toml is damaged"))?;
-        if owner.id != self.id || owner.publisher.as_ref() != publisher {
+    pub(super) fn check_owner(&self, publisher: Option<&PublisherKey>) -> Result<Option<Owner>> {
+        let owner = self.retained()?;
+        if owner
+            .as_ref()
+            .is_some_and(|owner| owner.publisher.as_ref() != publisher)
+        {
             return Err(refuse(
                 CONFLICT,
                 format!(
@@ -87,15 +92,50 @@ impl AppData {
                 ),
             ));
         }
+        Ok(owner)
+    }
+
+    /// Missing ownership is safe only before anything has been stored here.
+    fn retained(&self) -> Result<Option<Owner>> {
+        if let Some(text) = self.owner()? {
+            let owner: Owner = toml::from_str(&text).map_err(failed("owner.toml is damaged"))?;
+            if owner.id != self.id {
+                return Err(refuse(CONFLICT, "owner.toml names a different application"));
+            }
+            return Ok(Some(owner));
+        }
+        match std::fs::read_dir(&self.folder) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(failed("The application data folder is unreadable")(error)),
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return Err(refuse(
+                        CONFLICT,
+                        format!(
+                            "app-data/{} contains data without owner.toml. Restore the matching ownership record first",
+                            self.id
+                        ),
+                    ));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Do not adopt a different installation, even a matching one that
+    /// appeared after an operator was told this was a fresh install.
+    pub(super) fn recheck(&self, expected: Option<&Owner>) -> Result<()> {
+        if self.retained()?.as_ref() != expected {
+            return Err(refuse(
+                CONFLICT,
+                "application data ownership changed after preview",
+            ));
+        }
         Ok(())
     }
 
-    /// The version that used the folder last, as far as it can be read.
-    pub fn last_version(&self) -> Option<Version> {
-        let text = self.read(OWNER).ok()??;
-        toml::from_str::<Owner>(&text)
-            .ok()
-            .map(|owner| owner.version)
+    pub(super) fn last_version(&self) -> Result<Option<Version>> {
+        Ok(self.retained()?.map(|owner| owner.version))
     }
 
     pub fn has_settings(&self) -> bool {
@@ -111,6 +151,33 @@ impl AppData {
         self.read(OWNER)
     }
 
+    pub(super) fn check_restore(
+        &self,
+        text: Option<&str>,
+        old: Option<&PublisherKey>,
+        next: &Approved,
+    ) -> Result<()> {
+        let previous: Option<Owner> = text
+            .map(toml::from_str)
+            .transpose()
+            .map_err(failed("The journal owner is damaged"))?;
+        let current = self.retained()?;
+        if previous
+            .as_ref()
+            .is_some_and(|owner| owner.id != self.id || owner.publisher.as_ref() != old)
+            || (current != previous
+                && !current.as_ref().is_some_and(|owner| {
+                    owner.version == next.version && owner.publisher.as_ref() == next.publisher()
+                }))
+        {
+            return Err(refuse(
+                CONFLICT,
+                "the owner is inconsistent with the application journal",
+            ));
+        }
+        Ok(())
+    }
+
     /// Undo [`Self::claim`]. A folder in which nothing else is left goes, too.
     pub fn restore_owner(&self, text: Option<&str>) -> Result<()> {
         if let Some(text) = text {
@@ -124,7 +191,21 @@ impl AppData {
     }
 
     /// Create the folder, or take over the one that is there.
-    pub fn claim(&self, version: &Version, publisher: Option<&PublisherKey>) -> Result<()> {
+    pub(super) fn claim(
+        &self,
+        expected: Option<&Owner>,
+        version: &Version,
+        publisher: Option<&PublisherKey>,
+    ) -> Result<Owner> {
+        self.recheck(expected)?;
+        if let Some(key) = expected.and_then(|owner| owner.publisher.as_ref())
+            && Some(key) != publisher
+        {
+            return Err(refuse(
+                CONFLICT,
+                "the signed owner of application data cannot be replaced",
+            ));
+        }
         let create = || {
             files::create_dir_all(&self.folder)?;
             if let Some(all) = self.folder.parent() {
@@ -139,10 +220,15 @@ impl AppData {
             publisher: publisher.cloned(),
         };
         let text = toml::to_string(&owner).map_err(failed("owner.toml could not be written"))?;
-        if self.read(OWNER)?.as_ref() == Some(&text) {
-            return Ok(());
+        self.recheck(expected)?;
+        if expected.is_none() {
+            files::publish_new(&self.folder.join(OWNER), text.as_bytes())
+                .map_err(failed("owner.toml could not be created"))?;
+        } else if expected != Some(&owner) {
+            self.write(OWNER, &text)?;
         }
-        self.write(OWNER, &text)
+        self.recheck(Some(&owner))?;
+        Ok(owner)
     }
 
     pub fn settings(&self) -> Result<SettingsFile<AppLimit>> {

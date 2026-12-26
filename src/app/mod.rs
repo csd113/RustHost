@@ -51,7 +51,7 @@ use crate::{
     plugins::{
         engine::Engine,
         failure::{Result, code, refuse},
-        plugin::lock,
+        plugin::{Plugin, lock},
         scheduler::AppShare,
     },
     site::SiteSnapshot,
@@ -92,6 +92,7 @@ pub struct App {
     pub folder: AppFolder,
     /// Files below `public/`, replaced by a reload.
     site: RwLock<Arc<SiteSnapshot>>,
+    required: RwLock<Vec<Arc<Plugin>>>,
     pub values: Effective<AppLimit>,
     pub plugins: Arc<Engine>,
     pub log: PluginLog,
@@ -112,6 +113,7 @@ pub type Started = (Arc<App>, Vec<(String, jobs::JobRequest)>);
 /// Everything that [`App::start`] puts together.
 pub struct Parts {
     pub approved: Approved,
+    pub required: Vec<Arc<Plugin>>,
     pub folder: AppFolder,
     pub site: Arc<SiteSnapshot>,
     pub values: Effective<AppLimit>,
@@ -125,6 +127,7 @@ impl App {
     pub fn start(parts: Parts, data: &Path) -> Result<Started> {
         let Parts {
             approved,
+            required,
             folder,
             site,
             values,
@@ -159,6 +162,7 @@ impl App {
             approved,
             folder,
             site: RwLock::new(site),
+            required: RwLock::new(required),
             values,
             plugins,
             jobs: jobs::Jobs::default(),
@@ -197,8 +201,30 @@ impl App {
         Arc::clone(&self.site.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub fn set_site(&self, site: Arc<SiteSnapshot>) {
+    pub fn set_site(&self, site: Arc<SiteSnapshot>, required: Vec<Arc<Plugin>>) {
         *self.site.write().unwrap_or_else(PoisonError::into_inner) = site;
+        *self
+            .required
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = required;
+    }
+
+    /// Fail closed while a required plugin is stopped or being replaced.
+    pub(crate) fn check_required(&self) -> Result<()> {
+        let missing = self
+            .required
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|plugin| !plugin.available())
+            .map(|plugin| plugin.id.clone());
+        if let Some(id) = missing {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                format!("required plugin {id} is unavailable"),
+            ));
+        }
+        Ok(())
     }
 
     /// Whether the operator approved a capability.

@@ -38,11 +38,47 @@ struct Amount {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let program = std::env::current_exe()?;
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "launch-helper")
+    {
+        let lock = fs::File::create("worker-lock")?;
+        lock.lock()?;
+        fs::write("worker-ready", "")?;
+        let start = Instant::now();
+        while Path::new("hold-start").try_exists()? && start.elapsed() < LONG_PAUSE {
+            std::thread::sleep(TICK);
+        }
+        return Ok(());
+    }
     let package = program.parent().and_then(Path::parent);
     let package = package.ok_or("the program is not in a package")?;
     let text = fs::read_to_string(package.join("plugin.toml"))?;
     let manifest = PluginManifest::parse_source(&text)?;
     let version = manifest.version.to_string();
+    // A test can prove that no process reached even the initial greeting,
+    // independently of a later activation failure or lack of calls.
+    if manifest.id.as_str().starts_with("trace-") {
+        let mut starts = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open("starts")?;
+        writeln!(starts, "{version}")?;
+        if manifest.id.as_str() == "trace-cancel" && Path::new("hold-start").try_exists()? {
+            std::process::Command::new(&program)
+                .arg("launch-helper")
+                .status()?;
+        }
+        // A fixture can hold a launch open before the greeting and wait
+        // for a specific concurrent management action.
+        let start = Instant::now();
+        while Path::new("hold-start").try_exists()? {
+            if start.elapsed() >= LONG_PAUSE {
+                return Err("the launch was never released".into());
+            }
+            std::thread::sleep(TICK);
+        }
+    }
     // `convert` and `revise` use the first operation that is asked for, and
     // `relay` the last.
     let others: Vec<String> = manifest

@@ -32,3 +32,27 @@ fn reports_invalid_sections_in_configuration_order() {
         ])
     );
 }
+
+/// A single component can still expose the data root or a reserved sibling.
+#[test]
+fn managed_sites_require_a_distinct_public_name() {
+    let mut config = Config::default();
+    for name in [
+        "",
+        ".",
+        "./",
+        "a/b",
+        "runtime",
+        "Runtime",
+        "app-data",
+        "plugins",
+        "settings.toml",
+        "plugins.",
+        "plugin\u{17f}",
+    ] {
+        name.clone_into(&mut config.site.directory);
+        assert!(validate(&config).is_err(), "{name:?}");
+    }
+    "my pages".clone_into(&mut config.site.directory);
+    assert!(validate(&config).is_ok());
+}

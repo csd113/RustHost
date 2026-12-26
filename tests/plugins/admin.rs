@@ -111,6 +111,31 @@ impl Browser {
     }
 }
 
+pub fn request_counter(server: &Scratch) -> TestResult<impl Fn() -> TestResult<u64> + use<>> {
+    let mut observer = Browser::new(server);
+    observer.sign_in()?;
+    Ok(move || {
+        observer
+            .get("/api/status")?
+            .body
+            .pointer("/requests")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "no request count".into())
+    })
+}
+
+pub fn check_tor_offer(scratch: &Scratch) -> TestResult {
+    let mut browser = Browser::new(scratch);
+    browser.sign_in()?;
+    let result = browser.act(&json!({"type":"prepare-tor"}))?;
+    assert!(
+        result
+            .get("error")
+            .is_some_and(|error| error.to_string().contains("no official signing key yet"))
+    );
+    Ok(())
+}
+
 /// Detects answers for guests, for pages of other sites and ports, and for
 /// other servers of this computer that got the cookie; a cookie of another
 /// server that hides the session; a way from the browser
@@ -551,5 +576,209 @@ fn the_site_is_served_when_the_page_cannot_start() -> TestResult {
     })?;
     assert!(view.pointer("/data/problem").is_some_and(Value::is_string));
     assert_eq!(instance.get("/index.html")?, "a page");
+    Ok(())
+}
+
+/// A local preview must not act on a cached URL, even when a signed
+/// dependency is missing. Measure the actual HTTPS server's request counter.
+#[test]
+fn local_files_never_download_cached_dependencies() -> TestResult {
+    use crate::support::{catalogue_host, sign};
+    let host = catalogue_host()?;
+    let scratch = Scratch::new("")?.trusting(&host);
+    let key = scratch.key("publisher.key")?;
+    let helper = scratch.build(&Package::new("helper", "0.1.0", &["bops"]))?;
+    let main =
+        scratch.build(&Package::new("caller", "0.1.0", &["relay"]).needs("helper", &["bops"]))?;
+    host.publish(&helper, 1, &key)?;
+    sign(&helper, &key)?;
+    sign(&main, &key)?;
+    scratch.ok(&[
+        "source",
+        "add",
+        &host.url(),
+        "--name",
+        "test",
+        "--key",
+        &key.public,
+        "--yes",
+    ])?;
+    let requests = request_counter(host.server())?;
+    let initial = requests()?;
+    scratch.ok(&["plugin", "check-updates", "--source", "test"])?;
+    let warm = requests()?;
+    assert_eq!(warm, initial + 2);
+    let _instance = Instance::start(&scratch)?;
+    let mut browser = Browser::new(&scratch);
+    browser.sign_in()?;
+    let upload = browser.send(
+        "POST",
+        "/api/uploads",
+        "application/octet-stream",
+        &fs::read(&main)?,
+    )?;
+    let shown = browser
+        .act(&json!({"type":"prepare-upload","data":{"upload":upload.body.text("/upload")}}))?;
+    assert_eq!(requests()?, warm);
+    assert!(
+        shown
+            .get("error")
+            .is_some_and(|error| error.to_string().contains("helper"))
+    );
+    let second = browser.send(
+        "POST",
+        "/api/uploads",
+        "application/octet-stream",
+        &fs::read(&helper)?,
+    )?;
+    let one = upload.body.text("/upload");
+    let two = second.body.text("/upload");
+    let set = |first: &str, other: &str| {
+        browser.act(&json!({
+            "type":"prepare-upload","data":{"upload":first, "additional_uploads":[other]}
+        }))
+    };
+    assert!(set(&one, "missing")?.pointer("/result/plan").is_none());
+    for plan in [set(&one, &two)?, set(&two, &one)?] {
+        assert_eq!(
+            plan.pointer("/result/plan/items/0/id"),
+            Some(&json!("helper"))
+        );
+        assert_eq!(
+            plan.pointer("/result/plan/items/1/id"),
+            Some(&json!("caller"))
+        );
+        let discarded =
+            browser.act(&json!({"type":"discard","data":{"plan":plan.text("/result/plan/id")}}))?;
+        assert_eq!(discarded.get("error"), Some(&Value::Null));
+    }
+    assert_eq!(
+        fs::read_dir(scratch.path("data/runtime/admin/uploads"))?.count(),
+        0
+    );
+    scratch.refused(&["plugin", "install", &main], "add the file")?;
+    for (first, second) in [(&main, &helper), (&helper, &main)] {
+        scratch.refused(
+            &["plugin", "install", first, second],
+            "Add --yes to confirm.",
+        )?;
+    }
+    assert_eq!(requests()?, warm);
+    scratch.refused(
+        &["plugin", "install", &main, "helper", "--source", "test"],
+        "Add --yes to confirm.",
+    )?;
+    assert_eq!(requests()?, warm + 1);
+    check_stale_offer(&scratch, requests)?;
+    assert_eq!(
+        scratch
+            .json(&["plugin", "list"])?
+            .list("/data/plugins")
+            .len(),
+        0
+    );
+    Ok(())
+}
+
+/// An accepted pair on disk and a plan held by the running manager can
+/// outlive the source settings or the actual files the operator reviewed.
+fn check_stale_offer(scratch: &Scratch, requests: impl Fn() -> TestResult<u64>) -> TestResult {
+    use crate::support::{Operator, names};
+    use rusthost::management::{PrepareRequest, Request, Response, Wanted};
+    let operator = Operator::new(scratch)?;
+    let request = PrepareRequest {
+        wanted: vec![Wanted::Plugin {
+            id: "helper".parse()?,
+            version: None,
+            source: Some("test".to_owned()),
+        }],
+        ..PrepareRequest::default()
+    };
+    let prepare = || operator.ask(Request::Prepare(request.clone()));
+    let cache = "data/runtime/plugins";
+    let source = format!("{cache}/sources.toml");
+    let settings = scratch.read(&source)?;
+    let before = requests()?;
+    scratch.write(&source, "damaged")?;
+    assert!(prepare().is_err());
+    assert_eq!(requests()?, before);
+    scratch.refused(&["source", "remove", "test"], "sources.toml")?;
+    assert_eq!(scratch.read(&source)?, "damaged");
+    scratch.write(&source, &settings)?;
+    let Response::Plan(plan) = prepare()? else {
+        return Err("no plan for the restored offer".into());
+    };
+    assert_eq!(requests()?, before + 1);
+    let filename = names(&scratch.path(cache))?
+        .into_iter()
+        .find(|name| {
+            std::path::Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .ok_or("no cached catalogue")?;
+    scratch.write(&format!("{cache}/{filename}"), "damaged")?;
+    assert!(operator.commit(&plan).is_err());
+    assert!(prepare().is_err());
+    assert_eq!(requests()?, before + 1);
+    Ok(())
+}
+
+pub fn check_app_controls(scratch: &Scratch) -> TestResult {
+    scratch.wait_for(&["admin", "status"], |view| {
+        view.text("/data/state") == "listening"
+    })?;
+    let mut browser = Browser::new(scratch);
+    browser.sign_in()?;
+    assert_eq!(browser.get("/api/status")?.status, 200);
+    let kept = browser.act(&json!({ "type": "kept-app-data" }))?;
+    assert_eq!(kept.get("error"), Some(&Value::Null), "{kept}");
+    Ok(())
+}
+
+/// A sign-in alone doesn't exercise the management path needed by the
+/// application tab. Damage in one plugin must not hide healthy plugins either.
+#[test]
+fn damaged_plugin_records_leave_recovery_available() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let package = scratch.build(&Package::new("healthy", "0.1.0", &["bops", "crash"]))?;
+    scratch.ok(&super::install_all(&[&package]))?;
+    let bad = "data/plugins/broken/install.toml";
+    let marker = "unreadable-private-marker";
+    scratch.write(bad, marker)?;
+    let mut instance = Instance::start(&scratch)?;
+    assert_eq!(instance.get("/")?, "a page");
+    scratch.refused(&["plugin", "call", "healthy.crash"], "[plugin-crashed]")?;
+    check_app_controls(&scratch)?;
+    let list = scratch.ok(&["plugin", "list"])?;
+    assert!(list.contains("healthy") && list.contains("install.toml") && !list.contains(marker));
+    let replacement = scratch.build(&Package::new("broken", "0.1.0", &["bops"]))?;
+    scratch.refused(&super::install_all(&[&replacement]), "install.toml")?;
+    assert_eq!(scratch.read(bad)?, marker);
+    scratch.ok(&["plugin", "call", "healthy.bops"])?;
+    // A live entry must not authorize writes over a damaged record either.
+    let current = "data/plugins/healthy/install.toml";
+    let good = scratch.read(current)?;
+    scratch.write(current, marker)?;
+    scratch.refused(&["plugin", "disable", "healthy"], "install.toml")?;
+    scratch.refused(&["plugin", "remove", "healthy", "--yes"], "install.toml")?;
+    assert_eq!(scratch.read(current)?, marker);
+    check_app_controls(&scratch)?;
+    scratch.write(current, &good)?;
+    scratch.ok(&["plugin", "call", "healthy.bops"])?;
+    instance.stop()?;
+
+    let damaged = "data/runtime/plugins/sources.toml";
+    for contents in [marker, ""] {
+        scratch.write(damaged, contents)?;
+        let mut instance = Instance::start(&scratch)?;
+        assert_eq!(instance.get("/")?, "a page");
+        check_app_controls(&scratch)?;
+        let error = scratch.refused(&["plugin", "list"], "sources.toml")?;
+        assert!(!error.contains(marker));
+        scratch.refused(&["source", "remove", "test"], "sources.toml")?;
+        assert_eq!(scratch.read(damaged)?, contents);
+        instance.stop()?;
+    }
     Ok(())
 }

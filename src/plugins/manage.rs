@@ -42,24 +42,28 @@ pub struct Manager {
     /// Held by every action that changes what is installed or enabled.
     pub changes: tokio::sync::Mutex<()>,
     pub prepared: Mutex<Vec<Prepared>>,
+    sources: Arc<Mutex<Sources>>,
     fetcher: OnceLock<Fetcher>,
     found: Found,
 }
 
 impl Manager {
-    pub fn new(engine: Arc<Engine>, app: Arc<Host>) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(engine: Arc<Engine>, app: Arc<Host>) -> Result<Arc<Self>> {
+        engine.available()?;
+        let sources = Arc::clone(engine.sources.as_ref().map_err(Clone::clone)?);
+        Ok(Arc::new(Self {
+            sources,
             engine,
             app,
             changes: tokio::sync::Mutex::new(()),
             prepared: Mutex::default(),
             fetcher: OnceLock::new(),
             found: Found::default(),
-        })
+        }))
     }
 
     pub fn sources(&self) -> MutexGuard<'_, Sources> {
-        lock(&self.engine.sources)
+        lock(&self.sources)
     }
 
     /// Created when something is downloaded for the first time.
@@ -73,8 +77,16 @@ impl Manager {
             .ok_or_else(|| refuse(code::INTERNAL, "downloads are not possible"))
     }
 
-    fn plugin(&self, id: &PackageId) -> Result<(Entry, Arc<Plugin>)> {
+    /// The live activation is not proof that the record still belongs to
+    /// it after an operator restore. Never overwrite a different record.
+    fn checked_entry(&self, id: &PackageId) -> Result<Entry> {
         let entry = self.engine.installed(id)?;
+        self.engine.store.check_record(id, Some(&entry.record))?;
+        Ok(entry)
+    }
+
+    fn plugin(&self, id: &PackageId) -> Result<(Entry, Arc<Plugin>)> {
+        let entry = self.checked_entry(id)?;
         let plugin = entry.plugin.clone()?;
         Ok((entry, plugin))
     }
@@ -155,7 +167,7 @@ impl Manager {
 
     pub async fn disable(&self, id: &PackageId, confirmed: bool) -> Result<()> {
         let _changes = self.changes.lock().await;
-        let mut entry = self.engine.installed(id)?;
+        let mut entry = self.checked_entry(id)?;
         if !entry.record.enabled {
             return Ok(());
         }
@@ -169,7 +181,7 @@ impl Manager {
 
     pub async fn restart(&self, id: &PackageId) -> Result<()> {
         let _changes = self.changes.lock().await;
-        let entry = self.engine.installed(id)?;
+        let entry = self.checked_entry(id)?;
         if !entry.record.enabled {
             return Err(refuse(code::DISABLED, format!("{id} is disabled")));
         }
@@ -180,7 +192,7 @@ impl Manager {
     /// Remove the package. Settings, secrets and state stay.
     pub async fn remove(&self, id: &PackageId, confirmed: bool) -> Result<()> {
         let _changes = self.changes.lock().await;
-        let mut entry = self.engine.installed(id)?;
+        let mut entry = self.checked_entry(id)?;
         self.check_dependents(id, confirmed)?;
         if let Ok(plugin) = &entry.plugin {
             self.engine.stop(plugin).await;
@@ -193,6 +205,7 @@ impl Manager {
         self.engine.monitor.forget(id);
         let (engine, id) = (Arc::clone(&self.engine), id.clone());
         blocking(move || {
+            engine.store.check_record(&id, Some(&installed))?;
             engine.store.settle_state(&installed)?;
             // The record first: a package without one is merely "found".
             engine.store.save_record(&entry.record)?;
@@ -205,7 +218,11 @@ impl Manager {
     /// Delete the settings, secrets and state of a removed plugin.
     pub async fn delete_data(&self, id: &PackageId) -> Result<()> {
         let _changes = self.changes.lock().await;
-        match self.engine.entry(id) {
+        let entry = self.engine.entry(id);
+        self.engine
+            .store
+            .check_record(id, entry.as_ref().map(|entry| &entry.record))?;
+        match entry {
             Some(entry) if entry.record.installed => {
                 return Err(refuse(CONFLICT, format!("remove {id} first")));
             }
@@ -310,7 +327,7 @@ impl Manager {
 
     pub async fn set_monitor(&self, id: &PackageId, enabled: bool) -> Result<()> {
         let _changes = self.changes.lock().await;
-        let mut entry = self.engine.installed(id)?;
+        let mut entry = self.checked_entry(id)?;
         entry.record.monitor = enabled;
         self.engine.store.save_record(&entry.record)?;
         self.engine.set_entry(entry);
@@ -323,7 +340,7 @@ impl Manager {
     }
 
     pub fn usage(&self, id: &PackageId) -> Result<Usage> {
-        let entry = self.engine.installed(id)?;
+        let entry = self.checked_entry(id)?;
         Ok(self.engine.monitor.usage(id, entry.record.monitor))
     }
 
@@ -355,9 +372,16 @@ impl Manager {
     }
 
     async fn check_source(&self, name: &str) -> Result<()> {
-        let address = self.sources().address(name)?;
+        let (source, address) = {
+            let sources = self.sources();
+            (sources.identity(name)?, sources.address(name)?)
+        };
         let (bytes, signature) = sources::download(self.fetcher()?, &address).await?;
-        self.sources().accept(name, &bytes, &signature)
+        let mut sources = self.sources();
+        if sources.identity(name)? != source {
+            return Err(refuse(CONFLICT, "the source changed during download"));
+        }
+        sources.accept(name, &bytes, &signature)
     }
 
     /// Download the catalogues that `wanted` may come from.
@@ -385,6 +409,7 @@ impl Manager {
             let installed = self.engine.installed(id).ok();
             let current = installed
                 .and_then(|entry| entry.record.source)
+                .map(|source| source.name)
                 .filter(|name| known.contains(name));
             match source.clone().or(current) {
                 Some(name) => drop(names.insert(name)),
@@ -421,7 +446,8 @@ impl Manager {
         let Ok(entry) = self.engine.installed(&id) else {
             return Ok(TorView::not_installed(id));
         };
-        let plugin = self.view(&entry, &self.sources(), None);
+        let sources = self.sources().clone();
+        let plugin = self.view(&entry, &sources, None);
         let status = entry.plugin.ok().and_then(|plugin| plugin.health().status);
         Ok(TorView::new(plugin, status.as_ref()))
     }
@@ -443,7 +469,7 @@ impl Manager {
                     id: entry.id.clone(),
                     name: plain_text(&entry.name),
                     summary: plain_text(&entry.summary),
-                    source: offer.source.clone(),
+                    source: offer.source.name.clone(),
                     trust: trust_label(&entry.id, Some(&offer.key), &sources),
                     publisher: offer.key.clone(),
                     version: newest.map(|(release, _)| release.version.clone()),
@@ -470,7 +496,7 @@ impl Manager {
     pub fn overview(&self) -> Result<Overview> {
         let entries = self.engine.entries();
         let present = installed(&entries);
-        let sources = self.sources();
+        let sources = self.sources().clone();
         let offers = candidates(&sources.offers());
         let plugins = entries
             .values()
@@ -484,11 +510,13 @@ impl Manager {
             .collect();
         drop(sources);
         let limits = self.engine.store.limits();
-        let found = self.found.look(self.engine.store.found()?, |path| {
+        let (paths, mut damaged) = self.engine.store.found()?;
+        let mut found = self.found.look(paths, |path| {
             PluginPackage::open(path, limits)
                 .map(|package| (package.manifest.id, package.manifest.version))
                 .map_err(|error| invalid_package(error).message)
         });
+        found.append(&mut damaged);
         let kept = entries
             .into_iter()
             .filter(|(id, entry)| !entry.record.installed && self.engine.store.has_kept_data(id))
@@ -527,8 +555,8 @@ impl Manager {
             publisher: record.publisher.clone(),
             source: record
                 .source
-                .clone()
-                .unwrap_or_else(|| "local file".to_owned()),
+                .as_ref()
+                .map_or_else(|| "local file".to_owned(), |source| source.name.clone()),
             monitored: record.monitor,
             update,
         }
@@ -538,12 +566,11 @@ impl Manager {
         let (entry, plugin) = self.plugin(id)?;
         let entries = self.engine.entries();
         let present = installed(&entries);
-        let sources = self.sources();
+        let sources = self.sources().clone();
         let offers = candidates(&sources.offers());
         let update = newest(id, None, None, present.get(id), &offers, &sources)?
             .map(|found| found.version.clone());
         let view = self.view(&entry, &sources, update);
-        drop(sources);
         let manifest = &plugin.package.manifest;
         let health = plugin.health();
         Ok(PluginDetails {
@@ -564,6 +591,7 @@ impl Manager {
                 &entries,
                 &[],
                 &offers,
+                &sources,
             ),
             dependents: self.dependents(id),
             status: health.status,

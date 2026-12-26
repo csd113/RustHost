@@ -101,12 +101,20 @@ impl Scratch {
         self.write("source/LICENSE", "MIT")?;
         self.write("source/src/main.rs", "not part of the package")?;
         let binary = self.write("thing", program())?;
-        Ok(build_plugin(&PluginBuild {
-            manifest: &manifest,
-            binary: &binary,
+        Ok(self.rebuild(&manifest, &binary)?)
+    }
+
+    fn rebuild(
+        &self,
+        manifest: &Path,
+        binary: &Path,
+    ) -> Result<(PathBuf, String), rusthost_package::Error> {
+        build_plugin(&PluginBuild {
+            manifest,
+            binary,
             target: TARGET,
             out: &self.0.join("dist"),
-        })?)
+        })
     }
 }
 
@@ -295,6 +303,55 @@ fn a_catalogue_needs_its_publishers_signature() -> TestResult {
         Some(url)
     );
 
+    // A blocked or aliased signature must not corrupt either the previous
+    // catalogue or the neighbour it points to.
+    let sidecar = written.with_extension("json.minisig");
+    let previous = scratch.0.join("previous");
+    fs::rename(&sidecar, &previous)?;
+    let publish = || {
+        build_catalogue(
+            &scratch.0.join("dist"),
+            8,
+            "2026-12-25T00:00:00Z".into(),
+            &key,
+        )
+    };
+    fs::hard_link(&previous, &sidecar)?;
+    let result = publish();
+    assert_eq!(fs::read_to_string(&previous)?, signature);
+    assert!(result.is_err());
+    assert_eq!(fs::read(&written)?, bytes);
+    fs::remove_file(&sidecar)?;
+    fs::create_dir(&sidecar)?;
+    assert!(publish().is_err());
+    assert_eq!(fs::read(&written)?, bytes);
+    fs::remove_dir(&sidecar)?;
+    fs::rename(&previous, &sidecar)?;
+
+    // A release shares one protocol set across all of its artifacts.
+    let manifest = scratch.write("source/plugin.toml", MANIFEST.replace("[1]", "[1, 2]"))?;
+    let (second, _) = build_plugin(&PluginBuild {
+        manifest: &manifest,
+        binary: &scratch.0.join("thing"),
+        target: "x86_64-unknown-linux-musl",
+        out: &scratch.0.join("dist"),
+    })?;
+    sign_package(&second, &key)?;
+    assert!(publish().is_err());
+    assert_eq!(fs::read(&written)?, bytes);
+    assert_eq!(
+        fs::read_to_string(written.with_extension("json.minisig"))?,
+        signature
+    );
+
+    fs::remove_file(second)?;
+    assert_eq!(publish()?, written);
+    let updated = fs::read(&written)?;
+    let (next, skipped) =
+        Catalogue::verify(&updated, &fs::read_to_string(sidecar)?, &key.public()?)?;
+    assert_eq!(next.serial, 8);
+    assert!(skipped.is_empty());
+
     let stranger = scratch.key("b.key")?.public()?;
     assert!(Catalogue::verify(&bytes, &signature, &stranger).is_err());
     let text = String::from_utf8(bytes)?;
@@ -346,5 +403,99 @@ fn schemas_accept_only_the_subset_and_only_valid_values() -> TestResult {
             "accepted {unsupported}"
         );
     }
+    Ok(())
+}
+
+/// A valid archive does not prove staging was private. Check both old
+/// collision names, concurrent builds, and failure before and at publication.
+#[test]
+fn building_and_signing_only_clean_their_own_staging() -> TestResult {
+    let scratch = Scratch::new()?;
+    let (path, digest) = scratch.build()?;
+    let original = fs::read(&path)?;
+    let file = path.with_extension("package.tmp");
+    let folder = path.with_extension("unpacked.tmp");
+    fs::write(&file, "neighbour")?;
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("keep"), "also here")?;
+    let key = scratch.key("synthetic.key")?;
+    assert_eq!(sign_package(&path, &key)?, digest);
+    assert_eq!(fs::read_to_string(&file).ok().as_deref(), Some("neighbour"));
+    assert_eq!(fs::read_to_string(folder.join("keep"))?, "also here");
+    open(&path)?.verify_signature(&key.public()?)?;
+    let manifest = scratch.0.join("source/plugin.toml");
+    let binary = scratch.0.join("thing");
+    let build = || scratch.rebuild(&manifest, &binary);
+    let results = std::thread::scope(|scope| {
+        let a = scope.spawn(build);
+        let b = scope.spawn(build);
+        [a.join(), b.join()]
+    });
+    for result in results {
+        let (destination, actual) = result.map_err(|_panic| "builder thread failed")??;
+        assert_eq!((&destination, &actual), (&path, &digest));
+    }
+    assert_eq!(fs::read(&path)?, original);
+    fs::write(&binary, b"invalid program")?;
+    assert!(build().is_err());
+    assert_eq!(fs::read(&path)?, original);
+    fs::write(&binary, program())?;
+    let invalid = scratch.write("bad.rhp", b"this is not a package")?;
+    assert!(sign_package(&invalid, &key).is_err());
+    assert_eq!(fs::read(invalid)?, b"this is not a package");
+    fs::rename(&path, scratch.0.join("original"))?;
+    fs::create_dir(&path)?;
+    fs::write(path.join("keep"), "a directory")?;
+    assert!(build().is_err());
+    assert_eq!(fs::read(path.join("keep"))?, b"a directory");
+    assert_eq!(fs::read(&file)?, b"neighbour");
+    assert_eq!(fs::read(folder.join("keep"))?, b"also here");
+    assert_eq!(fs::read_dir(scratch.0.join("dist"))?.count(), 3);
+    Ok(())
+}
+
+/// The builder used to follow source links even though unpacking rejects
+/// archive links. Reject them at origin, before writing any new package.
+#[cfg(unix)]
+#[test]
+fn a_walked_source_cannot_include_outside_files() -> TestResult {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+    let scratch = Scratch::new()?;
+    let (path, digest) = scratch.build()?;
+    let original = fs::read(&path)?;
+    let manifest = scratch.0.join("source/plugin.toml");
+    let binary = scratch.0.join("thing");
+    let external = scratch.write("outside/marker", "outside the source")?;
+    let entry = scratch.0.join("source/share/x");
+    fs::create_dir(scratch.0.join("source/share"))?;
+    let refuse = || -> TestResult {
+        assert!(scratch.rebuild(&manifest, &binary).is_err());
+        assert_eq!(fs::read(&path)?, original);
+        assert_eq!(fs::read_dir(scratch.0.join("dist"))?.count(), 1);
+        Ok(())
+    };
+    for target in [&external, &scratch.0.join("outside")] {
+        symlink(target, &entry)?;
+        refuse()?;
+        fs::remove_file(&entry)?;
+    }
+    fs::hard_link(&external, &entry)?;
+    refuse()?;
+    fs::remove_file(&entry)?;
+    // Bind under a short name even on hosts with a short sockaddr_un.
+    let short = scratch.0.join("s");
+    let socket = UnixListener::bind(&short)?;
+    fs::rename(short, &entry)?;
+    refuse()?;
+    drop(socket);
+    fs::remove_file(&entry)?;
+    fs::rename(&manifest, scratch.0.join("input.toml"))?;
+    symlink(scratch.0.join("input.toml"), &manifest)?;
+    refuse()?;
+    fs::remove_file(&manifest)?;
+    fs::rename(scratch.0.join("input.toml"), &manifest)?;
+    assert_eq!(scratch.rebuild(&manifest, &binary)?.1, digest);
+    assert_eq!(fs::read(path)?, original);
+    assert_eq!(fs::read(external)?, b"outside the source");
     Ok(())
 }

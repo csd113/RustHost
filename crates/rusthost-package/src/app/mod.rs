@@ -6,7 +6,6 @@ mod package;
 
 use std::{
     collections::BTreeMap,
-    fs::File,
     io::Read as _,
     path::{Path, PathBuf},
 };
@@ -15,11 +14,13 @@ use crate::{
     MAX_MANIFEST_BYTES,
     container::{
         ContainerLimits, check_tree, folder_files,
-        sums::{SIGNATURE, SUMS, sha256},
+        sums::{SIGNATURE, SUMS, Sums, sha256},
+        tree::Tree,
     },
     manifest::app::{APP_MANIFEST, AppManifest},
     problem::{Error, Problems},
     schema::Schema,
+    signature::PublisherKey,
     target,
     units::format_size,
 };
@@ -73,6 +74,8 @@ pub struct AppFolder {
     /// The handler component.
     pub module: Option<Vec<u8>>,
     files: BTreeMap<String, u64>,
+    /// Only packages have a fixed inventory of private assets.
+    approved: Option<Sums>,
 }
 
 impl AppFolder {
@@ -81,15 +84,73 @@ impl AppFolder {
     /// # Errors
     /// Lists every problem that could be found, or returns an I/O error.
     pub fn open(root: &Path, limits: &ContainerLimits) -> Result<Self, Error> {
+        Self::load(root, limits, None)
+    }
+
+    /// Check private files against a previously reviewed package. Public site
+    /// files may have local edits. The caller decides whether to allow those.
+    ///
+    /// # Errors
+    /// Refuses any other file list, signer or private content.
+    pub fn open_reviewed(
+        root: &Path,
+        limits: &ContainerLimits,
+        digest: &str,
+        publisher: Option<&PublisherKey>,
+    ) -> Result<Self, Error> {
+        Self::load(root, limits, Some((digest, publisher)))
+    }
+
+    fn load(
+        root: &Path,
+        limits: &ContainerLimits,
+        package: Option<(&str, Option<&PublisherKey>)>,
+    ) -> Result<Self, Error> {
         if !std::fs::symlink_metadata(root)?.is_dir() {
             return Err(Problems::one("archive-entry", "folder", "is not a folder").into());
         }
-        let files = folder_files(root, limits, is_clutter)?;
+        let approved = package
+            .map(|(digest, publisher)| reviewed_sums(root, digest, publisher))
+            .transpose()?;
+        let files = folder_files(root, limits, |name| {
+            is_clutter(name)
+                && approved
+                    .as_ref()
+                    .is_none_or(|sums| sums.get(name).is_none())
+        })?;
+        if let (Some(sums), Some((_, publisher))) = (&approved, package) {
+            check_inventory(&files, sums, publisher.is_some())?;
+        }
         let mut problems = Problems::new();
         if let Err(found) = check_tree(&files) {
             problems.append(found);
         }
-        let checked = check(&files, &|name, max| read_file(root, name, max), problems)?;
+        // Hash the exact buffers passed to the parser, compiler and migrator.
+        // A check of the folder followed by an independent read is insufficient.
+        let read = |name: &str, max| {
+            let bytes = read_file(root, name, max)?;
+            if approved
+                .as_ref()
+                .is_some_and(|sums| sums.get(name) != Some(&sha256(&bytes)))
+            {
+                return Err(changed(name));
+            }
+            Ok(bytes)
+        };
+        let checked = check(&files, &read, problems)?;
+        if let Some(sums) = &approved {
+            let manifest = &checked.manifest;
+            for name in sums.paths().filter(|name| !name.starts_with("public/")) {
+                if name != APP_MANIFEST
+                    && !name.starts_with("migrations/")
+                    && Some(name) != manifest.module.as_deref()
+                    && Some(name) != manifest.settings.as_deref()
+                    && sums.get(name) != Some(&edits::digest_of(&root.join(name))?)
+                {
+                    return Err(changed(name));
+                }
+            }
+        }
         Ok(Self {
             root: root.to_owned(),
             manifest: checked.manifest,
@@ -97,6 +158,7 @@ impl AppFolder {
             migrations: checked.migrations,
             module: checked.module,
             files,
+            approved,
         })
     }
 
@@ -107,7 +169,8 @@ impl AppFolder {
     pub fn check_programs(&self) -> Result<(), Error> {
         find_programs(&self.files, &|name, max| {
             let mut head = Vec::new();
-            File::open(self.root.join(name))?
+            Tree::open(&self.root)?
+                .file(Path::new(name))?
                 .take(max)
                 .read_to_end(&mut head)?;
             Ok(head)
@@ -159,13 +222,70 @@ impl AppFolder {
             && private(self).eq(private(other))
     }
 
-    /// Where a private asset is, if there is one with this path.
-    #[must_use]
-    pub fn asset(&self, path: &str) -> Option<PathBuf> {
+    /// Read a listed private asset, including for calls made long after
+    /// activation. No caller gets a path to reopen after validation.
+    ///
+    /// # Errors
+    /// Refuses links, oversized files and changes to approved content.
+    pub fn read_asset(&self, path: &str, max: u64) -> Result<Option<Vec<u8>>, Error> {
         let name = format!("{ASSETS}/{path}");
-        // Only listed names are used, so a path cannot leave the folder.
-        self.files.contains_key(&name).then(|| self.root.join(name))
+        if !self.files.contains_key(&name) {
+            return Ok(None);
+        }
+        let bytes = read_file(&self.root, &name, max)?;
+        if self
+            .approved
+            .as_ref()
+            .is_some_and(|sums| sums.get(&name) != Some(&sha256(&bytes)))
+        {
+            return Err(changed(&name));
+        }
+        Ok(Some(bytes))
     }
+}
+
+fn changed(name: &str) -> Error {
+    Problems::one(
+        "sums-mismatch",
+        name,
+        "does not match the approved package. Restore the original or install a checked update",
+    )
+    .into()
+}
+
+fn reviewed_sums(
+    root: &Path,
+    digest: &str,
+    publisher: Option<&PublisherKey>,
+) -> Result<Sums, Error> {
+    let bytes = read_file(root, SUMS, MAX_MANIFEST_BYTES.saturating_mul(8))?;
+    if sha256(&bytes) != digest {
+        return Err(changed(SUMS));
+    }
+    if let Some(key) = publisher {
+        let signature = read_file(root, SIGNATURE, MAX_MANIFEST_BYTES)?;
+        let text = std::str::from_utf8(&signature).map_err(|_error| changed(SIGNATURE))?;
+        key.verify(&bytes, text, SIGNATURE)?;
+    }
+    Ok(Sums::parse(&bytes)?)
+}
+
+fn check_inventory(files: &BTreeMap<String, u64>, sums: &Sums, signed: bool) -> Result<(), Error> {
+    if !files.contains_key(SUMS) {
+        return Err(changed(SUMS));
+    }
+    if files.contains_key(SIGNATURE) != signed {
+        return Err(changed(SIGNATURE));
+    }
+    let private = |name: &&str| !name.starts_with("public/") && !matches!(*name, SUMS | SIGNATURE);
+    if !sums
+        .paths()
+        .filter(private)
+        .eq(files.keys().map(String::as_str).filter(private))
+    {
+        return Err(changed(SUMS));
+    }
+    Ok(())
 }
 
 /// Check everything except the files below `public/` and `assets/`, of which
@@ -278,7 +398,8 @@ fn is_known_place(name: &str) -> bool {
 
 fn read_file(root: &Path, name: &str, max: u64) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
-    File::open(root.join(name))?
+    Tree::open(root)?
+        .file(Path::new(name))?
         .take(max.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max {

@@ -295,10 +295,15 @@ fn an_undo_waits_until_the_files_can_be_kept() -> TestResult {
         assert!(scratch.ok(&["admin", "status"])?.contains("admin"));
         instance.stop()?;
         for (file, content) in OWN {
-            let kept = scratch.read(&format!("{ROLLBACK}/discarded/{file}"))?;
+            let kept = scratch.read(&format!("data/site/{file}"))?;
             assert_eq!(kept, content);
         }
         assert_eq!(names(&scratch.path("elsewhere"))?.len(), 0);
+        assert_eq!(
+            scratch.read(&format!("{ROLLBACK}/site/public/index.html"))?,
+            "page pages 1.0.0"
+        );
+        assert!(!std::path::Path::new(&scratch.path(&format!("{ROLLBACK}/discarded"))).exists());
     }
 
     // What is there already stays, and it goes on without a restart.
@@ -345,11 +350,57 @@ fn an_undone_migration_keeps_the_files_of_the_operator() -> TestResult {
         scratch.write(&format!("data/site/public/{file}"), content)?;
     }
 
+    let unchanged = [
+        "data/runtime/app/journal.toml",
+        RECORD,
+        "data/app-data/notes/owner.toml",
+        "data/app-data/notes/database.sqlite",
+        "data/site/public/style.css",
+        "data/runtime/app/rollback/site/public/style.css",
+    ];
+    let contents = || {
+        unchanged
+            .iter()
+            .map(|file| fs::read(scratch.path(file)))
+            .collect::<std::io::Result<Vec<_>>>()
+    };
+    let original = contents()?;
+    let snapshot = scratch.path("data/runtime/app/rollback/database.sqlite");
+    let saved = fs::read(&snapshot)?;
+    let blocked = || -> TestResult {
+        for _ in 0..2 {
+            let mut instance = Instance::start(&scratch)?;
+            scratch.refused(&["app", "approve", "--yes"], STUCK)?;
+            scratch.wait_for_text(&["app", "status"], STUCK)?;
+            assert!(instance.get("/").is_err());
+            instance.stop()?;
+            assert_eq!(
+                contents()?,
+                original,
+                "blocked recovery must not begin restoration"
+            );
+        }
+        Ok(())
+    };
     scratch.write(REMOVED, "in the way")?;
-    let mut instance = Instance::start(&scratch)?;
-    scratch.wait_for_text(&["app", "status"], STUCK)?;
-    instance.stop()?;
+    blocked()?;
+    assert_eq!(fs::read(&snapshot)?, saved);
     fs::remove_file(scratch.path(REMOVED))?;
+    // A partial restore can lose the entire backup or substitute another
+    // valid SQLite file. Only the database from this change can be used.
+    let saved_path = scratch.path("saved.sqlite");
+    fs::rename(&snapshot, &saved_path)?;
+    blocked()?;
+    assert_eq!(fs::read(&saved_path)?, saved);
+    let other = scratch.path("different.sqlite");
+    rusqlite::Connection::open(&other)?.execute("CREATE TABLE different(id INTEGER)", [])?;
+    let other = fs::read(other)?;
+    assert_ne!(other, saved);
+    fs::write(&snapshot, &other)?;
+    blocked()?;
+    assert_eq!(fs::read(&snapshot)?, other);
+    fs::remove_file(&snapshot)?;
+    fs::rename(saved_path, &snapshot)?;
     let _instance = Instance::start(&scratch)?;
     has_content(&scratch, &mut ann)?;
     signs_in_again(&scratch)?;
@@ -363,5 +414,156 @@ fn an_undone_migration_keeps_the_files_of_the_operator() -> TestResult {
         assert_eq!(kept, content);
     }
     assert_eq!(ann.get("/own.txt")?.status, 404);
+    Ok(())
+}
+
+/// Unlike a corrupted ZIP, an edited private journal used to move a file
+/// without ever going through package validation, even after restoring data.
+#[test]
+fn a_damaged_journal_preserves_both_sides_before_recovery() -> TestResult {
+    const JOURNAL: &str = "data/runtime/app/journal.toml";
+    let (scratch, aside) = interrupted(true)?;
+    let original = scratch.read(JOURNAL)?;
+    let owner = scratch.read("data/app-data/pages/owner.toml")?;
+    let deployment = scratch.read(RECORD)?;
+    scratch.write("data/runtime/app/imported/copy.rha", "unrelated")?;
+    scratch.write("data/runtime/app/sentinel", "outside")?;
+    for (file, content) in OWN {
+        scratch.write(&format!("data/site/{file}"), content)?;
+    }
+    let refuse = |journal: &str| -> TestResult {
+        let expected_owner = scratch.read("data/app-data/pages/owner.toml")?;
+        scratch.write(JOURNAL, journal)?;
+        for _ in 0..2 {
+            let mut instance = Instance::start(&scratch)?;
+            scratch.wait_for_text(&["app", "status"], "journal")?;
+            assert!(instance.get("/app.toml").is_err());
+            assert!(instance.get("/").is_err());
+            instance.stop()?;
+            assert_eq!(scratch.read(JOURNAL)?, journal);
+            assert_eq!(scratch.read(RECORD)?, deployment);
+            assert_eq!(
+                scratch.read("data/app-data/pages/owner.toml")?,
+                expected_owner
+            );
+            assert_eq!(scratch.read("data/runtime/app/sentinel")?, "outside");
+            assert_eq!(
+                scratch.read("data/runtime/app/imported/copy.rha")?,
+                "unrelated"
+            );
+            assert_eq!(
+                scratch.read(&format!("{ROLLBACK}/site/public/index.html"))?,
+                "page pages 1.0.0"
+            );
+            for (file, content) in OWN {
+                assert_eq!(scratch.read(&format!("data/site/{file}"))?, content);
+            }
+        }
+        Ok(())
+    };
+    for (name, kept) in [
+        ("public.txt", "../sentinel"),
+        ("../bad.rha", "copy.rha"),
+        ("safe.rha", "copy.rha"),
+    ] {
+        refuse(&format!(
+            "{original}\n[site.dropped]\nname = {name:?}\nkept_as = {kept:?}\n"
+        ))?;
+    }
+    refuse(&original.replace(&aside, "pages-1.0.0-ABCDEFGH"))?;
+    refuse(&original.replacen("id = \"pages\"", "id = \"other\"", 1))?;
+    let unrelated = owner.replace("2.0.0", "9.0.0");
+    assert_ne!(owner, unrelated);
+    scratch.write("data/app-data/pages/owner.toml", &unrelated)?;
+    refuse(&original)?;
+    scratch.write("data/app-data/pages/owner.toml", &owner)?;
+    let actual = scratch.path("saved");
+    let rollback = scratch.path(ROLLBACK);
+    fs::rename(&rollback, &actual)?;
+    std::os::unix::fs::symlink(&actual, &rollback)?;
+    refuse(&original)?;
+    fs::remove_file(&rollback)?;
+    fs::rename(&actual, &rollback)?;
+    for _ in 0..2 {
+        let mut instance = Instance::start(&scratch)?;
+        is_undone(&scratch, &instance, &format!("{REMOVED}/{aside}"))?;
+        instance.stop()?;
+    }
+    Ok(())
+}
+
+/// A valid drop and journal can be restored without the original site.
+/// Do not mistake the new private application for an already restored site.
+#[test]
+fn a_dropped_package_returns_only_to_its_original_folder() -> TestResult {
+    const JOURNAL: &str = "data/runtime/app/journal.toml";
+    const IMPORTED: &str = "data/runtime/app/imported";
+    const OWNER: &str = "data/app-data/pages/owner.toml";
+    let scratch = empty_site()?;
+    let package = pages(&scratch, "pages", "1.0.0")?;
+    let bytes = fs::read(package)?;
+    let dropped = scratch.path("data/site/Waiting.RHA");
+    fs::write(&dropped, &bytes)?;
+    // Force cleanup to wait after an actual installation and restore only
+    // the old deployment, just before the commit.
+    scratch.write(REMOVED, "blocked")?;
+    let mut instance = Instance::start(&scratch)?;
+    wait_for_page(&mut Visitor::new(&scratch), "/", "page pages 1.0.0")?;
+    instance.stop()?;
+    fs::remove_file(scratch.path(REMOVED))?;
+    fs::remove_file(scratch.path(RECORD))?;
+    let journal = scratch.read(JOURNAL)?;
+    let owner = scratch.read(OWNER)?;
+    let imports = names(&scratch.path(IMPORTED))?;
+    let [name] = imports.as_slice() else {
+        return Err("expected one import".into());
+    };
+    let imported = format!("{IMPORTED}/{name}");
+    let old = scratch.path(&format!("{ROLLBACK}/site"));
+    let saved = scratch.path("saved");
+    let refused = || -> TestResult {
+        for _ in 0..2 {
+            let mut instance = Instance::start(&scratch)?;
+            scratch.wait_for_text(&["app", "status"], "journal")?;
+            for path in ["/", "/app.toml", "/assets/private.txt", "/Waiting.RHA"] {
+                assert!(instance.get(path).is_err(), "{path}");
+            }
+            instance.stop()?;
+            assert_eq!(scratch.read(JOURNAL)?, journal);
+            assert_eq!(scratch.read(OWNER)?, owner);
+            assert_eq!(fs::read(scratch.path(&imported))?, bytes);
+            assert_eq!(scratch.read("data/site/assets/private.txt")?, "private");
+            assert!(!std::path::Path::new(&dropped).exists());
+        }
+        Ok(())
+    };
+    fs::rename(&old, &saved)?;
+    refused()?;
+    fs::create_dir(&old)?;
+    refused()?;
+    fs::remove_dir(&old)?;
+    fs::rename(&saved, &old)?;
+    let parent = scratch.path(IMPORTED);
+    fs::rename(&parent, &saved)?;
+    std::os::unix::fs::symlink(&saved, &parent)?;
+    refused()?;
+    fs::remove_file(&parent)?;
+    fs::rename(&saved, &parent)?;
+    let blocked = format!("{ROLLBACK}/site/Waiting.RHA");
+    scratch.write(&blocked, "operator copy")?;
+    refused()?;
+    assert_eq!(scratch.read(&blocked)?, "operator copy");
+    fs::remove_file(scratch.path(&blocked))?;
+    // The first retry restores the drop. The next start can install it again.
+    let mut instance = Instance::start(&scratch)?;
+    super::wait("the original drop", || {
+        Ok((is_tidy(&scratch)? && std::path::Path::new(&dropped).is_file()).then_some(()))
+    })?;
+    instance.stop()?;
+    assert_eq!(fs::read(&dropped)?, bytes);
+    assert_eq!(names(&scratch.path(IMPORTED))?, Vec::<String>::new());
+    assert!(is_tidy(&scratch)?);
+    let _instance = Instance::start(&scratch)?;
+    wait_for_page(&mut Visitor::new(&scratch), "/", "page pages 1.0.0")?;
     Ok(())
 }

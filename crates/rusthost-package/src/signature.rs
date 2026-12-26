@@ -4,6 +4,7 @@ use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "container")]
 use crate::problem::Problems;
 
 /// Base64 length of an Ed25519 minisign key, and the start that names the
@@ -27,6 +28,7 @@ impl PublisherKey {
     ///
     /// # Errors
     /// Fails for any signature that this key did not make over these bytes.
+    #[cfg(feature = "container")]
     pub fn verify(&self, content: &[u8], signature: &str, file: &str) -> Result<(), Problems> {
         let invalid = |error: minisign_verify::Error| {
             Problems::one(
@@ -86,13 +88,7 @@ impl FromStr for PublisherKey {
             .map(str::trim)
             .rfind(|line| !line.is_empty())
             .unwrap_or_default();
-        if key.len() != KEY_LENGTH
-            || !key.starts_with(KEY_PREFIX)
-            || minisign_verify::PublicKey::from_base64(key).is_err()
-        {
-            return Err("this is not a minisign Ed25519 public key; it has 56 characters and starts with RW".to_owned());
-        }
-        Ok(Self(key.to_owned()))
+        Self::try_from(key.to_owned())
     }
 }
 
@@ -100,7 +96,22 @@ impl TryFrom<String> for PublisherKey {
     type Error = String;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
-        text.parse()
+        // Exactly 42 bytes in canonical base64: Ed, key ID and public key.
+        // The manifest-only build also validates the algorithm and alphabet.
+        let invalid = || {
+            "this is not a minisign Ed25519 public key; it has 56 characters and starts with RW"
+                .to_owned()
+        };
+        if text.len() != KEY_LENGTH
+            || !text.starts_with(KEY_PREFIX)
+            || !matches!(text.as_bytes().get(2), Some(b'Q'..=b'T'))
+            || !text.bytes().all(|byte| sextet(byte).is_some())
+        {
+            return Err(invalid());
+        }
+        #[cfg(feature = "container")]
+        minisign_verify::PublicKey::from_base64(&text).map_err(|_error| invalid())?;
+        Ok(Self(text))
     }
 }
 

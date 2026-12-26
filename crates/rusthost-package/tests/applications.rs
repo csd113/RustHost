@@ -182,8 +182,18 @@ fn an_unpacked_folder_is_checked_as_a_whole() -> TestResult {
     folder.write(".DS_Store", "clutter")?;
     assert_eq!(folder.problems(), Vec::<String>::new());
     let app = AppFolder::open(&folder.0, &ContainerLimits::APP)?;
-    assert!(app.asset("private.txt").is_some());
-    assert!(app.asset("../app.toml").is_none());
+    assert_eq!(app.read_asset("private.txt", 64)?, Some(b"secret".to_vec()));
+    assert_eq!(app.read_asset("../app.toml", 64)?, None);
+    #[cfg(unix)]
+    {
+        let assets = folder.0.join("assets");
+        let saved = folder.0.join("original");
+        fs::rename(&assets, &saved)?;
+        std::os::unix::fs::symlink(&saved, &assets)?;
+        assert!(app.read_asset("private.txt", 64).is_err());
+        fs::remove_file(&assets)?;
+        fs::rename(saved, assets)?;
+    }
 
     folder.write("notes.txt", "x")?;
     assert_eq!(folder.problems(), ["content-unexpected"]);
@@ -256,7 +266,14 @@ fn a_package_is_built_from_the_application_alone() -> TestResult {
     folder.write("app/.DS_Store", "clutter")?;
     folder.write("app/package.sums", "of an earlier package")?;
     folder.write("app/package.sums.minisig", "of an earlier package")?;
+    let neighbour = folder
+        .0
+        .join("two")
+        .join(format!(".notes-1.0.0.{}.tmp", std::process::id()));
+    fs::create_dir_all(folder.0.join("two"))?;
+    fs::write(&neighbour, b"existing neighbour")?;
     let second = build("two", &mut Work::unwatched())?;
+    assert_eq!(fs::read(&neighbour)?, b"existing neighbour");
     assert_eq!(fs::read(&first.path)?, fs::read(&second.path)?);
 
     let unpacked = folder.0.join("unpacked");
@@ -364,11 +381,19 @@ fn listed_clutter_is_part_of_the_package() -> TestResult {
     folder.write("unpacked/assets/Thumbs.db", "left by a system")?;
     let digest = package.digest();
     assert_eq!(edits(&unpacked, &digest)?, Edits::default());
+    let reviewed = || AppFolder::open_reviewed(&unpacked, &ContainerLimits::APP, &digest, None);
+    let app = reviewed()?;
+    assert_eq!(
+        app.read_asset("desktop.ini", 64)?,
+        Some(b"shipped".to_vec())
+    );
+    assert_eq!(app.read_asset("Thumbs.db", 64)?, None);
     folder.write("unpacked/public/Thumbs.db", "changed")?;
     fs::remove_file(unpacked.join("assets/desktop.ini"))?;
     let found = edits(&unpacked, &digest)?;
     assert_eq!(found.changed, [PathBuf::from("public/Thumbs.db")]);
     assert_eq!(found.missing, ["assets/desktop.ini"]);
+    assert!(reviewed().is_err());
     Ok(())
 }
 
@@ -505,4 +530,74 @@ fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
         }
     }
     result
+}
+
+/// A second, byte-for-byte identical tree would pass digest checks. Switch
+/// the parent after the first writer pass and require the open itself to fail.
+#[cfg(unix)]
+#[test]
+fn a_tree_cannot_be_linked_between_writer_passes() -> TestResult {
+    use std::os::unix::fs::symlink;
+    let folder = small_app()?;
+    let source = folder.0.join("app");
+    let out = folder.0.join("out");
+    let public = source.join("public");
+    let outside = folder.0.join("moved");
+    let mut swapped = None;
+    let result = build_app(
+        &source,
+        &out,
+        &ContainerLimits::APP,
+        &mut Work::new(|done, total| {
+            if swapped.is_none() && done >= total / 3 {
+                swapped =
+                    Some(fs::rename(&public, &outside).and_then(|()| symlink(&outside, &public)));
+            }
+            true
+        }),
+    );
+    swapped.ok_or("first pass did not finish")??;
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(out)?.count(), 0);
+    assert_eq!(
+        fs::read_to_string(outside.join("index.html"))?,
+        "hello ".repeat(500)
+    );
+    Ok(())
+}
+
+/// Cancellation after a staging name was replaced may remove neither the
+/// replacement nor a new unrelated neighbour, even inside the workspace.
+#[cfg(unix)]
+#[test]
+fn cancelling_a_build_leaves_replacements_alone() -> TestResult {
+    let folder = small_app()?;
+    let out = folder.0.join("out");
+    let original = folder.0.join("original");
+    let replace = || -> std::io::Result<PathBuf> {
+        let stage = fs::read_dir(&out)?
+            .next()
+            .ok_or_else(|| std::io::Error::other("missing stage"))??
+            .path();
+        fs::rename(stage.join("archive"), &original)?;
+        fs::write(stage.join("archive"), b"unrelated")?;
+        fs::write(stage.join("keep"), b"keep")?;
+        Ok(stage)
+    };
+    let mut swapped = None;
+    let result = build_app(
+        &folder.0.join("app"),
+        &out,
+        &ContainerLimits::APP,
+        &mut Work::new(|_, _| {
+            swapped = Some(replace());
+            false
+        }),
+    );
+    let stage = swapped.ok_or("no progress")??;
+    assert!(result.is_err());
+    assert_eq!(fs::read(stage.join("archive"))?, b"unrelated");
+    assert_eq!(fs::read(stage.join("keep"))?, b"keep");
+    assert_eq!(fs::read_dir(&out)?.count(), 1);
+    Ok(())
 }

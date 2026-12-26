@@ -161,6 +161,7 @@ fn engine(cache: Option<&Path>) -> wasmtime::Result<Engine> {
     let mut config = Config::new();
     config.epoch_interruption(true);
     if let Some(cache) = cache {
+        crate::storage::files::check_dirs(cache, 3)?;
         crate::storage::files::create_dir_all(cache)?;
         crate::storage::private_dir::restrict_to_owner(cache)?;
         let mut settings = CacheConfig::new();

@@ -589,3 +589,177 @@ fn a_dropped_application_waits_for_its_approval() -> TestResult {
     assert_eq!(visitor.get("/notes.rha")?.status, 404);
     Ok(())
 }
+
+/// File-system identity in a synthetic interrupted deletion record.
+fn directory_id(path: &Path) -> TestResult<String> {
+    #[cfg(unix)]
+    let (volume, index) = {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = path.metadata()?;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(windows)]
+    let (volume, index) = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let folder = fs::File::options()
+            .read(true)
+            .custom_flags(0x0200_0000)
+            .open(path)?;
+        let info = winapi_util::file::information(&folder)?;
+        (info.volume_serial_number(), info.file_index())
+    };
+    Ok(format!("{volume:016x}{index:016x}"))
+}
+
+/// A name (even a well-formed private name) is not the operator's approval.
+/// A restore can also put a fresh directory back under the original ID.
+#[test]
+fn deletion_recovery_needs_matching_evidence_and_preserves_restored_data() -> TestResult {
+    const TICKET: &str = "data/runtime/app/deletion.toml";
+    const TOKEN: &str = "00112233445566778899aabbccddeeff";
+    let retired = format!("data/app-data/.deleted-{TOKEN}");
+    let proof = format!("id = \"pages\"\ntoken = \"{TOKEN}\"\n");
+    for phase in [
+        "no record",
+        "before marker",
+        "before move",
+        "moved",
+        "missing marker",
+        "copied marker",
+        "wrong marker",
+        "restored",
+        "empty",
+        "finished",
+    ] {
+        let scratch = empty_site()?;
+        for name in [".deleted-old-backup", ".deleted-0123456789ab"] {
+            scratch.write(&format!("data/app-data/{name}/copy"), "not approved")?;
+        }
+        let original = "data/app-data/pages";
+        let dir = if phase.starts_with("before") {
+            original
+        } else {
+            &retired
+        };
+        if phase == "empty" {
+            fs::create_dir_all(scratch.path(dir))?;
+        } else if phase != "finished" {
+            scratch.write(&format!("{dir}/payload"), "target")?;
+            let binding = match phase {
+                "before marker" | "missing marker" => None,
+                "wrong marker" => Some("wrong operation"),
+                _ => Some(proof.as_str()),
+            };
+            if let Some(binding) = binding {
+                scratch.write(&format!("{dir}/.rusthost-deletion"), binding)?;
+            }
+        }
+        if phase != "no record" {
+            let cleared = phase == "empty" || phase == "finished";
+            let target = if phase == "finished" {
+                "0".repeat(32)
+            } else {
+                directory_id(Path::new(&scratch.path(dir)))?
+            };
+            scratch.write(
+                TICKET,
+                &format!("{proof}target = {target:?}\ncleared = {cleared}\n"),
+            )?;
+        }
+        if phase == "copied marker" {
+            fs::rename(scratch.path(dir), scratch.path("approved"))?;
+            scratch.write(&format!("{dir}/payload"), "target")?;
+            scratch.write(&format!("{dir}/.rusthost-deletion"), &proof)?;
+        }
+        if phase == "restored" {
+            scratch.write(&format!("{original}/payload"), "restored")?;
+        }
+        for _ in 0..2 {
+            let mut instance = Instance::start(&scratch)?;
+            scratch.ok(&["app", "status"])?;
+            // Status is available while cleanup is still running. This
+            // request must take the same change lock as recovery.
+            scratch.refused(
+                &["app", "cancel", "--yes", "--publish-files"],
+                "static already",
+            )?;
+            instance.stop()?;
+            for name in [".deleted-old-backup", ".deleted-0123456789ab"] {
+                assert_eq!(
+                    scratch.read(&format!("data/app-data/{name}/copy"))?,
+                    "not approved",
+                    "{phase}"
+                );
+            }
+            match phase {
+                "no record" | "before marker" | "missing marker" | "copied marker"
+                | "wrong marker" | "restored" => {
+                    assert_eq!(
+                        scratch.read(&format!("{dir}/payload"))?,
+                        "target",
+                        "{phase}"
+                    );
+                    if phase == "restored" {
+                        assert_eq!(scratch.read(&format!("{original}/payload"))?, "restored");
+                    }
+                }
+                _ => {
+                    for name in [original, &retired, TICKET] {
+                        assert!(
+                            !Path::new(&scratch.path(name)).exists(),
+                            "{phase} left {name}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A component can initialize even if it exports no routes or tasks. The
+/// normal dynamic drop also requests grants and would miss this case.
+#[test]
+#[ignore = "needs the test application, built for wasm32-wasip2"]
+fn a_handler_alone_requires_approval() -> TestResult {
+    let scratch = empty_site()?;
+    scratch.write(
+        "bare/app.toml",
+        r#"format = 1
+id = "bare"
+name = "Bare"
+version = "1.0.0"
+[runtime]
+type = "wasm"
+api = "1.0"
+module = "handlers/app.wasm"
+"#,
+    )?;
+    fs::create_dir_all(scratch.path("bare/handlers"))?;
+    fs::copy(test_app("probe")?, scratch.path("bare/handlers/app.wasm"))?;
+    scratch.write("bare/public/index.html", "only after approval")?;
+    let dropped = scratch.path("data/site/bare.rha");
+    fs::copy(build(&scratch, "bare")?, &dropped)?;
+    let database = scratch.path("data/app-data/bare/database.sqlite");
+    for start in 1..=2 {
+        let instance = Instance::start(&scratch)?;
+        scratch.wait_for(&["app", "status"], |status| {
+            matches!(
+                status.text("/data/state").as_str(),
+                "awaiting-approval" | "active"
+            )
+        })?;
+        assert_eq!(state(&scratch)?.0, "awaiting-approval");
+        assert!(Path::new(&dropped).is_file());
+        assert!(!Path::new(&database).exists());
+        assert!(!Path::new(&scratch.path("data/runtime/app/cache")).exists());
+        assert!(instance.get("/").is_err());
+        if start == 2 {
+            approve(&scratch)?;
+            assert_eq!(instance.get("/")?, "only after approval");
+            assert!(Path::new(&database).is_file());
+            assert!(Path::new(&scratch.path("data/runtime/app/cache")).exists());
+        }
+    }
+    Ok(())
+}

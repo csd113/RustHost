@@ -89,13 +89,14 @@
       <div class="panel" id="installed"></div>
       <div id="extras"></div>
       <h3>Available</h3>
+      <p class="quiet">Reviewing a catalogue entry downloads the plugin and any missing required dependencies. Installation still needs your approval.</p>
       <div class="panel" id="available"></div>
       <h3>Install from a file</h3>
       <div class="drop" id="plugin-drop">
-        <p>Drop a <code>.rhp</code> file here, or</p>
-        <button type="button" id="plugin-choose">Choose file</button>
-        <input type="file" id="plugin-file" accept=".rhp" hidden>
-        <p class="quiet">This works without a network. The file stays on this server, and you see what the plugin may do before it is installed.</p>
+        <p>Drop up to four <code>.rhp</code> files here, or</p>
+        <button type="button" id="plugin-choose">Choose files</button>
+        <input type="file" id="plugin-file" accept=".rhp" multiple hidden>
+        <p class="quiet">File review stays offline. Include any required dependencies in any order. The files stay on this server, and you review permissions before installing.</p>
       </div>
       <details class="panel" id="sources">
         <summary>Plugin sources <span class="quiet">Advanced</span></summary>

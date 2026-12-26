@@ -57,6 +57,21 @@ async fn a_file_goes_with_its_last_plan() -> TestResult {
     uploads.forget_plan("first").await;
     uploads.forget_plan("of a catalogue").await;
     assert!(path.exists());
+    #[cfg(unix)]
+    {
+        // Changing uploads to an alias after the review must not delete
+        // another file with that name, nor give up on the original upload.
+        let saved = uploads.folder.with_extension("saved");
+        fs::rename(&uploads.folder, &saved)?;
+        let public = site.path("");
+        let marker = public.join(path.file_name().ok_or("no upload name")?);
+        fs::write(&marker, "outside the upload folder")?;
+        std::os::unix::fs::symlink(public, &uploads.folder)?;
+        uploads.forget_plan("second").await;
+        assert_eq!(fs::read(&marker)?, b"outside the upload folder");
+        fs::remove_file(&uploads.folder)?;
+        fs::rename(&saved, &uploads.folder)?;
+    }
     uploads.forget_plan("second").await;
     assert!(!path.exists() && uploads.open(&id).is_err());
     Ok(())

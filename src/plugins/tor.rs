@@ -15,6 +15,7 @@ use super::{
     failure::{Result, failed},
     install::{PrepareRequest, Wanted},
     plugin::PluginState,
+    sources::OFFICIAL,
     views::PluginView,
 };
 use crate::storage::layout;
@@ -69,7 +70,8 @@ pub fn is_known(data_dir: &Path) -> bool {
     layout::plugins(data_dir).join(PLUGIN).exists()
 }
 
-/// Look for the newest version now, and prepare to install it.
+/// Only the official source can supply the recommendation. A custom source
+/// or file is a separate, explicit choice in the generic plugin manager.
 ///
 /// # Errors
 /// Fails only if this build names the plugin wrongly.
@@ -78,7 +80,7 @@ pub fn install_request() -> Result<PrepareRequest> {
         wanted: vec![Wanted::Plugin {
             id: plugin_id()?,
             version: None,
-            source: None,
+            source: Some(OFFICIAL.to_owned()),
         }],
         refresh: true,
         ..PrepareRequest::default()
@@ -103,7 +105,11 @@ impl TorView {
     pub fn new(plugin: PluginView, status: Option<&Status>) -> Self {
         // An earlier report says nothing about a plugin that does not run.
         let status = status.filter(|_| plugin.state == PluginState::Running);
-        let data = status.and_then(|status| status.data.as_ref());
+        // Generic service health is authoritative. Optional details are for
+        // display only. Their names remain an open decision (specification P1).
+        let data = status
+            .filter(|status| status.state != ServiceState::Failed)
+            .and_then(|status| status.data.as_ref());
         Self {
             state: state(plugin.state, status),
             version: Some(plugin.version),
@@ -138,15 +144,20 @@ fn state(plugin: PluginState, status: Option<&Status>) -> TorState {
     let Some(status) = status else {
         return TorState::Starting;
     };
+    let basic = match status.state {
+        ServiceState::Failed => return TorState::Failed,
+        ServiceState::Starting => TorState::Starting,
+        ServiceState::Ready | ServiceState::Degraded => TorState::Running,
+    };
+    // There is no generic field for these details. A report without them
+    // still has a usable state and an optional human-readable message.
     let phase = status.data.as_ref().and_then(|data| data.get("phase"));
-    match (status.state, phase.and_then(Value::as_str)) {
-        (ServiceState::Failed, _) => TorState::Failed,
-        (_, Some("bootstrapping")) => TorState::Bootstrapping,
-        (_, Some("publishing")) => TorState::Publishing,
-        (_, Some("reconnecting")) => TorState::Reconnecting,
-        (ServiceState::Ready, Some("published")) => TorState::Published,
-        (ServiceState::Starting, _) => TorState::Starting,
-        (ServiceState::Ready | ServiceState::Degraded, _) => TorState::Running,
+    match phase.and_then(Value::as_str) {
+        Some("bootstrapping") => TorState::Bootstrapping,
+        Some("publishing") => TorState::Publishing,
+        Some("reconnecting") => TorState::Reconnecting,
+        Some("published") if status.state == ServiceState::Ready => TorState::Published,
+        _ => basic,
     }
 }
 

@@ -5,13 +5,14 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, BufWriter, Read as _, Seek as _, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use flate2::{Compression, CrcWriter, write::DeflateEncoder};
 
 use super::{
     sums::{Hashing, SIGNATURE, SUMS, Sums},
+    tree::{Identity, Tree},
     work::{Watched, Work},
     zip_rules::{CENTRAL_SIGNATURE, DEFLATE, END_SIGNATURE, LOCAL_SIGNATURE, UNIX_REGULAR},
 };
@@ -29,38 +30,115 @@ const MODE: u32 = UNIX_REGULAR | 0o644;
 /// Where the checksum and the sizes are in a local header.
 const LOCAL_SIZES: u64 = 14;
 
+/// A checked entry streams from the same opened package on both passes.
+/// Re-signing needs no unpacking directory or executable files.
+#[cfg(feature = "pack")]
+pub struct Archived {
+    file: std::sync::Arc<File>,
+    entry: super::zip_rules::Entry,
+}
+
+#[cfg(feature = "pack")]
+pub fn archive_inputs(contents: super::Contents) -> io::Result<BTreeMap<String, Input>> {
+    let super::Source::Archive { file, entries } = contents.source else {
+        return Err(io::Error::other("only a package file can be signed"));
+    };
+    let file = std::sync::Arc::new(file);
+    Ok(entries
+        .into_iter()
+        .filter(|(name, _)| !matches!(name.as_str(), SUMS | SIGNATURE))
+        .map(|(name, entry)| {
+            let entry = Archived {
+                file: std::sync::Arc::clone(&file),
+                entry,
+            };
+            (name, Input::Archived(entry))
+        })
+        .collect())
+}
+
 /// The content of one entry.
 pub enum Input {
-    /// A file with exactly this size.
+    /// A file reached through its source root on both passes.
     File {
-        path: PathBuf,
+        root: Tree,
+        relative: PathBuf,
+        size: u64,
+        id: Identity,
+    },
+    /// The binary is a separate explicit input, often outside the source
+    /// tree and hard-linked by Cargo. Keep the opened file, not its path.
+    #[cfg(feature = "pack")]
+    Binary {
+        file: File,
         size: u64,
     },
+    #[cfg(feature = "pack")]
+    Archived(Archived),
     Bytes(Vec<u8>),
 }
 
 impl Input {
+    pub fn source(root: &Tree, name: &str, size: u64) -> io::Result<Self> {
+        let file = root.file(Path::new(name))?;
+        let id = Identity::of(&file)?;
+        Ok(Self::File {
+            root: root.clone(),
+            relative: PathBuf::from(name),
+            size,
+            id,
+        })
+    }
+
     pub fn size(&self) -> u64 {
         match self {
-            Self::File { path: _, size } => *size,
+            Self::File {
+                root: _,
+                relative: _,
+                size,
+                id: _,
+            } => *size,
+            #[cfg(feature = "pack")]
+            Self::Binary { file: _, size } => *size,
+            #[cfg(feature = "pack")]
+            Self::Archived(entry) => entry.entry.size,
             Self::Bytes(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         }
     }
 
     fn copy(&self, output: &mut impl Write) -> io::Result<()> {
-        match self {
-            Self::File { path, size } => {
-                let mut file = File::open(path)?.take(size.saturating_add(1));
-                if io::copy(&mut file, output)? == *size {
-                    Ok(())
-                } else {
-                    Err(io::Error::other(format!(
-                        "{} was changed while it was read",
-                        path.display()
-                    )))
+        let mut file = match self {
+            Self::File {
+                root,
+                relative,
+                size: _,
+                id,
+            } => {
+                let file = root.file(relative)?;
+                if Identity::of(&file)? != *id {
+                    return Err(io::Error::other(
+                        "a source file was replaced during packaging",
+                    ));
                 }
+                file
             }
-            Self::Bytes(bytes) => output.write_all(bytes),
+            #[cfg(feature = "pack")]
+            Self::Binary { file, size: _ } => {
+                let mut file = file.try_clone()?;
+                file.rewind()?;
+                file
+            }
+            #[cfg(feature = "pack")]
+            Self::Archived(entry) => return entry.entry.copy(&entry.file, output),
+            Self::Bytes(bytes) => return output.write_all(bytes),
+        }
+        .take(self.size().saturating_add(1));
+        if io::copy(&mut file, output)? == self.size() {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "a source file changed size during packaging",
+            ))
         }
     }
 }

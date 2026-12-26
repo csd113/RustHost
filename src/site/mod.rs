@@ -19,12 +19,26 @@ use crate::{
 pub use error_page::CustomErrorPage;
 pub use favicon::FaviconConfig;
 
+/// The caller has resolved both paths. Application packages at the site
+/// root are private drops, even when selected indirectly as a fallback or
+/// through an alias. Packages elsewhere are ordinary downloads.
+pub fn is_public_path(resolved: &Path, root: &Path) -> bool {
+    resolved.starts_with(root)
+        && !(resolved.parent() == Some(root)
+            && resolved
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(crate::app::site_folder::is_package))
+}
+
 /// Immutable routing state shared by HTTP and HTTPS.
 ///
 /// Configuration itself remains restart-only. The underlying site files must
 /// remain present for in-flight requests; this is not a filesystem snapshot.
 #[derive(Debug)]
 pub struct SiteSnapshot {
+    /// Only the standalone, loopback-only folder server is unmanaged.
+    pub managed: bool,
     pub canonical_root: Arc<Path>,
     pub favicon: Arc<FaviconConfig>,
     pub error_404_page: Option<Arc<CustomErrorPage>>,
@@ -40,14 +54,11 @@ impl SiteSnapshot {
     /// # Errors
     /// Returns an error if the root, scan, or a configured error page cannot
     /// be loaded. Reload must retain the previous generation on any error.
-    pub fn prepare(config: &Config, data_dir: &Path) -> Result<Arc<Self>> {
-        let configured = layout::site_root(data_dir, config);
-        let root = configured.canonicalize().map_err(|error| {
-            AppError::ConfigLoad(format!(
-                "site directory {} is unavailable: {error}",
-                configured.display()
-            ))
-        })?;
+    pub fn prepare(config: &Config, data_dir: &Path, settings: Option<&Path>) -> Result<Arc<Self>> {
+        let root = match settings {
+            Some(path) => crate::storage::managed::site(data_dir, config, path)?,
+            None => layout::site_root(data_dir, config).canonicalize()?,
+        };
         let (file_count, total_bytes) = scan::scan_site(&root).map_err(|error| {
             AppError::ConfigLoad(format!("cannot scan the site directory: {error}"))
         })?;
@@ -67,6 +78,7 @@ impl SiteSnapshot {
             });
         let canonical_root: Arc<Path> = root.into();
         Ok(Arc::new(Self {
+            managed: settings.is_some(),
             favicon: Arc::new(FaviconConfig {
                 path: canonical_root.join(&config.site.favicon),
                 site_root: Arc::clone(&canonical_root),
@@ -103,6 +115,7 @@ impl SiteSnapshot {
         let error_404_page = pages.not_found.as_ref().map(load).transpose()?;
         let canonical_root: Arc<Path> = root.into();
         Ok(Arc::new(Self {
+            managed: true,
             favicon: Arc::new(FaviconConfig {
                 path: canonical_root.join(favicon),
                 site_root: Arc::clone(&canonical_root),
@@ -120,6 +133,7 @@ impl SiteSnapshot {
     pub fn unprepared(config: &Config, data_dir: &Path) -> Arc<Self> {
         let root: Arc<Path> = layout::site_root(data_dir, config).into();
         Arc::new(Self {
+            managed: true,
             favicon: Arc::new(FaviconConfig {
                 path: root.join(&config.site.favicon),
                 site_root: Arc::clone(&root),

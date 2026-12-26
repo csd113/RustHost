@@ -34,11 +34,12 @@ use super::{
         CONFLICT, CallError, NOT_FOUND, NOT_TRUSTED, PACKAGE_INVALID, Result, SETTINGS_INVALID,
         code, failed, invalid_package, refuse,
     },
+    grant::PluginGrant,
     manage::Manager,
     platform,
     plugin::{Plugin, lock},
     resolve::{Candidate, Listing, Origin, Present, Situation, resolve},
-    sources::{Offer, Sources, show_key},
+    sources::{Offer, SourceId, Sources, show_key},
     store::{Approvals, Record, remove_dir},
     views::{
         AffectedPlugin, Change, DependencyView, InstallResult, OperationView, Plan, PlanItem,
@@ -113,14 +114,15 @@ pub struct CommitRequest {
 
 /// What to install, in the order of activation.
 struct Choice {
+    entries: BTreeMap<PackageId, Entry>,
     candidates: Vec<Candidate>,
     /// The opened local packages.
     files: BTreeMap<PackageId, PluginPackage>,
-    offers: Vec<Candidate>,
 }
 
 /// A checked package that is unpacked next to the installed ones.
 pub struct Staged {
+    grants: BTreeMap<PackageId, PluginGrant>,
     candidate: Candidate,
     package: PluginPackage,
     folder: PathBuf,
@@ -131,7 +133,12 @@ pub struct StagingFolder(PathBuf);
 
 impl StagingFolder {
     pub fn create(path: PathBuf) -> io::Result<Self> {
-        files::create_dir_all(&path)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("missing staging directory"))?;
+        files::check_dirs(parent, 3)?;
+        files::create_dir_all(parent)?;
+        fs::create_dir(&path)?;
         let folder = Self(path);
         restrict_to_owner(&folder.0)?;
         Ok(folder)
@@ -156,7 +163,7 @@ pub struct Prepared {
     plan: Plan,
     staged: Vec<Staged>,
     /// The installed packages it was made for.
-    basis: BTreeMap<PackageId, (bool, String)>,
+    basis: BTreeMap<PackageId, Record>,
     /// Trusted from now on, once this is confirmed.
     trust_key: Option<PublisherKey>,
     _folder: StagingFolder,
@@ -227,6 +234,8 @@ pub fn candidates(offers: &[Offer]) -> Vec<Candidate> {
                         source: offer.source.clone(),
                         url: artifact.url.clone(),
                         sha256: artifact.sha256.clone(),
+                        target: artifact.target.clone(),
+                        protocols: release.protocol.iter().copied().collect(),
                         host: release.host.clone(),
                         notes: release.notes.clone(),
                     }),
@@ -269,7 +278,7 @@ pub fn newest<'a>(
     sources: &Sources,
 ) -> Result<Option<&'a Candidate>> {
     let from_source = |candidate: &&Candidate| match &candidate.origin {
-        Origin::Catalogue(listing) => source.is_none_or(|wanted| wanted == listing.source),
+        Origin::Catalogue(listing) => source.is_none_or(|wanted| wanted == listing.source.name),
         Origin::File => false,
     };
     let matching: Vec<&Candidate> = offers
@@ -282,8 +291,8 @@ pub fn newest<'a>(
                 && present.is_none_or(|present| {
                     (version.is_some() || candidate.version > present.version)
                         && same_publisher(
-                            (present.publisher.as_ref(), present.source.as_deref()),
-                            candidate.publisher.as_ref(),
+                            (present.publisher.as_ref(), present.source.as_ref()),
+                            candidate,
                             sources,
                         )
                 })
@@ -306,13 +315,15 @@ pub fn newest<'a>(
 
 /// Whether `new` may continue what `old` installed from a source.
 fn same_publisher(
-    (old, source): (Option<&PublisherKey>, Option<&str>),
-    new: Option<&PublisherKey>,
+    (old, source): (Option<&PublisherKey>, Option<&SourceId>),
+    candidate: &Candidate,
     sources: &Sources,
 ) -> bool {
-    match (old, new) {
+    match (old, candidate.publisher.as_ref()) {
         (None, None) => true,
-        (Some(old), Some(new)) => old == new || sources.is_successor(source, old, new),
+        (Some(old), Some(new)) => {
+            old == new || sources.is_successor(source, candidate.source(), old, new)
+        }
         _ => false,
     }
 }
@@ -354,7 +365,7 @@ fn not_offered(
 /// the operator confirms that: see [`check_confirmation`].
 fn check_replacement(candidate: &Candidate, entry: &Entry, sources: &Sources) -> Result<()> {
     let (id, record) = (&candidate.id, &entry.record);
-    if !record.installed || continues(record, candidate.publisher.as_ref(), sources) {
+    if !record.installed || continues(record, candidate, sources) {
         return Ok(());
     }
     let show = |key: &Option<PublisherKey>| {
@@ -375,9 +386,9 @@ fn check_replacement(candidate: &Candidate, entry: &Entry, sources: &Sources) ->
 }
 
 /// Whether a publisher is the one of an installed or removed plugin.
-fn continues(record: &Record, publisher: Option<&PublisherKey>, sources: &Sources) -> bool {
-    let old = (record.publisher.as_ref(), record.source.as_deref());
-    same_publisher(old, publisher, sources)
+fn continues(record: &Record, candidate: &Candidate, sources: &Sources) -> bool {
+    let old = (record.publisher.as_ref(), record.source.as_ref());
+    same_publisher(old, candidate, sources)
 }
 
 /// Wait for `download` until the operator cancels. Only for work that changes
@@ -407,14 +418,39 @@ pub async fn blocking<T: Send + 'static>(
 }
 
 /// Which package of each plugin is installed, or was removed and left its data.
-fn digests(entries: &BTreeMap<PackageId, Entry>) -> BTreeMap<PackageId, (bool, String)> {
-    let records = entries.values().map(|entry| &entry.record);
-    records
-        .map(|record| {
-            let version = (record.installed, record.digest.clone());
-            (record.id.clone(), version)
-        })
+fn basis(entries: &BTreeMap<PackageId, Entry>) -> BTreeMap<PackageId, Record> {
+    entries
+        .iter()
+        .map(|(id, entry)| (id.clone(), entry.record.clone()))
         .collect()
+}
+
+/// Refresh all the offers used in a preview together. Even the first
+/// download or an optional suggestion may have expired during later work.
+fn verified_offers(staged: &[Staged], sources: &Sources) -> Result<Vec<Candidate>> {
+    sources.check_current()?;
+    let mut managed = staged
+        .iter()
+        .map(|item| &item.candidate)
+        .filter(|candidate| candidate.source().is_some())
+        .peekable();
+    if managed.peek().is_none() {
+        return Ok(Vec::new());
+    }
+    let offers = candidates(&sources.offers());
+    for candidate in managed {
+        if !offers.contains(candidate) {
+            return Err(changed_catalogue());
+        }
+    }
+    Ok(offers)
+}
+
+fn changed_catalogue() -> CallError {
+    refuse(
+        NOT_TRUSTED,
+        "the catalogue changed. Prepare the installation again",
+    )
 }
 
 /// Compare a downloaded package with its catalogue entry.
@@ -425,12 +461,14 @@ fn check_download(package: &PluginPackage, candidate: &Candidate) -> Result<()> 
     let manifest = &package.manifest;
     let is_same = (&manifest.id, &manifest.version) == (&candidate.id, &candidate.version);
     let asks_same = (&manifest.host, &manifest.plugins) == (&listing.host, &candidate.needs);
-    if !is_same || !asks_same {
+    let compatible = manifest.target == listing.target
+        && listing.protocols == manifest.protocol.iter().copied().collect();
+    if !is_same || !asks_same || !compatible {
         return Err(refuse(
             PACKAGE_INVALID,
             format!(
                 "{} is not what the catalogue of {} describes",
-                candidate.id, listing.source
+                candidate.id, listing.source.name
             ),
         ));
     }
@@ -439,13 +477,13 @@ fn check_download(package: &PluginPackage, candidate: &Candidate) -> Result<()> 
         .as_ref()
         .is_some_and(|key| package.verify_signature(key).is_ok());
     if signed {
-        Ok(())
+        platform::check(manifest)
     } else {
         Err(refuse(
             NOT_TRUSTED,
             format!(
                 "{} is not signed with the key of the source {}",
-                candidate.id, listing.source
+                candidate.id, listing.source.name
             ),
         ))
     }
@@ -454,7 +492,7 @@ fn check_download(package: &PluginPackage, candidate: &Candidate) -> Result<()> 
 fn source_name(origin: &Origin) -> &str {
     match origin {
         Origin::File => LOCAL_FILE,
-        Origin::Catalogue(listing) => &listing.source,
+        Origin::Catalogue(listing) => &listing.source.name,
     }
 }
 
@@ -462,15 +500,28 @@ fn source_name(origin: &Origin) -> &str {
 pub fn dependency_views<'a>(
     needs: impl Iterator<Item = (&'a PackageId, &'a PluginDependency)>,
     entries: &BTreeMap<PackageId, Entry>,
-    planned: &[&Candidate],
+    planned: &[Staged],
     offers: &[Candidate],
+    sources: &Sources,
 ) -> Vec<DependencyView> {
     needs
         .map(|(by, need)| {
+            let grants = planned
+                .iter()
+                .find(|item| item.candidate.id == *by)
+                .map(|item| &item.grants)
+                .or_else(|| Some(&entries.get(by)?.record.approved.calls));
+            let grant = grants.and_then(|calls| calls.get(&need.id));
+            let matches = |item: &Candidate| {
+                grant.is_some_and(|grant| {
+                    grant.permits(item.publisher.as_ref(), item.source(), sources)
+                })
+            };
             let mut view = DependencyView {
                 id: need.id.clone(),
                 by: by.clone(),
                 requirement: need.version.to_string(),
+                publisher: grant.and_then(PluginGrant::publisher).cloned(),
                 required: need.required,
                 reason: need.reason.clone(),
                 state: "not available".to_owned(),
@@ -487,20 +538,37 @@ pub fn dependency_views<'a>(
             let present = entries.get(&need.id).filter(|entry| entry.record.installed);
             let offered = offers
                 .iter()
-                .filter(|offer| offer.id == need.id && need.version.matches(&offer.version))
+                .filter(|offer| {
+                    offer.id == need.id && need.version.matches(&offer.version) && matches(offer)
+                })
                 .max_by(|left, right| left.version.cmp(&right.version));
-            if let Some(planned) = planned.iter().find(|planned| planned.id == need.id) {
-                from(&mut view, "will be installed", planned);
+            if let Some(planned) = planned
+                .iter()
+                .map(|item| &item.candidate)
+                .find(|planned| planned.id == need.id)
+            {
+                let state = if matches(planned) {
+                    "will be installed"
+                } else {
+                    "will be installed, but calls are not approved"
+                };
+                from(&mut view, state, planned);
             } else if let Some(entry) = present {
                 let record = &entry.record;
+                let allowed = grant.is_some_and(|grant| {
+                    grant.permits(record.publisher.as_ref(), record.source.as_ref(), sources)
+                });
                 let state = match (need.version.matches(&record.version), record.enabled) {
+                    _ if !allowed => {
+                        "installed, but calls are not approved for this publisher or source"
+                    }
                     (false, _) => "installed, but the version does not fit",
                     (true, true) => "installed",
                     (true, false) => "installed, but disabled",
                 };
                 state.clone_into(&mut view.state);
                 view.version = Some(record.version.clone());
-                view.source.clone_from(&record.source);
+                view.source = record.source.as_ref().map(|source| source.name.clone());
             } else if let Some(offered) = offered {
                 from(&mut view, "available", offered);
             }
@@ -526,9 +594,9 @@ impl Manager {
         let trust_key = request.trust_key.clone();
         let manager = Arc::clone(self);
         let Choice {
+            entries,
             candidates,
             mut files,
-            offers,
         } = blocking(move || manager.choose(&request)).await?;
         let plan_id = random_name(6).map_err(failed("The installation could not be prepared"))?;
         let folder = layout::plugin_cache(&self.engine.environment.data_dir)
@@ -541,6 +609,7 @@ impl Manager {
             let opened = files.remove(&candidate.id);
             let download = staging.0.join(format!("{}.{EXTENSION}", candidate.id));
             if opened.is_none() {
+                self.check_offer(&candidate)?;
                 unless_cancelled(cancel, self.download(&candidate, &download, &phase)).await?;
             }
             phase(
@@ -549,6 +618,7 @@ impl Manager {
             );
             let folder = staging.0.join(candidate.id.as_str());
             let limits = *self.engine.store.limits();
+            let grants = reviewed_calls(&candidate, &staged, &entries, &self.sources());
             let checked = blocking(move || {
                 let package = match opened {
                     Some(package) => package,
@@ -557,6 +627,7 @@ impl Manager {
                 check_download(&package, &candidate)?;
                 package.unpack(&folder).map_err(invalid_package)?;
                 Ok(Staged {
+                    grants,
                     candidate,
                     package,
                     folder,
@@ -567,15 +638,22 @@ impl Manager {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let entries = self.engine.entries();
-        let planned: Vec<&Candidate> = staged.iter().map(|staged| &staged.candidate).collect();
+        if basis(&entries) != basis(&self.engine.entries()) {
+            return Err(refuse(
+                CONFLICT,
+                "plugins changed during preparation. Review the installation again",
+            ));
+        }
         let needs = staged.iter().flat_map(|staged| {
             let needs = staged.package.manifest.plugins.iter();
             needs.map(|need| (&staged.candidate.id, need))
         });
+        let sources = self.sources().clone();
+        let offers = verified_offers(&staged, &sources)?;
+        let dependencies = dependency_views(needs, &entries, &staged, &offers, &sources);
         let plan = Plan {
             id: plan_id,
-            dependencies: dependency_views(needs, &entries, &planned, &offers),
+            dependencies,
             items: staged
                 .iter()
                 .map(|item| self.describe(item, &staged, &entries))
@@ -591,7 +669,7 @@ impl Manager {
             plan: plan.clone(),
             trust_key: trust_key.filter(is_used),
             staged,
-            basis: digests(&entries),
+            basis: basis(&entries),
             _folder: staging,
         });
         Ok(plan)
@@ -602,7 +680,18 @@ impl Manager {
         let entries = self.engine.entries();
         let present = installed(&entries);
         let sources = self.sources().clone();
-        let offers = candidates(&sources.offers());
+        sources.check_current()?;
+        // Naming a catalogue item requests a download. Local file review,
+        // including uploads and an optional --with, never consults a warm cache.
+        let online = request
+            .wanted
+            .iter()
+            .any(|item| !matches!(item, Wanted::File(_)));
+        let offers = if online {
+            candidates(&sources.offers())
+        } else {
+            Vec::new()
+        };
         let mut goals = BTreeMap::new();
         let mut files = BTreeMap::new();
         for wanted in &request.wanted {
@@ -611,12 +700,7 @@ impl Manager {
                     let package = PluginPackage::open(path, self.engine.store.limits())
                         .map_err(invalid_package)?;
                     let manifest = &package.manifest;
-                    if let Some(problem) = platform::problem(&manifest.target, &manifest.protocol) {
-                        return Err(refuse(
-                            code::INCOMPATIBLE,
-                            format!("{} cannot be used: {problem}", manifest.id),
-                        ));
-                    }
+                    platform::check(manifest)?;
                     let candidate = Candidate {
                         id: manifest.id.clone(),
                         version: manifest.version.clone(),
@@ -665,13 +749,14 @@ impl Manager {
         let situation = Situation {
             installed: present,
             offers,
-            is_successor: &|source, old, new| sources.is_successor(source, old, new),
+            is_successor: &|source, other, old, new| sources.is_successor(source, other, old, new),
             target: &platform::main_target(),
         };
         let candidates = resolve(goals.into_values().collect(), &request.with, &situation)
             .map_err(|problems| refuse(super::failure::DEPENDENCY, problems.join("\n")))?;
         for candidate in &candidates {
             let record = entries.get(&candidate.id).map(|entry| &entry.record);
+            self.engine.store.check_record(&candidate.id, record)?;
             let newer = record.and_then(|record| self.newer_version(record, candidate));
             if let Some(newer) = newer.filter(|_| !named.contains(&candidate.id)) {
                 return Err(refuse(
@@ -686,9 +771,9 @@ impl Manager {
             }
         }
         Ok(Choice {
+            entries,
             candidates,
             files,
-            offers: situation.offers,
         })
     }
 
@@ -862,7 +947,7 @@ impl Manager {
         let new = staged.candidate.publisher.as_ref();
         let is_known = record.is_some_and(|record| match (&record.publisher, new) {
             (None, None) => record.digest == staged.package.digest(),
-            (_, new) => continues(record, new, &self.sources()),
+            _ => continues(record, &staged.candidate, &self.sources()),
         });
         !is_known && self.engine.store.has_kept_data(&staged.candidate.id)
     }
@@ -909,6 +994,9 @@ impl Manager {
             // Another installation or removal may have left data since.
             for (item, staged) in prepared.plan.items.iter_mut().zip(&prepared.staged) {
                 let entry = self.engine.entry(&item.id);
+                self.engine
+                    .store
+                    .check_record(&item.id, entry.as_ref().map(|entry| &entry.record))?;
                 item.foreign_data =
                     self.has_foreign_data(staged, entry.as_ref().map(|entry| &entry.record));
                 item.rejected_settings = self.rejected_settings(&staged.package)?;
@@ -926,12 +1014,13 @@ impl Manager {
     ) -> Result<Vec<InstallResult>> {
         let _changes = self.changes.lock().await;
         let prepared = self.take(&request)?;
-        if prepared.basis != digests(&self.engine.entries()) {
+        if prepared.basis != basis(&self.engine.entries()) {
             return Err(refuse(
                 CONFLICT,
                 "the installed plugins changed in the meantime; prepare the installation again",
             ));
         }
+        verified_offers(&prepared.staged, &self.sources())?;
         if let Some(key) = &prepared.trust_key {
             self.sources().trust(key.clone())?;
         }
@@ -975,9 +1064,20 @@ impl Manager {
         Ok(results)
     }
 
+    fn check_offer(&self, candidate: &Candidate) -> Result<()> {
+        if let Some(source) = candidate.source() {
+            let offer = self.sources().offer(&source.name)?;
+            if !candidates(&[offer]).contains(candidate) {
+                return Err(changed_catalogue());
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the operator's trust still covers a package that was checked when
     /// the installation was prepared.
     fn recheck(&self, candidate: &Candidate) -> Result<()> {
+        self.check_offer(candidate)?;
         let sources = self.sources().clone();
         if let Some(key) = &candidate.publisher {
             sources.recheck_signer(&candidate.id, key, candidate.source())?;
@@ -996,6 +1096,9 @@ impl Manager {
     ) -> Result<(bool, Option<String>)> {
         let id = &staged.candidate.id;
         let old = self.engine.entry(id);
+        self.engine
+            .store
+            .check_record(id, old.as_ref().map(|entry| &entry.record))?;
         let active = old.as_ref().filter(|entry| entry.record.installed);
         self.recheck(&staged.candidate)?;
         let is_downgrade = old.as_ref().is_some_and(|entry| {
@@ -1027,7 +1130,7 @@ impl Manager {
             installed: true,
             enabled: active.map_or(request.enable, |entry| entry.record.enabled),
             monitor: active.is_some_and(|entry| entry.record.monitor),
-            approved: approvals(&staged.package, request),
+            approved: approvals(staged, request),
         };
         if let Err(error) = self.put_in_place(staged, old.as_ref()).await {
             self.restore(id, old, is_new).await;
@@ -1050,7 +1153,11 @@ impl Manager {
         // before it can work.
         record.enabled &= note.is_none() || active.is_some();
         // Starting it took a while, and a key may have been revoked meanwhile.
-        let accepted = self.recheck(&staged.candidate);
+        let accepted = self.recheck(&staged.candidate).and_then(|()| {
+            self.engine
+                .store
+                .check_record(id, old.as_ref().map(|entry| &entry.record))
+        });
         if let Err(error) = accepted.and_then(|()| self.engine.store.save_record(&record)) {
             self.undo(id, had_package).await;
             self.restore(id, old, is_new).await;
@@ -1089,6 +1196,7 @@ impl Manager {
         let old = old.map(|entry| entry.record.clone());
         let folder = staged.folder.clone();
         blocking(move || {
+            engine.store.check_record(&id, old.as_ref())?;
             if let Some(old) = &old {
                 engine.store.settle_state(old)?;
             }
@@ -1121,9 +1229,13 @@ impl Manager {
         })
         .await?;
         phase(format!("Starting {} once to check it", plugin.id), None);
-        let process = self.engine.start_process(&plugin).await?;
+        let process = self.engine.probe(&plugin).await?;
         process.stop(PROBE_STOP).await;
-        Ok(plugin)
+        blocking(move || {
+            plugin.generation.check_installed()?;
+            Ok(plugin)
+        })
+        .await
     }
 
     /// Take the new files out again after [`Self::put_in_place`].
@@ -1139,6 +1251,7 @@ impl Manager {
         let (engine, id) = (Arc::clone(&self.engine), id.clone());
         let restored = blocking(move || {
             if is_new {
+                engine.store.check_record(&id, None)?;
                 engine.store.delete_data(&id)?;
             }
             Ok(old.map(|old| engine.load(old.record)))
@@ -1220,8 +1333,8 @@ fn affected_by(
 }
 
 /// Everything in the manifest, except what the operator withheld.
-fn approvals(package: &PluginPackage, request: &CommitRequest) -> Approvals {
-    let manifest = &package.manifest;
+fn approvals(staged: &Staged, request: &CommitRequest) -> Approvals {
+    let manifest = &staged.package.manifest;
     let operations = manifest.operations.iter();
     let host = manifest.host.iter().map(|host| host.capability);
     Approvals {
@@ -1229,8 +1342,57 @@ fn approvals(package: &PluginPackage, request: &CommitRequest) -> Approvals {
         host: host
             .filter(|capability| !request.without.contains(capability))
             .collect(),
-        calls: calls(package),
+        calls: staged.grants.clone(),
     }
+}
+
+/// Freeze the effective publisher and source seen at review. Dependencies
+/// that are part of this plan have already been staged in dependency order.
+fn reviewed_calls(
+    caller: &Candidate,
+    staged: &[Staged],
+    entries: &BTreeMap<PackageId, Entry>,
+    sources: &Sources,
+) -> BTreeMap<PackageId, PluginGrant> {
+    caller
+        .needs
+        .iter()
+        .filter_map(|need| {
+            let actual = staged
+                .iter()
+                .map(|item| &item.candidate)
+                .find(|item| item.id == need.id)
+                .map(|item| (item.publisher.as_ref(), item.source()))
+                .or_else(|| {
+                    let record = &entries.get(&need.id)?.record;
+                    record
+                        .installed
+                        .then_some((record.publisher.as_ref(), record.source.as_ref()))
+                });
+            // A missing dependency cannot choose its own signer for an unsigned caller.
+            let declared = need.publisher.as_ref().or(caller.publisher.as_ref());
+            if declared.is_none() && actual.is_none() {
+                return None;
+            }
+            let publisher = declared.or_else(|| actual?.0);
+            let same = |other| match (publisher, other) {
+                (Some(old), (Some(new), source)) => {
+                    sources.is_successor(caller.source(), source, old, new)
+                }
+                (None, (None, _)) => true,
+                _ => false,
+            };
+            let source = match actual {
+                Some(info) if same(info) => info.1,
+                _ if publisher == caller.publisher.as_ref() => caller.source(),
+                _ => None,
+            };
+            Some((
+                need.id.clone(),
+                PluginGrant::new(need, publisher.cloned(), source.cloned()),
+            ))
+        })
+        .collect()
 }
 
 /// Operations of other plugins that a package declares.

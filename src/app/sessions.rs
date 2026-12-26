@@ -402,15 +402,21 @@ impl Passwords {
             let hash = PasswordHash::new(&hash).map_err(|_error| invalid())?;
             let params = argon2::Params::try_from(&hash).map_err(|_error| invalid())?;
             let is_ours = hash.algorithm == argon2::ARGON2ID_IDENT
+                && hash.salt.is_some()
+                && hash.hash.is_some()
                 && params.m_cost() <= MAX_HASH_MEMORY_KIB
                 && params.t_cost() <= MAX_HASH_PASSES
                 && params.p_cost() <= MAX_HASH_LANES;
             if !is_ours {
                 return Err(invalid());
             }
-            Ok(Argon2::default()
-                .verify_password(password.as_bytes(), &hash)
-                .is_ok())
+            // A mismatch proves the hash was usable. A malformed hash must
+            // not be treated as evidence that a factory password was changed.
+            match Argon2::default().verify_password(password.as_bytes(), &hash) {
+                Ok(()) => Ok(true),
+                Err(argon2::password_hash::Error::Password) => Ok(false),
+                Err(_) => Err(invalid()),
+            }
         })
         .await
     }

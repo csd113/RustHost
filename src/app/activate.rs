@@ -15,7 +15,10 @@ use std::{
 use rusthost_package::{
     Version,
     app::AppFolder,
-    container::{ContainerLimits, sums::SUMS},
+    container::{
+        ContainerLimits,
+        sums::{SIGNATURE, SUMS},
+    },
     id::PackageId,
     manifest::{PluginDependency, app::APP_MANIFEST},
     signature::PublisherKey,
@@ -25,10 +28,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     App, Mode, budget,
-    data::AppData,
+    data::{AppData, Owner},
     install::{Prepared, Staged},
     limits::AppLimit,
-    record::{Approved, Declaration, Deployment, PluginGrant, Records, State},
+    record::{Approved, Declaration, Deployment, FromPackage, PluginGrant, Records, State},
     runtime::Program,
     site_folder::{self, Content},
     switch::DRAIN,
@@ -46,7 +49,7 @@ use crate::{
             CONFLICT, NOT_FOUND, Result, SETTINGS_INVALID, code, failed, invalid_package, refuse,
         },
         install::{Phase, blocking},
-        plugin::lock,
+        plugin::{Plugin, lock},
         views::{Dependent, plain_text, trust_label},
     },
     site::SiteSnapshot,
@@ -72,6 +75,7 @@ pub(super) struct SeenPlugin {
     version: Version,
     digest: String,
     publisher: Option<PublisherKey>,
+    source: Option<crate::plugins::sources::SourceId>,
 }
 
 impl SeenPlugin {
@@ -80,6 +84,7 @@ impl SeenPlugin {
             version: entry.record.version.clone(),
             digest: entry.record.digest.clone(),
             publisher: entry.record.publisher.clone(),
+            source: entry.record.source.clone(),
         }
     }
 }
@@ -88,6 +93,7 @@ impl SeenPlugin {
 pub(super) struct Shown {
     pub(super) plan: AppPlan,
     declaration: Declaration,
+    pub(super) owner: Option<Owner>,
     /// Everything that the application wants to use. `None` was not installed.
     pub(super) plugins: BTreeMap<PackageId, Option<SeenPlugin>>,
     /// `None` for the application that is unpacked in `site/`.
@@ -98,11 +104,20 @@ pub(super) struct Shown {
 pub(super) struct Ready {
     pub(super) folder: AppFolder,
     pub(super) approved: Approved,
+    pub(super) owner: Option<Owner>,
     pub(super) site: Arc<SiteSnapshot>,
     pub(super) values: Effective<AppLimit>,
     pub(super) program: Option<Program>,
     /// New code that takes the place of `site/`.
     pub(super) staged: Option<Staged>,
+}
+
+/// The checked storage used to read or edit settings.
+pub(super) struct Configured {
+    pub folder: AppFolder,
+    pub data: AppData,
+    pub publisher: Option<PublisherKey>,
+    pub owner: Option<Owner>,
 }
 
 /// Everything around the one application of this instance.
@@ -142,6 +157,24 @@ impl Host {
         AppData::new(self.data_dir(), id)
     }
 
+    pub(super) fn ownership(
+        &self,
+        id: &PackageId,
+        publisher: Option<&PublisherKey>,
+    ) -> Result<Option<Owner>> {
+        if self
+            .records
+            .deletion()?
+            .is_some_and(|deletion| deletion.id == *id)
+        {
+            return Err(refuse(
+                CONFLICT,
+                "this application's data has a pending deletion",
+            ));
+        }
+        self.data(id).check_owner(publisher)
+    }
+
     fn active(&self) -> Option<Arc<App>> {
         match &*self.gate.borrow() {
             Mode::Active(app) => Some(Arc::clone(app)),
@@ -150,17 +183,51 @@ impl Host {
     }
 
     /// Read and check the application in `site/`. Blocking.
-    pub(super) fn inspect(&self) -> Result<AppFolder> {
-        AppFolder::open(&self.site_root(), &self.limits()).map_err(invalid_package)
+    pub(super) fn inspect(&self, before: Option<&Approved>) -> Result<AppFolder> {
+        let root = self.site_root();
+        let Some((app, package)) = before.and_then(|app| Some((app, app.package.as_ref()?))) else {
+            self.check_unpacked_files()?;
+            return AppFolder::open(&root, &self.limits()).map_err(invalid_package);
+        };
+        // An existing deployment pins its own digest and signer. Resuming
+        // those bytes needs no new trust decision or working plugin store.
+        let folder = self.reviewed(&root, package)?;
+        if folder.manifest.id != app.id || folder.manifest.version != app.version {
+            return Err(refuse(
+                CONFLICT,
+                "the installed package identity differs from the approval",
+            ));
+        }
+        Ok(folder)
+    }
+
+    pub(super) fn reviewed(&self, root: &Path, from: &FromPackage) -> Result<AppFolder> {
+        AppFolder::open_reviewed(root, &self.limits(), &from.digest, from.publisher.as_ref())
+            .map_err(invalid_package)
     }
 
     pub(super) fn limits(&self) -> ContainerLimits {
         self.engine.environment.config.packages.app_limits()
     }
 
+    /// A partial restore cannot turn a running installation into a fresh
+    /// review or make its data appear to be left over after removal.
+    pub(super) fn current_record(&self) -> Result<Option<Deployment>> {
+        let record = self.records.load()?;
+        if let Some(active) = self.active()
+            && record.as_ref().and_then(|saved| saved.app.as_ref()) != Some(&active.approved)
+        {
+            return Err(refuse(
+                CONFLICT,
+                "the running application does not match its deployment",
+            ));
+        }
+        Ok(record)
+    }
+
     /// The operator's record. Fails if the site is static.
     pub(super) fn deployment(&self) -> Result<Deployment> {
-        self.records.load()?.ok_or_else(|| {
+        self.current_record()?.ok_or_else(|| {
             refuse(
                 NOT_FOUND,
                 "this site is static; no application is activated",
@@ -205,7 +272,7 @@ impl Host {
     }
 
     fn make_plan(&self) -> Result<AppPlan> {
-        if self.records.is_static() {
+        if self.current_record()?.is_none() {
             // Only its name is looked at: a mistaken command must not close a
             // site that holds no application.
             if !has_manifest(&self.site_root()) {
@@ -222,22 +289,29 @@ impl Host {
             self.gate.send_replace(Mode::Closed);
             log::info!("The site is closed until its application is approved or cancelled");
         }
-        let folder = self.inspect()?;
-        let before = self.records.load()?.and_then(|record| record.app);
+        let before = self.deployment()?.app;
+        let folder = self.inspect(before.as_ref())?;
         let before = before.filter(|app| app.id == folder.manifest.id);
         // The code of a package can be approved again where it is.
         let publisher = before.as_ref().and_then(Approved::publisher);
-        self.data(&folder.manifest.id).check_owner(publisher)?;
-        let shown = self.describe(&folder, before.as_ref())?;
+        let owner = self.ownership(&folder.manifest.id, publisher)?;
+        let mut shown = self.describe(&folder, before.as_ref(), owner)?;
+        shown.plan.installed = before.and_then(|app| app.package);
         let plan = shown.plan.clone();
         *lock(&self.shown) = Some(shown);
         Ok(plan)
     }
 
     /// Describe an application. `before` is the installed one that it replaces.
-    pub(super) fn describe(&self, folder: &AppFolder, before: Option<&Approved>) -> Result<Shown> {
+    pub(super) fn describe(
+        &self,
+        folder: &AppFolder,
+        before: Option<&Approved>,
+        owner: Option<Owner>,
+    ) -> Result<Shown> {
         let manifest = &folder.manifest;
         let data = self.data(&manifest.id);
+        data.recheck(owner.as_ref())?;
         let mut problems = Vec::new();
         let settings = data.settings()?.problems(folder, &data.secrets()?);
         problems.extend(
@@ -311,16 +385,28 @@ impl Host {
                 })
                 .collect(),
             schema: manifest.schema.unwrap_or(0),
-            keeps_data: data.exists(),
+            keeps_data: owner.is_some(),
             problems,
+            installed: None,
             package: None,
         };
         Ok(Shown {
             plan,
             declaration: Declaration::of(manifest),
+            owner,
             plugins: seen,
             package: None,
         })
+    }
+
+    fn grant(&self, need: &PluginDependency, installed: &Entry) -> Result<PluginGrant> {
+        let publisher = need
+            .publisher
+            .as_ref()
+            .or(installed.record.publisher.as_ref());
+        let grant = PluginGrant::new(need, publisher.cloned(), installed.record.source.clone());
+        self.engine.check_grant(&need.id, &grant)?;
+        Ok(grant)
     }
 
     fn planned_plugin(&self, need: &PluginDependency, installed: &Result<Entry>) -> PlannedPlugin {
@@ -328,8 +414,7 @@ impl Host {
         let problem = installed
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|entry| grant(need, entry))
-            .and_then(|grant| self.engine.check_grant(&need.id, &grant))
+            .and_then(|entry| self.grant(need, entry))
             .err();
         let operations = need.operations.iter().map(|wanted| {
             let known = entry.and_then(|entry| {
@@ -347,9 +432,10 @@ impl Host {
             reason: plain_text(&need.reason),
             declined: false,
             operations: operations.collect(),
-            trust: entry.map(|entry| {
+            trust: entry.and_then(|entry| {
                 let publisher = entry.record.publisher.as_ref();
-                trust_label(&need.id, publisher, &lock(&self.engine.sources))
+                let sources = self.engine.sources().ok()?;
+                Some(trust_label(&need.id, publisher, &sources))
             }),
             installed: entry.map(|entry| entry.record.version.clone()),
             problem: problem.map(|error| error.message),
@@ -379,20 +465,25 @@ impl Host {
         }
         phase("Checking the application".to_owned(), None);
         let host = Arc::clone(self);
-        let (folder, approved) = blocking(move || {
+        let (folder, approved, owner) = blocking(move || {
             // The new record could make the last change look interrupted.
             host.recover()?;
-            let folder = host.inspect()?;
+            let before = host.deployment()?.app;
+            if before.as_ref().and_then(|app| app.package.as_ref()) != shown.plan.installed.as_ref()
+            {
+                return Err(refuse(
+                    CONFLICT,
+                    "the installed application changed after preview",
+                ));
+            }
+            let folder = host.inspect(before.as_ref())?;
             let mut approved = host.approval(&folder, &shown, &without)?;
-            let before = host.records.load()?.and_then(|record| record.app);
-            approved.package = before
-                .filter(|before| before.id == approved.id)
-                .and_then(|before| before.package);
-            Ok((folder, approved))
+            approved.package = shown.plan.installed;
+            Ok((folder, approved, shown.owner))
         })
         .await?;
         // Whatever fails up to here leaves everything as it was.
-        let ready = self.prepare(folder, approved).await?;
+        let ready = self.prepare(folder, approved, owner, None).await?;
         phase("Starting the application".to_owned(), None);
         self.switch(ready).await
     }
@@ -414,6 +505,7 @@ impl Host {
                 "the application was changed after the preview; ask for a new one",
             ));
         }
+        self.data(&manifest.id).recheck(shown.owner.as_ref())?;
         let mut optional = BTreeSet::new();
         let mut capabilities = BTreeSet::new();
         for request in &manifest.capabilities {
@@ -440,7 +532,7 @@ impl Host {
                         ),
                     ));
                 }
-                match installed.and_then(|entry| grant(need, &entry)) {
+                match installed.and_then(|entry| self.grant(need, &entry)) {
                     Ok(grant) => drop(plugins.insert(need.id.clone(), grant)),
                     Err(error) if need.required => return Err(error),
                     // The application works without it, and a later approval
@@ -472,7 +564,11 @@ impl Host {
     // Starting
 
     /// Whether an approval still covers what is in the folder.
-    fn check_approval(&self, folder: &AppFolder, approved: &Approved) -> Result<()> {
+    pub(super) fn check_approval(
+        &self,
+        folder: &AppFolder,
+        approved: &Approved,
+    ) -> Result<Vec<Arc<Plugin>>> {
         let manifest = &folder.manifest;
         if manifest.id != approved.id {
             return Err(refuse(
@@ -489,7 +585,12 @@ impl Host {
                 format!("{what}; approve the application again"),
             )
         };
-        if !approved.declaration.covers(&Declaration::of(manifest)) {
+        if !approved.valid_grants() {
+            return Err(ask_again(
+                "the saved grants differ from the reviewed requests",
+            ));
+        }
+        if approved.declaration != Declaration::of(manifest) {
             return Err(ask_again("the application asks for more than was approved"));
         }
         for request in manifest.capabilities.iter().filter(|item| item.required) {
@@ -500,14 +601,15 @@ impl Host {
                 )));
             }
         }
+        let mut roots = Vec::new();
         for need in manifest.plugins.iter().filter(|need| need.required) {
             let grant = approved
                 .plugins
                 .get(&need.id)
                 .ok_or_else(|| ask_again(&format!("{} is required now", need.id)))?;
-            self.engine.check_grant(&need.id, grant)?;
+            roots.push((&need.id, grant));
         }
-        Ok(())
+        self.engine.app_requirements(&roots)
     }
 
     pub(super) fn snapshot_site(&self, folder: &AppFolder) -> Result<Arc<SiteSnapshot>> {
@@ -519,30 +621,24 @@ impl Host {
         .map_err(failed("The public files cannot be used"))
     }
 
-    /// Check everything that can be checked without changing anything. The data
-    /// folder has to belong to the publisher of the approved application, unless
-    /// [`super::install`] has looked at it.
+    /// Recheck the owner from the review before reading private data. A signed
+    /// upgrade may still have the previous unsigned owner until commit.
     pub(super) async fn prepare(
         self: &Arc<Self>,
         folder: AppFolder,
         approved: Approved,
-    ) -> Result<Ready> {
-        self.prepare_with(folder, approved, None).await
-    }
-
-    pub(super) async fn prepare_with(
-        self: &Arc<Self>,
-        folder: AppFolder,
-        approved: Approved,
+        owner: Option<Owner>,
         staged: Option<Staged>,
     ) -> Result<Ready> {
         let host = Arc::clone(self);
         let ready = blocking(move || {
+            let mut approved = approved;
+            if approved.package.is_none() {
+                approved.restrict_to(&folder.manifest)?;
+            }
             host.check_approval(&folder, &approved)?;
             let data = host.data(&approved.id);
-            if staged.is_none() {
-                data.check_owner(approved.publisher())?;
-            }
+            data.recheck(owner.as_ref())?;
             let values = data.values(&folder)?;
             let site = host.snapshot_site(&folder)?;
             let program = host.compile(&folder)?;
@@ -552,11 +648,12 @@ impl Host {
                 // cannot go on: the activation finds this again and closes the
                 // site.
                 Err(error) if staged.is_none() && error.code == code::UNAVAILABLE => {}
-                checked => drop(checked?),
+                checked => approved.check_migrations(checked?)?,
             }
             Ok(Ready {
                 folder,
                 approved,
+                owner,
                 site,
                 values,
                 program,
@@ -593,8 +690,8 @@ impl Host {
     /// empty site. Called once, after the plugins were loaded.
     pub async fn resume(self: &Arc<Self>) {
         let _changes = self.changes.lock().await;
-        self.clean_up().await;
         if self.records.is_static() {
+            self.clean_up().await;
             self.take_dropped().await;
             return;
         }
@@ -604,6 +701,7 @@ impl Host {
         if let Err(error) = self.start_approved().await {
             self.fail(&error, None);
         }
+        self.clean_up().await;
     }
 
     pub(super) async fn start_approved(self: &Arc<Self>) -> Result<()> {
@@ -611,7 +709,7 @@ impl Host {
             /// An interrupted installation was undone, or a removal completed.
             Static,
             Requested,
-            App(Box<(AppFolder, Approved)>),
+            App(Box<(AppFolder, Approved, Option<Owner>)>),
         }
         let host = Arc::clone(self);
         let found = blocking(move || {
@@ -622,11 +720,12 @@ impl Host {
             let Some(approved) = deployment.app else {
                 return Ok(Found::Requested);
             };
-            host.inspect()
-                .map(|folder| Found::App(Box::new((folder, approved))))
+            let folder = host.inspect(Some(&approved))?;
+            let owner = host.ownership(&approved.id, approved.publisher())?;
+            Ok(Found::App(Box::new((folder, approved, owner))))
         })
         .await?;
-        let (folder, approved) = match found {
+        let (folder, approved, owner) = match found {
             Found::Static => {
                 self.gate.send_replace(Mode::Static);
                 return Ok(());
@@ -637,7 +736,7 @@ impl Host {
             }
             Found::App(found) => *found,
         };
-        let ready = self.prepare(folder, approved).await?;
+        let ready = self.prepare(folder, approved, owner, None).await?;
         self.switch(ready).await.map(drop)
     }
 
@@ -649,7 +748,9 @@ impl Host {
     }
 
     async fn reload_locked(self: &Arc<Self>) -> Result<()> {
-        if self.records.is_static() || !self.engine.environment.run_services {
+        if !self.engine.environment.run_services
+            || (self.active().is_none() && self.records.is_static())
+        {
             return Ok(());
         }
         let host = Arc::clone(self);
@@ -673,13 +774,18 @@ impl Host {
         let Some(app) = self.active() else {
             return Ok(false);
         };
-        let folder = self.inspect()?;
-        self.check_approval(&folder, &app.approved)?;
-        let values = self.data(&app.approved.id).values(&folder)?;
-        if !folder.has_same_code(&app.folder) || values != app.values {
+        self.deployment()?;
+        let folder = self.inspect(Some(&app.approved))?;
+        if !folder.has_same_code(&app.folder) {
             return Ok(false);
         }
-        app.set_site(self.snapshot_site(&folder)?);
+        let required = self.check_approval(&folder, &app.approved)?;
+        self.ownership(&app.approved.id, app.approved.publisher())?;
+        let values = self.data(&app.approved.id).values(&folder)?;
+        if values != app.values {
+            return Ok(false);
+        }
+        app.set_site(self.snapshot_site(&folder)?, required);
         // Tells the console about new numbers.
         self.gate.send_modify(|_| {});
         Ok(true)
@@ -726,23 +832,9 @@ impl Host {
 
     /// Refuse if the code in `site/` was installed from a package.
     fn check_unpacked(&self) -> Result<()> {
-        let app = match self.records.load() {
-            Ok(record) => record.and_then(|record| record.app),
-            // Nobody can tell what it was, except by the files of a package.
-            Err(error) if self.site_root().join(SUMS).exists() => {
-                return Err(refuse(
-                    code::UNAVAILABLE,
-                    format!(
-                        "{}. The site folder holds the files of a package, which would become \
-                         public; move them away first",
-                        error.message
-                    ),
-                ));
-            }
-            Err(_) => None,
-        };
+        let app = self.deployment()?.app;
         let Some(app) = app.filter(|app| app.package.is_some()) else {
-            return Ok(());
+            return self.check_unpacked_files();
         };
         Err(refuse(
             code::NOT_APPROVED,
@@ -753,6 +845,24 @@ impl Host {
                 app.id
             ),
         ))
+    }
+
+    /// These belong only to installed packages. An incomplete deployment
+    /// record is not permission to adopt one as editable or publish it.
+    fn check_unpacked_files(&self) -> Result<()> {
+        for name in [SUMS, SIGNATURE] {
+            match self.site_root().join(name).symlink_metadata() {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(failed("The site folder could not be checked")(error)),
+                Ok(_) => {
+                    return Err(refuse(
+                        CONFLICT,
+                        "the site holds package metadata without its approval; restore the matching deployment record or move the package files away first",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Stop the application within about `patience`. The record stays.
@@ -796,12 +906,18 @@ impl Host {
                 packages_in_site: site_folder::packages(&root).unwrap_or_default(),
             };
         }
-        let deployment = self.records.load().unwrap_or_else(|error| {
+        let deployment = self.current_record().unwrap_or_else(|error| {
             problem.get_or_insert(error.message);
             None
         });
         let active = self.active();
         let state = match &deployment {
+            _ if let Some(app) = &active
+                && let Err(error) = app.check_required() =>
+            {
+                problem = Some(error.message);
+                SiteState::Unavailable
+            }
             Some(deployment) if deployment.state == State::Requested => SiteState::Requested,
             // Without a running instance, the record is all there is.
             Some(deployment)
@@ -854,13 +970,13 @@ impl Host {
 
     /// The application whose settings can be changed: also before its approval,
     /// which may need some of them.
-    fn configured(&self) -> Result<(AppFolder, AppData, Option<PublisherKey>)> {
+    fn configured(&self) -> Result<Configured> {
         if let Some(waiting) = self.waiting_package()? {
             return Ok(waiting);
         }
         let approved = self.deployment()?.app;
         let publisher = approved.as_ref().and_then(Approved::publisher).cloned();
-        let folder = self.inspect()?;
+        let folder = self.inspect(approved.as_ref())?;
         if let Some(approved) = approved
             && approved.id != folder.manifest.id
         {
@@ -870,13 +986,40 @@ impl Host {
             ));
         }
         let data = self.data(&folder.manifest.id);
-        data.check_owner(publisher.as_ref())?;
-        Ok((folder, data, publisher))
+        let owner = self.ownership(&folder.manifest.id, publisher.as_ref())?;
+        Ok(Configured {
+            folder,
+            data,
+            publisher,
+            owner,
+        })
+    }
+
+    fn claim_settings(&self, target: &Configured) -> Result<()> {
+        let manifest = &target.folder.manifest;
+        let owner = target.data.claim(
+            target.owner.as_ref(),
+            &manifest.version,
+            target.publisher.as_ref(),
+        )?;
+        // Settings entered in this review are not previously retained data.
+        if let Some(shown) = lock(&self.shown).as_mut()
+            && shown.plan.id == manifest.id
+            && shown.owner == target.owner
+        {
+            shown.owner = Some(owner);
+        }
+        Ok(())
     }
 
     /// Blocking.
     pub fn settings(&self) -> Result<Vec<SettingView>> {
-        let (folder, data, _) = self.configured()?;
+        let Configured {
+            folder,
+            data,
+            owner: _,
+            publisher: _,
+        } = self.configured()?;
         Ok(data.settings()?.views(&folder, &data.secrets()?))
     }
 
@@ -889,7 +1032,8 @@ impl Host {
         let _changes = self.changes.lock().await;
         let host = Arc::clone(self);
         blocking(move || {
-            let (folder, data, publisher) = host.configured()?;
+            let target = host.configured()?;
+            let (folder, data) = (&target.folder, &target.data);
             // A damaged file can still be reset as a whole.
             let resets = matches!(changes.first(), Some(SettingChange::ResetAll));
             let mut settings = match data.settings() {
@@ -898,12 +1042,12 @@ impl Host {
             };
             for change in &changes {
                 settings
-                    .apply(&folder, change)
+                    .apply(folder, change)
                     .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
             }
             // A value that is still missing may be set with the next change.
             let problems: Vec<String> = settings
-                .problems(&folder, &data.secrets()?)
+                .problems(folder, &data.secrets()?)
                 .into_iter()
                 .filter(|problem| !problem.missing)
                 .map(|problem| format!("{} {}", problem.key, problem.message))
@@ -914,8 +1058,8 @@ impl Host {
             if check_only {
                 return Ok(());
             }
-            data.claim(&folder.manifest.version, publisher.as_ref())?;
-            data.save_settings(&folder, &settings)
+            host.claim_settings(&target)?;
+            data.save_settings(folder, &settings)
         })
         .await?;
         if check_only {
@@ -929,8 +1073,9 @@ impl Host {
         let _changes = self.changes.lock().await;
         let host = Arc::clone(self);
         blocking(move || {
-            let (folder, data, publisher) = host.configured()?;
-            if !is_secret(&folder, &name) {
+            let target = host.configured()?;
+            let (folder, data) = (&target.folder, &target.data);
+            if !is_secret(folder, &name) {
                 return Err(refuse(
                     SETTINGS_INVALID,
                     format!("'{name}' is not a secret of this application"),
@@ -944,7 +1089,7 @@ impl Host {
                 Some(value) => drop(secrets.insert(name, value)),
                 None => drop(secrets.remove(&name)),
             }
-            data.claim(&folder.manifest.version, publisher.as_ref())?;
+            host.claim_settings(&target)?;
             data.save_secrets(&secrets)
         })
         .await?;
@@ -958,25 +1103,6 @@ impl Host {
         }
         Ok(())
     }
-}
-
-/// The grant that an approval gives now: for the installed plugin and its
-/// publisher only.
-fn grant(need: &PluginDependency, installed: &Entry) -> Result<PluginGrant> {
-    let publisher = installed.record.publisher.clone();
-    if let Some(wanted) = &need.publisher
-        && wanted.parse::<PublisherKey>().ok() != publisher
-    {
-        return Err(refuse(
-            code::NOT_APPROVED,
-            format!("the application needs {} from another publisher", need.id),
-        ));
-    }
-    Ok(PluginGrant {
-        version: need.version.clone(),
-        operations: need.operations.iter().cloned().collect(),
-        publisher,
-    })
 }
 
 /// Whether the folder has a manifest with exactly this name, also where the

@@ -139,9 +139,17 @@ pub fn plan(plan: &AppPlan) -> String {
     if let Some(license) = &plan.license {
         line!(out, "    License: {license}");
     }
-    match &plan.package {
-        None => line!(out, "    Unpacked in the site folder; nobody signed it"),
-        Some(package) => push_package(&mut out, package),
+    if let Some(package) = &plan.package {
+        push_package(&mut out, package);
+    } else if let Some(installed) = &plan.installed {
+        line!(out, "    Installed package {}", installed.digest);
+        if let Some(key) = &installed.publisher {
+            line!(out, "    Signed with {}", show_key(key));
+        } else {
+            line!(out, "    Nobody signed this package");
+        }
+    } else {
+        line!(out, "    Unpacked in the site folder; nobody signed it");
     }
     if !plan.capabilities.is_empty() {
         line!(out);

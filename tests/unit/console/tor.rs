@@ -5,7 +5,7 @@ use crate::{
         pages::Page,
         state::{ConsoleState, Screen},
     },
-    management::Request,
+    management::{Request, Wanted},
 };
 
 fn first_start() -> ConsoleState {
@@ -27,6 +27,7 @@ fn the_first_start_offers_tor_and_downloads_only_after_a_yes() {
         "Install Arti plugin to enable Tor hosting (recommended)"
     );
     assert!(page.contains(OFFER), "{page}");
+    assert!(page.contains("official source"), "{page}");
     assert!(page.contains("[N] Skip"), "{page}");
     assert!(page.contains("Without a network"), "{page}");
 
@@ -52,7 +53,12 @@ fn the_first_start_offers_tor_and_downloads_only_after_a_yes() {
         Action::Manage(Request::Prepare(request)) => Some(request),
         _ => None,
     };
-    assert!(request.is_some_and(|request| request.refresh));
+    assert!(request.is_some_and(|request| request.refresh
+        && matches!(
+            request.wanted.as_slice(),
+            [Wanted::Plugin {id, version: None, source: Some(source)}]
+            if id.as_str() == "rusthost-arti" && source == "official"
+        )));
     assert_eq!(state.screen, Screen::Page(Page::Tor));
     // Nothing is installed or confirmed by the same key.
     assert!(matches!(

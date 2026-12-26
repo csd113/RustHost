@@ -59,6 +59,8 @@ impl Client {
     /// Fails if neither is possible.
     pub async fn connect(data_dir: &Path, settings_path: &Path) -> Result<Self> {
         let config = load_config(settings_path)?;
+        crate::storage::managed::site(data_dir, &config, settings_path)
+            .map_err(failed("The managed site is unsafe"))?;
         for _ in 0..ATTEMPTS {
             let lock = instance_lock::acquire(data_dir)
                 .map_err(failed("The data directory cannot be used"))?;

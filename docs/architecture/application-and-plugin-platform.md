@@ -1329,7 +1329,7 @@ Monitoring is off by default and local. When enabled for a plugin, core samples 
 - It answers only requests whose `Host` is a loopback name or a configured address, which stops DNS-rebinding pages from reaching it. State-changing requests, login included, also need an `Origin` on that list, port included, or a token. `SameSite` is not enough, because a page on the site's port is the same site as the console's port.
 - It works with every plugin disabled and the application `unavailable`.
 - `admin`/`admin` works on loopback only.
-- First-run setup offers **"Install Arti plugin to enable Tor hosting (recommended)"**. The terminal console does so on its Tor page, which later shows the state. Tor hosting is the one place where core names a plugin: its ID, and the fields `phase`, `onion_address` and `bootstrap_percent` of its status. The ID is looked up in the catalogues like any other, and skipping needs no network.
+- First-run setup offers **"Install Arti plugin to enable Tor hosting (recommended)"**. The terminal console does so on its Tor page, which later shows the state. Tor hosting is the one place where core names a plugin: its ID, and the fields `phase`, `onion_address` and `bootstrap_percent` of its status. The recommended path selects a compatible stable release from the official source only. Skipping is offline. Operators can use the generic manager for local packages or an explicitly selected custom source. Generic service health determines availability. The additional status fields are optional display details, pending P1.
 
 ---
 
@@ -1371,15 +1371,15 @@ Calls from an application are checked at checkpoint 3.
 
 ### Checkpoint 3: dynamic runtime
 
-**First, a short spike** to validate the engine choice:
+**Engine evaluation (completed).** The original spike covered these questions.
 
 - release binary size and idle memory, before and after;
-- first and cached compile time, and the latency of a small handler, on a desktop and a Raspberry Pi;
+- first and cached compile time and the latency of a small handler on the test machine;
 - the cost of epoch checks, and how closely the handler limit is met on an idle and a busy machine;
 - whether generated bindings satisfy the lint policy;
 - whether a plain `wasm32-wasip2` handler imports only what 2.2 provides.
 
-Report the results to Connor. The runtime merges only after they are accepted; the design is not changed quietly to fit them.
+A6 in [section 14.2](#142-amendments) records Connor’s acceptance of the Apple Silicon Mac measurements on 2026-12-24. This supersedes the original desktop and Raspberry Pi measurement gate. No Raspberry Pi test is required. Native Linux ARM64 checks continue independently. Evaluation of the pooling allocator remains open in [#71](https://github.com/csd113/RustHost/issues/71).
 
 **Build:** `app.toml` and unpacked applications; the activation state of 7.1; approval; routes and bodies; the host API; database, migrations and their recovery; files, sessions and tasks; plugin calls through the broker.
 
@@ -1539,12 +1539,12 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | #39 | Administration page (11.5): port 9080, on by default. A session ends after 12 hours, or 60 minutes without use; at most 16 at a time. Ten attempts to sign in or to change the account within five minutes per address, or per /64 network with IPv6. 64 connections, 32 per address. Twenty seconds for the head of a request, ten for a JSON body, 30 between two parts of an uploaded file, and a minute for the next request on an open connection. At most three seconds of the shutdown time. An uploaded package is kept for ten minutes at most, and deleted when it was installed or its review was cancelled |
 | #64 | `[packages] max_app_size`: 512 MiB, the value of 4.1. `[packages] build_folders`: the folders from which the administration page may build (11.2), none by default. A package that it built is kept for ten minutes. The password, entered again for a removal or a deletion (7.5), allows that one action for two minutes; at most 16 such approvals exist at a time |
 
-**Pending.** The code behaves this way today. Each needs a decision, and none is owner policy yet.
+**Pending.** Each question still needs a decision. Current behavior and historical proposals do not establish owner policy.
 
 | # | Commit | Question |
 | --- | --- | --- |
 | P1 | `cf10314` | The approved row "First-run prompt" was replaced by "Tor hosting", which lets core also read `phase`, `onion_address` and `bootstrap_percent` from the status of `rusthost-arti`. The approved row is back in 14.1. The text of #68 asks for such a status, but does not say that core may know these names. Is the wider exception wanted (11.5)? |
-| P2 | `cf10314` | The Tor setup looks for its plugin in every trusted catalogue. The approved text said the official one, and so does #68. Which should it be (11.5)? |
+| P2 | `cf10314` | An earlier implementation searched every trusted catalogue. The recommendation now requires the official one as specified by #68. Should the recommendation ever include other sources (11.5)? |
 | P3 | `cf10314` | If a source with a usable key cannot be read during an installation that refreshes the catalogues, nothing is installed (10.2). Is that the wanted trade between safety and availability? |
 | P4 | `4bb0d41` | Reusing settings and state for another unsigned package needs `--reuse-data`, also for a newer version of the same plugin (10.3). Is that wanted for developers who work without a key? |
 | P5 | A2 | An installation accepts the official key it uses first. A package under an earlier official key is then refused, even if core still lists that key as active. Should the choice be tied to something else, or earlier active keys be accepted? |

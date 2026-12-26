@@ -9,6 +9,8 @@ use rusthost_package::{
     signature::PublisherKey,
 };
 
+use super::sources::SourceId;
+
 /// Bounds a search in which two requirements keep replacing each other.
 const MAX_ROUNDS: usize = 32;
 
@@ -22,9 +24,11 @@ pub enum Origin {
 /// Where a catalogue says a package is, and what it says about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
-    pub source: String,
+    pub source: SourceId,
     pub url: String,
     pub sha256: String,
+    pub target: String,
+    pub protocols: BTreeSet<u32>,
     pub host: Vec<HostRequest>,
     pub notes: String,
 }
@@ -42,7 +46,7 @@ pub struct Candidate {
 
 impl Candidate {
     /// The catalogue source it comes from, or `None` for a local file.
-    pub fn source(&self) -> Option<&str> {
+    pub const fn source(&self) -> Option<&SourceId> {
         match &self.origin {
             Origin::File => None,
             Origin::Catalogue(listing) => Some(&listing.source),
@@ -56,9 +60,12 @@ pub struct Present {
     pub version: Version,
     pub publisher: Option<PublisherKey>,
     /// The catalogue source it came from, or `None` for a local file.
-    pub source: Option<String>,
+    pub source: Option<SourceId>,
     pub needs: Vec<PluginDependency>,
 }
+
+type ConfirmedChange<'a> =
+    dyn Fn(Option<&SourceId>, Option<&SourceId>, &PublisherKey, &PublisherKey) -> bool + 'a;
 
 pub struct Situation<'a> {
     pub installed: BTreeMap<PackageId, Present>,
@@ -66,7 +73,7 @@ pub struct Situation<'a> {
     pub offers: Vec<Candidate>,
     /// Whether the second key was accepted as the successor of the first, for
     /// what came from a source.
-    pub is_successor: &'a dyn Fn(Option<&str>, &PublisherKey, &PublisherKey) -> bool,
+    pub is_successor: &'a ConfirmedChange<'a>,
     /// Names the platform in messages.
     pub target: &'a str,
 }
@@ -79,19 +86,18 @@ struct Need<'a> {
     /// Then only what the operator chose by hand can satisfy it.
     publisher: Option<PublisherKey>,
     /// The source of the plugin that needs it.
-    source: Option<&'a str>,
+    source: Option<&'a SourceId>,
 }
 
 impl Situation<'_> {
     fn same_publisher(
         &self,
-        source: Option<&str>,
+        source: Option<&SourceId>,
+        candidate: Option<&SourceId>,
         wanted: &PublisherKey,
         actual: &PublisherKey,
     ) -> bool {
-        wanted == actual
-            || (self.is_successor)(source, wanted, actual)
-            || (self.is_successor)(source, actual, wanted)
+        wanted == actual || (self.is_successor)(source, candidate, wanted, actual)
     }
 
     fn satisfied(
@@ -99,11 +105,14 @@ impl Situation<'_> {
         needs: &[Need<'_>],
         version: &Version,
         publisher: Option<&PublisherKey>,
+        candidate: Option<&SourceId>,
     ) -> bool {
         needs.iter().all(|need| {
             need.version.matches(version)
                 && need.publisher.as_ref().is_none_or(|wanted| {
-                    publisher.is_some_and(|actual| self.same_publisher(need.source, wanted, actual))
+                    publisher.is_some_and(|actual| {
+                        self.same_publisher(need.source, candidate, wanted, actual)
+                    })
                 })
         })
     }
@@ -118,14 +127,21 @@ impl Situation<'_> {
             .filter(|offer| {
                 needs.iter().all(|need| need.publisher.is_some()) || offer.publisher.is_none()
             })
-            .filter(|offer| self.satisfied(needs, &offer.version, offer.publisher.as_ref()))
+            .filter(|offer| {
+                self.satisfied(
+                    needs,
+                    &offer.version,
+                    offer.publisher.as_ref(),
+                    offer.source(),
+                )
+            })
             .filter(|offer| {
                 installed.is_none_or(|present| {
                     offer.version > present.version
                         && match (&present.publisher, &offer.publisher) {
                             (Some(old), Some(new)) => {
-                                let source = present.source.as_deref();
-                                old == new || (self.is_successor)(source, old, new)
+                                let source = present.source.as_ref();
+                                self.same_publisher(source, offer.source(), old, new)
                             }
                             (None, None) => true,
                             _ => false,
@@ -165,17 +181,34 @@ pub fn resolve(
         for (id, needs) in requirements {
             let current = chosen
                 .get(&id)
-                .map(|candidate| (&candidate.version, candidate.publisher.as_ref()))
+                .map(|candidate| {
+                    (
+                        &candidate.version,
+                        candidate.publisher.as_ref(),
+                        candidate.source(),
+                    )
+                })
                 .or_else(|| {
                     let present = situation.installed.get(&id)?;
-                    Some((&present.version, present.publisher.as_ref()))
+                    Some((
+                        &present.version,
+                        present.publisher.as_ref(),
+                        present.source.as_ref(),
+                    ))
                 });
-            if current.is_some_and(|(version, key)| situation.satisfied(&needs, version, key)) {
+            if current.is_some_and(|(version, key, source)| {
+                situation.satisfied(&needs, version, key, source)
+            }) {
                 continue;
             }
             match situation.best(&id, &needs) {
                 Some(offer) if !goal_ids.contains(&id) => found.push(offer.clone()),
-                _ => problems.push(explain(&id, &needs, current, situation)),
+                _ => problems.push(explain(
+                    &id,
+                    &needs,
+                    current.map(|(version, _, _)| version),
+                    situation,
+                )),
             }
         }
         if !problems.is_empty() {
@@ -183,9 +216,10 @@ pub fn resolve(
         }
         if found.is_empty() && unneeded.is_empty() {
             let graph = graph(&chosen, situation);
-            if let Some(cycle) = find_cycle(&graph) {
-                return Err(vec![describe_cycle(&cycle)]);
-            }
+            check_graph(graph.keys(), |id| {
+                Ok(graph.get(id).into_iter().flatten().collect())
+            })
+            .map_err(|error| vec![error.message])?;
             return Ok(in_order(chosen, &graph));
         }
         chosen.retain(|id, _| !unneeded.contains(id));
@@ -204,16 +238,16 @@ fn requirements<'a>(
     let mut requirements: BTreeMap<PackageId, Vec<Need<'a>>> = BTreeMap::new();
     let mut add = |by: &'a PackageId,
                    key: Option<&PublisherKey>,
-                   source: Option<&'a str>,
+                   source: Option<&'a SourceId>,
                    needs: &'a PluginDependency| {
-        let named = needs.publisher.as_ref().and_then(|key| key.parse().ok());
+        let named = needs.publisher.as_ref();
         requirements
             .entry(needs.id.clone())
             .or_default()
             .push(Need {
                 by,
                 version: &needs.version,
-                publisher: named.or_else(|| key.cloned()),
+                publisher: named.or(key).cloned(),
                 source,
             });
     };
@@ -229,7 +263,7 @@ fn requirements<'a>(
         if !chosen.contains_key(id) {
             for need in &present.needs {
                 if need.required && chosen.contains_key(&need.id) {
-                    let source = present.source.as_deref();
+                    let source = present.source.as_ref();
                     add(id, present.publisher.as_ref(), source, need);
                 }
             }
@@ -241,7 +275,7 @@ fn requirements<'a>(
 fn explain(
     id: &PackageId,
     needs: &[Need<'_>],
-    current: Option<(&Version, Option<&PublisherKey>)>,
+    current: Option<&Version>,
     situation: &Situation<'_>,
 ) -> String {
     let mut wanted: Vec<String> = needs
@@ -257,12 +291,12 @@ fn explain(
     wanted.push(current.map_or_else(
         || {
             format!(
-                "it is not installed and no trusted source offers it; add the file \
+                "it is not installed or available for this review; add the file \
                  {id}-<version>-{}.rhp",
                 situation.target
             )
         },
-        |(version, _)| format!("{id} {version} does not fit, and no newer version does"),
+        |version| format!("{id} {version} does not fit, and no newer version does"),
     ));
     wanted.join("; ")
 }
@@ -286,44 +320,51 @@ fn graph(
     graph
 }
 
-/// The first dependency cycle, with its first plugin repeated at the end.
-pub fn find_cycle(graph: &BTreeMap<PackageId, Vec<PackageId>>) -> Option<Vec<PackageId>> {
-    fn visit(
-        id: &PackageId,
-        graph: &BTreeMap<PackageId, Vec<PackageId>>,
-        path: &mut Vec<PackageId>,
-        done: &mut BTreeSet<PackageId>,
-    ) -> Option<Vec<PackageId>> {
-        if let Some(start) = path.iter().position(|seen| seen == id) {
-            let mut cycle: Vec<PackageId> = path.iter().skip(start).cloned().collect();
-            cycle.push(id.clone());
-            return Some(cycle);
-        }
-        if done.contains(id) {
-            return None;
-        }
-        path.push(id.clone());
-        let found = graph
-            .get(id)
-            .into_iter()
-            .flatten()
-            .find_map(|next| visit(next, graph, path, done));
-        path.pop();
-        done.insert(id.clone());
-        found
+/// Visit each reachable plugin once, checking every outgoing edge. Keep the
+/// current path separately from completed subtrees. The explicit stack also
+/// bounds call-stack use when a restored graph has an unusually long chain.
+pub(super) fn check_graph<'a>(
+    roots: impl IntoIterator<Item = &'a PackageId>,
+    mut children: impl FnMut(&'a PackageId) -> super::failure::Result<Vec<&'a PackageId>>,
+) -> super::failure::Result<()> {
+    enum Visit<'a> {
+        Enter(&'a PackageId),
+        Leave(&'a PackageId),
     }
-    let mut done = BTreeSet::new();
-    graph
-        .keys()
-        .find_map(|id| visit(id, graph, &mut Vec::new(), &mut done))
-}
 
-pub fn describe_cycle(cycle: &[PackageId]) -> String {
-    let names: Vec<&str> = cycle.iter().map(PackageId::as_str).collect();
-    format!(
-        "plugins may not depend on each other: {}",
-        names.join(" → ")
-    )
+    let mut active = BTreeMap::new();
+    let mut path = Vec::new();
+    let mut done = BTreeSet::new();
+    for root in roots {
+        let mut stack = vec![Visit::Enter(root)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Visit::Leave(id) => {
+                    active.remove(id);
+                    path.pop();
+                    done.insert(id);
+                }
+                Visit::Enter(id) if done.contains(id) => {}
+                Visit::Enter(id) => {
+                    if let Some(start) = active.insert(id, path.len()) {
+                        let mut cycle: Vec<&str> = path.iter().skip(start).copied().collect();
+                        cycle.push(id.as_str());
+                        return Err(super::failure::refuse(
+                            super::failure::DEPENDENCY,
+                            format!(
+                                "plugins may not depend on each other: {}",
+                                cycle.join(" → ")
+                            ),
+                        ));
+                    }
+                    path.push(id.as_str());
+                    stack.push(Visit::Leave(id));
+                    stack.extend(children(id)?.into_iter().rev().map(Visit::Enter));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Dependencies before the plugins that use them. The graph has no cycles.

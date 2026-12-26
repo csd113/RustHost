@@ -21,7 +21,7 @@ Use the setup guide for common tasks. This reference covers deployment behavior 
 
 The words `app`, `plugin`, `tor`, `source`, `package`, `job` and `admin` start management commands; see [Applications](#applications), [Plugins](#plugins), [Tor hosting](#tor-hosting) and [Administration page](#administration-page).
 
-One-shot mode ignores managed settings (it warns if `--config` or `--data-dir` is also given), binds to `127.0.0.1`, enables directory listings, and disables file logging. It uses the resolved site's parent as its data root, so `runtime/` may be created there even though no settings file is written.
+One-shot mode ignores managed settings (it warns if `--config` or `--data-dir` is also given), binds to `127.0.0.1`, enables directory listings, and disables file logging. It serves the chosen folder directly without creating the managed layout or a settings file.
 
 ## Configuration reference
 
@@ -41,6 +41,8 @@ Start with the generated `settings.toml`. The required top-level sections are `[
 | `packages` | `max_app_size`, `max_plugin_size`, `max_unpacked_size`, `max_files`, `max_expansion`, `build_folders` |
 
 The [types and defaults](../src/config/mod.rs), [validation](../src/config/loader.rs), and [generated settings](../src/config/defaults.rs) define exact accepted values. Unknown fields are rejected. Restart for all settings changes.
+
+Under `[site]`, use one folder name such as `site` or `pages` for `directory`. Keep it separate from `app-data`, `plugins`, `runtime`, settings, log files and the TLS private key. RustHost checks the resolved paths before startup and rescan. If two missing paths have names that the filesystem might treat as identical, create the intended site directory first and keep private files elsewhere. Run `doctor` to diagnose a rejected location. A failed static rescan keeps the last valid snapshot.
 
 Add exact-path redirects with array entries:
 
@@ -91,7 +93,7 @@ Everything here works offline, and the package file that you name is only read, 
 | Topic | Behavior |
 | --- | --- |
 | `app install <file>` | Only into an empty site: nothing but the untouched starter page. Existing files are never replaced. RustHost checks a copy, shows who made the package, what it may do and which plugins it uses, and asks. The site stays as it is until you agree, and also if anything fails. Missing plugins are named, never installed for you. If only settings or secrets are missing, the package waits for ten minutes: set them with `app settings` and `app secret`, then run `app approve`. RustHost has to be running for that |
-| Dropped file | One `.rha` file in an otherwise empty `site/` is found at the next start. If it asks for nothing, it is installed. Otherwise it waits: approve it with `app approve` or discard it with `app cancel`. With several files, an invalid one or other content, nothing changes and the log says why. Such a file is never served. After the installation it is in `runtime/app/imported/` |
+| Dropped file | One `.rha` file in an otherwise empty `site/` is found at the next start. Only a static package without a handler, routes, tasks, capabilities or plugin requests qualifies for automatic installation. A handler alone requires approval. For a waiting package, approve it with `app approve` or discard it with `app cancel`. With several files, an invalid one or other content, nothing changes and the log says why. Such a file is never served. After the installation it is in `runtime/app/imported/` |
 | `app update <file>` | Needs a higher version of the same application ID, from the same publisher. The name of the file does not matter. Shows new permissions, changes to the database and files that you edited. Optional parts that you refused before stay refused unless you add `--with <name>` |
 | `app downgrade <file>` | Back to an older version, with a confirmation of its own. Only if both versions have the same database schema. Otherwise it is refused, because RustHost never reverses a migration |
 | If a change fails | The old version, its database and its settings are back, also when RustHost or the computer stopped in the middle: the next start finishes or undoes the change before anything is served. Files that you added or changed in the new version until then are not in the restored site. They are in `runtime/app/removed/`, and the log names the folder. If they cannot be moved there, the site stays closed and nothing is deleted: `app status` says why, and `app approve` or a restart tries again. The copy of the database exists only during the change. It is no backup. A change that is complete is never undone. If files of yours could not be moved to `runtime/app/removed/` after it, the application keeps running, but nothing else can be changed until RustHost can read and move them: the log and every refused change say so |
@@ -113,18 +115,21 @@ The console's Application page builds (`B`) and checks (`P`) packages as well. T
 
 ### Activation and operation
 
+During an interrupted installation, keep the original directories, the deployment record and the entire rollback folder together. RustHost checks the directory identity and the database snapshot for that change. A moved folder on the same volume retains its identity. A copy onto a different filesystem may require recovery from a consistent backup. Permanent data deletion also requires the matching deletion record, directory and operation marker. Renaming an unrelated folder to look like a pending deletion does not authorize cleanup.
+
 | Topic | Behavior |
 | --- | --- |
 | `app approve` | For a package that waits: shows it and installs it. For a folder that you unpacked, it closes the site first: every page answers `503`, also after a restart, until you agree or cancel. Then it checks the folder and shows its identity, capabilities, plugin operations and routes without forgery protection. `--without <name>` refuses an optional part |
 | Active | Visitors get the declared routes and the files in `public/`, nothing else. Redirects from `settings.toml`, `/health` and `/ready` work as before. Tor hosting and other plugins see the same site |
 | When it cannot run | Every page answers `503`, and `app status` names the reason: an invalid manifest, a required part you did not approve, a missing or disabled plugin, a failed migration, a damaged record. RustHost never falls back to showing the folder. `/health` and `/ready` speak only for RustHost and do not show it |
-| Changed files | `R`, SIGHUP or a restart reads a changed folder. If it asks for more than you approved, it stays closed until the next `app approve` |
+| Unpacked changes | `R`, SIGHUP or a restart reads the edited application. New requests for authority need another `app approve` |
+| Installed packages | Edits under `public/` can be reloaded. A changed handler, migration, manifest, private asset or checksum list fails verification against the approved digest and publisher. Preserve your edits, restore the approved files and reload, or install a reviewed update. To work as an unpacked application, remove the installed package first |
 | `app cancel` | Discards a package that waits. An application that was installed from a package is not cancelled: use `app remove`. For one that you unpacked yourself: back to a static site. The folder is then public, with its handlers, migrations and private assets. RustHost asks for that separately, and `--yes` does not cover it: use `--publish-files`. To avoid it, move the folder away first |
-| Data | `app-data/<app-id>/` holds database, files, settings and secrets. Cancelling and new versions keep it. It belongs to the application that created it |
-| Migrations | Run when you approve, all or none, on a site that is closed. RustHost copies the database first, and refuses if the disk is known to have too little free space for that. If the free space cannot be determined, this check is skipped, and a copy that fails still leaves the database as it was. If one fails or RustHost is stopped in between, the database is as it was before. A changed migration that had already been applied is refused |
+| Data | `app-data/<app-id>/` holds database, files, settings and secrets. Cancelling and new versions keep it. RustHost checks the saved owner before using retained data. If the owner is missing or inconsistent, preserve the folder and restore its matching ownership record from a trusted copy before retrying |
+| Migrations | Pending application SQL requires the database grant. Declining it blocks the migration. Core sessions and jobs do not give an application SQL access. Migrations run together while the site is closed. RustHost copies the database first, and refuses if the disk is known to have too little free space for that. If the free space cannot be determined, this check is skipped, and a copy that fails still leaves the database as it was. If one fails or RustHost is stopped in between, the database is as it was before. A changed migration that had already been applied is refused |
 | Settings and secrets | `app settings`, and `app secret <name>`, which reads the value from the terminal or a pipe. New values apply to the next request |
 | Plugins | An application calls only the operations you approved. An optional plugin that is missing makes those calls fail, not the application. Disabling a plugin that it requires asks first and then closes the site |
-| Jobs and tasks | Kept in the database. After a stop, waiting ones start again, and one that was running is marked failed. A scheduled task that is still running skips its next turn |
+| Jobs and tasks | Kept in the database. After a stop, waiting work resumes and running work is marked failed. RustHost checks the current task declaration and permission on dispatch, including retries and follow-ups. A scheduled task that is still running skips its next turn |
 | Logs | What the application writes goes to `runtime/logs/app.log`. RustHost adds no addresses, and cannot check what the application writes |
 | Privacy | The application never learns a visitor's address, nor the cookies of RustHost |
 
@@ -160,13 +165,13 @@ rusthost-engine plugin disable thing
 
 | Topic | Behavior |
 | --- | --- |
-| Offline packages | `plugin install` takes one or more `.rhp` files, in any order. Files in `plugins/` are listed as found, never installed on their own |
+| Offline packages | `plugin install` takes one or more `.rhp` files in any order. A file-only review never downloads dependencies, even with cached offers. Supply missing files together or name a catalogue ID to request an online installation. Browser administration can review up to four uploaded files together in any order. For larger sets use the command line. Files in `plugins/` are listed as found and need approval |
 | Sources | `source add <owner/repo> --key <public key>` adds a publisher's signed catalogue. Compare the key with one from the publisher directly. RustHost contacts a source only for `plugin check-updates` and downloads |
 | Unsigned packages | Need `--trust-unverified`, or a separate yes when asked. `--yes` does not cover it. Without a signature, only the very same package counts as known: any other one with the same ID, an update included, also needs `--reuse-data` before it gets the settings, secrets and state that exist |
 | Publisher | Fixed by the first installation. A package from another publisher is refused, also under the same name |
 | A publisher's new key | Counts only after you accept it, once for each source: `source change-key <name> --key <public key>` shows the old and the new key and asks. That includes the official source: a key that a new RustHost version brings along is shown by `source list` and on the Plugins page (`A`), and is not used before you confirm. Until then nothing is installed or updated with it |
 | Revoked keys | `source revoke-key <public key>`. Nothing signed with it is installed or updated any more, and accepting a successor does not change that. What is installed keeps running and is marked "signed by a revoked key" |
-| Dependencies | Shown before anything is installed. Optional ones are added with `--with <id>`. They are never removed for you |
+| Dependencies | Review the publisher, source, version range and operations. An optional install uses `--with <id>`. A later replacement still has to match the grant or an explicitly confirmed key change for that source |
 | Updates | `plugin update` checks the new version by starting it. If that fails, the previous version, its settings and its state stay in use. If it works, the version it replaced stays in `plugins/<id>/package.previous/`, and any older one is deleted. An update never installs an older version |
 | Going back | `plugin install <id>@<version> --downgrade`, or the same with a package file. The plan shows both versions, the publisher, who else uses the plugin and settings that the older version does not know. `--yes` does not cover it. Another publisher, a revoked key, a plugin that needs the newer version, or settings that the older one rejects are refused. **RustHost cannot check whether the older version understands the plugin's state.** Disable the plugin and copy `plugins/<id>/state/` first. The older version is tried on a copy: if it does not start, version, settings and state are as before. Once it runs, only your own copy brings the old state back |
 | Settings | In `plugins/<id>/settings.toml`, kept when a plugin is updated or removed. Limits have the prefix `limits.`. New values apply to the next job unless a restart is asked for. For a persistent plugin that includes `--set limits.worker_threads=<n>`. Nothing restarts by itself: run `plugin restart <id>` |
@@ -179,17 +184,21 @@ rusthost-engine plugin disable thing
 
 Only one RustHost can use a data directory. A second one stops with an explanation.
 
+Keep the installed package and the private launch copies in `runtime/plugins/run/` under the operator’s control. RustHost verifies a separate copy before first use and checks the generation again on later launches. Native programs run with the operator’s privileges. File permissions and identity checks cannot isolate a hostile process with the same account.
+
+If the plugin store or `runtime/plugins/sources.toml` cannot be read, the administration page, application controls and independent sites remain available. A required plugin that cannot run keeps its application closed. Restore the damaged state from a trusted copy and restart. RustHost does not reset trust or accept a new signed package when revocations cannot be checked.
+
 ## Tor hosting
 
 RustHost has no Tor code. The optional Arti plugin, `rusthost-arti`, publishes the same public site at a `.onion` address. It is a separate program with its own version and updates. [Setup](../SETUP.md#publish-the-site-over-tor) describes the installation.
 
-**There is no official release yet**, and this RustHost knows no official signing key. Until then, `tor install` works only with a source you add yourself, and package files work as for any plugin.
+**There is no official release yet.** This build has no official signing key, so the recommended path stops before downloading anything. For a custom source, use `plugin check-updates --source <name>` and then `plugin install rusthost-arti --source <name>`. A local `.rhp` can be installed offline through the same plugin manager.
 
 | Topic | Behavior |
 | --- | --- |
-| Installation | `tor install` and the console's Tor page download the catalogues of your sources, choose the newest stable version for this computer, check it, and ask before they install it. Every source with a usable key must answer; otherwise nothing is installed. `N` in the console or Ctrl+C ends a download |
+| Installation | `tor install`, setup, the Tor page and browser administration select the newest compatible stable release offered by the official source. Skipping makes no request. Installation requires your confirmation. `N` in the console or Ctrl+C ends a download |
 | Status | `tor status` tells whether the plugin is installed and enabled, its version, state and address. `published` is what the plugin reports. RustHost does not visit the address, so it is no proof that visitors reach the site |
-| States | `starting`, `bootstrapping`, `publishing`, `published`, `reconnecting`, `stopping`, `stopped`, `failed`. An address that is shown before `published` does not work yet |
+| States | `starting`, `running`, `bootstrapping`, `publishing`, `published`, `reconnecting`, `stopping`, `stopped`, `failed`. An address that is shown before `published` does not work yet |
 | Management | The plugin is `rusthost-arti` in every `plugin` command: `enable`, `disable`, `restart`, `settings`, `update`, `remove`. The Tor page has the same actions |
 | Identity | The private key is in `plugins/rusthost-arti/state/`. Restarts, disabling, updates and removal keep it, and with it the address. `plugin delete-data` deletes it for good |
 | What visitors reach | The public site only. The plugin gets a private connection that leads nowhere else |
@@ -200,7 +209,7 @@ RustHost has no Tor code. The optional Arti plugin, `rusthost-arti`, publishes t
 
 The default HTTP bind is loopback. Use firewall rules for public HTTP/HTTPS and put an authentication service in front if needed. RustHost has no accounts or access-control layer for a static site. An application brings its own.
 
-Keep sensitive content outside the site root. Dotfiles are blocked by default, including hidden symlink targets; path and favicon containment checks do not make a directory writable by hostile local users safe. Only regular files are served. Ancestor replacement by a local writer remains a filesystem race boundary.
+Keep sensitive content outside the site root. Dotfiles are blocked by default, including hidden symlink targets; path and favicon containment checks do not make a directory writable by hostile local users safe. Managed sites serve only regular files with a single hard link. This also applies to favicons, precompressed files and custom error pages. A package dropped at the site root stays private even if a fallback or alias selects it. Ancestor replacement by a local writer remains a filesystem race boundary.
 
 Forwarded client addresses are ignored. CSP defaults to `off`; `relaxed` permits external resources and eval, while `strict` uses same-origin resources but still permits inline scripts/styles. `Referrer-Policy: no-referrer` is always sent.
 
@@ -217,7 +226,7 @@ Open `http://127.0.0.1:9080` on the computer that runs RustHost. The dashboard's
 | --- | --- |
 | Separate from the site | It has its own port, connections, account and sessions. Neither the site, HTTPS nor Tor leads to it, and visitors' accounts of an application do not work here. If it cannot start, the site runs on and the page is tried again every 15 seconds; `admin status` names the reason |
 | Requests it answers | Only those that name this page as their host. Every change must also come from this page itself. Add further names under `[admin] hosts` if you open it by another name |
-| Sign-in | The password is stored as an Argon2id hash in `runtime/admin/`. After ten attempts within five minutes from one address, further ones are refused for a while. A session ends after 60 minutes without use, after 12 hours, and when RustHost stops. An open page counts as use |
+| Sign-in | The password is stored as an Argon2id hash in `runtime/admin/`. Before binding a private network address, RustHost checks the saved account and verifies that the password has changed. A nonlocal sign-in with the factory password always fails. After ten attempts within five minutes from one address, further ones are refused for a while. A session ends after 60 minutes without use, after 12 hours, and when RustHost stops. An open page counts as use |
 | Changing it | Under Account, or with `admin set-login <username>`, which reads the password from standard input. Both sign everybody else out |
 | Locked out | Run `admin set-login <username>` on that computer. `admin reset-login` returns to `admin` / `admin` instead, and touches nothing else. Those work only if `[admin] bind` is a loopback address such as `127.0.0.1`. With any other `bind`, nobody can sign in after a reset, not even on that computer, and the page does not start again after a restart. To get back in, run `admin set-login <username>`, or set `bind = "127.0.0.1"` and restart |
 | Several instances | Each uses its own `port`, and you can be signed in to all of them in one browser. Browsers send cookies to every port of a computer, so the page also needs a second secret that only its own address can read |

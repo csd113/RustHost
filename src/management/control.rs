@@ -40,20 +40,24 @@ pub struct Access {
 }
 
 pub fn read_access(data_dir: &Path) -> io::Result<Access> {
-    let path = layout::control(data_dir).join(ACCESS_FILE);
+    let folder = layout::control(data_dir);
+    files::check_dirs(&folder, 2)?;
+    let path = folder.join(ACCESS_FILE);
     let bytes = files::read_bounded(&path, MAX_ACCESS_BYTES)?;
     serde_json::from_slice(&bytes).map_err(io::Error::from)
 }
 
 /// Remove the way in, once nothing serves it any more.
 pub fn close(data_dir: &Path) -> io::Result<()> {
-    crate::plugins::remove_dir(&layout::control(data_dir))
+    let folder = layout::control(data_dir);
+    files::check_dirs(&folder, 2)?;
+    crate::plugins::remove_dir(&folder)
 }
 
 fn open(data_dir: &Path) -> io::Result<Endpoint> {
     let folder = layout::control(data_dir);
     // Sockets of an instance that crashed. This one holds the instance lock.
-    crate::plugins::remove_dir(&folder)?;
+    close(data_dir)?;
     let endpoint = Endpoint::bind(&folder)?;
     let access = Access {
         address: endpoint.address.clone(),

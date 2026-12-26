@@ -186,20 +186,24 @@ async fn a_broken_endpoint_ends_the_process_with_a_reason() -> TestResult {
         "#!/bin/sh\n/bin/cat ready\nexec /bin/sleep 60\n",
     )?;
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
-    let process = Process::start(Launch {
-        executable,
-        hello: Hello {
-            protocols: vec![PROTOCOL],
-            plugin,
-            state_dir: site.data_dir().to_string_lossy().into_owned(),
-            limits: serde_json::Map::new(),
-            settings: serde_json::Map::new(),
-            secrets: BTreeMap::new(),
-            streams: None,
+    let process = Process::start(
+        Launch {
+            executable,
+            hello: Hello {
+                protocols: vec![PROTOCOL],
+                plugin,
+                state_dir: site.data_dir().to_string_lossy().into_owned(),
+                limits: serde_json::Map::new(),
+                settings: serde_json::Map::new(),
+                secrets: BTreeMap::new(),
+                streams: None,
+            },
+            log: Arc::new(PluginLog::open(&site.data_dir().join("thing.log"))),
+            host: Arc::new(NoHost),
         },
-        log: Arc::new(PluginLog::open(&site.data_dir().join("thing.log"))),
-        host: Arc::new(NoHost),
-    })
+        &CancellationToken::new(),
+        || Ok(()),
+    )
     .await?;
     assert!(!process.has_ended());
 

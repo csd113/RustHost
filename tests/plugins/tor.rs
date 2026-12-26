@@ -5,6 +5,9 @@ use crate::support::{Field as _, Instance, Package, Scratch, TestResult, catalog
 const PLUGIN: &str = "rusthost-arti";
 const STATUS: [&str; 2] = ["tor", "status"];
 const INSTALL: [&str; 3] = ["tor", "install", "--yes"];
+const CHECK: [&str; 4] = ["plugin", "check-updates", "--source", "test"];
+const CUSTOM: [&str; 5] = ["plugin", "install", PLUGIN, "--source", "test"];
+const CONFIRM: [&str; 6] = ["plugin", "install", PLUGIN, "--source", "test", "--yes"];
 
 fn package(version: &str, operation: &str) -> Package {
     Package::new(PLUGIN, version, &[operation]).persistent()
@@ -32,30 +35,47 @@ fn tor_hosting_comes_from_a_trusted_catalogue_or_not_at_all() -> TestResult {
     let later = scratch.build(&package("0.3.0", "watch").protocol(2))?;
     host.publish(&later, 1, &key)?;
     add("test", &host.url(), &stranger.public)?;
-    scratch.refused(&INSTALL, crate::WRONG_KEY)?;
+    let requests = crate::admin::request_counter(host.server())?;
+    let initial = requests()?;
+    scratch.refused(&INSTALL, "no official signing key yet")?;
+    assert_eq!(requests()?, initial);
+    scratch.refused(&CHECK, crate::WRONG_KEY)?;
     scratch.ok(&["source", "remove", "test"])?;
     add("test", &host.url(), &key.public)?;
-    scratch.refused(&INSTALL, "no stable version of rusthost-arti is offered")?;
+    scratch.ok(&CHECK)?;
+    scratch.refused(&CONFIRM, "no stable version of rusthost-arti is offered")?;
 
     let first = host.publish(&scratch.build(&package("0.1.0", "watch"))?, 2, &key)?;
     host.publish(&scratch.build(&package("0.2.0-beta.1", "watch"))?, 3, &key)?;
-    let shown = scratch.refused(&["tor", "install"], "Add --yes to confirm.")?;
+    scratch.ok(&CHECK)?;
+    let warm = requests()?;
+    scratch.refused(&["tor", "install"], "no official signing key yet")?;
+    crate::admin::check_tor_offer(&scratch)?;
+    assert_eq!(requests()?, warm);
+    let shown = scratch.refused(&CUSTOM, "Add --yes to confirm.")?;
+    assert!(shown.contains("not from the RustHost project"), "{shown}");
     assert!(shown.contains("(rusthost-arti)"), "{shown}");
     let good = std::fs::read(&first)?;
     let mut damaged = good.clone();
     *damaged.last_mut().ok_or("the package is empty")? ^= 1;
     std::fs::write(&first, damaged)?;
-    scratch.refused(&INSTALL, "does not match its catalogue")?;
+    scratch.refused(&CONFIRM, "does not match its catalogue")?;
     std::fs::write(&first, good)?;
     assert_eq!(names(&folder)?, Vec::<String>::new());
 
     // A catalogue that cannot be read might have offered the same plugin.
     add("silent", "https://localhost:1/catalogue.json", &key.public)?;
-    scratch.refused(&INSTALL, "silent: localhost: cannot connect")?;
+    let previous = requests()?;
+    scratch.refused(&INSTALL, "no official signing key yet")?;
+    assert_eq!(requests()?, previous);
+    scratch.refused(
+        &["plugin", "check-updates", "--source", "silent"],
+        "silent: localhost: cannot connect",
+    )?;
     scratch.ok(&["source", "remove", "silent"])?;
     assert_eq!(names(&folder)?, Vec::<String>::new());
 
-    scratch.ok(&INSTALL)?;
+    scratch.ok(&CONFIRM)?;
     let tor = scratch.wait_for(&STATUS, |tor| tor.text("/data/state") == "running")?;
     assert_eq!(tor.text("/data/version"), "0.1.0");
     assert_eq!(tor.text("/data/enabled"), "true");
@@ -63,7 +83,8 @@ fn tor_hosting_comes_from_a_trusted_catalogue_or_not_at_all() -> TestResult {
     // A version that does not start leaves the working one alone.
     scratch.write("data/plugins/rusthost-arti/state/identity", "mine")?;
     host.publish(&scratch.build(&package("0.4.0", "nonsense"))?, 4, &key)?;
-    scratch.refused(&INSTALL, "rusthost-arti 0.4.0 failed")?;
+    scratch.ok(&CHECK)?;
+    scratch.refused(&CONFIRM, "rusthost-arti 0.4.0 failed")?;
     let tor = scratch.wait_for(&STATUS, |tor| tor.text("/data/state") == "running")?;
     assert_eq!(tor.text("/data/version"), "0.1.0");
 
@@ -83,22 +104,43 @@ fn tor_hosting_comes_from_a_trusted_catalogue_or_not_at_all() -> TestResult {
 fn a_download_ends_when_the_operator_stops_it() -> TestResult {
     use std::io::{BufRead as _, BufReader, Read as _};
 
-    let scratch = Scratch::new("")?;
-    // It accepts connections and never says anything.
+    let host = catalogue_host()?;
+    let scratch = Scratch::new("")?.trusting(&host);
+    // The signed catalogue points to a server that accepts the request
+    // but never answers. Cancel the actual file transfer after staging.
     let silent = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let url = format!("https://localhost:{}/c.json", silent.local_addr()?.port());
-    let key = scratch.key("publisher.key")?.public;
+    host.server().write(
+        "data/site/catalogue.toml",
+        &format!(
+            "url = \"https://localhost:{}/<file>\"\n[publisher]\nname = \"Test publisher\"\n",
+            silent.local_addr()?.port()
+        ),
+    )?;
+    let key = scratch.key("publisher.key")?;
+    host.publish(&scratch.build(&package("0.1.0", "watch"))?, 1, &key)?;
     scratch.ok(&[
-        "source", "add", &url, "--name", "test", "--yes", "--key", &key,
+        "source",
+        "add",
+        &host.url(),
+        "--name",
+        "test",
+        "--yes",
+        "--key",
+        &key.public,
     ])?;
-
+    scratch.ok(&CHECK)?;
     let instance = Instance::start(&scratch)?;
-    let mut command = scratch.spawn(&INSTALL)?;
+    let mut command = scratch.spawn(&CONFIRM)?;
     let mut printed = BufReader::new(command.stderr.take().ok_or("no error output")?);
     let mut line = String::new();
     printed.read_line(&mut line)?;
-    assert_eq!(line, "Downloading the catalogue of test\n");
+    assert_eq!(line, "Checking packages\n");
+    line.clear();
+    printed.read_line(&mut line)?;
+    assert_eq!(line, "Downloading rusthost-arti 0.1.0\n");
     let (mut download, _) = silent.accept()?;
+    let staging = scratch.path("data/runtime/plugins/staging");
+    assert_eq!(names(&staging)?.len(), 1);
     let process = command.id().to_string();
     let sent = std::process::Command::new("kill")
         .args(["-INT", &process])
@@ -112,6 +154,11 @@ fn a_download_ends_when_the_operator_stops_it() -> TestResult {
     line.clear();
     printed.read_to_string(&mut line)?;
     assert!(line.contains("[cancelled]"), "{line}");
+    // The stream closes as the download future is dropped, before the
+    // serving instance drops the surrounding staging directory.
+    scratch.wait_for(&STATUS, |_| {
+        names(&staging).is_ok_and(|files| files.is_empty())
+    })?;
     assert_eq!(
         names(&scratch.path("data/runtime/plugins/staging"))?.len(),
         0

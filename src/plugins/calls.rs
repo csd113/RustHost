@@ -86,7 +86,7 @@ fn time_limit(plugin: &Plugin, kind: OperationKind) -> Duration {
     Duration::from_millis(plugin.values().limit(key))
 }
 
-fn cancelled() -> CallError {
+pub(super) fn cancelled() -> CallError {
     refuse(code::CANCELLED, "the call was cancelled")
 }
 
@@ -275,7 +275,6 @@ impl Engine {
             .plugins
             .iter()
             .find(|need| need.id == *id.plugin() && need.operations.contains(&id))
-            .filter(|_| from.approved.calls.contains(&id))
             .ok_or_else(|| {
                 refuse(
                     code::NOT_APPROVED,
@@ -288,13 +287,9 @@ impl Engine {
                 "a call must name the call it belongs to",
             ));
         }
+        self.check_current(&from)?;
         let plugin = self.usable(id.plugin())?;
-        if !need.version.matches(&plugin.package.manifest.version) {
-            return Err(refuse(
-                code::INCOMPATIBLE,
-                format!("{} needs {} {}", from.id, plugin.id, need.version),
-            ));
-        }
+        self.check_dependency(&from, need, &plugin)?;
         let operation = plugin.callable(id.as_str(), &call.args)?;
         check_caller(&operation, CallerKind::Plugin)?;
         check_inputs(
@@ -347,6 +342,8 @@ impl Engine {
             };
             (None, permit, place)
         };
+        self.check_current(&from)?;
+        self.check_dependency(&from, need, &plugin)?;
         let work = Work {
             plugin,
             operation,
@@ -363,6 +360,7 @@ impl Engine {
     /// Run a call that was checked and has its slot, and check its answer.
     pub(super) async fn execute(self: &Arc<Self>, work: Work, place: Place) -> Result<Finished> {
         let running = work.plugin.begin_call();
+        self.check_current(&work.plugin)?;
         let plugin = Arc::clone(&work.plugin);
         let operation = work.operation.id.clone();
         let outcome = self.execute_counted(work, place).await;
@@ -450,10 +448,7 @@ impl Engine {
         let process = if let Some(process) = plugin.take_idle() {
             process
         } else {
-            tokio::select! {
-                started = self.start_process(plugin) => started?,
-                () = context.cancel.cancelled() => return Err(cancelled()),
-            }
+            self.start_process(plugin, &context.cancel).await?
         };
         let (outcome, answered) = drive(&process, plugin, context, progress, message).await;
         if !answered {

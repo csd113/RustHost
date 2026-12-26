@@ -27,8 +27,8 @@ gives it a .onion address that works without a public server or domain.
 
 This downloads and installs a separate program, the Arti plugin. It is not part
 of RustHost, and it gets its own updates. Nothing is downloaded before you press
-Y. RustHost then asks your plugin sources for the newest version, checks it, and
-shows what it may do before you decide.
+Y. RustHost then checks the official source for the newest compatible stable
+version and shows what it may do before you decide.
 ";
 const LATER: &str = "\
 To do this later, open Tor in the menu or run: rusthost-engine tor install

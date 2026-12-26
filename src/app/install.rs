@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    activate::{Host, Shown},
+    activate::{Configured, Host, Shown},
     data::AppData,
     record::{Approved, Declaration, Deployment, Dropped, FromPackage, SiteStep},
     site_folder::{self, Content},
@@ -75,6 +75,8 @@ pub struct Prepared {
     kind: ChangeKind,
     /// What was installed when it was checked.
     basis: Option<Deployment>,
+    /// Derived from the validated manifest, including the presence of a runtime.
+    static_drop: bool,
 }
 
 /// Who signed a package, and what that proves.
@@ -159,6 +161,11 @@ impl Host {
     pub(super) async fn clean_up(self: &Arc<Self>) {
         let host = Arc::clone(self);
         let cleaned = blocking(move || {
+            host.records.check_parents()?;
+            if host.records.journal()?.is_some() {
+                // Keep every copy until the interrupted change is understood.
+                return Ok(());
+            }
             remove_dir(&layout::app_runtime(host.data_dir()).join("staging"))
                 .map_err(failed("Old staging folders could not be deleted"))?;
             host.finish_deletions()
@@ -204,18 +211,20 @@ impl Host {
         }
         let waiting = lock(&self.shown).as_ref().and_then(|shown| {
             let package = shown.package.as_ref()?;
-            Some((package.staged.clone(), package.from.clone()))
+            Some((
+                package.staged.clone(),
+                package.from.clone(),
+                shown.owner.clone(),
+            ))
         });
-        let Some((staged, from)) = waiting else {
+        let Some((staged, from, owner)) = waiting else {
             return Ok(None);
         };
-        let checked = self
-            .check_staged(&staged, &from)
-            .and_then(|()| AppFolder::open(&staged.code, &self.limits()).map_err(invalid_package));
+        let checked = self.check_staged(&staged, &from);
         if checked.is_err() {
             self.discard_waiting();
         }
-        let mut now = self.describe(&checked?, None)?;
+        let mut now = self.describe(&checked?, None, owner)?;
         let mut current = lock(&self.shown);
         let Some(shown) = current.as_mut().filter(|shown| shown.package.is_some()) else {
             return Ok(None);
@@ -236,23 +245,31 @@ impl Host {
     }
 
     /// The application whose settings are changed before its first approval.
-    pub(super) fn waiting_package(
-        &self,
-    ) -> Result<Option<(AppFolder, AppData, Option<PublisherKey>)>> {
+    pub(super) fn waiting_package(&self) -> Result<Option<Configured>> {
         if !self.records.is_static() {
             return Ok(None);
         }
         let found = lock(&self.shown).as_ref().and_then(|shown| {
             let package = shown.package.as_ref()?;
-            Some((package.staged.clone(), package.from.publisher.clone()))
+            Some((
+                package.staged.clone(),
+                package.from.clone(),
+                shown.owner.clone(),
+            ))
         });
-        let Some((staged, publisher)) = found else {
+        let Some((staged, from, owner)) = found else {
             return Ok(None);
         };
-        let folder = AppFolder::open(&staged.code, &self.limits()).map_err(invalid_package)?;
+        let folder = self.check_staged(&staged, &from)?;
+        let publisher = from.publisher;
         let data = self.data(&folder.manifest.id);
-        data.check_owner(publisher.as_ref())?;
-        Ok(Some((folder, data, publisher)))
+        data.recheck(owner.as_ref())?;
+        Ok(Some(Configured {
+            folder,
+            data,
+            publisher,
+            owner,
+        }))
     }
 
     /// Check a package, unpack it next to the site and describe it.
@@ -340,7 +357,7 @@ impl Host {
         // Only one waits at a time. Its folder is deleted here.
         drop(lock(&self.shown).take_if(|shown| shown.package.is_some()));
         self.recover()?;
-        let basis = self.records.load()?;
+        let basis = self.current_record()?;
         let before = basis.as_ref().and_then(|record| record.app.clone());
         if before.is_none() && (request.kind != ChangeKind::Install || basis.is_some()) {
             return Err(refuse(
@@ -362,7 +379,7 @@ impl Host {
         let owner = before
             .as_ref()
             .map_or(signer.key.as_ref(), Approved::publisher);
-        data.check_owner(owner)?;
+        let owner = self.ownership(&package.manifest.id, owner)?;
 
         files::create_dir_all(&self.site_root())
             .map_err(failed("The site folder could not be created"))?;
@@ -373,36 +390,35 @@ impl Host {
         let staged = Staged {
             code: staging.path().join("site"),
             _folder: staging,
-            step: Self::new_step(before.as_ref(), dropped)?,
+            step: self.new_step(before.as_ref(), dropped)?,
         };
         let mut work = watch(phase, cancel, "Unpacking the package");
         package
             .unpack(&staged.code, &mut work)
             .map_err(|error| package_error(cancel, error))?;
         drop(work);
-        let folder = AppFolder::open(&staged.code, &limits).map_err(invalid_package)?;
-        phase("Checking the handler".to_owned(), None);
-        drop(self.compile(&folder)?);
-        let migrations = match &before {
-            // A version without a handler does not open the database. The rule
-            // of the same schema is for it, too.
-            Some(before) if request.kind == ChangeKind::Downgrade && before.schema > 0 => {
-                self.new_migrations(&folder, &data)
-            }
-            _ => self.check_database(&folder, &data),
+        let from = FromPackage {
+            digest: package.digest(),
+            publisher: signer.key.clone(),
+        };
+        let folder = self.reviewed(&staged.code, &from)?;
+        // A dropped component waits for explicit approval even to compile.
+        if staged.step.dropped.is_none() {
+            phase("Checking the handler".to_owned(), None);
+            drop(self.compile(&folder)?);
         }
-        .map_err(|error| explain_schema(request.kind, error))?;
-        if request.kind == ChangeKind::Downgrade && migrations > 0 {
-            return Err(refuse(
-                code::INCOMPATIBLE,
-                "the older version has other migrations than the installed one; it cannot be \
-                 used with this database",
-            ));
-        }
+        let manifest = &folder.manifest;
+        let static_drop = manifest.module.is_none()
+            && manifest.capabilities.is_empty()
+            && manifest.plugins.is_empty()
+            && manifest.routes.is_empty()
+            && manifest.tasks.is_empty();
+        data.recheck(owner.as_ref())?;
+        let migrations = self.package_migrations(&folder, &data, request.kind, before.as_ref())?;
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let mut shown = self.describe(&folder, before.as_ref())?;
+        let mut shown = self.describe(&folder, before.as_ref(), owner)?;
         let mut planned = PlannedPackage {
             kind: request.kind,
             digest: package.digest(),
@@ -427,10 +443,8 @@ impl Host {
         shown.package = Some(Prepared {
             created: Instant::now(),
             staged,
-            from: FromPackage {
-                digest: package.digest(),
-                publisher: signer.key,
-            },
+            from,
+            static_drop,
             kind: request.kind,
             basis,
         });
@@ -439,8 +453,40 @@ impl Host {
         Ok(plan)
     }
 
-    fn new_step(before: Option<&Approved>, dropped: Option<String>) -> Result<SiteStep> {
-        let mut step = site_step(before)?;
+    fn package_migrations(
+        &self,
+        folder: &AppFolder,
+        data: &AppData,
+        kind: ChangeKind,
+        before: Option<&Approved>,
+    ) -> Result<usize> {
+        let migrations = match before {
+            // A version without a handler does not open the database. The rule
+            // of the same schema is for it, too.
+            Some(before) if kind == ChangeKind::Downgrade && before.schema > 0 => {
+                self.new_migrations(folder, data)
+            }
+            _ => self.check_database(folder, data),
+        }
+        .map_err(|error| explain_schema(kind, error))?;
+        if kind == ChangeKind::Downgrade && migrations > 0 {
+            return Err(refuse(
+                code::INCOMPATIBLE,
+                "the older version has other migrations than the installed one; it cannot be \
+                 used with this database",
+            ));
+        }
+        Ok(migrations)
+    }
+
+    fn new_step(&self, before: Option<&Approved>, dropped: Option<String>) -> Result<SiteStep> {
+        if dropped
+            .as_deref()
+            .is_some_and(|name| !site_folder::drop_name(name))
+        {
+            return Err(refuse(CONFLICT, "invalid dropped package name"));
+        }
+        let mut step = site_step(before, &self.site_root())?;
         step.dropped = dropped.map(|name| Dropped {
             kept_as: format!("{}-{name}", step.aside),
             name,
@@ -484,7 +530,7 @@ impl Host {
             });
         }
         let claimed = package.claimed_key_id();
-        let sources = lock(&self.engine.sources);
+        let sources = self.engine.sources()?;
         let mut known = claimed
             .as_deref()
             .map_or_else(Vec::new, |short_id| sources.candidates(short_id));
@@ -556,7 +602,7 @@ impl Host {
         planned.added = new.difference(&old).cloned().collect();
         planned.removed = old.difference(&new).cloned().collect();
         // The installed folder may be damaged, which is a reason to update.
-        if let Ok(installed) = self.inspect()
+        if let Ok(installed) = self.inspect(Some(before))
             && installed.manifest.id == before.id
         {
             let (old, new) = (features(&installed), features(folder));
@@ -590,6 +636,7 @@ impl Host {
                 before.version
             ));
         }
+        self.ownership(&before.id, before.publisher())?;
         let unused = self.data(&before.id).settings()?.unused(folder);
         if !unused.is_empty() {
             planned.warnings.push(format!(
@@ -614,16 +661,17 @@ impl Host {
         let host = Arc::clone(self);
         let (seen, checked) = (Arc::clone(&shown), Arc::clone(&package));
         let checks = blocking(move || {
-            host.check_again(&checked)?;
+            let folder = host.check_again(&checked)?;
             let staged = checked.staged.clone();
-            let folder = AppFolder::open(&staged.code, &host.limits()).map_err(invalid_package)?;
             let mut approved = host.approval(&folder, &seen, &without)?;
             approved.package = Some(checked.from.clone());
             Ok((folder, approved, staged))
         });
         let ready = async {
             let (folder, approved, staged) = checks.await?;
-            let ready = self.prepare_with(folder, approved, Some(staged)).await?;
+            let ready = self
+                .prepare(folder, approved, shown.owner.clone(), Some(staged))
+                .await?;
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
@@ -651,7 +699,7 @@ impl Host {
     }
 
     /// Whether everything is still as it was shown.
-    fn check_again(&self, package: &Prepared) -> Result<()> {
+    fn check_again(&self, package: &Prepared) -> Result<AppFolder> {
         let out_of_date = || {
             refuse(
                 CONFLICT,
@@ -659,7 +707,7 @@ impl Host {
             )
         };
         self.recover()?;
-        let is_same = match (self.records.load()?, &package.basis) {
+        let is_same = match (self.current_record()?, &package.basis) {
             (None, None) => self.records.is_static(),
             // That it could not run is no reason against an update.
             (Some(now), Some(then)) => now.app == then.app,
@@ -687,25 +735,22 @@ impl Host {
 
     /// Whether the unpacked files are those of the package, and its publisher is
     /// still trusted.
-    fn check_staged(&self, staged: &Staged, from: &FromPackage) -> Result<()> {
-        if let Some(key) = &from.publisher
-            && lock(&self.engine.sources).is_revoked(key)
-        {
-            return Err(refuse(
-                NOT_TRUSTED,
-                "the key that signed this package was revoked",
-            ));
-        }
+    fn check_staged(&self, staged: &Staged, from: &FromPackage) -> Result<AppFolder> {
         let found = edits(&staged.code, &from.digest)
             .map_err(failed("The unpacked package could not be read"))?;
-        if found == Edits::default() {
-            Ok(())
-        } else {
-            Err(refuse(
+        if found != Edits::default() {
+            return Err(refuse(
                 CONFLICT,
                 "the unpacked package was changed after the preview; ask for a new one",
-            ))
+            ));
         }
+        let folder = self.reviewed(&staged.code, from)?;
+        if let Some(key) = &from.publisher {
+            self.engine
+                .sources()?
+                .check_signer(&folder.manifest.id, key)?;
+        }
+        Ok(folder)
     }
 
     /// At the start of `RustHost`: look for a package in a site without an
@@ -741,13 +786,14 @@ impl Host {
             }
         };
         let name = format!("{} {} ({})", plan.name, plan.version, plan.id);
-        let asks_for_nothing = plan.capabilities.is_empty()
-            && plan.plugins.is_empty()
-            && plan.routes.is_empty()
-            && plan.tasks.is_empty()
-            && plan.problems.is_empty()
-            && !plan.keeps_data;
-        if !asks_for_nothing {
+        let automatic = lock(&self.shown).as_ref().is_some_and(|shown| {
+            shown.plan.plan == plan.plan
+                && shown
+                    .package
+                    .as_ref()
+                    .is_some_and(|package| package.static_drop)
+        });
+        if !automatic || !plan.problems.is_empty() || plan.keeps_data {
             log::warn!("{name} waits for approval");
             say(&format!(
                 "\nAn application in the site folder waits for your approval. The site is as \

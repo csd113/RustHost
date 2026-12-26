@@ -41,11 +41,13 @@ cargo test --locked --workspace --all-features
 cargo doc --locked --workspace --all-features --no-deps
 cargo doc --locked --workspace --all-features --no-deps --document-private-items
 cargo build --locked --release --workspace --all-features
-cargo deny check advisories bans licenses sources
+cargo deny --locked check advisories bans licenses sources
 cargo audit --deny unsound --file Cargo.lock
+cargo audit --deny unsound --file examples/notes/Cargo.lock
+cargo audit --deny unsound --file tests/fixtures/test_app/Cargo.lock
 ```
 
-Audit the lockfile. Confirm the audit reports a nonzero dependency count.
+The workspace uses the root lockfile. Each standalone guest has its own. Check for a nonzero dependency count in all three reports. The dependency audit runs cargo-deny on the workspace and cargo-audit on each complete lockfile, including optional dependencies. Pull requests to `main` or `rusthost-engine-alpha-1` that change a root, member or guest manifest or lockfile, the toolchain, deny policy or audit workflow run both checks. The weekly schedule covers the default branch only.
 
 [rustfmt.toml](rustfmt.toml) pins both parsing and formatting to 2024. To verify the style explicitly, run `cargo fmt --all -- --check --config style_edition=2024`. Check standalone Rust files outside the Cargo module trees with `rustfmt --check`. The `rusthost` package declares no features. Those of the two library crates are linted together, in one all-feature Clippy run per operating system, and compiled once with their defaults.
 
@@ -55,8 +57,8 @@ The tests in `tests/plugins/apps.rs` and `tests/plugins/apps/` that run real app
 
 ```sh
 rustup target add wasm32-wasip2
-cargo build --release --target wasm32-wasip2 --manifest-path examples/notes/Cargo.toml --target-dir target/apps
-cargo build --release --target wasm32-wasip2 --manifest-path tests/fixtures/test_app/Cargo.toml --target-dir target/apps
+cargo build --locked --release --target wasm32-wasip2 --manifest-path examples/notes/Cargo.toml --target-dir target/apps
+cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/test_app/Cargo.toml --target-dir target/apps
 cargo test --locked --workspace --all-features --test plugins -- --ignored apps::
 ```
 
@@ -64,19 +66,21 @@ CI builds and runs them on Linux and Windows. The hosted Mac does not, so run th
 
 Keep unit tests in `tests/unit/<subsystem>/`. A module that needs access to private items declares its test file with `#[cfg(test)]`, `#[path = "..."]` and `mod tests;`; do not make items public for a test. Add a test only for a regression, security boundary or contract that nothing else covers, and say which failure it detects. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
 
-CI validates each pull request once, then the commit on `main`. Development branches run on request: `gh workflow run CI --ref <branch>`. Add `-f skip_macos=true` to leave out the hosted Mac when a Mac has validated the same commit; the required check is then missing, not passed. Every job reads its compiler from `rust-toolchain.toml`.
+CI runs on pull requests to `main` and `rusthost-engine-alpha-1` and on pushes to `main`. For an alpha tip the two independent requests are `gh workflow run CI --ref rusthost-engine-alpha-1` and `gh workflow run audit.yml --ref rusthost-engine-alpha-1`. Both run names identify the event, ref and SHA. A pull request run checks the merge ref. Compare the SHA and individual jobs before relying on a result. Adding `-f skip_macos=true` to a manual CI request after a Mac validated the same commit leaves the required Mac check missing. The skipped job has its own name.
 
 | Required check | What it verifies |
 | --- | --- |
 | `Quality` | Compiler pins agree, formatting, Clippy and documentation on Linux x86_64 |
 | `Tests` | Regression tests, doctests and the application tests on Linux x86_64 |
-| `Platform smoke (linux-arm64)` | Native build checked with the smoke script, the plugin tests and the application tests |
-| `Platform smoke (windows-x86_64)` | Clippy, then a native build checked with the smoke script (without signals), the plugin tests and the application tests |
-| `Platform smoke (macos-apple-silicon)` | Clippy, then a native Apple Silicon build checked with the smoke script and the plugin tests; also cross-compiles the Intel binary |
+| `Platform smoke (linux-arm64)` | Native build checked with the smoke script, package and plugin tests and the Wasm guest suite |
+| `Platform smoke (windows-x86_64)` | Clippy, then a native build checked with the smoke script (without signals), package and plugin tests and the Wasm guest suite |
+| `Platform smoke (macos-apple-silicon)` | Clippy, then a native Apple Silicon build checked with the smoke script, package and plugin tests, and Intel cross-compilation and inspection. This job omits the Wasm guests |
 
 `.github/scripts/smoke.sh <binary>` runs the same checks locally: exit codes, Doctor, health and readiness, GET and HEAD, a custom error page, a port conflict, successful and failed reloads, shutdown and restart. It uses no public network.
 
 The source has no architecture-specific code, so Clippy runs once per operating system. Lint each architecture separately if that changes. The Intel binary is built on the ARM64 `macos-26` runner with the macOS SDK. CI checks its architecture and does not execute it. It also checks the minimum macOS version that the linker recorded, 10.12 for Intel and 11.0 for Apple Silicon. That number is a property of the file, not a promise: RustHost runs in CI on the systems in the table only.
+
+The native Linux ARM64 runner covers that platform. Checkpoint 3’s [accepted Mac measurements](docs/architecture/application-and-plugin-platform.md#142-amendments) supersede the earlier Raspberry Pi wording, including the historical checklist in [#64](https://github.com/csd113/RustHost/issues/64). No Raspberry Pi test is required. Pooling remains a separate [evaluation](https://github.com/csd113/RustHost/issues/71).
 
 A build or local smoke check does not establish power-loss recovery or production-load behavior.
 
@@ -108,7 +112,7 @@ These duplicates came with Wasmtime and SQLite and were approved on 2026-12-24. 
 
 Wasmtime is used without its default features. Follow its long-term releases, 48.x now, and do not add a feature without approval: each one adds code to every binary.
 
-There are no advisory exceptions. The weekly Dependency Audit reports two results: `Active dependencies (cargo-deny)` covers what RustHost builds, and `Full lockfile (cargo-audit)` also covers optional crates that are never compiled.
+There are no advisory exceptions. The `Active dependencies (cargo-deny)` job checks what RustHost builds. Three `Full lockfile` jobs identify the lockfile they audit and include optional crates that are never compiled.
 
 `process-wrap` is pinned to 11.0.0 because 11.1.0 uses other Windows bindings than `sysinfo`, which would build both. The `zip` crate only makes archives for tests. `rusthost-package` writes and reads packages with its own strict code, so that the bytes the server checks are the bytes it unpacks.
 

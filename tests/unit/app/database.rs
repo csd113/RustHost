@@ -67,3 +67,99 @@ async fn a_cancelled_write_stops_waiting_for_the_lock() -> TestResult {
     database.close();
     Ok(())
 }
+
+/// Guest lookup tests cannot manufacture restored tombstones. One bad row or
+/// destination must preserve even the first valid file, before any cleanup.
+#[tokio::test]
+async fn restored_file_deletions_are_preflighted_as_one_batch() -> TestResult {
+    use crate::app::files::FileStore;
+    use std::fs;
+    let site = TestSite::new()?;
+    let data = site.data_dir();
+    let max = 1024 * 1024;
+    let open = || open_writer(data, max).map_err(|error| error.message);
+    let writer = open()?;
+    let files = data.join("files");
+    let incoming = files.join("incoming");
+    fs::create_dir_all(&incoming)?;
+    let first = "f_00112233445566778899aabbccddeeff";
+    let last = "f_ffeeddccbbaa99887766554433221100";
+    let keep = "f_1234567890abcdef1234567890abcdef";
+    let add = |id: &str, deleted: bool| {
+        writer.connection.execute(
+            "INSERT INTO _rusthost_files VALUES (?1, 4, 'text/plain', 1, ?2)",
+            (id, deleted),
+        )
+    };
+    add(first, true)?;
+    add(keep, false)?;
+    fs::write(files.join(first), "gone")?;
+    fs::write(incoming.join(keep), "keep")?;
+    fs::write(data.join("sentinel"), "safe")?;
+    let refused = || -> TestResult {
+        assert!(FileStore::open(data, &writer, max).is_err());
+        assert_eq!(fs::read(files.join(first))?, b"gone");
+        assert_eq!(fs::read(incoming.join(keep))?, b"keep");
+        assert_eq!(fs::read(data.join("sentinel"))?, b"safe");
+        let count: i64 =
+            writer
+                .connection
+                .query_row("SELECT count(*) FROM _rusthost_files", (), |row| row.get(0))?;
+        assert_eq!(count, 3);
+        Ok(())
+    };
+    for id in [
+        "../sentinel",
+        "f_",
+        "f_0123456789012345678901234567890A",
+        "f_0000000000000000000000000000000g",
+    ] {
+        add(id, true)?;
+        refused()?;
+        writer
+            .connection
+            .execute("DELETE FROM _rusthost_files WHERE id = ?1", [id])?;
+    }
+    add(last, true)?;
+    fs::create_dir(files.join(last))?;
+    refused()?;
+    fs::remove_dir(files.join(last))?;
+    fs::write(incoming.join(last), "gone")?;
+    fs::write(incoming.join("other"), "user")?;
+    refused()?;
+    fs::remove_file(incoming.join("other"))?;
+    #[cfg(unix)]
+    {
+        fs::rename(&incoming, files.join("moved"))?;
+        std::os::unix::fs::symlink("moved", &incoming)?;
+        refused()?;
+        fs::remove_file(&incoming)?;
+        fs::rename(files.join("moved"), &incoming)?;
+    }
+    drop(writer);
+    let reopen =
+        |link: &super::Link| FileStore::open(data, link, max).map_err(|error| error.message);
+    for _ in 0..2 {
+        let writer = open()?;
+        let store = reopen(&writer)?;
+        assert!(!files.join(first).exists() && !incoming.join(last).exists());
+        assert!(store.locate("../sentinel").is_err());
+        assert_eq!(fs::read(store.locate(keep)?)?, b"keep");
+        let count: i64 =
+            writer
+                .connection
+                .query_row("SELECT count(*) FROM _rusthost_files", (), |row| row.get(0))?;
+        assert_eq!(count, 1);
+    }
+    let writer = open()?;
+    let store = reopen(&writer)?;
+    let db = Database::start(data, writer).map_err(|error| error.message)?;
+    store
+        .delete(&db, &CancellationToken::new(), keep)
+        .await
+        .map_err(|error| error.message)?;
+    db.close();
+    assert!(!files.join(keep).exists());
+    assert_eq!(fs::read(data.join("sentinel"))?, b"safe");
+    Ok(())
+}

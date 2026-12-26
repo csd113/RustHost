@@ -1,9 +1,7 @@
 //! Precompressed sidecar discovery and freshness validation.
 
-use std::path::Path;
-
 use super::encoding::{Encoding, is_compressible_content_type};
-use super::open_regular_file;
+use super::{FileRequest, open_regular_file};
 
 pub(super) struct PrecompressedVariant {
     pub(super) file: tokio::fs::File,
@@ -17,7 +15,7 @@ pub(super) async fn open_precompressed_variant(
     source_metadata: &std::fs::Metadata,
     preferred: Encoding,
     content_type: &str,
-    canonical_root: &Path,
+    request: &FileRequest<'_>,
 ) -> Option<PrecompressedVariant> {
     if preferred == Encoding::Identity || !is_compressible_content_type(content_type) {
         return None;
@@ -32,9 +30,9 @@ pub(super) async fn open_precompressed_variant(
     for (suffix, content_encoding) in candidates {
         let variant_path = abs_path.with_added_extension(suffix);
         let canonical_variant = match tokio::fs::canonicalize(&variant_path).await {
-            Ok(path) if path.starts_with(canonical_root) => path,
+            Ok(path) if crate::site::is_public_path(&path, request.canonical_root) => path,
             Ok(_) => {
-                log::warn!("Ignoring precompressed sidecar outside site root");
+                log::warn!("Ignoring a private or out-of-site precompressed sidecar");
                 continue;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -43,7 +41,7 @@ pub(super) async fn open_precompressed_variant(
                 continue;
             }
         };
-        let (file, metadata) = match open_regular_file(&canonical_variant).await {
+        let (file, metadata) = match open_regular_file(&canonical_variant, request.managed).await {
             Ok(pair) => pair,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {

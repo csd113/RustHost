@@ -43,10 +43,7 @@ impl Supervisor {
         loop {
             self.plugin.set_state(PluginState::Starting, None);
             self.plugin.clear_status();
-            let started = tokio::select! {
-                () = self.stop.cancelled() => return,
-                started = self.engine.start_process(&self.plugin) => started,
-            };
+            let started = self.engine.start_process(&self.plugin, &self.stop).await;
             // The second one is for the operator only: a plugin may name addresses
             // in its own words, which do not belong in the log.
             let (reason, shown) = match started {
@@ -70,6 +67,7 @@ impl Supervisor {
                     );
                     (reason, shown)
                 }
+                Err(_) if self.stop.is_cancelled() => return,
                 Err(error) => (error.message.clone(), error.message),
             };
             let delay = budget.failed(Instant::now());

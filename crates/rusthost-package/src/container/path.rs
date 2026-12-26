@@ -6,7 +6,7 @@ const MAX_PATH_BYTES: usize = 240;
 const MAX_LEVELS: usize = 32;
 
 /// Why `path` cannot be used in a package, if so.
-pub(super) fn problem(path: &str) -> Option<&'static str> {
+pub fn problem(path: &str) -> Option<&'static str> {
     if path.is_empty() || path.len() > MAX_PATH_BYTES {
         return Some("a path must have 1 to 240 bytes");
     }

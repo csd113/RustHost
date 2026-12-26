@@ -1,6 +1,7 @@
 name: Dependency Audit
+run-name: Dependency audit on Linux x86_64 · ${{ github.event_name }} · ${{ github.ref }} @ ${{ github.sha }}
 
-# Weekly on main, plus pull requests that change dependencies or audit policy.
+# Schedule covers the default branch. Use workflow_dispatch for an alpha tip.
 on:
   schedule:
     - cron: "23 6 * * 1"
@@ -9,6 +10,13 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - "crates/*/Cargo.toml"
+      - "crates/*/Cargo.lock"
+      - examples/notes/Cargo.toml
+      - examples/notes/Cargo.lock
+      - tests/fixtures/test_app/Cargo.toml
+      - tests/fixtures/test_app/Cargo.lock
+      - rust-toolchain.toml
       - deny.toml
       - .github/workflows/audit.yml
   workflow_dispatch:
@@ -31,22 +39,38 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6.0.1
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-deny
       - run: cargo deny --locked check advisories bans licenses sources
 
-  # Every Cargo.lock entry, including optional crates that are never compiled.
+  # Audit each complete lock on PRs as well. The two guest applications have
+  # independent dependency trees outside the root workspace.
   audit:
-    name: Full lockfile (cargo-audit)
-    if: github.event_name != 'pull_request'
+    name: Full lockfile (${{ matrix.lockfile }})
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: [Cargo.lock, examples/notes/Cargo.lock, tests/fixtures/test_app/Cargo.lock]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6.0.1
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
         with:
           tool: cargo-audit
-      - run: cargo audit --deny unsound --file Cargo.lock
+      - name: Audit all locked packages and require a nonempty report
+        shell: bash
+        env:
+          LOCKFILE: ${{ matrix.lockfile }}
+        run: |
+          set -euo pipefail
+          cargo audit --deny unsound --file "$LOCKFILE" --json |
+            jq -e '{database, lockfile, vulnerabilities, warnings},
+              (.lockfile["dependency-count"] | type == "number" and . > 0)'

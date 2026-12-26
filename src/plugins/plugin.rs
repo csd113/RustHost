@@ -12,6 +12,7 @@ use rusthost_package::{
     id::PackageId,
     manifest::{Lifecycle, LimitKey, Operation, OperationKind},
     plugin::PluginPackage,
+    signature::PublisherKey,
 };
 use rusthost_plugin::protocol::{Hello, Identity, PROTOCOL, ServiceState, Settings, Status};
 use serde::{Deserialize, Serialize};
@@ -20,8 +21,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     failure::{Result, code, refuse},
+    generation::Generation,
     process::{Process, clean},
     scheduler::Capacity,
+    sources::SourceId,
     store::Approvals,
 };
 use crate::{config::package::Effective, logging::PluginLog};
@@ -102,7 +105,11 @@ pub struct Plugin {
     pub id: PackageId,
     pub package: PluginPackage,
     pub approved: Approvals,
-    pub package_dir: PathBuf,
+    pub publisher: Option<PublisherKey>,
+    pub source: Option<SourceId>,
+    pub(super) generation: Generation,
+    pub(super) launches: Arc<tokio::sync::RwLock<()>>,
+    pub(super) retiring: CancellationToken,
     pub state_dir: PathBuf,
     pub log: Arc<PluginLog>,
     values: Mutex<Arc<Effective>>,
@@ -125,7 +132,9 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Activation {
     pub package: PluginPackage,
     pub approved: Approvals,
-    pub package_dir: PathBuf,
+    pub publisher: Option<PublisherKey>,
+    pub source: Option<SourceId>,
+    pub(super) generation: Generation,
     pub state_dir: PathBuf,
     pub log: Arc<PluginLog>,
     pub values: Effective,
@@ -136,7 +145,9 @@ impl Plugin {
         let Activation {
             package,
             approved,
-            package_dir,
+            publisher,
+            source,
+            generation,
             state_dir,
             log,
             values,
@@ -145,7 +156,11 @@ impl Plugin {
             id: package.manifest.id.clone(),
             package,
             approved,
-            package_dir,
+            publisher,
+            source,
+            generation,
+            launches: Arc::default(),
+            retiring: CancellationToken::new(),
             state_dir,
             log,
             values: Mutex::new(Arc::new(values)),
@@ -169,11 +184,6 @@ impl Plugin {
             self.package.manifest.process.lifecycle,
             Lifecycle::Persistent
         )
-    }
-
-    pub fn executable(&self) -> PathBuf {
-        self.package_dir
-            .join(&self.package.manifest.process.executable)
     }
 
     pub fn values(&self) -> Arc<Effective> {
@@ -245,6 +255,28 @@ impl Plugin {
             return Err(refuse(code::INVALID_ARGUMENTS, problems.join("; ")));
         }
         Ok(operation.clone())
+    }
+
+    /// On-demand workers may be idle. A persistent dependency must have a
+    /// live ready process, including between supervisor retries.
+    pub(crate) fn available(&self) -> bool {
+        if self.retiring.is_cancelled() {
+            return false;
+        }
+        if !self.is_persistent() {
+            return lock(&self.health).state != PluginState::Unusable;
+        }
+        let live = self
+            .current
+            .borrow()
+            .as_ref()
+            .is_some_and(|process| !process.has_ended());
+        let health = lock(&self.health);
+        live && health.state == PluginState::Running
+            && health
+                .status
+                .as_ref()
+                .is_none_or(|status| status.state != ServiceState::Failed)
     }
 
     pub fn health(&self) -> Health {

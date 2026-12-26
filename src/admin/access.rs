@@ -70,7 +70,7 @@ struct Approval {
     created: Instant,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Account {
     username: String,
@@ -79,7 +79,7 @@ struct Account {
     factory_password: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum Login {
     Factory,
     Chosen(Account),
@@ -209,14 +209,17 @@ fn check_name(name: &str) -> Result<()> {
 
 fn read(folder: &Path) -> Login {
     let path = folder.join(FILE);
-    let read = files::read_bounded(&path, MAX_FILE_BYTES).and_then(|bytes| {
-        let text = String::from_utf8(bytes).map_err(io::Error::other)?;
-        toml::from_str(&text).map_err(io::Error::other)
-    });
+    let read = files::check_dirs(folder, 2)
+        .and_then(|()| files::check_private_file(&path))
+        .and_then(|()| files::read_bounded(&path, MAX_FILE_BYTES))
+        .and_then(|bytes| {
+            let text = String::from_utf8(bytes).map_err(io::Error::other)?;
+            toml::from_str::<Account>(&text).map_err(io::Error::other)
+        });
     match read {
-        Ok(account) => Login::Chosen(account),
+        Ok(account) if check_name(&account.username).is_ok() => Login::Chosen(account),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Login::Factory,
-        Err(_unusable) => {
+        Ok(_) | Err(_) => {
             // The reason could quote the file.
             log::error!(
                 "The administrator account cannot be read. Nobody can sign in until it is \
@@ -229,6 +232,7 @@ fn read(folder: &Path) -> Login {
 
 fn write(folder: &Path, account: &Account) -> io::Result<()> {
     let text = toml::to_string(account).map_err(io::Error::other)?;
+    files::check_dirs(folder, 2)?;
     files::create_dir_all(folder)?;
     restrict_to_owner(folder)?;
     files::Directory::open(folder)?.write(FILE, text.as_bytes())
@@ -272,8 +276,43 @@ impl Access {
         drop(tokio::time::timeout(SETTLE_TIMEOUT, settled).await);
     }
 
-    pub fn has_factory_password(&self) -> bool {
-        lock(&self.state).login.has_factory_password()
+    /// Only a usable account with a changed password permits a remote bind.
+    /// A restored flag is not proof. Keep changes out until the bind completes.
+    pub async fn remote_bind(
+        &self,
+    ) -> std::result::Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        let changes = self.changes.lock().await;
+        let login = lock(&self.state).login.clone();
+        let unusable = || {
+            "the administrator account is unreadable or inconsistent. Run rusthost-engine admin set-login <username> on this computer".to_owned()
+        };
+        if matches!(login, Login::Unreadable) {
+            return Err(unusable());
+        }
+        if login.has_factory_password() {
+            return Err(
+                "other computers may connect only after the password admin was replaced: run \
+                 rusthost-engine admin set-login <username>, or set bind = \"127.0.0.1\" in [admin] \
+                 and restart".to_owned()
+            );
+        }
+        if self
+            .is_password(&login, None, FACTORY.to_owned())
+            .await
+            .map_err(|_invalid| unusable())?
+        {
+            return Err(unusable());
+        }
+        // The listener retries independently of account loading. Do not
+        // reopen it with stale credentials after a restore between attempts.
+        let folder = self.folder.clone();
+        let stored = blocking(move || Ok(read(&folder)))
+            .await
+            .map_err(|_invalid| unusable())?;
+        if stored != login {
+            return Err(unusable());
+        }
+        Ok(changes)
     }
 
     /// Somebody is signed in, so the page may be open.
@@ -334,7 +373,21 @@ impl Access {
         ))
     }
 
-    async fn is_password(&self, login: &Login, password: String) -> Result<bool> {
+    async fn is_password(
+        &self,
+        login: &Login,
+        peer: Option<IpAddr>,
+        password: String,
+    ) -> Result<bool> {
+        if peer.is_some_and(|peer| !is_local(peer))
+            && (login.has_factory_password() || is_same(&password, FACTORY))
+        {
+            return Err(refuse(
+                LOCAL_ONLY,
+                "the password admin works only at 127.0.0.1 on the computer that runs RustHost; \
+                 choose another there: rusthost-engine admin set-login <username>",
+            ));
+        }
         match login {
             Login::Factory => Ok(is_same(&password, FACTORY)),
             Login::Chosen(account) => {
@@ -365,15 +418,8 @@ impl Access {
             let state = lock(&self.state);
             (state.login.clone(), state.generation)
         };
-        if login.has_factory_password() && !is_local(peer) {
-            return Err(refuse(
-                LOCAL_ONLY,
-                "the password admin works only at 127.0.0.1 on the computer that runs RustHost; \
-                 choose another there: rusthost-engine admin set-login <username>",
-            ));
-        }
         // Always check the password, so that the time does not tell which was wrong.
-        let is_right = self.is_password(&login, password).await?
+        let is_right = self.is_password(&login, Some(peer), password).await?
             && login.username().is_some_and(|name| is_same(name, username));
         if !is_right {
             log::warn!("A sign-in to the administration page was refused");
@@ -436,7 +482,7 @@ impl Access {
             let state = lock(&self.state);
             (state.login.clone(), state.generation)
         };
-        if !self.is_password(&login, password).await? {
+        if !self.is_password(&login, peer, password).await? {
             log::warn!("An action was refused because the administrator password was wrong");
             return Err(refuse(WRONG_LOGIN, "the administrator password is wrong"));
         }
@@ -513,7 +559,7 @@ impl Access {
         self.count_attempt(Some(peer))?;
         let _changes = self.changes.lock().await;
         let login = lock(&self.state).login.clone();
-        if !self.is_password(&login, current).await? {
+        if !self.is_password(&login, Some(peer), current).await? {
             return Err(refuse(WRONG_LOGIN, "the current password is wrong"));
         }
         let account = match (password, login) {
@@ -558,9 +604,11 @@ impl Access {
     /// Fails if the account file cannot be deleted.
     pub async fn reset(&self) -> Result<()> {
         let _changes = self.changes.lock().await;
-        let path = self.folder.join(FILE);
+        let folder = self.folder.clone();
         blocking(move || {
-            files::remove(&path).map_err(failed("The administrator account could not be reset"))
+            files::check_dirs(&folder, 2)
+                .and_then(|()| files::remove(&folder.join(FILE)))
+                .map_err(failed("The administrator account could not be reset"))
         })
         .await?;
         lock(&self.state).replace(Login::Factory);
