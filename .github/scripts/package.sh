@@ -15,6 +15,17 @@ case $target in
 esac
 scripts=$(dirname "$0")
 binary="target/$target/release/rusthost-engine$exe"
+name="rusthost-engine-$RELEASE_TAG-$suffix"
+root="dist/package/$name"
+
+# zip updates an existing archive and keeps old entries. Neither the staging
+# folder nor the ZIP may carry private files over from a previous build.
+for output in "$root" "dist/$name.zip"; do
+  if [[ -e "$output" || -L "$output" ]]; then
+    echo "Refusing to reuse $output. Package into a clean directory." >&2
+    exit 1
+  fi
+done
 
 # Cross-compiled binaries cannot run here, so look for the embedded build details.
 for value in "${RELEASE_TAG#v}" "$RUSTHOST_GIT_COMMIT" "$target"; do
@@ -33,8 +44,6 @@ else
   echo "$target is cross-compiled: inspected, not executed"
 fi
 
-name="rusthost-engine-$RELEASE_TAG-$suffix"
-root="dist/package/$name"
 mkdir -p "$root/docs"
 cp "$binary" README.md LICENSE "$root/"
 cp -R docs/images "$root/docs/"
