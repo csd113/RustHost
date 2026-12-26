@@ -21,8 +21,7 @@ use self::range::{build_range_response, parse_range};
 use self::replies::finalize_response;
 use self::sidecar::{PrecompressedVariant, open_precompressed_variant};
 use self::validators::{
-    last_modified_header, not_modified_response, not_modified_variant_response,
-    selected_representation_not_modified, weak_etag, weak_variant_etag,
+    last_modified_header, not_modified_response, selected_representation_not_modified, weak_etag,
 };
 
 mod compression;
@@ -119,6 +118,23 @@ struct FileResponseContext<'a> {
     last_modified: Option<&'a str>,
 }
 
+impl FileResponseContext<'_> {
+    fn response_builder(&self, status: StatusCode) -> hyper::http::response::Builder {
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::ETAG, self.etag)
+            .header(header::VARY, "Accept-Encoding")
+            .header(
+                header::CACHE_CONTROL,
+                cache_control_for(self.content_type, self.path_str),
+            );
+        if let Some(last_modified) = self.last_modified {
+            builder = builder.header(header::LAST_MODIFIED, last_modified);
+        }
+        builder
+    }
+}
+
 pub(super) async fn serve_favicon(
     abs_path: &Path,
     ctx: &FileRequest<'_>,
@@ -133,7 +149,7 @@ pub(super) async fn serve_favicon(
         .unwrap_or("");
     let content_type = mime::for_extension(extension);
     let cache_control = cache_control_for(content_type, url_path);
-    let etag = weak_etag(&metadata);
+    let etag = weak_etag(&metadata, None);
     let last_modified = last_modified_header(&metadata);
 
     // Favicons are re-requested on nearly every page load; honour conditional
@@ -207,7 +223,7 @@ pub(super) async fn serve_file(
     let ext = abs_path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let content_type = mime::for_extension(ext);
     let path_str = abs_path.to_str().unwrap_or("");
-    let etag = weak_etag(&metadata);
+    let etag = weak_etag(&metadata, None);
     let last_modified = last_modified_header(&metadata);
     let response_ctx = FileResponseContext {
         content_type,
@@ -236,26 +252,10 @@ pub(super) async fn serve_file(
 
     // ── Conditional request ──────────────────────────────────────────────────
     if selected_representation_not_modified(ctx.req, &etag, &metadata) {
-        let resp = encoding_header(preferred_encoding).map_or_else(
-            || {
-                not_modified_response(
-                    response_ctx.etag,
-                    response_ctx.last_modified,
-                    response_ctx.content_type,
-                    response_ctx.path_str,
-                )
-            },
-            |content_encoding| {
-                not_modified_variant_response(
-                    response_ctx.etag,
-                    response_ctx.last_modified,
-                    response_ctx.content_type,
-                    response_ctx.path_str,
-                    content_encoding,
-                )
-            },
-        );
-        return Ok(resp);
+        return Ok(not_modified_response(
+            &response_ctx,
+            encoding_header(preferred_encoding),
+        ));
     }
 
     // ── Range request ────────────────────────────────────────────────────────
@@ -291,25 +291,17 @@ fn respond_with_sidecar(
     request: &FileRequest<'_>,
     base: &FileResponseContext<'_>,
 ) -> std::io::Result<Response<BoxBody>> {
-    let etag = weak_variant_etag(&sidecar.metadata, sidecar.encoding_token);
+    let etag = weak_etag(&sidecar.metadata, Some(sidecar.encoding_token));
     let last_modified = last_modified_header(&sidecar.metadata);
+    let ctx = FileResponseContext {
+        etag: &etag,
+        last_modified: last_modified.as_deref(),
+        ..*base
+    };
     if selected_representation_not_modified(request.req, &etag, &sidecar.metadata) {
-        return Ok(not_modified_variant_response(
-            &etag,
-            last_modified.as_deref(),
-            base.content_type,
-            base.path_str,
-            sidecar.content_encoding,
-        ));
+        return Ok(not_modified_response(&ctx, Some(sidecar.content_encoding)));
     }
-    build_precompressed_response(
-        sidecar,
-        &FileResponseContext {
-            etag: &etag,
-            last_modified: last_modified.as_deref(),
-            ..*base
-        },
-    )
+    build_precompressed_response(sidecar, &ctx)
 }
 
 fn build_full_response(
@@ -336,18 +328,9 @@ fn build_full_response(
         }
     };
 
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, ctx.content_type)
-        .header("ETag", ctx.etag)
-        .header(header::VARY, "Accept-Encoding")
-        .header(
-            "Cache-Control",
-            cache_control_for(ctx.content_type, ctx.path_str),
-        );
-    if let Some(last_modified) = ctx.last_modified {
-        builder = builder.header(header::LAST_MODIFIED, last_modified);
-    }
+    let mut builder = ctx
+        .response_builder(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ctx.content_type);
     if content_encoding.is_none() {
         builder = builder.header("Accept-Ranges", "bytes");
     }
@@ -372,20 +355,11 @@ fn build_precompressed_response(
         identity_reader_body(variant.file.take(content_length))
     };
 
-    let mut builder = Response::builder()
-        .status(StatusCode::OK)
+    let builder = ctx
+        .response_builder(StatusCode::OK)
         .header(header::CONTENT_TYPE, ctx.content_type)
         .header(header::CONTENT_ENCODING, variant.content_encoding)
-        .header(header::CONTENT_LENGTH, content_length)
-        .header("ETag", ctx.etag)
-        .header(header::VARY, "Accept-Encoding")
-        .header(
-            "Cache-Control",
-            cache_control_for(ctx.content_type, ctx.path_str),
-        );
-    if let Some(last_modified) = ctx.last_modified {
-        builder = builder.header(header::LAST_MODIFIED, last_modified);
-    }
-    builder = security_headers(builder, ctx.csp, ctx.content_type);
+        .header(header::CONTENT_LENGTH, content_length);
+    let builder = security_headers(builder, ctx.csp, ctx.content_type);
     finalize_response(builder, body, "precompressed response")
 }

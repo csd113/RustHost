@@ -4,10 +4,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use crate::{
     MAX_MANIFEST_BYTES,
-    container::{
-        ContainerLimits, Contents, Work,
-        sums::{SIGNATURE, SUMS},
-    },
+    container::{ContainerLimits, Contents, Work, path, sums::SUMS},
     manifest::{PLUGIN_MANIFEST, PluginManifest},
     problem::{Error, Problems},
     schema::Schema,
@@ -18,15 +15,11 @@ use crate::{
 /// File extension of a plugin package.
 pub const EXTENSION: &str = "rhp";
 
-const ROOT_FILES: [&str; 5] = [PLUGIN_MANIFEST, SUMS, SIGNATURE, "README.md", "LICENSE"];
 const ROOT_FOLDERS: [&str; 4] = ["bin", "schemas", "licenses", "share"];
 
 /// Whether `name` may be in a plugin package.
 pub(crate) fn is_known_place(name: &str) -> bool {
-    name.split_once('/').map_or_else(
-        || ROOT_FILES.contains(&name),
-        |(folder, _)| ROOT_FOLDERS.contains(&folder),
-    )
+    path::is_known_place(name, PLUGIN_MANIFEST, &ROOT_FOLDERS)
 }
 
 pub struct PluginPackage {
@@ -119,10 +112,7 @@ impl PluginPackage {
     /// # Errors
     /// Fails if the package is unsigned or signed differently.
     pub fn verify_signature(&self, key: &PublisherKey) -> Result<(), Problems> {
-        let signature = self.contents.signature().ok_or_else(|| {
-            Problems::one("signature-missing", SIGNATURE, "the package is not signed")
-        })?;
-        key.verify(self.contents.sums_text(), signature, SIGNATURE)
+        self.contents.verify_signature(key)
     }
 
     /// Relative paths verified by this package, including the signed inventory

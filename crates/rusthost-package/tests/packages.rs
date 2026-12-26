@@ -3,26 +3,27 @@
 //! Every package here is generated, with throwaway keys and a program header
 //! instead of a program.
 
+mod support;
+
 use std::{
     error::Error,
     fs,
-    io::{Cursor, Write as _},
+    io::Write as _,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
 };
 
 use rusthost_package::{
     catalogue::Catalogue,
     container::{
         ContainerLimits,
-        sums::{Hashing, Sums, sha256},
+        sums::{Hashing, sha256},
     },
-    pack::{PluginBuild, SigningKey, build_catalogue, build_plugin, sign_package},
+    pack::{PluginBuild, build_catalogue, build_plugin, sign_package},
     plugin::PluginPackage,
     schema::Schema,
 };
 use serde_json::json;
-use zip::{ZipWriter, write::SimpleFileOptions};
+use support::{Files, Scratch, add_sums, archive};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -63,37 +64,7 @@ fn program() -> Vec<u8> {
     header
 }
 
-/// A folder that is removed again.
-struct Scratch(PathBuf);
-
 impl Scratch {
-    fn new() -> std::io::Result<Self> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "rusthost-package-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-
-    fn write(&self, name: &str, content: impl AsRef<[u8]>) -> std::io::Result<PathBuf> {
-        let path = self.0.join(name);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&path, content)?;
-        Ok(path)
-    }
-
-    fn key(&self, name: &str) -> Result<SigningKey, Box<dyn Error>> {
-        let pair =
-            minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)?;
-        let path = self.write(name, pair.sk.to_box(None)?.into_string())?;
-        Ok(SigningKey::load(&path, None)?)
-    }
-
     fn build(&self) -> Result<(PathBuf, String), Box<dyn Error>> {
         let manifest = self.write("source/plugin.toml", MANIFEST)?;
         self.write("source/schemas/any.json", SCHEMA)?;
@@ -115,12 +86,6 @@ impl Scratch {
             target: TARGET,
             out: &self.0.join("dist"),
         })
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -174,8 +139,6 @@ fn digests_are_standard_sha256() -> TestResult {
     Ok(())
 }
 
-type Files = Vec<(String, Vec<u8>)>;
-
 fn valid_files() -> Files {
     [
         ("LICENSE", b"MIT".to_vec()),
@@ -186,27 +149,6 @@ fn valid_files() -> Files {
     ]
     .map(|(name, content)| (name.to_owned(), content))
     .to_vec()
-}
-
-fn add_sums(files: &mut Files) {
-    let mut sums = Sums::default();
-    for (name, content) in files.iter() {
-        sums.insert(name.clone(), sha256(content));
-    }
-    files.push(("package.sums".to_owned(), sums.render().into_bytes()));
-}
-
-fn archive(files: &Files, link: Option<&str>) -> Result<Vec<u8>, Box<dyn Error>> {
-    let options = SimpleFileOptions::default();
-    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, content) in files {
-        archive.start_file(name.as_str(), options)?;
-        archive.write_all(content)?;
-    }
-    if let Some(name) = link {
-        archive.add_symlink(name, "/etc/passwd", options)?;
-    }
-    Ok(archive.finish()?.into_inner())
 }
 
 /// Detects unsafe or misleading archives that would reach the disk, or that

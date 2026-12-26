@@ -224,7 +224,7 @@ async fn only_the_operator_accepts_a_new_official_key() -> TestResult {
     let manager = start(&site, &keys)?;
     manager.sources().accept(OFFICIAL, &catalogue, &signature)?;
     let plan = prepare(&manager, &new).await?;
-    assert!(plan.items.iter().all(|item| !item.foreign_data));
+    assert!(matches!(plan.items.as_slice(), [item] if item.id == id && !item.foreign_data));
     let again = package(&site, "0.3.0", &first)?;
     let message = refusal(prepare(&manager, &again).await)?;
     assert!(

@@ -12,7 +12,50 @@ pub mod tor;
 
 use std::{fmt::Write as _, sync::OnceLock, time::Instant};
 
-use super::ui;
+use super::{keys::KeyEvent, ui};
+use crate::management::SettingView;
+
+/// A text field whose purpose is specific to the page that opened it.
+struct Entry<P> {
+    purpose: P,
+    prompt: String,
+    text: String,
+}
+
+impl<P> Entry<P> {
+    fn setting(setting: &SettingView, purpose: P) -> Self {
+        let prompt = if setting.accepts.is_empty() {
+            setting.key.clone()
+        } else {
+            format!("{} ({})", setting.key, setting.accepts)
+        };
+        let text = if setting.secret {
+            String::new()
+        } else {
+            setting.value.clone()
+        };
+        Self {
+            purpose,
+            prompt,
+            text,
+        }
+    }
+
+    /// Edit in place, discard on Escape, and return the entry only on Enter.
+    fn handle_key(active: &mut Option<Self>, key: KeyEvent) -> Option<Self> {
+        let entry = active.as_mut()?;
+        match key {
+            KeyEvent::Char(c) => entry.text.push(c),
+            KeyEvent::Erase => {
+                entry.text.pop();
+            }
+            KeyEvent::Back => *active = None,
+            KeyEvent::OpenSelected => return active.take(),
+            _ => {}
+        }
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {

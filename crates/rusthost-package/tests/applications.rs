@@ -1,30 +1,27 @@
 //! Which applications are accepted, packed or not, and which route answers a
 //! request.
 
+mod support;
+
 use std::{
     error::Error,
     fmt::Write as _,
     fs,
-    io::{Cursor, Write as _},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU32, Ordering},
 };
 
 use rusthost_package::{
     app::{AppFolder, AppPackage, Edits, build_app, build_app_checked, edits},
-    container::{
-        ContainerLimits, Work,
-        sums::{Sums, sha256},
-    },
+    container::{ContainerLimits, Work},
     manifest::{
         app::AppManifest,
         routes::{RouteMatch, find_route, path_segments},
     },
-    pack::{SigningKey, sign_package},
+    pack::sign_package,
     problem::Problems,
 };
-use zip::{ZipWriter, write::SimpleFileOptions};
+use support::{Files, Scratch, add_sums, archive};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -126,28 +123,7 @@ fn the_most_specific_route_answers() -> TestResult {
     Ok(())
 }
 
-struct Folder(PathBuf);
-
-impl Folder {
-    fn new() -> std::io::Result<Self> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "application-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-
-    fn write(&self, name: &str, content: impl AsRef<[u8]>) -> std::io::Result<()> {
-        let path = self.0.join(name);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, content)
-    }
-
+impl Scratch {
     fn problems(&self) -> Vec<String> {
         match AppFolder::open(&self.0, &ContainerLimits::APP) {
             Err(rusthost_package::Error::Invalid(found)) => {
@@ -159,17 +135,11 @@ impl Folder {
     }
 }
 
-impl Drop for Folder {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
-    }
-}
-
 /// Detects a folder that is activated although a part of it is missing, out of
 /// order or in a place that nobody declared private or public.
 #[test]
 fn an_unpacked_folder_is_checked_as_a_whole() -> TestResult {
-    let folder = Folder::new()?;
+    let folder = Scratch::new()?;
     folder.write(
         "app.toml",
         format!("{HEAD}{RUNTIME}[database]\nprovider = \"sqlite\"\nschema = 2\n"),
@@ -224,8 +194,8 @@ fn open(path: &Path) -> Result<AppPackage, rusthost_package::Error> {
 }
 
 /// A small application in `app/`.
-fn small_app() -> Result<Folder, Box<dyn Error>> {
-    let folder = Folder::new()?;
+fn small_app() -> Result<Scratch, Box<dyn Error>> {
+    let folder = Scratch::new()?;
     folder.write(
         "app/app.toml",
         format!("{HEAD}{RUNTIME}[database]\nprovider = \"sqlite\"\nschema = 1\n"),
@@ -258,7 +228,8 @@ fn a_package_is_built_from_the_application_alone() -> TestResult {
             true
         }),
     )?;
-    assert_eq!(last.0, last.1, "the progress ends at its end");
+    assert!(last.1 > 0, "no package build progress was reported");
+    assert_eq!(last.0, last.1, "the build did not reach the reported total");
     assert!(first.path.ends_with("notes-1.0.0.rha"));
     // The same on every platform and with every later version of the builder.
     assert_eq!(
@@ -320,13 +291,7 @@ fn a_signature_names_one_publisher() -> TestResult {
         &ContainerLimits::APP,
         &mut Work::unwatched(),
     )?;
-    let key = |name: &str| -> Result<SigningKey, Box<dyn Error>> {
-        let pair =
-            minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)?;
-        folder.write(name, pair.sk.to_box(None)?.into_string())?;
-        Ok(SigningKey::load(&folder.0.join(name), None)?)
-    };
-    let (own, stranger) = (key("a.key")?, key("b.key")?);
+    let (own, stranger) = (folder.key("a.key")?, folder.key("b.key")?);
     assert!(!built.package.is_signed());
     let digest = sign_package(&built.path, &own)?;
     assert_eq!(digest, built.package.digest());
@@ -337,21 +302,6 @@ fn a_signature_names_one_publisher() -> TestResult {
     Ok(())
 }
 
-type Files = Vec<(String, Vec<u8>)>;
-
-fn archive(files: &Files, link: Option<&str>) -> Result<Vec<u8>, Box<dyn Error>> {
-    let options = SimpleFileOptions::default();
-    let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, content) in files {
-        archive.start_file(name.as_str(), options)?;
-        archive.write_all(content)?;
-    }
-    if let Some(name) = link {
-        archive.add_symlink(name, "/etc/passwd", options)?;
-    }
-    Ok(archive.finish()?.into_inner())
-}
-
 /// A package of an application that has only pages, with more files.
 fn package_with(more: &[(&str, &[u8])]) -> Files {
     let manifest = HEAD.as_bytes();
@@ -360,11 +310,7 @@ fn package_with(more: &[(&str, &[u8])]) -> Files {
         .chain(more)
         .map(|(name, content)| ((*name).to_owned(), content.to_vec()))
         .collect();
-    let mut sums = Sums::default();
-    for (name, content) in &files {
-        sums.insert(name.clone(), sha256(content));
-    }
-    files.push(("package.sums".to_owned(), sums.render().into_bytes()));
+    add_sums(&mut files);
     files
 }
 
@@ -373,7 +319,7 @@ fn package_with(more: &[(&str, &[u8])]) -> Files {
 /// nobody notices.
 #[test]
 fn listed_clutter_is_part_of_the_package() -> TestResult {
-    let folder = Folder::new()?;
+    let folder = Scratch::new()?;
     let listed = ["public/Thumbs.db", "assets/desktop.ini"];
     let files = package_with(&listed.map(|name| (name, b"shipped".as_slice())));
     folder.write("third-party.rha", archive(&files, None)?)?;
@@ -403,7 +349,7 @@ fn listed_clutter_is_part_of_the_package() -> TestResult {
 /// nobody signed.
 #[test]
 fn a_damaged_signature_is_not_shown_as_none() -> TestResult {
-    let folder = Folder::new()?;
+    let folder = Scratch::new()?;
     let mut files = package_with(&[]);
     for (name, shown) in [("a.rha", "none"), ("b.rha", "cannot be read")] {
         folder.write(name, archive(&files, None)?)?;
@@ -425,7 +371,7 @@ fn a_damaged_signature_is_not_shown_as_none() -> TestResult {
 /// would do on the disk.
 #[test]
 fn hostile_packages_are_refused() -> TestResult {
-    let folder = Folder::new()?;
+    let folder = Scratch::new()?;
     let codes_of =
         |bytes: &[u8], limits: &ContainerLimits| -> Result<Vec<String>, Box<dyn Error>> {
             folder.write("case.rha", bytes)?;

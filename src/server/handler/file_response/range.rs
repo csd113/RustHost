@@ -5,7 +5,7 @@ use hyper::{Method, Request, Response, StatusCode, header};
 use super::FileResponseContext;
 use super::compression::stream_body;
 use super::encoding::Encoding;
-use super::headers::{cache_control_for, security_headers};
+use super::headers::security_headers;
 use super::replies::finalize_response;
 use super::{BoxBody, empty_body};
 
@@ -95,20 +95,11 @@ pub(super) async fn build_range_response(
         stream_body(file, send_len, Encoding::Identity)
     };
 
-    let mut builder = Response::builder()
-        .status(StatusCode::PARTIAL_CONTENT)
+    let mut builder = ctx
+        .response_builder(StatusCode::PARTIAL_CONTENT)
         .header("Content-Range", range.describe(file_len))
         .header("Accept-Ranges", "bytes")
-        .header("ETag", ctx.etag)
-        .header(header::VARY, "Accept-Encoding")
-        .header(
-            "Cache-Control",
-            cache_control_for(ctx.content_type, ctx.path_str),
-        )
         .header(header::CONTENT_TYPE, ctx.content_type);
-    if let Some(last_modified) = ctx.last_modified {
-        builder = builder.header(header::LAST_MODIFIED, last_modified);
-    }
     builder = security_headers(builder, ctx.csp, ctx.content_type);
     builder = builder.header(header::CONTENT_LENGTH, send_len);
 

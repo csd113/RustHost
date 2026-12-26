@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     problem::{Error, Problems},
+    signature::PublisherKey,
     units::format_size,
 };
 use sums::{Hashing, SIGNATURE, SUMS, Sums};
@@ -177,6 +178,13 @@ impl Contents {
     #[must_use]
     pub fn signature(&self) -> Option<&str> {
         self.signature.as_deref()
+    }
+
+    pub(crate) fn verify_signature(&self, key: &PublisherKey) -> Result<(), Problems> {
+        let signature = self.signature().ok_or_else(|| {
+            Problems::one("signature-missing", SIGNATURE, "the package is not signed")
+        })?;
+        key.verify(self.sums_text(), signature, SIGNATURE)
     }
 
     /// Read one file of at most `max` bytes.

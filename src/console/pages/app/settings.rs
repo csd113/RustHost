@@ -59,26 +59,14 @@ impl AppPage {
     }
 }
 
-fn edit(setting: &SettingView) -> Entry {
+fn edit(setting: &SettingView) -> Entry<Purpose> {
     let key = setting.key.clone();
-    let prompt = if setting.accepts.is_empty() {
-        key.clone()
+    let purpose = if setting.secret {
+        Purpose::Secret(key)
     } else {
-        format!("{key} ({})", setting.accepts)
+        Purpose::Setting(key)
     };
-    if setting.secret {
-        Entry {
-            purpose: Purpose::Secret(key),
-            prompt,
-            text: String::new(),
-        }
-    } else {
-        Entry {
-            purpose: Purpose::Setting(key),
-            prompt,
-            text: setting.value.clone(),
-        }
-    }
+    Entry::setting(setting, purpose)
 }
 
 pub(super) fn render(body: &mut String, items: &[SettingView], selected: usize) -> String {

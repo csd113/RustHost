@@ -14,6 +14,7 @@ use crate::{
     MAX_MANIFEST_BYTES,
     container::{
         ContainerLimits, check_tree, folder_files,
+        path::is_known_place,
         sums::{SIGNATURE, SUMS, Sums, sha256},
         tree::Tree,
     },
@@ -29,7 +30,6 @@ pub use build::{Built, build_app, build_app_checked};
 pub use edits::{Edits, edits};
 pub use package::{AppPackage, EXTENSION};
 
-const ROOT_FILES: [&str; 5] = [APP_MANIFEST, SUMS, SIGNATURE, "README.md", "LICENSE"];
 const ROOT_FOLDERS: [&str; 5] = ["public", "handlers", "migrations", "assets", "schemas"];
 
 /// The only folder that visitors can see.
@@ -310,7 +310,10 @@ fn check(
     read: &Read<'_>,
     mut problems: Problems,
 ) -> Result<Checked, Error> {
-    for name in files.keys().filter(|name| !is_known_place(name)) {
+    for name in files
+        .keys()
+        .filter(|name| !is_known_place(name, APP_MANIFEST, &ROOT_FOLDERS))
+    {
         problems.push_with_fix(
             "content-unexpected",
             name.as_str(),
@@ -402,13 +405,6 @@ fn find_programs(files: &BTreeMap<String, u64>, head: &Read<'_>) -> Result<(), E
 pub fn is_clutter(name: &str) -> bool {
     let file = name.rsplit('/').next().unwrap_or(name);
     matches!(file, ".DS_Store" | "Thumbs.db" | "desktop.ini") || file.starts_with("._")
-}
-
-fn is_known_place(name: &str) -> bool {
-    name.split_once('/').map_or_else(
-        || ROOT_FILES.contains(&name),
-        |(folder, _)| ROOT_FOLDERS.contains(&folder),
-    )
 }
 
 fn read_file(root: &Path, name: &str, max: u64) -> Result<Vec<u8>, Error> {

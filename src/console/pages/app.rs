@@ -10,6 +10,7 @@ use std::{fmt::Write as _, path::PathBuf, sync::Arc};
 use rusthost_package::id::PackageId;
 use tokio_util::sync::CancellationToken;
 
+use super::Entry;
 use crate::{
     console::{
         ConsoleHandle,
@@ -75,12 +76,6 @@ enum Purpose {
     Secret(String),
 }
 
-struct Entry {
-    purpose: Purpose,
-    prompt: String,
-    text: String,
-}
-
 #[derive(Default)]
 pub struct AppPage {
     /// `None` until the plugins have been checked, and with `--serve`.
@@ -89,7 +84,7 @@ pub struct AppPage {
     kept: Vec<KeptData>,
     question: Question,
     setting: Selection,
-    entry: Option<Entry>,
+    entry: Option<Entry<Purpose>>,
     /// The package that is being checked.
     checked: Option<AppPackageRequest>,
     /// What is running, in words. Only one action runs at a time.
@@ -219,29 +214,19 @@ impl AppPage {
 
     /// Handle a key while text is typed.
     pub fn type_key(&mut self, key: KeyEvent) -> Action {
-        let Some(entry) = &mut self.entry else {
+        let Some(entry) = Entry::handle_key(&mut self.entry, key) else {
             return Action::None;
         };
-        match key {
-            KeyEvent::Char(c) => entry.text.push(c),
-            KeyEvent::Erase => {
-                entry.text.pop();
+        match self.submit(entry) {
+            Ok(action) => action,
+            Err(error) => {
+                self.message = Some(error.to_string());
+                Action::None
             }
-            KeyEvent::Back => self.entry = None,
-            KeyEvent::OpenSelected => {
-                if let Some(entry) = self.entry.take() {
-                    match self.submit(entry) {
-                        Ok(action) => return action,
-                        Err(error) => self.message = Some(error.to_string()),
-                    }
-                }
-            }
-            _ => {}
         }
-        Action::None
     }
 
-    fn submit(&mut self, entry: Entry) -> std::io::Result<Action> {
+    fn submit(&mut self, entry: Entry<Purpose>) -> std::io::Result<Action> {
         let typed = entry.text;
         let path = || std::path::absolute(typed.trim());
         Ok(match entry.purpose {

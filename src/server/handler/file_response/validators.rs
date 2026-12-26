@@ -5,36 +5,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use httpdate::{fmt_http_date, parse_http_date};
 use hyper::{Request, Response, StatusCode, header};
 
-use super::headers::cache_control_for;
 use super::replies::build_or_500;
-use super::{BoxBody, empty_body};
+use super::{BoxBody, FileResponseContext, empty_body};
 
 // ─── ETag helpers ────────────────────────────────────────────────────────────
 
 /// Compute a weak `ETag` from file metadata without reading file content.
 ///
-/// Format: `W/"<mtime_nanos>-<size>"`.
+/// Sidecars append their encoding token to the modification time and size.
 /// Weak because mtime resolution means two different writes can share a value
 /// on some filesystems.  Sufficient for conditional `GET` — prevents unnecessary
 /// full transfers on subsequent page loads.
-pub(super) fn weak_etag(metadata: &std::fs::Metadata) -> String {
-    use std::time::UNIX_EPOCH;
+pub(super) fn weak_etag(metadata: &std::fs::Metadata, suffix: Option<&str>) -> String {
     let mtime = metadata
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    format!("W/\"{}-{}\"", mtime, metadata.len())
-}
-
-pub(super) fn weak_variant_etag(metadata: &std::fs::Metadata, suffix: &str) -> String {
-    use std::time::UNIX_EPOCH;
-    let mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    format!("W/\"{}-{}-{suffix}\"", mtime, metadata.len())
+    let size = metadata.len();
+    suffix.map_or_else(
+        || format!(r#"W/"{mtime}-{size}""#),
+        |token| format!(r#"W/"{mtime}-{size}-{token}""#),
+    )
 }
 
 pub(super) fn last_modified_header(metadata: &std::fs::Metadata) -> Option<String> {
@@ -110,37 +102,12 @@ fn client_not_modified_since<B>(req: &Request<B>, metadata: &std::fs::Metadata) 
 }
 
 pub(super) fn not_modified_response(
-    etag: &str,
-    last_modified: Option<&str>,
-    content_type: &str,
-    path_str: &str,
+    ctx: &FileResponseContext<'_>,
+    content_encoding: Option<&str>,
 ) -> Response<BoxBody> {
-    let mut builder = Response::builder()
-        .status(StatusCode::NOT_MODIFIED)
-        .header("ETag", etag)
-        .header("Cache-Control", cache_control_for(content_type, path_str))
-        .header(header::VARY, "Accept-Encoding");
-    if let Some(last_modified) = last_modified {
-        builder = builder.header(header::LAST_MODIFIED, last_modified);
-    }
-    build_or_500(builder, empty_body())
-}
-
-pub(super) fn not_modified_variant_response(
-    etag: &str,
-    last_modified: Option<&str>,
-    content_type: &str,
-    path_str: &str,
-    content_encoding: &str,
-) -> Response<BoxBody> {
-    let mut builder = Response::builder()
-        .status(StatusCode::NOT_MODIFIED)
-        .header("ETag", etag)
-        .header("Cache-Control", cache_control_for(content_type, path_str))
-        .header(header::CONTENT_ENCODING, content_encoding)
-        .header(header::VARY, "Accept-Encoding");
-    if let Some(last_modified) = last_modified {
-        builder = builder.header(header::LAST_MODIFIED, last_modified);
+    let mut builder = ctx.response_builder(StatusCode::NOT_MODIFIED);
+    if let Some(encoding) = content_encoding {
+        builder = builder.header(header::CONTENT_ENCODING, encoding);
     }
     build_or_500(builder, empty_body())
 }

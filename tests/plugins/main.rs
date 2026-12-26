@@ -726,7 +726,10 @@ fn only_the_operator_goes_back_to_an_older_version() -> TestResult {
     let plan = operator.prepare(old, &test.key)?;
     let other = test.build(&Package::new("thing", "0.1.6", &["bops"]))?;
     let results = operator.commit(&operator.prepare(&other, &test.key)?)?;
-    assert!(results.iter().all(|result| result.error.is_none()));
+    assert!(
+        matches!(results.as_slice(), [result] if result.id.as_str() == "thing" && result.error.is_none()),
+        "{results:?}"
+    );
     let answer = operator.commit(&plan);
     assert!(answer.is_err_and(|error| {
         error

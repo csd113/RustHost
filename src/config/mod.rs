@@ -88,12 +88,6 @@ const fn default_true() -> bool {
 }
 
 /// Server defaults
-const fn default_server_port() -> NonZeroU16 {
-    match NonZeroU16::new(8080) {
-        Some(v) => v,
-        None => NonZeroU16::MIN,
-    }
-}
 const fn default_admin_port() -> NonZeroU16 {
     match NonZeroU16::new(9080) {
         Some(v) => v,
@@ -409,7 +403,7 @@ pub struct Config {
 pub struct ServerConfig {
     /// Non-zero port number. `NonZeroU16` prevents port 0 at the type level:
     /// serde rejects a zero value during deserialisation.
-    #[serde(default = "default_server_port")]
+    #[serde(default = "default_http_port")]
     pub port: NonZeroU16,
 
     /// Network interface to bind to. Parsed from TOML string at load time;
@@ -549,7 +543,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server: ServerConfig {
-                port: default_server_port(),
+                port: default_http_port(),
                 bind: default_bind(),
                 auto_port_fallback: false,
                 open_browser_on_start: false,

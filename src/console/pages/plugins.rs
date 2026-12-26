@@ -12,7 +12,7 @@ use crate::{
     console::{
         ConsoleHandle,
         keys::{Action, KeyEvent},
-        pages::Page,
+        pages::{Entry, Page},
         state::{Screen, Selection},
         ui,
         viewport::Viewport,
@@ -32,12 +32,6 @@ enum Purpose {
     PackagePath,
     Setting(PackageId, String),
     Secret(PackageId, String),
-}
-
-struct Entry {
-    purpose: Purpose,
-    prompt: String,
-    text: String,
 }
 
 struct Details {
@@ -106,7 +100,7 @@ pub struct PluginsPage {
     new_keys: Vec<SourceView>,
     selected: Selection,
     view: View,
-    entry: Option<Entry>,
+    entry: Option<Entry<Purpose>>,
     /// Shown while something is running. Only one action runs at a time.
     busy: Option<String>,
     /// Ends the running action, if that is possible without leaving half of it.
@@ -389,26 +383,9 @@ impl PluginsPage {
 
     /// Handle a key while text is typed.
     pub fn type_key(&mut self, key: KeyEvent) -> Action {
-        let Some(entry) = &mut self.entry else {
+        let Some(entry) = Entry::handle_key(&mut self.entry, key) else {
             return Action::None;
         };
-        match key {
-            KeyEvent::Char(c) => entry.text.push(c),
-            KeyEvent::Erase => {
-                entry.text.pop();
-            }
-            KeyEvent::Back => self.entry = None,
-            KeyEvent::OpenSelected => {
-                if let Some(entry) = self.entry.take() {
-                    return self.submit(entry);
-                }
-            }
-            _ => {}
-        }
-        Action::None
-    }
-
-    fn submit(&mut self, entry: Entry) -> Action {
         match entry.purpose {
             Purpose::PackagePath => match std::path::absolute(entry.text.trim()) {
                 Ok(path) => self.start("Checking the package", prepare(Wanted::File(path))),
@@ -534,26 +511,14 @@ fn reset(id: PackageId, setting: &SettingView) -> Request {
     }
 }
 
-fn edit(id: PackageId, setting: &SettingView) -> Entry {
+fn edit(id: PackageId, setting: &SettingView) -> Entry<Purpose> {
     let key = setting.key.clone();
-    let prompt = if setting.accepts.is_empty() {
-        key.clone()
+    let purpose = if setting.secret {
+        Purpose::Secret(id, key)
     } else {
-        format!("{key} ({})", setting.accepts)
+        Purpose::Setting(id, key)
     };
-    if setting.secret {
-        Entry {
-            purpose: Purpose::Secret(id, key),
-            prompt,
-            text: String::new(),
-        }
-    } else {
-        Entry {
-            purpose: Purpose::Setting(id, key),
-            prompt,
-            text: setting.value.clone(),
-        }
-    }
+    Entry::setting(setting, purpose)
 }
 
 /// Carry out a request of the page in the background, then load what it shows.

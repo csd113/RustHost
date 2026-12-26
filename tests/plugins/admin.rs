@@ -12,6 +12,14 @@ use serde_json::{Value, json};
 
 use crate::support::{Field as _, Instance, Package, Scratch, TestResult};
 
+// The admin listener can start a moment after the public site.
+fn wait_for_admin(scratch: &Scratch) -> TestResult {
+    scratch.wait_for(&["admin", "status"], |view| {
+        view.text("/data/state") == "listening"
+    })?;
+    Ok(())
+}
+
 struct Answer {
     status: u16,
     head: String,
@@ -36,6 +44,12 @@ impl Browser {
             cookie: String::new(),
             token: String::new(),
         }
+    }
+
+    fn signed_in(scratch: &Scratch) -> TestResult<Self> {
+        let mut browser = Self::new(scratch);
+        browser.sign_in()?;
+        Ok(browser)
     }
 
     fn send(&self, method: &str, path: &str, kind: &str, body: &[u8]) -> TestResult<Answer> {
@@ -112,8 +126,7 @@ impl Browser {
 }
 
 pub fn request_counter(server: &Scratch) -> TestResult<impl Fn() -> TestResult<u64> + use<>> {
-    let mut observer = Browser::new(server);
-    observer.sign_in()?;
+    let observer = Browser::signed_in(server)?;
     Ok(move || {
         observer
             .get("/api/status")?
@@ -125,8 +138,7 @@ pub fn request_counter(server: &Scratch) -> TestResult<impl Fn() -> TestResult<u
 }
 
 pub fn check_tor_offer(scratch: &Scratch) -> TestResult {
-    let mut browser = Browser::new(scratch);
-    browser.sign_in()?;
+    let browser = Browser::signed_in(scratch)?;
     let result = browser.act(&json!({"type":"prepare-tor"}))?;
     assert!(
         result
@@ -144,10 +156,7 @@ pub fn check_tor_offer(scratch: &Scratch) -> TestResult {
 fn only_its_own_page_with_a_session_gets_answers() -> TestResult {
     let scratch = Scratch::new("")?;
     let instance = Instance::start(&scratch)?;
-    // Unlike the public site, it may start a moment later.
-    scratch.wait_for(&["admin", "status"], |view| {
-        view.text("/data/state") == "listening"
-    })?;
+    wait_for_admin(&scratch)?;
     let mut browser = Browser::new(&scratch);
     let list = json!({ "type": "sources" });
 
@@ -239,9 +248,7 @@ fn packages_go_through_review_and_a_fresh_password() -> TestResult {
         scratch.write(&format!("{folder}/public/index.html"), "the pages")?;
     }
     let instance = Instance::start(&scratch)?;
-    scratch.wait_for(&["admin", "status"], |view| {
-        view.text("/data/state") == "listening"
-    })?;
+    wait_for_admin(&scratch)?;
     let (mut browser, mut other) = (Browser::new(&scratch), Browser::new(&scratch));
     let password = json!({ "password": "admin",
         "action": { "action": "remove-app", "app": "pages" } });
@@ -339,12 +346,8 @@ fn two_instances_have_sessions_of_their_own() -> TestResult {
     let _instances = [Instance::start(one)?, Instance::start(other)?];
     let mut browsers = Vec::new();
     for scratch in &scratches {
-        scratch.wait_for(&["admin", "status"], |view| {
-            view.text("/data/state") == "listening"
-        })?;
-        let mut browser = Browser::new(scratch);
-        browser.sign_in()?;
-        browsers.push(browser);
+        wait_for_admin(scratch)?;
+        browsers.push(Browser::signed_in(scratch)?);
     }
     let jar: Vec<String> = browsers
         .iter()
@@ -391,11 +394,8 @@ fn settings_are_exact_and_a_long_job_can_be_seen_and_stopped() -> TestResult {
     let package = scratch.build(&package)?;
     let _instance = Instance::start(&scratch)?;
     scratch.ok(&crate::install_all(&[&package]))?;
-    scratch.wait_for(&["admin", "status"], |view| {
-        view.text("/data/state") == "listening"
-    })?;
-    let mut browser = Browser::new(&scratch);
-    browser.sign_in()?;
+    wait_for_admin(&scratch)?;
+    let browser = Browser::signed_in(&scratch)?;
 
     let home = std::env::home_dir().ok_or("no home folder")?;
     let home = home.display();
@@ -470,12 +470,8 @@ fn a_file_from_the_browser_is_reviewed_like_any_other() -> TestResult {
     let scratch = Scratch::new("")?;
     let package = scratch.build(&Package::new("thing", "1.0.0", &["bops"]))?;
     let _instance = Instance::start(&scratch)?;
-    scratch.wait_for(&["plugin", "list"], |_| true)?;
-    scratch.wait_for(&["admin", "status"], |view| {
-        view.text("/data/state") == "listening"
-    })?;
-    let mut browser = Browser::new(&scratch);
-    browser.sign_in()?;
+    wait_for_admin(&scratch)?;
+    let browser = Browser::signed_in(&scratch)?;
 
     let kind = "application/octet-stream";
     let sent = browser.send("POST", "/api/uploads", kind, &fs::read(&package)?)?;
@@ -540,11 +536,8 @@ fn a_file_from_the_browser_is_reviewed_like_any_other() -> TestResult {
 fn a_missing_site_folder_is_shown() -> TestResult {
     let scratch = Scratch::new("")?;
     let instance = Instance::start(&scratch)?;
-    scratch.wait_for(&["admin", "status"], |view| {
-        view.text("/data/state") == "listening"
-    })?;
-    let mut browser = Browser::new(&scratch);
-    browser.sign_in()?;
+    wait_for_admin(&scratch)?;
+    let browser = Browser::signed_in(&scratch)?;
     fs::remove_dir_all(scratch.path("data/site"))?;
     assert!(instance.get("/index.html").is_err());
     let is_shown = |status: &Value| {
@@ -609,8 +602,7 @@ fn local_files_never_download_cached_dependencies() -> TestResult {
     let warm = requests()?;
     assert_eq!(warm, initial + 2);
     let _instance = Instance::start(&scratch)?;
-    let mut browser = Browser::new(&scratch);
-    browser.sign_in()?;
+    let browser = Browser::signed_in(&scratch)?;
     let upload = browser.send(
         "POST",
         "/api/uploads",
@@ -754,11 +746,8 @@ fn check_stale_offer(scratch: &Scratch, requests: impl Fn() -> TestResult<u64>) 
 }
 
 pub fn check_app_controls(scratch: &Scratch) -> TestResult {
-    scratch.wait_for(&["admin", "status"], |view| {
-        view.text("/data/state") == "listening"
-    })?;
-    let mut browser = Browser::new(scratch);
-    browser.sign_in()?;
+    wait_for_admin(scratch)?;
+    let browser = Browser::signed_in(scratch)?;
     assert_eq!(browser.get("/api/status")?.status, 200);
     let kept = browser.act(&json!({ "type": "kept-app-data" }))?;
     assert_eq!(kept.get("error"), Some(&Value::Null), "{kept}");

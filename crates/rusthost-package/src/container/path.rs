@@ -1,9 +1,19 @@
 //! Which file names a package may contain.
 
+use super::sums::{SIGNATURE, SUMS};
 use crate::id::is_windows_device;
 
 const MAX_PATH_BYTES: usize = 240;
 const MAX_LEVELS: usize = 32;
+
+/// Packages share the same metadata files, but each kind has its own
+/// manifest and set of allowed top-level folders.
+pub fn is_known_place(name: &str, manifest: &str, folders: &[&str]) -> bool {
+    match name.split_once('/') {
+        Some((folder, _)) => folders.contains(&folder),
+        None => name == manifest || matches!(name, SUMS | SIGNATURE | "README.md" | "LICENSE"),
+    }
+}
 
 /// Why `path` cannot be used in a package, if so.
 pub fn problem(path: &str) -> Option<&'static str> {

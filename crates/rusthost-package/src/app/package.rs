@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::{Checked, Migration, check, find_programs};
 use crate::{
-    container::{ContainerLimits, Contents, Work, sums::SIGNATURE},
+    container::{ContainerLimits, Contents, Work},
     manifest::app::AppManifest,
     problem::{Error, Problems},
     schema::Schema,
@@ -114,10 +114,7 @@ impl AppPackage {
     /// # Errors
     /// Fails if the package is unsigned or signed differently.
     pub fn verify_signature(&self, key: &PublisherKey) -> Result<(), Problems> {
-        let signature = self.contents.signature().ok_or_else(|| {
-            Problems::one("signature-missing", SIGNATURE, "the package is not signed")
-        })?;
-        key.verify(self.contents.sums_text(), signature, SIGNATURE)
+        self.contents.verify_signature(key)
     }
 
     /// The bytes a signature covers.
