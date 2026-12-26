@@ -109,7 +109,7 @@ impl AppAction {
                 id,
                 typed: _,
                 approval: _,
-            } => (change("Deleting the data").of(id), APP),
+            } => (change("Deleting data").of(id), APP),
             Self::PreviewApp => (change("Checking the application"), APP),
             Self::ApproveApp {
                 plan: _,
@@ -244,7 +244,12 @@ fn source_folder(limits: &PackagesConfig, name: &str) -> Result<PathBuf> {
         .into_iter()
         .find(|folder| folder.name == name)
         .map(|folder| folder.path)
-        .ok_or_else(|| refuse(NOT_FOUND, "this folder is not there any more"))
+        .ok_or_else(|| {
+            refuse(
+                NOT_FOUND,
+                "this folder is no longer available. Check the allowed build folders",
+            )
+        })
 }
 
 async fn inspect(
@@ -277,12 +282,8 @@ async fn build(context: Context<'_>, name: String) -> Result<Value> {
 
 /// What a package is, with the sentences for its permissions.
 fn inspected(found: std::result::Result<Inspected, Problems>) -> Result<Value> {
-    let package = found.map_err(|problems| {
-        refuse(
-            PACKAGE_INVALID,
-            format!("this is not a valid package:\n{problems}"),
-        )
-    })?;
+    let package = found
+        .map_err(|problems| refuse(PACKAGE_INVALID, format!("invalid package.\n{problems}")))?;
     let permissions: Vec<_> = match &package {
         Inspected::App(package) => package
             .capabilities

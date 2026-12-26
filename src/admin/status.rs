@@ -91,8 +91,7 @@ fn warnings(admin: &Admin, status: &RuntimeStatus, account: &AdminView) -> Vec<V
         Some("awaiting-approval") => warnings.push(warning(
             "warning",
             "application",
-            "An application package waits for your approval. The site is as before until you \
-             decide.",
+            "Review the application package before installing it. Your site is unchanged.",
         )),
         Some("unavailable") => warnings.push(warning(
             "error",
@@ -102,8 +101,7 @@ fn warnings(admin: &Admin, status: &RuntimeStatus, account: &AdminView) -> Vec<V
         Some("requested") => warnings.push(warning(
             "error",
             "application",
-            "An application waits for your approval. Visitors get an error page (503) until \
-             you decide.",
+            "The site is offline (503) pending application approval.",
         )),
         _ => {}
     }
@@ -115,7 +113,10 @@ fn warnings(admin: &Admin, status: &RuntimeStatus, account: &AdminView) -> Vec<V
     for plugin in plugins.into_iter().flatten() {
         let text = |key: &str| plugin.get(key).and_then(Value::as_str).unwrap_or_default();
         if matches!(text("state"), "unhealthy" | "unusable") {
-            let text = format!("The plugin “{}” has a problem.", text("id"));
+            let text = format!(
+                "The plugin “{}” is unavailable. Check its status.",
+                text("id")
+            );
             warnings.push(warning("error", "plugins", text));
         }
     }
@@ -129,7 +130,11 @@ fn warnings(admin: &Admin, status: &RuntimeStatus, account: &AdminView) -> Vec<V
             warning(
                 "warning",
                 "overview",
-                format!("The HTTPS certificate expires in {days} days."),
+                match days {
+                    0 => "The HTTPS certificate expires in less than 24 hours.".to_owned(),
+                    1 => "The HTTPS certificate expires in less than 48 hours.".to_owned(),
+                    _ => format!("The HTTPS certificate expires in about {days} days."),
+                },
             )
         });
     }
@@ -137,8 +142,8 @@ fn warnings(admin: &Admin, status: &RuntimeStatus, account: &AdminView) -> Vec<V
         warnings.push(warning(
             "warning",
             "account",
-            "The sign-in is still admin / admin. It works on this computer only, but every \
-             program and user here can use it.",
+            "Change the default administrator password. It only works locally, but any user \
+             or program on this computer could use it.",
         ));
     }
     warnings

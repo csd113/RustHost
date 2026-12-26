@@ -100,13 +100,15 @@ fn a_service_retry_rechecks_the_package() -> TestResult {
         &["plugin", "call", "trace-service.crash"],
         "[plugin-crashed]",
     )?;
-    let shown = scratch.wait_for(&show, |shown| shown.text("/data/restarts") == "2")?;
+    // The view reads the message and retry count separately. Wait for both.
+    let shown = scratch.wait_for(&show, |shown| {
+        shown.text("/data/restarts") == "2"
+            && shown
+                .text("/data/plugin/message")
+                .contains("changed since activation")
+    })?;
+    assert_eq!(shown.text("/data/plugin/state"), "backing-off");
     assert!(!Path::new(&scratch.path("data/plugins/trace-service/state/substitute")).exists());
-    assert!(
-        shown
-            .text("/data/plugin/message")
-            .contains("changed since activation")
-    );
     assert_eq!(scratch.read(starts)?, before);
     assert_eq!(instance.get("/")?, "a page");
     fs::remove_file(&program)?;

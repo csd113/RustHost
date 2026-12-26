@@ -203,7 +203,7 @@ fn check_name(name: &str) -> Result<()> {
     }
     Err(refuse(
         SETTINGS_INVALID,
-        format!("a username has 1 to {MAX_NAME_CHARS} printable characters"),
+        format!("use 1 to {MAX_NAME_CHARS} printable characters for the username"),
     ))
 }
 
@@ -367,7 +367,7 @@ impl Access {
         Err(refuse(
             TOO_MANY_ATTEMPTS,
             format!(
-                "too many attempts; try again in {} minutes",
+                "too many attempts. Try again in {} minutes",
                 ATTEMPT_WINDOW.as_secs() / 60
             ),
         ))
@@ -384,8 +384,8 @@ impl Access {
         {
             return Err(refuse(
                 LOCAL_ONLY,
-                "the password admin works only at 127.0.0.1 on the computer that runs RustHost; \
-                 choose another there: rusthost-engine admin set-login <username>",
+                "the default password (admin) only works locally. On the server, run \
+                 rusthost-engine admin set-login <username> to change it",
             ));
         }
         match login {
@@ -396,8 +396,8 @@ impl Access {
             }
             Login::Unreadable => Err(refuse(
                 code::UNAVAILABLE,
-                "the administrator account cannot be read; on the computer that runs RustHost, \
-                 run rusthost-engine admin set-login <username>",
+                "RustHost can’t read the administrator account. On the server, run \
+                 rusthost-engine admin set-login <username>",
             )),
         }
     }
@@ -423,11 +423,14 @@ impl Access {
             && login.username().is_some_and(|name| is_same(name, username));
         if !is_right {
             log::warn!("A sign-in to the administration page was refused");
-            return Err(refuse(WRONG_LOGIN, "wrong username or password"));
+            return Err(refuse(WRONG_LOGIN, "incorrect username or password"));
         }
         let mut state = lock(&self.state);
         if state.generation != generation {
-            return Err(refuse(WRONG_LOGIN, "the sign-in was changed just now"));
+            return Err(refuse(
+                WRONG_LOGIN,
+                "the administrator account changed. Sign in again",
+            ));
         }
         let session = state.add_session()?;
         drop(state);
@@ -484,7 +487,7 @@ impl Access {
         };
         if !self.is_password(&login, peer, password).await? {
             log::warn!("An action was refused because the administrator password was wrong");
-            return Err(refuse(WRONG_LOGIN, "the administrator password is wrong"));
+            return Err(refuse(WRONG_LOGIN, "incorrect administrator password"));
         }
         let token = random_name(32).map_err(failed("The approval could not be created"))?;
         let session = session.map(|(_, cookie)| session_key(cookie));
@@ -493,7 +496,10 @@ impl Access {
             .as_ref()
             .is_none_or(|session| state.sessions.contains_key(session));
         if state.generation != generation || !is_signed_in {
-            return Err(refuse(SIGNED_OUT, "the sign-in was changed just now"));
+            return Err(refuse(
+                SIGNED_OUT,
+                "the administrator account changed. Sign in again",
+            ));
         }
         state.forget_old_approvals();
         if state.approvals.len() >= MAX_APPROVALS {
@@ -539,7 +545,7 @@ impl Access {
             Some(approval) if approval.action == *action => Ok(()),
             _ => Err(refuse(
                 code::NOT_APPROVED,
-                "this needs the administrator password again",
+                "enter the administrator password again to confirm this action",
             )),
         }
     }
@@ -560,7 +566,7 @@ impl Access {
         let _changes = self.changes.lock().await;
         let login = lock(&self.state).login.clone();
         if !self.is_password(&login, Some(peer), current).await? {
-            return Err(refuse(WRONG_LOGIN, "the current password is wrong"));
+            return Err(refuse(WRONG_LOGIN, "incorrect current password"));
         }
         let account = match (password, login) {
             (Some(password), _) => self.account(username, password).await?,
@@ -576,7 +582,7 @@ impl Access {
         if account.factory_password && !is_local(peer) {
             return Err(refuse(
                 LOCAL_ONLY,
-                "the password admin works only on the computer that runs RustHost; choose another",
+                "the default password (admin) only works locally. Choose a different password",
             ));
         }
         self.save(account).await?;

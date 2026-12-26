@@ -154,7 +154,10 @@ fn only_an_empty_site_takes_a_package() -> TestResult {
     let kept = names(&scratch.path("data/runtime/app/imported"))?;
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert!(is_tidy(&scratch)?);
-    scratch.refused(&install("install", &package), "has an application already")?;
+    scratch.refused(
+        &install("install", &package),
+        "an application is already installed",
+    )?;
     Ok(())
 }
 
@@ -176,9 +179,11 @@ fn only_the_same_application_replaces_it() -> TestResult {
     scratch.ok(&install("install", &one))?;
     assert_eq!(instance.get("/")?, "page pages 1.0.0");
 
-    scratch.refused(&install("update", &renamed), "this package is other")?;
-    scratch.refused(&install("update", &one), "is installed already")?;
-    scratch.refused(&install("downgrade", &two), "use the update")?;
+    let wrong_app = "this package is for other, but pages is installed";
+    scratch.refused(&install("update", &renamed), wrong_app)?;
+    scratch.refused(&install("update", &one), "pages 1.0.0 is already installed")?;
+    let newer = "version 2.0.0 is newer than the installed version (1.0.0). Use Update";
+    scratch.refused(&install("downgrade", &two), newer)?;
     let publisher = scratch.key("publisher.key")?;
     let signed = pages(&scratch, "pages", "2.0.1")?;
     sign(&signed, &publisher)?;
@@ -201,7 +206,8 @@ fn only_the_same_application_replaces_it() -> TestResult {
         assert_eq!(kept, content);
     }
 
-    scratch.refused(&install("update", &one), "an update never goes back")?;
+    let older = "version 1.0.0 is older than the installed version (2.0.0). Use Downgrade";
+    scratch.refused(&install("update", &one), older)?;
     scratch.ok(&install("downgrade", &one))?;
     assert_eq!(instance.get("/")?, "page pages 1.0.0");
 
@@ -227,7 +233,7 @@ fn only_the_same_application_replaces_it() -> TestResult {
         &stranger.public,
         "--yes",
     ];
-    scratch.refused(&foreign, "and this package by")?;
+    scratch.refused(&foreign, "signing keys differ. Installed pages key")?;
     assert_eq!(state(&scratch)?, ("active".to_owned(), "2.0.1".to_owned()));
     let signed = pages(&scratch, "pages", "2.2.0")?;
     sign(&signed, &publisher)?;
@@ -435,7 +441,7 @@ fn versions_change_with_their_data() -> TestResult {
     let broken = notes(&scratch, "0.2.0", &[("migrations/0002_more.sql", broken)])?;
     let shown = scratch.refused(
         &install("update", &broken),
-        "the previous version runs again",
+        "The previous version is running again",
     )?;
     assert!(
         shown.contains("New migrations of the database: 1"),
@@ -461,7 +467,7 @@ fn versions_change_with_their_data() -> TestResult {
         // The migration works, and then the new code cannot take its place.
         let data = scratch.path("data");
         fs::set_permissions(&data, fs::Permissions::from_mode(0o555))?;
-        let refused = scratch.refused(&install("update", &third), "the previous version");
+        let refused = scratch.refused(&install("update", &third), "The previous version");
         fs::set_permissions(&data, fs::Permissions::from_mode(0o755))?;
         refused?;
         assert_eq!(versions(&scratch)?, before);
@@ -683,7 +689,7 @@ fn deletion_recovery_needs_matching_evidence_and_preserves_restored_data() -> Te
             // request must take the same change lock as recovery.
             scratch.refused(
                 &["app", "cancel", "--yes", "--publish-files"],
-                "static already",
+                "this site already serves static files",
             )?;
             instance.stop()?;
             for name in [".deleted-old-backup", ".deleted-0123456789ab"] {

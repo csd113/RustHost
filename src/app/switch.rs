@@ -98,18 +98,18 @@ impl Host {
         log::error!("The change of the application failed: {}", error.message);
         let outcome = if self.records.is_static() {
             self.gate.send_replace(Mode::Static);
-            "the site is as before"
+            "The site is unchanged"
         } else {
             // Not another replacement, so this does not go on forever.
             match Box::pin(self.start_approved()).await {
-                Ok(()) => "the previous version runs again",
+                Ok(()) => "The previous version is running again",
                 Err(problem) => {
                     self.fail(&problem, None);
-                    "the previous version could not be started again; the status says why"
+                    "The previous version couldn’t restart. Check the application status"
                 }
             }
         };
-        error.message = format!("{}; {outcome}", error.message);
+        error.message = format!("{}. {outcome}", error.message.trim_end_matches('.'));
         error
     }
 
@@ -345,8 +345,8 @@ impl Host {
         if self.records.journal()?.is_some() {
             return Err(refuse(
                 CONFLICT,
-                "files of the operator from the last change are still in runtime/app/rollback, \
-                 and could not be moved to runtime/app/removed; the log says why",
+                "files from the last change could not be moved from runtime/app/rollback \
+                 to runtime/app/removed. Check the log for details",
             ));
         }
         let rollback = self.rollback();
@@ -507,10 +507,9 @@ impl Host {
                     refuse(
                         code::UNAVAILABLE,
                         format!(
-                            "the last change of the application is complete, but files of yours \
-                             in runtime/app/rollback could not be moved to runtime/app/removed: \
-                             {error}. Nothing else can be changed until RustHost can read and \
-                             move them"
+                            "the change is complete, but your files could not be moved from \
+                             runtime/app/rollback to runtime/app/removed: {error}. Further \
+                             changes are blocked until RustHost can read and move these files"
                         ),
                     )
                 })?
@@ -566,7 +565,7 @@ impl Host {
             let data = self.data(&step.id);
             if let Some(database) = &step.database {
                 snapshot::restore(&data.folder, &self.rollback(), database)
-                    .map_err(failed("The database from before could not be restored"))?;
+                    .map_err(failed("The previous database could not be restored"))?;
             }
             // Code that was not replaced still wants this folder.
             if journal.site.is_some() && data.folder.is_dir() {
@@ -576,16 +575,15 @@ impl Host {
         let aside = if let Some(step) = &journal.site {
             let new = OldCode::of(journal.new.as_ref().and_then(|new| new.app.as_ref()));
             self.with_places(|places| places.restore(step, &new))
-                .map_err(failed("The site folder from before could not be restored"))?;
+                .map_err(failed("The previous site folder could not be restored"))?;
             self.with_places(|places| places.set_aside_new(step, &new))
                 .map_err(|error| {
                     refuse(
                         code::UNAVAILABLE,
                         format!(
-                            "an interrupted change of the application was undone, but files of \
-                             yours in runtime/app/rollback could not be moved to \
-                             runtime/app/removed: {error}. The site stays closed until RustHost \
-                             can read and move them"
+                            "RustHost undid an interrupted change, but your files could not be moved \
+                             from runtime/app/rollback to runtime/app/removed: {error}. The site \
+                             stays offline until RustHost can read and move these files"
                         ),
                     )
                 })?

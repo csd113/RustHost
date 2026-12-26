@@ -47,8 +47,8 @@ function drawStatus(status) {
   drawSettings();
   byId("version").textContent = `RustHost ${status.version}`;
   draw(byId("account-note"), status.account.factory_password, () => (status.account.factory_password
-    ? "The password is still admin. It works on this computer only. Choosing another username and password is recommended, and needed before other computers may connect."
-    : "This is the only account. It is separate from the accounts of your application's visitors."));
+    ? "Change the default administrator password (admin). It works only on this computer. Access over a private network also requires HTTPS and an explicit address in settings.toml."
+    : "This is the only RustHost administrator account. Your application manages its own user accounts."));
   const name = byId("new-name");
   if (!name.dataset.touched && document.activeElement !== name) name.value = status.account.username ?? "";
 }
@@ -94,11 +94,13 @@ function drawOffline(error) {
   const offline = byId("offline");
   offline.hidden = false;
   draw(offline, [error.message, known.isStillIn], () => [
-    notice("error", `${known.isStillIn ? "You are still signed in. " : ""}${sentence(error.message)} This page tries again by itself. If it stays like this, check on the server whether RustHost runs.`),
+    notice("error", known.isStillIn
+      ? `Couldn’t confirm sign-out. ${sentence(error.message)} If you’re still signed in when the connection returns, sign out again.`
+      : `${sentence(error.message)} This page will check again. If the problem persists, check that RustHost is running.`),
     h("p", { class: "quiet", id: "offline-age" }),
   ]);
   // Outside the alert, which would be read aloud again each time.
-  byId("offline-age").textContent = seconds === null ? "" : `What you see is ${duration(seconds)} old.`;
+  byId("offline-age").textContent = seconds === null ? "" : `Last update ${duration(seconds)} ago.`;
   if (known.status) drawHealth(known.status, true);
 }
 
@@ -161,7 +163,7 @@ function setUpSignIn() {
       byId("offline").scrollIntoView({ block: "nearest" });
     }
   });
-  onSignedOut(() => close(isOpen ? "You were signed out. Sign in again." : null));
+  onSignedOut(() => close(isOpen ? "Your session ended. Sign in again." : null));
 }
 
 function setUpAccount() {
@@ -174,7 +176,7 @@ function setUpAccount() {
     const password = byId("new-password").value;
     repeated.setAttribute("aria-invalid", String(password !== repeated.value));
     if (password !== repeated.value) {
-      result.replaceChildren(notice("error", "The two new passwords differ."));
+      result.replaceChildren(notice("error", "The new passwords don’t match."));
       repeated.focus();
       return;
     }
@@ -182,10 +184,10 @@ function setUpAccount() {
       await changeAccount({ current: byId("current-password").value, username: byId("new-name").value, password: password || null });
       form.reset();
       delete byId("new-name").dataset.touched;
-      result.replaceChildren(notice("good", "Saved. Every other browser was signed out."));
+      result.replaceChildren(notice("good", "Changes saved. All other administrator sessions ended."));
       changed();
     } catch (error) {
-      result.replaceChildren(notice("error", error.message));
+      result.replaceChildren(notice("error", error.code === "offline" ? "Couldn’t confirm the account change. Check your sign-in details before trying again." : error.message));
     }
   };
   form.addEventListener("submit", (event) => {

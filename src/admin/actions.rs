@@ -314,7 +314,7 @@ impl EngineAction {
                 &[Topic::Jobs],
             ),
             Self::RetryJob(id) => (
-                About::new("Running again", Lane::Job)
+                About::new("Retrying", Lane::Job)
                     .of(&format!("job {id}"))
                     .cancellable(),
                 &[Topic::Jobs],
@@ -350,7 +350,7 @@ impl EngineAction {
                 if additional_uploads.len() >= MAX_KEPT {
                     return Err(refuse(
                         code::INVALID_ARGUMENTS,
-                        format!("Choose at most {MAX_KEPT} files together"),
+                        format!("Choose up to {MAX_KEPT} files at a time"),
                     ));
                 }
                 return Ok(Work::PrepareUpload {
@@ -501,7 +501,7 @@ where
         let total = u32::try_from(sources.len()).unwrap_or(u32::MAX);
         for (done, source) in (0_u32..).zip(sources) {
             let fraction = f64::from(done) / f64::from(total.max(1));
-            operation.report(format!("Asking {}", source.name), Some(fraction));
+            operation.report(format!("Checking {}", source.name), Some(fraction));
             let source = Some(source.name);
             if let Response::Checked(checks) = ask(Request::CheckUpdates { source }).await? {
                 checked.extend(checks);

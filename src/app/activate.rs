@@ -174,7 +174,7 @@ impl Host {
         {
             return Err(refuse(
                 CONFLICT,
-                "this application's data has a pending deletion",
+                "deletion of this application’s data is pending",
             ));
         }
         self.data(id).check_owner(publisher)
@@ -235,7 +235,7 @@ impl Host {
         self.current_record()?.ok_or_else(|| {
             refuse(
                 NOT_FOUND,
-                "this site is static; no application is activated",
+                "this site serves static files. No application is active",
             )
         })
     }
@@ -349,7 +349,11 @@ impl Host {
                 .filter(|need| need.required)
                 .filter_map(|need| {
                     let problem = need.problem.as_ref()?;
-                    Some(format!("plugin {}: {problem}", need.id))
+                    Some(if need.enabled {
+                        format!("required plugin {}: {problem}", need.id)
+                    } else {
+                        format!("required plugin {problem}")
+                    })
                 }),
         );
         let plan = AppPlan {
@@ -479,7 +483,12 @@ impl Host {
         self.discard_old();
         let mut shown = lock(&self.shown)
             .take_if(|shown| shown.plan.plan == plan)
-            .ok_or_else(|| refuse(CONFLICT, "this preview is out of date; ask for a new one"))?;
+            .ok_or_else(|| {
+                refuse(
+                    CONFLICT,
+                    "this review is out of date. Review the application again",
+                )
+            })?;
         let without: BTreeSet<String> = without.iter().cloned().collect();
         if let Some(package) = shown.package.take() {
             return self
@@ -496,7 +505,7 @@ impl Host {
             {
                 return Err(refuse(
                     CONFLICT,
-                    "the installed application changed after preview",
+                    "the installed application changed after the preview. Review it again",
                 ));
             }
             let folder = host.inspect(before.as_ref())?;
@@ -525,7 +534,7 @@ impl Host {
         {
             return Err(refuse(
                 CONFLICT,
-                "the application was changed after the preview; ask for a new one",
+                "the application was changed after the preview. Review it again",
             ));
         }
         self.data(&manifest.id).recheck(shown.owner.as_ref())?;
@@ -557,7 +566,7 @@ impl Host {
                     return Err(refuse(
                         CONFLICT,
                         format!(
-                            "the plugin {} was changed after the preview; ask for a new one",
+                            "the plugin {} was changed after the preview. Review the application again",
                             need.id
                         ),
                     ));
@@ -604,7 +613,7 @@ impl Host {
             return Err(refuse(
                 CONFLICT,
                 format!(
-                    "the site folder now holds {}, and {} was approved",
+                    "the site folder contains {}, but you approved {}",
                     manifest.id, approved.id
                 ),
             ));
@@ -835,7 +844,7 @@ impl Host {
             return if self.discard_waiting() {
                 Ok(())
             } else {
-                Err(refuse(NOT_FOUND, "this site is static already"))
+                Err(refuse(NOT_FOUND, "this site already serves static files"))
             };
         }
         self.check_unpacked()?;
@@ -844,8 +853,8 @@ impl Host {
             return Err(refuse(
                 CONFLICT,
                 format!(
-                    "visitors could then download {} from the site folder; move the application \
-                     away first, or confirm that these files become public",
+                    "visitors could download {} from the site folder. Move the application out \
+                     first or confirm that you want to make these files public",
                     private.join(", ")
                 ),
             ));
@@ -1040,7 +1049,7 @@ impl Host {
         {
             return Err(refuse(
                 CONFLICT,
-                "the site folder holds another application than the approved one",
+                "the application in the site folder differs from the one you approved",
             ));
         }
         let data = self.data(&folder.manifest.id);

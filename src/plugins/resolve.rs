@@ -296,7 +296,11 @@ fn explain(
                 situation.target
             )
         },
-        |version| format!("{id} {version} does not fit, and no newer version does"),
+        |version| {
+            format!(
+                "neither {id} {version} nor any available newer version meets these requirements"
+            )
+        },
     ));
     wanted.join("; ")
 }

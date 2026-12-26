@@ -56,12 +56,12 @@ impl LimitKey {
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
-            Self::MaxConcurrentJobs => "Jobs this plugin may run at the same time",
-            Self::MaxConcurrentRequests => "Immediate requests it may answer at the same time",
-            Self::WorkerThreads => "Threads one job may use; the plugin must obey",
-            Self::JobTimeout => "A job is cancelled after this time",
-            Self::RequestTimeout => "An immediate request is cancelled after this time",
-            Self::MaxJobOutput => "Largest total size of the files one job writes",
+            Self::MaxConcurrentJobs => "Maximum simultaneous jobs",
+            Self::MaxConcurrentRequests => "Maximum simultaneous requests",
+            Self::WorkerThreads => "Thread limit per job. The plugin must enforce this limit",
+            Self::JobTimeout => "Time before RustHost cancels a job",
+            Self::RequestTimeout => "Time before RustHost cancels an immediate request",
+            Self::MaxJobOutput => "Maximum total size of output files per job",
         }
     }
 

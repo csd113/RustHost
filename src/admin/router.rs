@@ -145,8 +145,8 @@ pub async fn answer(
         text(
             StatusCode::MISDIRECTED_REQUEST,
             "text/plain; charset=utf-8",
-            "This address is not part of the administration page. Open it with the address that \
-             RustHost shows, or add the name to [admin] hosts in settings.toml.\n",
+            "Unknown administration address. Use the address RustHost displays or add the host \
+             name to hosts under [admin] in settings.toml and restart RustHost.\n",
         )
     };
     let headers = response.headers_mut();
@@ -207,7 +207,7 @@ async fn route(
         ));
     }
     if !entrance.accepts_origin(request.headers()) {
-        return Err(refuse(FOREIGN, "this request did not come from this page"));
+        return Err(refuse(FOREIGN, "requests must come from this page"));
     }
     if path == "/api/sign-in" {
         let SignIn { username, password } = read_json(request).await?;
@@ -247,7 +247,7 @@ async fn route(
             {
                 return Err(refuse(
                     code::NOT_APPROVED,
-                    "this needs the administrator password again",
+                    "enter the administrator password again to confirm this action",
                 ));
             }
             let operation = admin.start(action)?;
@@ -329,7 +329,7 @@ fn number(text: &str) -> Result<u64> {
 }
 
 fn not_found() -> CallError {
-    refuse(NOT_FOUND, "there is nothing at this address")
+    refuse(NOT_FOUND, "page not found")
 }
 
 /// The cookie of a request that belongs to a session and has its token.
@@ -357,7 +357,7 @@ fn with_cookie(admin: &Admin, cookie: &Cookie, signed_in: &SignedIn) -> Result<R
 }
 
 async fn read_json<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T> {
-    let invalid = || refuse(code::INVALID_ARGUMENTS, "the request cannot be understood");
+    let invalid = || refuse(code::INVALID_ARGUMENTS, "invalid request");
     let is_json = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -368,7 +368,7 @@ async fn read_json<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T>
     let body = Limited::new(request.into_body(), MAX_JSON_BYTES).collect();
     let body = tokio::time::timeout(JSON_TIMEOUT, body)
         .await
-        .map_err(|_elapsed| refuse(code::INVALID_ARGUMENTS, "the request took too long"))?
+        .map_err(|_elapsed| refuse(code::INVALID_ARGUMENTS, "the request timed out"))?
         .map_err(|_incomplete| invalid())?;
     // The reason could quote a password.
     serde_json::from_slice(&body.to_bytes()).map_err(|_invalid| invalid())

@@ -11,11 +11,11 @@ const point = (text) => h("li", {}, text);
 function outcome(title, result) {
   const parts = Array.isArray(result) ? result.filter((part) => part?.error) : [];
   if (parts.length) {
-    return ["error", h("div", {}, h("p", {}, `${title}: not everything worked.`),
+    return ["error", h("div", {}, h("p", {}, `${title} — some items failed.`),
       h("ul", { class: "items" }, parts.map((part) => point(`${part.id ?? part.source}: ${sentence(part.error.message)}`))))];
   }
-  if (result?.plan) return ["warning", `${title}: done, but nothing was installed or changed. Start it again to see the review and to decide.`];
-  return ["good", `${title}: done.`];
+  if (result?.plan) return ["warning", `${title} — ready for review. Nothing was installed. Open the review again to continue.`];
+  return ["good", `${title} — complete.`];
 }
 
 async function adopt(operation) {
@@ -34,7 +34,7 @@ async function adopt(operation) {
     // The next status brings it back.
     if (error.code === "offline") target.remove();
     const text = operation.lane === "job" ? quoted(error.message) : sentence(error.message);
-    shown = error.code === "cancelled" ? ["good", `${title}: cancelled.`] : ["error", `${title}: ${text}`];
+    shown = error.code === "cancelled" ? ["good", `${title} — cancelled.`] : ["error", `${title}: ${text}`];
   }
   if (lines.get(operation.id) === activity) lines.delete(operation.id);
   if (!target.isConnected) return;

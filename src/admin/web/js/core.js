@@ -130,7 +130,7 @@ export function quoted(text) {
   return `“${line.length > MAX_QUOTED ? `${line.slice(0, MAX_QUOTED)}…` : line}”`;
 }
 
-export const UNCHECKED = "The plugin says this. RustHost has not checked it.";
+export const UNCHECKED = "Reported by the plugin. RustHost hasn’t verified it.";
 
 // Units
 
@@ -150,7 +150,7 @@ export function duration(seconds) {
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes} min`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 48) return `${hours} h ${minutes % 60} min`;
+  if (hours < 48) return minutes % 60 ? `${hours} h ${minutes % 60} min` : `${hours} h`;
   return `${Math.floor(hours / 24)} days`;
 }
 
@@ -216,7 +216,7 @@ async function fetchOnce(path, body) {
     });
     text = await response.text();
   } catch {
-    throw new Refusal({ code: "offline", message: "RustHost does not answer." });
+    throw new Refusal({ code: "offline", message: "No response from RustHost." });
   }
   return read(response.status, text);
 }
@@ -226,7 +226,7 @@ function read(status, text) {
   try {
     answer = JSON.parse(text);
   } catch {
-    throw new Refusal({ code: "unreadable", message: text.trim() || `RustHost answered with status ${status}.` });
+    throw new Refusal({ code: "unreadable", message: text.trim() || `RustHost returned HTTP ${status}.` });
   }
   if (answer?.error && status >= 400) throw new Refusal(answer.error);
   return answer;
@@ -234,7 +234,7 @@ function read(status, text) {
 
 const pause = (milliseconds) => new Promise((done) => setTimeout(done, milliseconds));
 
-const signedOut = () => new Refusal({ code: "signed-out", message: "You were signed out meanwhile." });
+const signedOut = () => new Refusal({ code: "signed-out", message: "Your session ended. Sign in again." });
 
 export async function ask(path, body) {
   const { era, token } = session;
@@ -320,7 +320,7 @@ function send(file, onprogress, path) {
     request.setRequestHeader("X-RustHost-Token", session.token);
     request.setRequestHeader("Content-Type", "application/octet-stream");
     request.upload.onprogress = (event) => event.lengthComputable && onprogress(event.loaded / event.total);
-    request.onerror = () => reject(new Refusal({ code: "offline", message: "The file was not received. It may be too large, or RustHost does not answer." }));
+    request.onerror = () => reject(new Refusal({ code: "offline", message: "Couldn’t confirm the upload. Check the file size and your connection." }));
     request.onload = () => {
       try {
         resolve(read(request.status, request.responseText).upload);
@@ -346,11 +346,11 @@ export async function download(id, size, onprogress) {
       parts.push(await response.blob());
     } catch (error) {
       if (error instanceof Refusal) throw error;
-      throw new Refusal({ code: "offline", message: "The file did not arrive completely. Try again." });
+      throw new Refusal({ code: "offline", message: "Download interrupted. Try again." });
     }
     if (era !== session.era) throw signedOut();
     const { size: more } = parts.at(-1);
-    if (more === 0) throw new Refusal({ code: "unreadable", message: "The file is shorter than expected. Build it again." });
+    if (more === 0) throw new Refusal({ code: "unreadable", message: "The download is incomplete. Rebuild the package." });
     received += more;
     onprogress(received / size);
   }
@@ -413,7 +413,7 @@ export async function run(type, data, onstate) {
     if (error.code !== "offline" || LOOKS.includes(type)) throw error;
     // It is never sent again by itself: it may have begun.
     operations.unsure = Math.min(operations.unsure, operations.latest);
-    throw new Refusal({ code: "unsure", message: "RustHost did not answer. It may have begun with this nevertheless. Look at the current state before you try again." });
+    throw new Refusal({ code: "unsure", message: "No response from RustHost. The operation may have started. Check its status before trying again." });
   } finally {
     operations.starting -= 1;
   }
@@ -435,7 +435,7 @@ export async function follow(operation, onstate = () => {}) {
     let lost = null;
     let wait = 500;
     while (!operation.is_finished) {
-      onstate(lost ? { ...operation, phase: "No connection. Trying again", lane: null, fraction: null, can_cancel: false } : operation);
+      onstate(lost ? { ...operation, phase: "Connection lost. Reconnecting", lane: null, fraction: null, can_cancel: false } : operation);
       await pause(wait);
       try {
         operation = await ask(`/api/operations/${id}`);
@@ -445,7 +445,7 @@ export async function follow(operation, onstate = () => {}) {
         isKnown = error.code !== "offline" && error.code !== "signed-out";
         lost ??= Date.now();
         if (error.code !== "offline") throw error;
-        if (Date.now() - lost > MAX_LOST) throw new Refusal({ code: "offline", message: "The connection was lost for too long. This page shows how it ended as soon as RustHost answers." });
+        if (Date.now() - lost > MAX_LOST) throw new Refusal({ code: "offline", message: "Lost contact with RustHost. The operation may still be running. Check its status when you reconnect." });
         isKnown = true;
         wait = Math.min(wait * 2, MAX_PAUSE);
       }

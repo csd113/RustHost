@@ -16,18 +16,18 @@ export const TOR_STATES = {
   starting: ["warning", "Starting"],
   bootstrapping: ["warning", "Connecting to Tor"],
   publishing: ["warning", "Publishing the address"],
-  published: ["good", "Published, says the plugin"],
+  published: ["good", "Published (plugin report)"],
   reconnecting: ["warning", "Reconnecting"],
-  running: ["", "Running, state not reported"],
+  running: ["", "Running, publication unconfirmed"],
   stopping: ["warning", "Stopping"],
   failed: ["error", "Failed"],
 };
 
 // A reading that has never been taken, or that is too old to trust.
 export function age(reading, limit = 20) {
-  if (!reading) return "Not known yet.";
-  if (reading.problem) return reading.value ? `As of ${duration(reading.age)} ago. ${reading.problem}` : reading.problem;
-  return reading.age > limit ? `As of ${duration(reading.age)} ago.` : null;
+  if (!reading) return "Waiting for data.";
+  if (reading.problem) return reading.value ? `Last update ${duration(reading.age)} ago. ${reading.problem}` : reading.problem;
+  return reading.age > limit ? `Last update ${duration(reading.age)} ago.` : null;
 }
 
 function listener({ name, state: label, url, address, problem }) {
@@ -42,18 +42,18 @@ function drawFacts(status) {
     tor: tor?.value?.state, torAge: age(tor),
   };
   draw(byId("overview-facts"), shown, () => {
-    const [torKind, torLabel] = TOR_STATES[tor?.value?.state] ?? ["", "Not known yet"];
+    const [torKind, torLabel] = TOR_STATES[tor?.value?.state] ?? ["", "Waiting for data"];
     return facts([
       ["Website", status.site_url
         ? h("a", { href: status.site_url, target: "_blank", rel: "noreferrer" }, status.site_url)
-        : "No local address", h("span", { class: "quiet" }, "On this computer. Whether others can reach it is not checked.")],
-      ["Site folder", site ? `${count(site.files, "file", "files")}, ${bytes(site.bytes)}` : "Not known yet"],
+        : "No local address", h("span", { class: "quiet" }, "RustHost doesn’t check access from other computers.")],
+      ["Site folder", site ? `${count(site.files, "file", "files")}, ${bytes(site.bytes)}` : "Waiting for data"],
       ...status.listeners.map(listener),
       ["Tor", state(torKind, torLabel), shown.torAge && h("span", { class: "quiet" }, shown.torAge)],
       ["Certificate", certificate
-        ? [certificate.kind === "manual" ? "Your certificate" : "Self-signed, for development", h("span", { class: "quiet" }, certificate.expires ? `Valid until ${date(certificate.expires)}` : "End of validity not known")]
-        : "None, HTTPS is off"],
-      ["Running for", h("span", { id: "uptime" })],
+        ? [certificate.kind === "manual" ? "Manually configured" : "Self-signed (development)", h("span", { class: "quiet" }, certificate.expires ? `Valid until ${date(certificate.expires)}` : "Expiry date unknown")]
+        : "No certificate information"],
+      ["Uptime", h("span", { id: "uptime" })],
       ["Requests", h("span", { id: "requests" })],
     ]);
   });
@@ -72,7 +72,7 @@ class Chart {
     this.tip = h("div", { class: "tip numbers", hidden: true });
     this.spoken = h("p", { class: "visually-hidden", role: "status" });
     this.table = h("div", { class: "table-scroll", tabindex: "0", role: "region", "aria-label": `${title}, values` });
-    this.details = h("details", { class: "plain quiet", ontoggle: () => this.fillTable() }, h("summary", {}, "Values as a table"), this.table);
+    this.details = h("details", { class: "plain quiet", ontoggle: () => this.fillTable() }, h("summary", {}, "Show data table"), this.table);
     target.append(h("div", { class: "chart-head" }, h("figcaption", {}, title, note && h("span", { class: "quiet" }, ` ${note}`)), this.now), h("div", { class: "plot" }, this.plot, this.tip), this.spoken, this.details);
     this.plot.addEventListener("pointermove", (event) => this.pointAt(event));
     this.plot.addEventListener("pointerleave", () => this.choose(null));
@@ -123,12 +123,12 @@ class Chart {
     }
     const lines = [0, 0.5, 1].map((part) => svg("g", {},
       svg("line", { class: "grid", x1: EDGE.left, x2: right, y1: y(top * part), y2: y(top * part) }),
-      svg("text", { x: EDGE.left - 6, y: y(top * part) + 4, "text-anchor": "end" }, this.format(top * part))));
+      svg("text", { x: EDGE.left - 6, y: y(top * part) + 4, "text-anchor": "end" }, this.format(top * part, ""))));
     const latest = values.length ? values[values.length - 1] : null;
     const peak = values.length ? Math.max(...values) : null;
-    this.now.textContent = latest === null ? "Measuring…" : `${this.format(latest)} now, ${this.format(peak)} at most`;
+    this.now.textContent = latest === null ? "Measuring…" : `Latest ${this.format(latest)}, peak ${this.format(peak)}`;
     this.plot.setAttribute("viewBox", `0 0 ${this.width} ${HEIGHT}`);
-    this.plot.setAttribute("aria-label", `${this.title} during the last five minutes. ${this.now.textContent}. Use the arrow keys to read single values.`);
+    this.plot.setAttribute("aria-label", `${this.title} during the last five minutes. ${this.now.textContent}. Use the left and right arrow keys to read each value.`);
     this.cursor = svg("g", {});
     this.plot.replaceChildren(...lines,
       svg("text", { x: EDGE.left, y: HEIGHT - 5 }, "5 min ago"),
@@ -174,7 +174,7 @@ function scale(value) {
 }
 
 const cpu = new Chart(byId("cpu-chart"), { title: "CPU", note: "100% is one core", index: 1, least: 5, format: (value) => `${value.toFixed(value < 10 && value > 0 ? 1 : 0)}%` });
-const memory = new Chart(byId("memory-chart"), { title: "Memory", index: 2, least: 1, format: (value) => `${value.toFixed(value < 10 && value > 0 ? 1 : 0)} MiB` });
+const memory = new Chart(byId("memory-chart"), { title: "Memory (MiB)", index: 2, least: 1, format: (value, unit = " MiB") => `${value.toFixed(value < 10 && value > 0 ? 1 : 0)}${unit}` });
 
 const size = (measured) => (measured ? `${measured.all ? "" : "At least "}${bytes(measured.bytes)}` : "Could not be measured");
 
@@ -183,16 +183,16 @@ function drawStorage(reading) {
     if (!reading?.value) return h("p", { class: "quiet" }, reading?.problem ?? "Measuring…");
     const { available, total, app, plugins } = reading.value;
     return facts([
-      ["Disk", total === null ? "Free space not known" : `${bytes(available)} free of ${bytes(total)}`],
+      ["Disk", total === null ? "Free space unavailable" : `${bytes(available)} free of ${bytes(total)}`],
       ["Plugins", size(plugins)],
-      app && ["App database", bytes(app.database)],
-      app && ["App files", size(app.files), h("span", { class: "quiet" }, "Uploads and files the application keeps")],
-      ["Measured", reading.age < 60 ? "Less than a minute ago" : `${duration(reading.age)} ago`, h("span", { class: "quiet" }, "Repeated every minute while somebody is signed in")],
+      app && ["Application database", bytes(app.database)],
+      app && ["Application files", size(app.files), h("span", { class: "quiet" }, "Includes uploads")],
+      ["Measured", reading.age < 60 ? "Less than a minute ago" : `${duration(reading.age)} ago`, h("span", { class: "quiet" }, "Updated every minute while an administrator is signed in")],
     ]);
   });
 }
 
-const JOB_STATES = { queued: ["", "Waiting"], running: ["good", "Running"], succeeded: ["good", "Done"], failed: ["error", "Failed"], cancelled: ["", "Cancelled"] };
+const JOB_STATES = { queued: ["", "Queued"], running: ["good", "Running"], succeeded: ["good", "Completed"], failed: ["error", "Failed"], cancelled: ["", "Cancelled"] };
 
 const SHOWN_JOBS = 20;
 const jobRows = new Map();
@@ -210,11 +210,11 @@ function drawJobs(reading) {
   }
   const number = (state) => jobs.filter((job) => job.state === state).length;
   draw(byId("jobs-summary"), [number("running"), number("queued"), jobs.length, age(reading), !reading?.value], () => {
-    if (!reading?.value) return h("p", { class: "quiet" }, reading?.problem ?? "Not known yet.");
-    if (!jobs.length) return h("p", { class: "quiet" }, "No jobs. What you start with ", h("code", {}, "rusthost-engine plugin call"), " shows up here with its progress. Work that an application gives to a plugin is not listed.");
+    if (!reading?.value) return h("p", { class: "quiet" }, reading?.problem ?? "Waiting for data.");
+    if (!jobs.length) return h("p", { class: "quiet" }, "No recent jobs. This list tracks jobs started with ", h("code", {}, "rusthost-engine plugin call"), ". Jobs submitted by applications aren’t listed.");
     const older = jobs.length - shown.length;
-    return h("p", { class: "quiet" }, `${number("running")} running, ${number("queued")} waiting.`,
-      older > 0 && [` ${count(older, "older one is", "older ones are")} not shown; `, h("code", {}, "rusthost-engine job list"), " has all of them."],
+    return h("p", { class: "quiet" }, `${number("running")} running, ${number("queued")} queued.`,
+      older > 0 && [` ${count(older, "older job is", "older jobs are")} hidden. Run `, h("code", {}, "rusthost-engine job list"), " for the full list."],
       age(reading) && ` ${age(reading)}`);
   });
   draw(byId("jobs"), shown.map((job) => job.id), () => shown.map((job) => jobRows.get(job.id).node));
@@ -234,7 +234,7 @@ class JobRow {
       await activity.run("Cancelling", "cancel-job", id);
       changed();
     }), null, `job ${id}`);
-    this.again = button("Run again", () => activity.only(async () => {
+    this.again = button("Retry", () => activity.only(async () => {
       const before = newest;
       activity.clear();
       this.refused = null;

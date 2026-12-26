@@ -43,6 +43,7 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 
 ### Changed
 
+- Reworded browser administration to clarify sign-in, permissions, package reviews, plugin trust and what happens to saved data during updates, downgrades and removal.
 - **The program is now `rusthost-engine`** (`rusthost-engine.exe` on Windows) instead of `rusthost-cli`. Release ZIP names change to match.
 - Release builds of `rusthost-engine` and `rusthost-pack` trim local source paths where Cargo can. Packaging refuses to reuse a staging folder or ZIP that could contain files from a previous build.
 - The console and Doctor report the listener that is running separately from the addresses startup would try. Long console pages scroll.

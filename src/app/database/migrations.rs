@@ -16,13 +16,13 @@ pub fn pending<'a>(link: &Link, shipped: &'a [Migration]) -> Result<&'a [Migrati
             Some(migration) if migration.number == *number && migration.sha256 == *sha256 => {}
             Some(migration) => {
                 return Err(format!(
-                    "migrations/{} was changed after it had been applied; restore it, and put the change into a new migration",
+                    "migrations/{} was changed after it was applied. Restore the original file and put the changes in a new migration",
                     migration.file
                 ));
             }
             None => {
                 return Err(format!(
-                    "the database already has migration {number}, which this application does not have"
+                    "the database already includes migration {number}, which is missing from this version"
                 ));
             }
         }

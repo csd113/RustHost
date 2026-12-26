@@ -154,10 +154,9 @@ impl Uploads {
         if hyper::body::Body::size_hint(&body).lower() > limit.max_bytes {
             return Err(limit.exceeded());
         }
-        let _receiving = self
-            .receiving
-            .try_lock()
-            .map_err(|_busy| refuse(CONFLICT, "another file is being received"))?;
+        let _receiving = self.receiving.try_lock().map_err(|_busy| {
+            refuse(CONFLICT, "another upload is in progress. Try again shortly")
+        })?;
         self.make_room().await?;
         let receipt = self.expect()?;
         let received = self.write(body, &receipt.path(), limit).await;
@@ -181,10 +180,12 @@ impl Uploads {
         &self,
         build: impl FnOnce(&Path) -> Result<(PathBuf, T)> + Send + 'static,
     ) -> Result<(String, T)> {
-        let _receiving = self
-            .receiving
-            .try_lock()
-            .map_err(|_busy| refuse(CONFLICT, "another file is being received or built"))?;
+        let _receiving = self.receiving.try_lock().map_err(|_busy| {
+            refuse(
+                CONFLICT,
+                "another upload or build is in progress. Try again shortly",
+            )
+        })?;
         self.make_room().await?;
         let receipt = self.expect()?;
         let (folder, target) = (self.folder.clone(), receipt.path());
@@ -260,11 +261,11 @@ impl Uploads {
         loop {
             let frame = tokio::time::timeout(FRAME_TIMEOUT, body.frame())
                 .await
-                .map_err(|_elapsed| refuse(PACKAGE_INVALID, "the browser stopped sending"))?;
+                .map_err(|_elapsed| refuse(PACKAGE_INVALID, "the upload timed out"))?;
             let Some(frame) = frame else {
                 break;
             };
-            let frame = frame.map_err(failed("The file did not arrive"))?;
+            let frame = frame.map_err(failed("Upload interrupted"))?;
             let Ok(bytes) = frame.into_data() else {
                 continue;
             };
@@ -299,7 +300,7 @@ impl Uploads {
         }
         Err(refuse(
             NOT_FOUND,
-            "the uploaded file is not there any more; choose it again",
+            "the upload is no longer available. Choose the file again",
         ))
     }
 
@@ -394,7 +395,7 @@ impl Uploads {
         }
         Err(refuse(
             CONFLICT,
-            "earlier files are still in use; try again in a moment",
+            "earlier uploads are still in use. Try again shortly",
         ))
     }
 }
@@ -411,7 +412,7 @@ impl Limit {
         refuse(
             PACKAGE_INVALID,
             format!(
-                "the file is larger than such a package may be ([packages] {})",
+                "the file exceeds the size limit set by [packages] {}",
                 self.setting
             ),
         )

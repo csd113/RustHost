@@ -297,7 +297,7 @@ pub fn trust_label(id: &PackageId, publisher: Option<&PublisherKey>, sources: &S
         Some(key) if sources.is_official(key) => {
             return "the RustHost project (verified)".to_owned();
         }
-        Some(_) => "verified publisher",
+        Some(_) => "signature verified",
         None => "unverified publisher",
     };
     let was_official = publisher.is_some_and(|key| sources.was_official(key));
@@ -311,8 +311,12 @@ pub fn trust_label(id: &PackageId, publisher: Option<&PublisherKey>, sources: &S
 /// What a package says about its signature. Nobody has checked it.
 pub fn signature_text(is_signed: bool, key: Option<String>) -> String {
     match key {
-        Some(key) => format!("by key ID {key}; checked when you install it"),
-        None if is_signed => "damaged: it cannot be read, so the package is refused".to_owned(),
+        Some(key) => {
+            format!("claims key ID {key}. RustHost verifies the signature before installation")
+        }
+        None if is_signed => {
+            "signature cannot be read. RustHost will refuse installation".to_owned()
+        }
         None => "none".to_owned(),
     }
 }

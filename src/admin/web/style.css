@@ -94,7 +94,7 @@ a { color: var(--accent); text-underline-offset: 0.15em; }
 :root[data-theme="dark"] a { color: #7db4f2; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) a { color: #7db4f2; } }
 code, .code { font: 0.875em/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
-p, li, dd { overflow-wrap: anywhere; }
+p, li, dd, .dialog-body h2, .package > h3, .disclosure .name { overflow-wrap: anywhere; }
 .quiet { color: var(--quiet); font-size: 0.875rem; font-weight: 400; }
 .quiet > strong { color: var(--text); font-weight: 600; }
 .numbers { font-variant-numeric: tabular-nums; }

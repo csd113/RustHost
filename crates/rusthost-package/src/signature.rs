@@ -98,10 +98,8 @@ impl TryFrom<String> for PublisherKey {
     fn try_from(text: String) -> Result<Self, Self::Error> {
         // Exactly 42 bytes in canonical base64: Ed, key ID and public key.
         // The manifest-only build also validates the algorithm and alphabet.
-        let invalid = || {
-            "this is not a minisign Ed25519 public key; it has 56 characters and starts with RW"
-                .to_owned()
-        };
+        let invalid =
+            || "enter a minisign Ed25519 public key with 56 characters starting with RW".to_owned();
         if text.len() != KEY_LENGTH
             || !text.starts_with(KEY_PREFIX)
             || !matches!(text.as_bytes().get(2), Some(b'Q'..=b'T'))

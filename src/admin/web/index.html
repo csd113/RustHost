@@ -20,19 +20,19 @@
 </header>
 
 <main class="column">
-  <noscript><p class="notice error">This page needs JavaScript. Everything here can also be done with <code>rusthost-engine --help</code>.</p></noscript>
+  <noscript><p class="notice error">Enable JavaScript to use this page. For command-line options, run <code>rusthost-engine --help</code>.</p></noscript>
   <p id="loading" class="quiet">Loading…</p>
 
   <form id="sign-in" class="sign-in" hidden>
-    <h1>Sign in</h1>
+    <h1>Sign in to RustHost</h1>
     <div id="sign-in-problem" class="notice error" role="alert" hidden></div>
     <label for="name">Username</label>
     <input id="name" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="64">
     <label for="password">Password</label>
     <input id="password" name="password" type="password" autocomplete="current-password" required>
     <button type="submit" class="primary">Sign in</button>
-    <p class="quiet">First time? The username and the password are both <strong>admin</strong>. They work only on the computer that runs RustHost.</p>
-    <p class="quiet">Locked out? Run <code>rusthost-engine admin set-login &lt;username&gt;</code> on that computer and type a new password.</p>
+    <p class="quiet">First sign-in? Use <strong>admin</strong> for both fields. The default password works only on the computer running RustHost.</p>
+    <p class="quiet">Locked out? On that computer, run <code>rusthost-engine admin set-login &lt;username&gt;</code> and enter a new password.</p>
   </form>
 
   <div id="page" hidden>
@@ -48,7 +48,7 @@
         <figure class="panel" id="cpu-chart"></figure>
         <figure class="panel" id="memory-chart"></figure>
       </div>
-      <p class="quiet">CPU and memory of the RustHost process. Plugins run in processes of their own and are not included.</p>
+      <p class="quiet">These charts show RustHost’s own CPU and memory use. You can monitor plugins separately.</p>
       <h3>Storage</h3>
       <div class="panel" id="storage"></div>
       <h3>Jobs</h3>
@@ -68,10 +68,10 @@
       <details class="panel" id="build">
         <summary>Check or build a package <span class="quiet">For developers</span></summary>
         <div class="inner">
-          <p class="quiet">A package is one <code>.rha</code> file with everything an application needs, and none of its data or secrets.</p>
+          <p class="quiet">Each <code>.rha</code> file contains the application and its requirements. It excludes stored data, secrets and plugins.</p>
           <div class="activity" id="build-activity"></div>
           <div id="build-result"></div>
-          <div class="buttons"><button type="button" id="inspect-file">Check a file</button></div>
+          <div class="buttons"><button type="button" id="inspect-file">Check package file</button></div>
           <h4>Build from a folder</h4>
           <div id="build-folders"><p class="quiet">Loading…</p></div>
         </div>
@@ -89,19 +89,19 @@
       <div class="panel" id="installed"></div>
       <div id="extras"></div>
       <h3>Available</h3>
-      <p class="quiet">Reviewing a catalogue entry downloads the plugin and any missing required dependencies. Installation still needs your approval.</p>
+      <p class="quiet">Each review downloads the plugin and any missing dependencies it requires. You approve installation separately.</p>
       <div class="panel" id="available"></div>
       <h3>Install from a file</h3>
       <div class="drop" id="plugin-drop">
-        <p>Drop up to four <code>.rhp</code> files here, or</p>
+        <p>Drop up to four <code>.rhp</code> files here</p>
         <button type="button" id="plugin-choose">Choose files</button>
         <input type="file" id="plugin-file" accept=".rhp" multiple hidden>
-        <p class="quiet">File review stays offline. Include any required dependencies in any order. The files stay on this server, and you review permissions before installing.</p>
+        <p class="quiet">Include required dependencies in any order. RustHost checks the files on this server without going online. Review permissions before installing.</p>
       </div>
       <details class="panel" id="sources">
         <summary>Plugin sources <span class="quiet">Advanced</span></summary>
         <div class="inner">
-          <p class="quiet">A source is a signed list of plugins. RustHost accepts only what is signed with the key you trust for it, and never replaces a plugin with one from another publisher by itself.</p>
+          <p class="quiet">Each source publishes a plugin catalogue. RustHost checks the catalogue and packages against the key you trust for that source. It won’t switch publishers during an update.</p>
           <div class="activity" id="sources-activity"></div>
           <div id="sources-list"><p class="quiet">Loading…</p></div>
           <div id="add-source"></div>
@@ -119,7 +119,7 @@
       <h2 id="configuration-title" tabindex="-1">Configuration</h2>
       <div class="panel" id="access"><p class="quiet">Loading…</p></div>
       <details class="panel" id="settings">
-        <summary>All settings in effect</summary>
+        <summary>Current settings</summary>
         <div class="inner" id="settings-body"><p class="quiet">Loading…</p></div>
       </details>
     </section>
@@ -140,15 +140,15 @@
           <div class="field">
             <label for="new-password">New password</label>
             <input id="new-password" type="password" autocomplete="new-password" aria-describedby="new-password-help">
-            <p class="quiet" id="new-password-help">Leave it empty to keep the current one.</p>
+            <p class="quiet" id="new-password-help">Leave blank to keep your current password.</p>
           </div>
           <div class="field">
-            <label for="repeat-password">New password again</label>
+            <label for="repeat-password">Confirm new password</label>
             <input id="repeat-password" type="password" autocomplete="new-password" aria-describedby="account-result">
           </div>
-          <div class="buttons"><button type="submit" class="primary">Save sign-in</button></div>
+          <div class="buttons"><button type="submit" class="primary">Save changes</button></div>
           <div id="account-result" role="status"></div>
-          <p class="quiet">Saving signs out every other browser.</p>
+          <p class="quiet">Saving ends all other RustHost administrator sessions.</p>
         </form>
       </div>
     </section>

@@ -346,7 +346,7 @@ fn check(
             problems.push(
                 "file-missing",
                 name,
-                "is named in the manifest, but is missing",
+                "missing file required by the manifest",
             );
             return Ok(None);
         }

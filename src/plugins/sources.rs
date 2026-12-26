@@ -167,7 +167,7 @@ fn catalogue_url(location: &str) -> Result<String> {
     }
     Err(refuse(
         SOURCE_FAILED,
-        "write a GitHub repository as owner/repo, or the https:// address of a catalogue.json",
+        "enter a GitHub repository (owner/repo) or an HTTPS URL for catalogue.json",
     ))
 }
 
@@ -347,11 +347,10 @@ impl Sources {
                 "the cached catalogue does not match the accepted source. Check for updates",
             )
         };
-        let checked = self
-            .file
-            .checked
-            .get(name)
-            .ok_or_else(|| refuse(NOT_FOUND, "not checked yet; run a check for updates"))?;
+        let checked =
+            self.file.checked.get(name).ok_or_else(|| {
+                refuse(NOT_FOUND, "no cached catalogue. Check for plugin updates")
+            })?;
         if checked.source != source
             || !keys.contains(&checked.key)
             || self.current_key(name, &keys).as_ref() != Some(&checked.key)
@@ -361,7 +360,7 @@ impl Sources {
         let file = self.folder.join(cache_name(checked));
         let read = |path: PathBuf, max| {
             files::read_bounded(&path, max).map_err(|_unreadable| {
-                refuse(NOT_FOUND, "not checked yet; run a check for updates")
+                refuse(NOT_FOUND, "no cached catalogue. Check for plugin updates")
             })
         };
         let bytes = read(file.clone(), MAX_CATALOGUE_BYTES)?;
@@ -393,15 +392,15 @@ impl Sources {
         if name == OFFICIAL && self.official.is_empty() {
             return Err(refuse(
                 NOT_TRUSTED,
-                "this RustHost build has no official signing key yet, so there are no official \
-                 plugins to install",
+                "this build has no official signing key yet. RustHost can’t install plugins \
+                 from the official source",
             ));
         }
         keys.retain(|key| !self.is_revoked(key));
         if keys.is_empty() {
             return Err(match self.official_replacement() {
                 Some((old, new)) if name == OFFICIAL => self.official_key_changed(old, new),
-                _ => refuse(NOT_TRUSTED, "the key of this source is revoked"),
+                _ => refuse(NOT_TRUSTED, "this source’s signing key has been revoked"),
             });
         }
         Ok((catalogue_url(&location)?, keys))
@@ -424,7 +423,7 @@ impl Sources {
             return Err(refuse(
                 NOT_TRUSTED,
                 format!(
-                    "the catalogue has serial {}, older than {last} which was seen before",
+                    "the catalogue has serial {}, older than {last}. RustHost rejected the older catalogue",
                     catalogue.serial
                 ),
             ));
@@ -502,7 +501,10 @@ impl Sources {
         catalogue_url(&location)?;
         let name = name.unwrap_or_else(|| location.clone());
         if !valid_name(&name) {
-            return Err(refuse(CONFLICT, "choose a shorter, printable name"));
+            return Err(refuse(
+                CONFLICT,
+                "use a source name of at most 200 bytes with no control characters",
+            ));
         }
         if self.names().contains(&name) {
             return Err(refuse(
@@ -583,18 +585,20 @@ impl Sources {
             self.file.official_key.clone().ok_or_else(|| {
                 refuse(
                     CONFLICT,
-                    "nothing was used from the official source yet, so there is no key to change",
+                    "no key has been accepted for the official source yet",
                 )
             })?
         };
         if current != *old {
             return Err(refuse(
                 CONFLICT,
-                format!("the key of {name} changed in the meantime; look at it again"),
+                format!(
+                    "the key for {name} changed during review. Verify the current key and try again"
+                ),
             ));
         }
         if current == key {
-            return Err(refuse(CONFLICT, format!("{name} uses this key already")));
+            return Err(refuse(CONFLICT, format!("{name} already uses this key")));
         }
         let source = self.identity(name)?;
         self.change(|file| {
@@ -784,9 +788,7 @@ impl Sources {
         }
         Err(refuse(
             NOT_TRUSTED,
-            format!(
-                "the key that signed {id} is not trusted any more; prepare the installation again"
-            ),
+            format!("the signing key for {id} is no longer trusted. Review the installation again"),
         ))
     }
 

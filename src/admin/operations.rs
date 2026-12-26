@@ -192,7 +192,7 @@ impl Operations {
         if running.clone().count() >= lane.max_running() {
             return Err(refuse(
                 code::LIMIT_EXCEEDED,
-                "too many actions are running; wait until one has finished",
+                "too many operations in progress. Wait for one to finish",
             ));
         }
         if lane == Lane::Job
@@ -203,7 +203,7 @@ impl Operations {
         {
             return Err(refuse(
                 CONFLICT,
-                format!("{subject} is being run again already"),
+                format!("a retry is already running for {subject}"),
             ));
         }
         while known.of(lane).count() >= lane.max_kept() {
@@ -235,7 +235,7 @@ impl Operations {
             .iter()
             .find(|operation| operation.id == id)
             .cloned()
-            .ok_or_else(|| refuse(NOT_FOUND, "this action is not known any more"))
+            .ok_or_else(|| refuse(NOT_FOUND, "operation details are no longer available. Check the current status before trying again"))
     }
 
     /// Changes and jobs that run, or that ended a short time ago.

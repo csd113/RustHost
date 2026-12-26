@@ -215,7 +215,7 @@ fn check_programs(
             problems.push(
                 "file-missing",
                 helper.as_str(),
-                "is named in the manifest, but is missing",
+                "missing file required by the manifest",
             );
         }
     }
@@ -224,7 +224,7 @@ fn check_programs(
         problems.push(
             "file-missing",
             executable,
-            "is named in the manifest, but is missing",
+            "missing file required by the manifest",
         );
         return Ok(());
     }

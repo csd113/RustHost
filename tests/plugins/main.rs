@@ -508,7 +508,7 @@ fn a_signed_catalogue_installs_and_updates() -> TestResult {
     // Another publisher cannot take the plugin over, signed or not.
     let foreign = scratch.build(&Package::new("thing", "0.4.0", &["bops"]))?;
     let install = ["plugin", "install", &foreign, "--yes", "--trust-unverified"];
-    let other_publisher = "thing is installed from another publisher and is not replaced";
+    let other_publisher = "RustHost won’t replace thing with a package from another publisher";
     scratch.refused(&install, other_publisher)?;
     sign(&foreign, &stranger)?;
     let signed = [&install[..], &["--trust-key", &other]].concat();
@@ -581,7 +581,11 @@ fn only_the_operator_changes_a_publishers_key() -> TestResult {
         key: other.parse()?,
     };
     let answer = Operator::new(&scratch)?.ask(outdated);
-    assert!(answer.is_err_and(|error| error.to_string().contains("changed in the meantime")));
+    assert!(answer.is_err_and(|error| {
+        error
+            .to_string()
+            .contains("the key for test changed during review")
+    }));
     scratch.refused(&check, WRONG_KEY)?;
     runs(&scratch, "0.1.0")?;
     scratch.ok(&[&change[..], &["--yes"]].concat())?;
@@ -598,7 +602,7 @@ fn only_the_operator_changes_a_publishers_key() -> TestResult {
     let answer = operator.commit(&plan);
     assert!(answer.is_err_and(|error| error.to_string().contains("revoked")));
     drop(operator);
-    scratch.refused(&check, "test: the key of this source is revoked")?;
+    scratch.refused(&check, "test: this source’s signing key has been revoked")?;
     let revoked = scratch.build(&Package::new("thing", "0.6.0", &["bops"]))?;
     sign(&revoked, &successor)?;
     scratch.refused(
@@ -682,7 +686,12 @@ fn only_the_operator_goes_back_to_an_older_version() -> TestResult {
     // The general yes is no answer.
     let shown = scratch.refused(&test.install(old), "add --downgrade")?;
     assert!(shown.contains("DOWNGRADE from 0.1.5"), "{shown}");
-    assert!(shown.contains("RustHost cannot check that"), "{shown}");
+    assert!(
+        shown.contains("RustHost cannot verify compatibility")
+            && shown.contains("back up")
+            && shown.contains("before downgrading"),
+        "{shown}"
+    );
     test.keeps("0.1.5")?;
 
     // The answer does not cover another publisher, settings or dependencies.
@@ -694,7 +703,7 @@ fn only_the_operator_goes_back_to_an_older_version() -> TestResult {
     words.drain(4..6);
     scratch.refused(
         &words,
-        "thing is installed from another publisher and is not replaced",
+        "RustHost won’t replace thing with a package from another publisher",
     )?;
     let strict = Package::new("thing", "0.1.2", &["bops"]).longest_greeting(5);
     scratch.refused(&test.go_back(&test.build(&strict)?), "[settings-invalid]")?;
@@ -719,14 +728,22 @@ fn only_the_operator_goes_back_to_an_older_version() -> TestResult {
     let results = operator.commit(&operator.prepare(&other, &test.key)?)?;
     assert!(results.iter().all(|result| result.error.is_none()));
     let answer = operator.commit(&plan);
-    assert!(answer.is_err_and(|error| error.to_string().contains("changed in the meantime")));
+    assert!(answer.is_err_and(|error| {
+        error
+            .to_string()
+            .contains("installed plugins changed during review")
+    }));
     // Nor if that one was removed again, and left its data.
     operator.remove("thing")?;
     let plan = operator.prepare(old, &test.key)?;
     operator.commit(&operator.prepare(&test.new, &test.key)?)?;
     operator.remove("thing")?;
     let answer = operator.commit(&plan);
-    assert!(answer.is_err_and(|error| error.to_string().contains("changed in the meantime")));
+    assert!(answer.is_err_and(|error| {
+        error
+            .to_string()
+            .contains("installed plugins changed during review")
+    }));
     drop(operator);
 
     // What a removed version left counts as well, also for another publisher.
@@ -752,7 +769,11 @@ fn a_downgrade_keeps_one_working_version() -> TestResult {
     assert!(plan.consents().contains(&Consent::Downgrade));
     operator.cancel(&plan)?;
     let answer = operator.commit(&plan);
-    assert!(answer.is_err_and(|error| error.to_string().contains("prepare it again")));
+    assert!(answer.is_err_and(|error| {
+        error
+            .to_string()
+            .contains("installation review expired. Start a new review")
+    }));
     drop(operator);
     test.keeps("0.1.5")?;
 
@@ -899,7 +920,7 @@ fn plain_text_tells_what_a_plugin_reports_and_when_to_restart_it() -> TestResult
     scratch.wait_for(&show, |shown| threads(shown) == "3")?;
 
     // The reason is shown, but the plugin's own words stay out of the log.
-    let reason = "the plugin ended unexpectedly; it said: the service gave up";
+    let reason = "the plugin ended unexpectedly. Plugin report: the service gave up";
     let shown = scratch.wait_for_text(&["plugin", "show", "quitter"], reason)?;
     assert!(
         shown.contains("Reports:    failed (says the plugin, not checked; its last report)\n"),
@@ -937,7 +958,7 @@ fn an_unsigned_package_has_no_claim_to_what_another_left() -> TestResult {
     let refused = |file: &str| -> TestResult {
         let before = (kept()?, names(&scratch.path("data/plugins/thing"))?);
         let printed = scratch.refused(&install_all(&[file]), "add --reuse-data")?;
-        assert!(printed.contains("nothing proves"), "{printed}");
+        assert!(printed.contains("RustHost can’t verify that this unsigned package and the saved data are from the same publisher"), "{printed}");
         assert!(!printed.contains("mine"), "{printed}");
         let after = (kept()?, names(&scratch.path("data/plugins/thing"))?);
         assert_eq!(before, after);

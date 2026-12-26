@@ -278,7 +278,7 @@ pub fn inspect(
                 AppPackageView {
                     size: folder.size(),
                     files: folder.file_count(),
-                    signature: "none; this is a folder".to_owned(),
+                    signature: "not applicable to folders".to_owned(),
                     ..describe(&folder.manifest)
                 },
                 check_handler(folder.module.as_deref(), &folder.manifest),

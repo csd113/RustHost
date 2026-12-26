@@ -13,9 +13,9 @@ const STATES = {
   starting: ["warning", "Starting"],
   running: ["good", "Running"],
   stopping: ["warning", "Stopping"],
-  "backing-off": ["warning", "Restarts after a failure"],
+  "backing-off": ["warning", "Waiting to restart"],
   unhealthy: ["error", "Failed"],
-  unusable: ["error", "Cannot be used"],
+  unusable: ["error", "Unavailable"],
   removed: ["", "Removed"],
 };
 
@@ -105,14 +105,14 @@ class Row {
   users(details) {
     return details.dependents.filter((other) => other.enabled).map((other) =>
       point(dependentName(other), other.application && other.required
-        ? "Visitors will get an error page (503)."
-        : `It ${other.required ? "cannot work" : "loses a feature"} without ${this.view.name}.`));
+        ? "Visitors will see a 503 error until the dependency is restored."
+        : other.required ? `Requires ${this.view.name} to run.` : `Some features depend on ${this.view.name}.`));
   }
 
   async switchTo(isOn) {
     const isDone = await this.activity.only(() => (isOn
-      ? this.act("Switching on", "enable")
-      : this.stop("disable", "Switch off", "Its settings, secrets and state are kept. Switch it on again at any time.")));
+      ? this.act("Enabling", "enable")
+      : this.stop("disable", "Disable", "Settings, secrets and state are kept. You can enable the plugin again later.")));
     // Enabling answers with `null`. The next status shows what really happened.
     if (isDone === undefined || isDone === false) this.box.checked = this.view.enabled;
     this.key = null;
@@ -121,18 +121,18 @@ class Row {
 
   restart() {
     return this.activity.only(async () => {
-      if ((await this.act("Restarting", "restart")) !== undefined) this.activity.show("good", "Restarted.");
+      if ((await this.act("Restarting", "restart")) !== undefined) this.activity.show("good", "Restart requested.");
       changed();
     });
   }
 
   async stop(type, word, note) {
-    const details = await this.act("Looking for what uses it", "plugin");
+    const details = await this.act("Checking dependencies", "plugin");
     if (!details) return false;
     const users = this.users(details);
     if (type === "remove" || users.length) {
       const isSure = await confirm(`${word} ${this.view.name}?`, [
-        users.length ? h("div", {}, h("p", {}, "These use it now:"), list(users)) : null,
+        users.length ? h("div", {}, h("p", {}, "Affected applications and plugins"), list(users)) : null,
         note,
       ].filter(Boolean), word, type === "remove" ? "danger" : "primary");
       if (!isSure) return false;
@@ -148,9 +148,9 @@ class Row {
 
   remove() {
     return this.activity.only(async () => {
-      if (await this.stop("remove", "Remove", "The program is deleted. Its settings, secrets and state stay, and are used again if you install it later. You can delete them separately.")) {
+      if (await this.stop("remove", "Remove", "RustHost removes the program and keeps its settings, secrets and state. Reinstall to reuse them or delete the data separately.")) {
         // The line of this plugin goes with it. The common one can be in use.
-        await activity.only(() => activity.show("good", `${this.view.name} was removed. Its settings and state were kept.`));
+        await activity.only(() => activity.show("good", `${this.view.name} was removed. Settings, secrets and state were kept.`));
       }
       changed();
     });
@@ -195,32 +195,32 @@ class Row {
     return [
       h("p", {}, quoted(details.description)),
       plugin.update && [
-        h("details", { class: "plain" }, h("summary", {}, `What's new in ${plugin.update}`), h("p", { class: "notes" }, offer?.notes || "The publisher wrote no release notes.")),
+        h("details", { class: "plain" }, h("summary", {}, `What's new in ${plugin.update}`), h("p", { class: "notes" }, offer?.notes || "No release notes provided.")),
       ],
       buttons(
         plugin.update && button(`Download ${plugin.update} for review`, () => get(plugin.update), "primary", plugin.name),
         plugin.enabled && button("Restart", () => this.restart(), null, plugin.name),
         button("Remove", () => this.remove(), "danger", plugin.name)),
       facts([
-        ["Runs", details.lifecycle === "persistent" ? "All the time" : "Only for a job", details.restarts > 0 && h("span", { class: "quiet" }, `${count(details.restarts, "restart", "restarts")} after failures lately. After 5 within 10 minutes it stays stopped until you restart it.`)],
-        details.status && ["Reports", report(details.status), h("span", { class: "quiet" }, UNCHECKED, plugin.state === "running" ? "" : " This is its last report.")],
-        ["Jobs since start", `${details.counts.succeeded} done, ${details.counts.failed} failed, ${details.counts.cancelled} cancelled`],
+        ["Runs", details.lifecycle === "persistent" ? "Continuously" : "On demand", details.restarts > 0 && h("span", { class: "quiet" }, `${count(details.restarts, "restart", "restarts")} after recent failures. RustHost tries up to 5 restarts in 10 minutes. If those fail, restart it manually.`)],
+        details.status && ["Status report", report(details.status), h("span", { class: "quiet" }, UNCHECKED, plugin.state === "running" ? "" : " Showing the last report.")],
+        ["Calls since start", `${details.counts.succeeded} succeeded, ${details.counts.failed} failed, ${details.counts.cancelled} cancelled`],
         ["Source", plugin.source, h("span", { class: "quiet" }, `${bytes(details.size)} on disk. License: ${details.license}`)],
-        plugin.publisher && ["Signed with", h("code", {}, plugin.publisher)],
+        plugin.publisher && ["Signing key", h("code", {}, plugin.publisher)],
         details.homepage && ["Homepage", h("a", { href: safeLink(details.homepage), target: "_blank", rel: "noreferrer" }, details.homepage)],
       ], true),
-      h("details", { class: "plain" }, h("summary", {}, "What it may do"),
+      h("details", { class: "plain" }, h("summary", {}, "Permissions and operations"),
         list([
           ...details.operations.map((operation) => point([operation.permission, operation.new && [" ", h("span", { class: "badge accent" }, "Not approved")]], quoted(operation.summary))),
-          ...details.host.map((capability) => point(`Use the RustHost service ${capability}`)),
+          ...details.host.map((capability) => point(`Use RustHost service ${capability}`)),
         ])),
-      (details.dependencies.length > 0 || details.dependents.length > 0) && h("details", { class: "plain" }, h("summary", {}, "Plugins it works with"),
+      (details.dependencies.length > 0 || details.dependents.length > 0) && h("details", { class: "plain" }, h("summary", {}, "Dependencies"),
         list([
-          ...details.dependencies.map((need) => point(`Needs ${need.id} ${need.requirement}, ${need.required ? "required" : "optional"}`, `${need.state}. ${need.publisher ? `Publisher for calls ${need.publisher}. ` : ""}${quoted(need.reason)}`)),
-          ...details.dependents.map((other) => point(`Used by ${dependentName(other)}`, `${other.required ? "Required" : "Optional"}, ${other.enabled ? "on" : "off"}`)),
+          ...details.dependencies.map((need) => point(`${need.id} ${need.requirement} (${need.required ? "required" : "optional"})`, `${need.state}. ${need.publisher ? `Required publisher: ${need.publisher}. ` : ""}${quoted(need.reason)}`)),
+          ...details.dependents.map((other) => point(`Used by ${dependentName(other)}`, `${other.required ? "Required" : "Optional"}, ${other.enabled ? "enabled" : "disabled"}`)),
         ])),
       others.length > 0 && h("details", { class: "plain" }, h("summary", {}, "Install another version"),
-        h("p", { class: "quiet" }, "An older version may lack fixes, and may not read the state that a newer one wrote."),
+        h("p", { class: "quiet" }, "Older versions may lack fixes or be unable to read the plugin’s current state."),
         h("div", { class: "with-unit field" }, pick, button("Download and review", () => get(pick.value), null, `another version of ${plugin.name}`))),
     ].flat();
   }
@@ -246,20 +246,20 @@ class Row {
     box.dataset.key = "monitor";
     const values = h("div", {});
     replace(target,
-      h("label", { class: "switch" }, box, "Watch this plugin"),
-      h("p", { class: "quiet" }, "Off unless you switch it on. The last five minutes stay in the memory of this server and are sent nowhere."),
+      h("label", { class: "switch" }, box, "Monitor this plugin"),
+      h("p", { class: "quiet" }, "Monitoring is off by default. RustHost keeps the last five minutes of readings in memory on this server."),
       values,
-      h("div", { class: "buttons" }, button("Write a report", () => this.report(), null, this.view.name)));
+      h("div", { class: "buttons" }, button("Create report", () => this.report(), null, this.view.name)));
     if (!this.view.monitored) return;
     const show = async () => {
       try {
         const usage = await run("usage", this.id);
-        const cpu = (value) => (value === null ? "not known" : `${value.toFixed(0)}%`);
-        const memory = (value) => (value === null ? "not known" : bytes(value));
+        const cpu = (value) => (value === null ? "unavailable" : `${value.toFixed(0)}%`);
+        const memory = (value) => (value === null ? "unavailable" : bytes(value));
         draw(values, usage, () => facts([
-          ["CPU", `${cpu(usage.current.cpu)} now, ${cpu(usage.peak.cpu)} at most`, h("span", { class: "quiet" }, "100% is one core. All processes of the plugin together")],
-          ["Memory", `${memory(usage.current.memory)} now, ${memory(usage.peak.memory)} at most`],
-          ["Measured for", usage.seconds ? duration(usage.seconds) : "No values yet"],
+          ["CPU", `${cpu(usage.current.cpu)} now, ${cpu(usage.peak.cpu)} peak`, h("span", { class: "quiet" }, "Includes all plugin processes. 100% equals one CPU core.")],
+          ["Memory", `${memory(usage.current.memory)} now, ${memory(usage.peak.memory)} peak`],
+          ["Measured for", usage.seconds ? duration(usage.seconds) : "No readings yet"],
         ], true));
         return true;
       } catch (error) {
@@ -277,14 +277,14 @@ class Row {
   }
 
   async report() {
-    const text = await this.watching.only(() => this.watching.run("Writing the report", "report", this.id));
+    const text = await this.watching.only(() => this.watching.run("Creating report", "report", this.id));
     if (typeof text !== "string") return;
     const field = h("textarea", { id: "report", rows: 16, value: text, spellcheck: "false" });
     const result = h("p", { class: "quiet", role: "status" });
     const issues = this.details?.issues && issueLink(this.details.issues);
-    const link = issues && h("a", { target: "_blank", rel: "noreferrer", href: issues, onclick: () => { link.href = prefilled(issues, this.id, field.value); } }, "Open a prefilled issue at the publisher");
+    const link = issues && h("a", { target: "_blank", rel: "noreferrer", href: issues, onclick: () => { link.href = prefilled(issues, this.id, field.value); } }, "Open issue on publisher’s site");
     await openDialog("Resource report", [
-      h("p", {}, "It names no address, path, account or content. Read and change it as you like. RustHost sends it nowhere."),
+      h("p", {}, "This report omits addresses, paths, accounts and content. Review or edit it before sharing."),
       h("label", { for: "report" }, "Report"), field,
       h("div", { class: "buttons" },
         button("Copy", async () => {
@@ -293,16 +293,16 @@ class Row {
             result.textContent = "Copied.";
           } catch {
             field.select();
-            result.textContent = "Copy the selected text with your keyboard.";
+            result.textContent = "Use your keyboard to copy the selected text.";
           }
         }),
-        button("Save as a file", () => {
+        button("Save to file", () => {
           const url = URL.createObjectURL(new Blob([field.value], { type: "text/plain" }));
           h("a", { href: url, download: `${this.id}-report.txt` }).click();
           setTimeout(() => URL.revokeObjectURL(url), 10000);
         })),
       result,
-      link && h("p", {}, link, h("span", { class: "sub" }, "It opens a page of another site with this text. You decide there whether to submit it.")),
+      link && h("p", {}, link, h("span", { class: "sub" }, "Opening this link sends the report text to the publisher’s site. You decide there whether to submit the issue.")),
     ].filter(Boolean), [{ text: "Close", value: null }]);
   }
 }
@@ -313,7 +313,7 @@ function report({ state: label, message, data }) {
   return [
     h("p", {}, label, message && `: ${quoted(message)}`),
     ...fields.slice(0, MAX_REPORTED).map(([name, value]) => h("p", { class: "quiet" }, `${quoted(name)}: ${quoted(typeof value === "string" ? value : JSON.stringify(value))}`)),
-    fields.length > MAX_REPORTED && h("p", { class: "quiet" }, "And more, with ", h("code", {}, "rusthost-engine plugin show"), "."),
+    fields.length > MAX_REPORTED && h("p", { class: "quiet" }, "See more with ", h("code", {}, "rusthost-engine plugin show"), "."),
   ].filter(Boolean);
 }
 
@@ -356,7 +356,7 @@ function drawInstalled(reading) {
   const { plugins, found, kept } = reading.value;
   if (!plugins.length) {
     rows.clear();
-    draw(target, "none", () => h("p", { class: "quiet" }, "No plugins are installed. Your site works without them. They add things such as Tor hosting or image processing."));
+    draw(target, "none", () => h("p", { class: "quiet" }, "No plugins installed. Static hosting works without plugins. Some applications require them."));
   } else {
     const ids = plugins.map((plugin) => plugin.id);
     for (const id of rows.keys()) if (!ids.includes(id)) rows.delete(id);
@@ -373,11 +373,11 @@ function drawInstalled(reading) {
     found.length > 0 && [h("h3", {}, "Found in the plugins folder"), h("div", { class: "panel" }, found.map((file) => simpleRow(
       file.id ? `${file.id} ${file.version}` : file.name, file.problem ?? `${file.name}, ${isThere(file) ? "this version is installed" : "not installed"}`,
       file.id && !isThere(file) && button("Review offline", () => install(activity, "prepare-found", { name: file.name }), null, file.id))))],
-    kept.length > 0 && [h("h3", {}, "Data of removed plugins"), h("div", { class: "panel" }, kept.map((id) => simpleRow(
-      id, "Settings, secrets or state are kept for a later installation",
+    kept.length > 0 && [h("h3", {}, "Saved plugin data"), h("div", { class: "panel" }, kept.map((id) => simpleRow(
+      id, "Saved settings, secrets and state can be reused on reinstall.",
       button("Delete data", () => activity.only(async () => {
-        if (!(await confirm(`Delete the data of ${id}?`, "Its settings, secrets and state are deleted. This cannot be undone.", "Delete data", "danger"))) return;
-        if ((await activity.run("Deleting data", "delete-data", id)) !== undefined) activity.show("good", `The data of ${id} was deleted.`);
+        if (!(await confirm(`Delete all data for ${id}?`, "This permanently deletes the plugin’s settings, secrets and state, including any saved identities. You can’t undo this.", "Delete data", "danger"))) return;
+        if ((await activity.run("Deleting data", "delete-data", id)) !== undefined) activity.show("good", `Permanently deleted the data for ${id}.`);
         changed();
       }), "danger", id))))],
   ].flat());
@@ -396,11 +396,11 @@ function drawAvailable() {
   const checks = sources.sources.map((source) => source.checked).filter(Boolean);
   const problems = sources.sources.filter((source) => source.checked && source.problem);
   byId("last-check").textContent = checks.length
-    ? `Last check: ${date(Math.min(...checks))}. The list below is from then.`
-    : "Never checked. Check for plugin updates to download the catalogues.";
+    ? `Oldest catalogue check: ${date(Math.min(...checks))}.`
+    : "No catalogues checked yet.";
   draw(byId("available"), [available, problems], () => {
     if (!available.length) {
-      return h("p", { class: "quiet" }, "No list of plugins has been downloaded yet. Check for plugin updates to get one, or install a file below.");
+      return h("p", { class: "quiet" }, "No plugins listed. Check for updates to refresh the catalogues or install a file below.");
     }
     const names = available.map((offer) => offer.id);
     return available.map((offer) => {
@@ -411,14 +411,14 @@ function drawAvailable() {
         h("div", { class: "row-main" },
           h("p", {}, offer.name, " ", isTwice && h("span", { class: "badge" }, `from ${offer.source}`)),
           h("p", { class: "sub" }, quoted(offer.summary)),
-          h("p", { class: "sub" }, [offer.id, offer.version ?? "no version for this computer", offer.size !== null && bytes(offer.size), offer.target, `source: ${offer.source}`, offer.trust].filter(Boolean).join(", ")),
+          h("p", { class: "sub" }, [offer.id, offer.version ?? "no compatible version", offer.size !== null && bytes(offer.size), offer.target, `source: ${offer.source}`, `catalogue: ${offer.trust}`].filter(Boolean).join(", ")),
           h("details", { class: "plain quiet" }, h("summary", { "data-key": `${offer.id} ${offer.source}` }, "Details", h("span", { class: "visually-hidden" }, ` of ${offer.name}`)),
-            offer.version && h("p", { class: "notes" }, h("strong", {}, `What's new in ${offer.version}`), "\n", offer.notes || "The publisher wrote no release notes."),
-            h("p", {}, "Signed with ", h("code", {}, offer.publisher)))),
+            offer.version && h("p", { class: "notes" }, h("strong", {}, `What's new in ${offer.version}`), "\n", offer.notes || "No release notes provided."),
+            h("p", {}, "Publisher key ", h("code", {}, offer.publisher)))),
         h("div", { class: "row-side" },
           offer.installed && h("span", { class: "quiet" }, isCurrent ? "Installed" : `Installed: ${offer.installed}`),
           offer.version && !isCurrent && button("Download and review", get, null, `${offer.name} from ${offer.source}`),
-          !offer.version && state("", "Not for this computer"))));
+          !offer.version && state("", "Incompatible"))));
     });
   });
 }
@@ -429,7 +429,7 @@ async function checkUpdates() {
     const failed = checks.filter((check) => check.error);
     if (failed.length) {
       activity.show("warning", list([
-        failed.length === checks.length ? point("No source answered as expected. Earlier lists stay in use where their key is still trusted.") : null,
+        failed.length === checks.length ? point("Couldn’t refresh any sources. RustHost keeps using cached catalogues while their keys remain trusted.") : null,
         failed.length < checks.length ? point(`${count(checks.length - failed.length, "source was", "sources were")} checked. Nothing was installed.`) : null,
         ...failed.map((check) => point(`${check.source}: ${sentence(check.error.message)}`)),
       ].filter(Boolean)));
@@ -444,13 +444,13 @@ async function checkUpdates() {
 
 async function installFiles(files) {
   if (files.length > 4 || files.some((file) => !file.name.toLowerCase().endsWith(".rhp"))) {
-    activity.show("error", "Choose up to four .rhp files together. For larger sets, use plugin install on the command line.");
+    activity.show("error", "Choose up to four .rhp files at a time. For more, run rusthost-engine plugin install on the command line.");
     return;
   }
   const ids = [];
   try {
     for (const file of files) {
-      const title = files.length === 1 ? "Receiving the file" : `Receiving file ${ids.length + 1} of ${files.length}`;
+      const title = files.length === 1 ? "Uploading plugin" : `Uploading file ${ids.length + 1} of ${files.length}`;
       activity.progress(title, { fraction: 0 });
       ids.push(await upload(file, (fraction) => activity.progress(title, { fraction })));
     }
@@ -505,33 +505,33 @@ function drawSources() {
 function sourceRow(source, key, act) {
   const isOfficial = source.name === "official";
   const remove = async () => {
-    if (await confirm(`Remove the source ${source.name}?`, "Plugins installed from it stay and keep working, but get no more updates from it.", "Remove source", "danger")) await act("Removing the source", "remove-source", source.name, "The source was removed.")();
+    if (await confirm(`Remove source ${source.name}?`, "Installed plugins stay on this server. RustHost will stop checking this source for updates.", "Remove source", "danger")) await act("Removing the source", "remove-source", source.name, "The source was removed.")();
   };
   const revoke = async () => {
-    if (await confirm("Never trust this key again?", ["Nothing signed with it is accepted any more, from any source. Installed plugins keep running. This cannot be undone here.", h("code", {}, key)], "Revoke key", "danger")) await act("Revoking the key", "revoke-key", source.key, "The key was revoked.")();
+    if (await confirm("Revoke this signing key?", ["RustHost will reject new installations and updates signed with this key from any source. Installed plugins keep running. You can’t undo this here.", h("code", {}, key)], "Revoke key", "danger")) await act("Revoking the key", "revoke-key", source.key, "The key was revoked.")();
   };
   const exchange = async () => {
     const input = h("input", { id: "new-key", value: source.replacement ?? "", autocomplete: "off", spellcheck: "false" });
-    const answer = await openDialog(`Change the key of ${source.name}?`, [
-      h("p", {}, "Do this only if the publisher announced the new key in a way you trust. Compare all characters."),
-      h("p", {}, "Key in use:"), h("code", {}, key),
+    const answer = await openDialog(`Change the key for ${source.name}?`, [
+      h("p", {}, "Verify the change directly with the publisher. Compare the entire new key before trusting it for this source and local packages."),
+      h("p", {}, "Current public key"), h("code", {}, key),
       h("div", { class: "field wide" }, h("label", { for: "new-key" }, "New public key"), input),
     ], [{ text: "Cancel", value: null }, { text: "Trust the new key", kind: "danger", value: () => input.value.trim(), ready: () => ![source.key, ""].includes(input.value.trim()) }]);
-    if (answer) await act("Changing the key", "change-source-key", { name: source.name, old: source.key, key: answer }, "The new key is in use.")();
+    if (answer) await act("Changing the key", "change-source-key", { name: source.name, old: source.key, key: answer }, "New key trusted.")();
   };
   return h("div", { class: "row" },
     h("div", { class: "row-head flat" },
       h("div", { class: "row-main" },
         h("p", {}, source.name, " ", isOfficial && h("span", { class: "badge" }, "The RustHost project")),
         h("p", { class: "sub" }, source.url),
-        h("p", { class: "sub" }, "Key: ", key ? h("code", {}, key) : "none in this version of RustHost"),
+        h("p", { class: "sub" }, "Key: ", key ? h("code", {}, key) : "unavailable in this build"),
         h("p", { class: "sub" }, source.checked ? `Last checked ${date(source.checked)}, ${count(source.plugins, "plugin", "plugins")}` : "Never checked")),
       h("div", { class: "row-side" },
         (source.key && (!isOfficial || source.replacement)) && button("Change key", exchange, null, source.name),
         source.key && button("Revoke key", revoke, "danger", source.name),
         !isOfficial && button("Remove", remove, "danger", source.name))),
     source.problem && (source.checked || !source.key) && notice("warning", sentence(source.problem)),
-    source.replacement && notice("warning", "This version of RustHost knows a newer key for this source. It counts only after you confirm the change."));
+    source.replacement && notice("warning", "A new signing key is available. RustHost will use it for this source only after your confirmation."));
 }
 
 function addSource() {
@@ -539,12 +539,12 @@ function addSource() {
     const field = h("input", { id, required, autocomplete: "off", spellcheck: "false", "aria-describedby": `${id}-help` });
     return [field, h("div", { class: kind }, h("label", { for: id }, label), field, h("p", { class: "quiet", id: `${id}-help` }, help))];
   };
-  const [location, locationField] = input("source-location", "Address", "owner/repo on GitHub, or the https:// address of a catalogue.json.");
-  const [key, keyField] = input("source-key", "Public key of the publisher", "Get it from the publisher directly and compare all characters.", true, "field key");
-  const [name, nameField] = input("source-name", "Name", "Optional. The address is used if it is empty.", false);
+  const [location, locationField] = input("source-location", "Source address", "Enter a GitHub repository (owner/repo) or an HTTPS address for catalogue.json.");
+  const [key, keyField] = input("source-key", "Publisher’s public key", "Verify the full key directly with the publisher. The short key ID alone isn’t enough.", true, "field key");
+  const [name, nameField] = input("source-name", "Source name", "Optional. Leave blank to use the address.", false);
   const add = async () => {
     const isSure = await confirm("Trust this source?", [
-      "Plugins are programs that run on this server. RustHost will accept everything from this address that is signed with this key.",
+      "Plugins run with the same privileges as RustHost. Trusting this key lets RustHost verify this source’s catalogue and packages, including local files. Installation still requires approval.",
       h("p", {}, "Address: ", h("code", {}, location.value.trim())),
       h("p", {}, "Key: ", h("code", {}, key.value.trim())),
     ], "Trust and add");
@@ -555,7 +555,7 @@ function addSource() {
     form.open = false;
     form.querySelector("summary").focus({ preventScroll: true });
     await refresh();
-    sourcesActivity.show("good", "The source was added. Check for plugin updates to see what it offers.");
+    sourcesActivity.show("good", "Source added. Check for plugin updates to load its catalogue.");
   };
   const submit = (event) => {
     event.preventDefault();

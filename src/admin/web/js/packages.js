@@ -1,12 +1,12 @@
 // Application packages: installing, replacing, checking and building them, and
 // removing an application or its data.
 
-import { Activity, ask, button, buttons, byId, bytes, changed, count, download, draw, duration, facts, h, notice, openDialog, quoted, run, upload } from "./core.js";
+import { Activity, ask, button, buttons, byId, bytes, changed, count, download, draw, facts, h, notice, openDialog, quoted, run, upload } from "./core.js";
 import { askForKey, proceed } from "./install.js";
 
 const activity = new Activity(byId("packages-activity"));
 
-export const runtime = (app) => app.has_handler ? "WebAssembly component, in a sandbox" : "Static files from public/";
+export const runtime = (app) => app.has_handler ? "Sandboxed Wasm" : "Static files from public/";
 
 const list = (items) => h("ul", { class: "items" }, items.map(([text, sub]) => h("li", {}, text, sub && h("span", { class: "sub" }, sub))));
 const section = (title, items) => items.length > 0 && [h("h4", {}, title), list(items.map((item) => [item].flat()))];
@@ -15,10 +15,20 @@ const section = (title, items) => items.length > 0 && [h("h4", {}, title), list(
 // the site folder. `approved` is what was approved last.
 
 const WORDS = {
-  install: ["Install", "Allow and install", "The application is installed and runs."],
-  update: ["Update", "Allow and update", "The application is updated and runs."],
-  downgrade: ["Downgrade", "Downgrade", "The older version is installed and runs."],
+  install: ["Install", "Approve and install", "Application installed and running."],
+  update: ["Update", "Approve and update", "Application updated and running."],
+  downgrade: ["Downgrade", "Downgrade", "Downgrade complete. The older version is running."],
 };
+
+// Keep the exact interval from the manifest. Elapsed time rounds to whole units.
+function schedule(ms) {
+  if (!ms) return "On request";
+  for (const [size, unit] of [[3_600_000, "hour"], [60_000, "minute"], [1_000, "second"]]) {
+    if (ms === size) return `Every ${unit}`;
+    if (ms % size === 0) return `Every ${(ms / size).toLocaleString()} ${unit}s`;
+  }
+  return `Every ${ms.toLocaleString()} ms`;
+}
 
 const discard = (plan) => run("discard-app", { plan }).catch(() => {});
 
@@ -31,12 +41,12 @@ function pluginDetails(plugin) {
     plugin.trust ?? "publisher unknown",
   ].filter(Boolean).join(", ");
   const advice = plugin.installed && !plugin.enabled
-    ? "Enable it under Plugins, then check the application again"
-    : "You can install a compatible .rhp and its dependencies under Plugins, then check the application again";
+    ? "Enable the plugin under Plugins, then review the application again"
+    : "Install a compatible .rhp file and its dependencies under Plugins, then review the application again";
   return [
     quoted(plugin.reason),
-    ...plugin.operations.map(([operation, permission]) => permission ? `${permission} [${operation}]` : operation),
-    plugin.publisher && `Publisher requested: ${plugin.publisher}`,
+    plugin.operations.map(([operation, permission]) => permission ? `${permission} [${operation}]` : operation).join(", "),
+    plugin.publisher && `Required publisher: ${plugin.publisher}`,
     plugin.installed && `Installed: ${installed}`,
     plugin.problem,
     plugin.problem && advice,
@@ -52,8 +62,8 @@ function downloads(plugins) {
       offers.map((offer) => h("option", {}, `${offer.version} from ${offer.source} (${bytes(offer.size)})`)));
     const selected = () => offers[select.selectedIndex - 1];
     selections.push(() => selected() && { id, version: selected().version, source: selected().source });
-    return h("div", { class: "field wide" }, h("label", {}, `Get ${id}`, select),
-      offers.map((offer) => h("p", { class: "quiet" }, `Publisher for ${offer.source} `, h("code", {}, offer.publisher))));
+    return h("div", { class: "field wide" }, h("label", {}, `Download ${id}`, select),
+      offers.map((offer) => h("p", { class: "quiet" }, `Signing key for ${offer.source} `, h("code", {}, offer.publisher))));
   });
   const wanted = () => selections.map((choice) => choice()).filter(Boolean);
   const any = () => selections.some((choice) => choice());
@@ -61,7 +71,7 @@ function downloads(plugins) {
     any,
     fields: fields.length > 0 && [
       h("h4", {}, "Available from trusted sources"),
-      h("p", {}, "Choose a download to review it separately. RustHost checks the operations again after installation."),
+      h("p", {}, "Select a plugin to review its permissions separately. After installation, RustHost checks which operations are available."),
       ...fields,
     ],
     actions: fields.length ? [{ text: "Download and review", ready: any, value: () => ({ wanted: wanted() }) }] : [],
@@ -76,43 +86,43 @@ export async function review(shown, { plan, permissions, publisher }, approved, 
   // What was not allowed before stays off until somebody allows it.
   const before = !item && approved?.id === plan.id ? new Set([...approved.capabilities, ...approved.plugins]) : null;
   const choice = (name, { required, declined, problem }, text, sub) => {
-    if (required) return h("li", {}, text, h("span", { class: "sub" }, sub));
+    if (required) return h("li", {}, text, h("span", { class: "sub" }, `Required. ${sub}`));
     const checked = choices.get(name) ?? (item ? !declined : before?.has(name) ?? true);
     const box = h("input", { type: "checkbox", checked: !problem && checked, disabled: Boolean(problem) });
     boxes.set(name, box);
-    return h("li", {}, h("label", { class: "check" }, box, h("span", {}, text, h("span", { class: "sub" }, `Optional. ${sub}${item && declined ? ". Off for the installed version" : ""}.`))));
+    return h("li", {}, h("label", { class: "check" }, box, h("span", {}, text, h("span", { class: "sub" }, `Optional. ${sub}${item && declined ? ". Not granted to the installed version" : ""}.`))));
   };
   const isBlocked = plan.problems.length > 0;
-  const [verb, action, done] = item ? WORDS[item.kind] : ["", "Allow and start", "The application runs."];
+  const [verb, action, done] = item ? WORDS[item.kind] : ["", "Approve and start", "Application running."];
   const isDowngrade = item?.kind === "downgrade";
   const risk = isDowngrade && h("input", { type: "checkbox" });
-  const answer = await openDialog(`${verb} ${plan.name} ${item?.from ? "to " : ""}${plan.version}`.trim(), [
+  const answer = await openDialog(`${verb || "Review"} ${plan.name}${item?.from ? "" : ` ${plan.version}`}`, [
     ...plan.problems.map((problem) => notice("error", problem)),
     ...(item?.warnings ?? []).map((warning) => notice("warning", warning)),
-    item?.from && h("p", {}, h("strong", {}, `From ${item.from} to ${plan.version}`)),
+    item?.from && h("p", {}, h("strong", {}, `Version ${item.from} → ${plan.version}`)),
     plan.description && h("p", {}, quoted(plan.description)),
-    h("p", { class: "quiet" }, `${plan.id}. ${plan.license ? `License: ${plan.license}. ` : ""}`,
-      item ? `${bytes(item.size)} on disk. ${item.trust}.` : plan.installed ? (publisher ? "Installed from a signed package." : "Installed from an unsigned package.") : "It is unpacked in the site folder, and nobody signed it."),
-    publisher && h("p", { class: "quiet" }, "Signed with ", h("code", {}, publisher)),
+    h("p", { class: "quiet" }, `ID: ${plan.id}. ${plan.license ? `License: ${plan.license}. ` : ""}`,
+      item ? `${bytes(item.size)} on disk. ${item.trust}.` : plan.installed ? (publisher ? "Installed from a signed package." : "Installed from an unsigned package.") : "Unpacked in the site folder. No package signature to verify."),
+    publisher && h("p", { class: "quiet" }, "Signing key ", h("code", {}, publisher)),
     digest && h("p", { class: "quiet" }, "Package digest ", h("code", {}, digest)),
 
     facts([
       ["Runtime", runtime(plan)],
-      ["Database", `Schema ${plan.schema}`, item && h("span", { class: "quiet" }, `${count(item.migrations, "migration", "migrations")} to apply`)],
-      ["Private data", plan.keeps_data ? "Reuse existing data, settings and stored files." : "Start with new application data."],
+      ["Database", plan.schema ? `Schema ${plan.schema}` : "No migrations", item && plan.schema > 0 && h("span", { class: "quiet" }, item.migrations ? `${count(item.migrations, "migration", "migrations")} to apply` : "No migrations to apply")],
+      ["Private data", plan.keeps_data ? "Keep the existing database, files, settings and secrets." : "No data from an earlier installation."],
     ], true),
     section("New or changed requirements", item?.added ?? []),
     section("Requirements removed or replaced", item?.removed ?? []),
-    section("Files that you added or changed. They move to runtime/app/removed", item?.edited ?? []),
-    plan.capabilities.length > 0 && h("h4", {}, "What it may do"),
+    section("Added or edited files to move to runtime/app/removed", item?.edited ?? []),
+    plan.capabilities.length > 0 && h("h4", {}, "Permissions"),
     h("ul", { class: "items" }, plan.capabilities.map((need, index) => choice(need.capability, need, `${permissions[index]} [${need.capability}]`, quoted(need.reason)))),
-    plan.plugins.length > 0 && h("h4", {}, "Plugins it uses"),
+    plan.plugins.length > 0 && h("h4", {}, "Plugin dependencies"),
     h("ul", { class: "items" }, plan.plugins.map((plugin) => choice(plugin.id, plugin, `${plugin.id} ${plugin.needs}`, pluginDetails(plugin)))),
     offers.fields,
-    section("Addresses it answers", plan.routes.map((route) => [`${route.methods.join(", ")} ${route.path}`, route.cross_origin && "Pages of other sites may send requests for a visitor here"])),
-    section("Work in the background", plan.tasks.map((task) => [task.name, task.every ? `Every ${duration(task.every / 1000)}` : "When the application asks for it"])),
-    !plan.has_handler && !plan.capabilities.length && !plan.plugins.length && h("p", {}, "It has only files and asks for nothing."),
-    risk && [h("h4", {}, "Please confirm"), h("label", { class: "check" }, risk, h("span", {}, `I want the older version ${plan.version}. What ${item.from} stored may not make sense to it.`))],
+    section("Routes", plan.routes.map((route) => [`${route.methods.join(", ")} ${route.path}`, route.cross_origin && "Other websites may send requests here on a visitor’s behalf"])),
+    section("Background tasks", plan.tasks.map((task) => [task.name, schedule(task.every)])),
+    !plan.has_handler && !plan.capabilities.length && !plan.plugins.length && h("p", {}, "Static files only. No extra permissions required."),
+    risk && [h("h4", {}, "Confirm downgrade"), h("label", { class: "check" }, risk, h("span", {}, `I accept that version ${plan.version} may misread or damage data saved by ${item.from}.`))],
   ].flat(Infinity).filter(Boolean), [
     { text: "Not now", value: null },
     ...offers.actions,
@@ -142,25 +152,25 @@ export async function review(shown, { plan, permissions, publisher }, approved, 
     // A new application can still get the settings that it lacks. A package in
     // the site folder waits there anyway.
     if (item && isBlocked && item.kind === "install") {
-      shown.show("warning", "It waits for you. Solve what the review says, such as missing settings above, and review it again.");
+      shown.show("warning", "Installation is on hold. Resolve the issues listed in the review, then select Review package.");
     } else if (item && !plan.waits) {
       await discard(plan.plan);
     }
     changed();
     return;
   }
-  const result = await shown.run(verb ? `${verb} ${plan.name}` : "Activating the application", "approve-app", { plan: plan.plan, without: answer });
+  const result = await shown.run(verb ? `${verb} ${plan.name}` : "Starting the application", "approve-app", { plan: plan.plan, without: answer });
   if (result !== undefined) shown.show("good", result ? [done, ...aside(result)] : done);
   changed();
 }
 
-const aside = ({ folder, files }) => [` These files of yours are now in ${folder}: ${files.join(", ")}`];
+const aside = ({ folder, files }) => [` RustHost moved these files to ${folder}: ${files.join(", ")}`];
 
 async function takePackage(file, kind) {
-  activity.progress("Receiving the file", { fraction: 0 });
+  activity.progress("Uploading package", { fraction: 0 });
   let data;
   try {
-    data = { upload: await upload(file, (fraction) => activity.progress("Receiving the file", { fraction }), "/api/uploads/app"), kind };
+    data = { upload: await upload(file, (fraction) => activity.progress("Uploading package", { fraction }), "/api/uploads/app"), kind };
   } catch (error) {
     activity.clear();
     if (error.code !== "signed-out") activity.show("error", error.message);
@@ -199,7 +209,7 @@ const reviewWaiting = () => activity.only(async () => {
 
 const discardWaiting = () => activity.only(async () => {
   if ((await activity.run("Discarding the package", "cancel-app", { publish_files: false })) !== undefined) {
-    activity.show("good", "Discarded. A package file in the site folder stays there.");
+    activity.show("good", "Review discarded. Any .rha file in the site folder remains there and may appear again after a restart.");
   }
   changed();
 });
@@ -216,7 +226,7 @@ async function withPassword(title, content, text, action, needed) {
       ...content,
       typed && h("div", { class: "field" }, h("label", { for: "confirm-id" }, "Type ", h("code", {}, needed), " to confirm"), typed),
       h("div", { class: "field" }, h("label", { for: "confirm-password" }, "Administrator password"), input,
-        h("p", { class: "quiet", id: "confirm-help" }, "Needed every time, although you are signed in.")),
+        h("p", { class: "quiet", id: "confirm-help" }, "Re-enter your RustHost password for each confirmation.")),
     ].filter(Boolean), [
       { text: "Cancel", value: null },
       { text, kind: "danger", value: () => input.value, ready: () => input.value !== "" && (!typed || typed.value.trim() === needed) },
@@ -234,9 +244,9 @@ async function withPassword(title, content, text, action, needed) {
 
 const remove = (app) => activity.only(async () => {
   const confirmed = await withPassword(`Remove ${app.id}?`, [
-    h("p", {}, "The application stops, and its code leaves the site folder. Visitors see the placeholder page."),
-    h("p", {}, "Its database, stored files, settings and secrets are kept. You can install it again or delete them later."),
-  ], "Remove the application", { action: "remove-app", app: app.id });
+    h("p", {}, "RustHost stops the application and replaces it with the starter page."),
+    h("p", {}, "The database, files, settings and secrets stay on this server. Reinstall to reuse them or delete the data separately."),
+  ], "Remove", { action: "remove-app", app: app.id });
   if (!confirmed) return;
   const result = await activity.run(`Removing ${app.id}`, "remove-app", { id: app.id, approval: confirmed.approval });
   if (result !== undefined) activity.show("good", [`${app.id} was removed. Its data was kept.`, ...(result ? aside(result) : [])]);
@@ -244,13 +254,13 @@ const remove = (app) => activity.only(async () => {
 });
 
 const deleteData = (kept) => activity.only(async () => {
-  const confirmed = await withPassword(`Delete all data of ${kept.id}?`, [
-    notice("error", "This cannot be undone, and RustHost keeps no copy."),
+  const confirmed = await withPassword(`Delete all data for ${kept.id}?`, [
+    notice("error", "This permanently deletes the data below. RustHost keeps no copy and can’t undo this."),
     list(contents(kept).map((text) => [text])),
-  ], "Delete for good", { action: "delete-app-data", app: kept.id }, kept.id);
+  ], "Delete permanently", { action: "delete-app-data", app: kept.id }, kept.id);
   if (!confirmed) return;
-  if ((await activity.run(`Deleting the data of ${kept.id}`, "delete-app-data", { id: kept.id, ...confirmed })) !== undefined) {
-    activity.show("good", `The data of ${kept.id} was deleted.`);
+  if ((await activity.run(`Deleting data for ${kept.id}`, "delete-app-data", { id: kept.id, ...confirmed })) !== undefined) {
+    activity.show("good", `Permanently deleted the data for ${kept.id}.`);
   }
   keptFor = undefined;
   changed();
@@ -259,8 +269,8 @@ const deleteData = (kept) => activity.only(async () => {
 const contents = (kept) => [
   `Database: ${bytes(kept.database)}`,
   `Stored files: ${count(kept.files, "file", "files")}, ${bytes(kept.file_bytes)}`,
-  kept.has_settings && "Its settings",
-  kept.has_secrets && "Its secrets",
+  kept.has_settings && "Settings",
+  kept.has_secrets && "Secrets",
 ].filter(Boolean);
 
 // What can be done now depends on the site.
@@ -285,12 +295,12 @@ function skip(view, value) {
 
 function dropZone(view) {
   if (skipped) return h("div", { class: "inner" },
-    h("p", {}, "You can use the site folder for static files. You can install an application here while it is empty."),
+    h("p", {}, "You can install a package here while the site folder is empty."),
     button("Install application", () => skip(view, false)));
   const zone = h("div", { class: "drop" },
-    h("p", {}, "Drop an ", h("code", {}, ".rha"), " file here, or"),
+    h("p", {}, "Drop one ", h("code", {}, ".rha"), " file here"),
     buttons(button("Choose file", chooseFor("install"), null, "application package"), button("Skip for now", () => skip(view, true))),
-    h("p", { class: "quiet" }, "Nothing starts before you have seen what the application may do. The site stays as it is until then."));
+    h("p", { class: "quiet" }, "Review permissions before installing. Your site stays unchanged until you approve."));
   const over = (isOver) => (event) => {
     event.preventDefault();
     zone.classList.toggle("over", isOver);
@@ -311,25 +321,25 @@ function dropZone(view) {
 
 function drawActions(view) {
   draw(byId("packages-body"), view && [view.state, view.app?.id, view.app?.version, view.packages, view.problem, skipped], () => {
-    if (!view) return h("p", { class: "quiet" }, "Not known yet.");
+    if (!view) return h("p", { class: "quiet" }, "Waiting for status…");
     if (view.state === "empty") return view.problem ? [notice("error", view.problem), dropZone(view)] : dropZone(view);
     if (view.state === "awaiting-approval") {
       return h("div", { class: "panel" }, h("div", { class: "inner" },
-        h("p", {}, "A package is ready to be installed."),
-        buttons(button("Review it", reviewWaiting, "primary"), button("Discard", discardWaiting, null, "application package"))));
+        h("p", {}, "A package is waiting for review. Uploaded packages expire after 10 minutes."),
+        buttons(button("Review package", reviewWaiting, "primary"), button("Discard", discardWaiting, null, "application package"))));
     }
     if (view.app) {
       return h("div", { class: "panel" }, h("div", { class: "inner" },
-        h("p", {}, `${view.app.id} ${view.app.version} is installed. Another version comes from an `, h("code", {}, ".rha"), " file of the same application."),
+        h("p", {}, `${view.app.id} ${view.app.version} is installed. To change versions, choose an `, h("code", {}, ".rha"), " file for this application."),
         buttons(
           button("Update", chooseFor("update"), null, "application"),
           button("Downgrade", chooseFor("downgrade"), null, "application"),
           button("Remove", () => remove(view.app), "danger", "application"))));
     }
     return h("div", { class: "panel" }, h("p", { class: "quiet" }, view.state === "static"
-      ? "The site folder has files. A package is installed only into an empty one, so nothing of yours is ever replaced. Move your files away first."
-      : "Approve the application above, or return to static files."),
-      view.packages.length > 0 && h("div", { class: "inner" }, notice("warning", `These package files are in the site folder, and are neither installed nor served: ${view.packages.join(", ")}.`)));
+      ? "Installation requires an empty site folder. Move your site files elsewhere first."
+      : "Approve the application above or return to static hosting."),
+      view.packages.length > 0 && h("div", { class: "inner" }, notice("warning", `RustHost hasn’t installed these packages and won’t serve them from the site folder: ${view.packages.join(", ")}.`)));
   });
 }
 
@@ -348,9 +358,9 @@ async function drawKept(view, isForced) {
     return;
   }
   draw(byId("kept-data"), kept, () => kept.length > 0 && [
-    h("h3", {}, "Data of removed applications"),
+    h("h3", {}, "Saved application data"),
     h("div", { class: "panel flat" }, kept.map((data) => h("div", { class: "row" }, h("div", { class: "row-head" },
-      h("div", { class: "row-main" }, h("p", {}, data.id, data.version && h("span", { class: "quiet" }, ` last used by ${data.version}`)), h("span", { class: "sub" }, contents(data).join(", "))),
+      h("div", { class: "row-main" }, h("p", {}, data.id, data.version && h("span", { class: "quiet" }, ` last used by version ${data.version}`)), h("span", { class: "sub" }, contents(data).join(", "))),
       h("div", { class: "row-side" }, button("Delete data", () => deleteData(data), "danger", data.id)))))),
   ]);
 }
@@ -369,9 +379,9 @@ function describe({ kind, permissions, ...found }) {
       ["Signature", found.signature],
       isApp && ["Runtime", runtime(found)],
       isApp && found.license && ["License", found.license],
-      isApp && ["May use", found.capabilities.length ? list(found.capabilities.map((need, index) => [`${permissions[index]} [${need.capability}]`, `${need.required ? "" : "Optional. "}${quoted(need.reason)}`])) : "Nothing beyond its own files"],
+      isApp && ["Permissions", found.capabilities.length ? list(found.capabilities.map((need, index) => [`${permissions[index]} [${need.capability}]`, `${need.required ? "Required. " : "Optional. "}${quoted(need.reason)}`])) : "No additional permissions"],
       isApp && found.plugins.length > 0 && ["Plugins", list(found.plugins.map((text) => [text]))],
-      isApp && found.routes.length > 0 && ["Answers", list(found.routes.map((text) => [text]))],
+      isApp && found.routes.length > 0 && ["Routes", list(found.routes.map((text) => [text]))],
       isApp && found.tasks.length > 0 && ["Background tasks", list(found.tasks.map((text) => [text]))],
       isApp && found.schema > 0 && ["Database", `Schema ${found.schema}, ${count(found.schema, "migration", "migrations")} in the package`],
     ], true),
@@ -388,19 +398,19 @@ const forget = () => draw(byId("build-result"), null, () => null);
 const check = (title, type, data) => buildActivity.only(async () => {
   forget();
   const found = await buildActivity.run(title, type, data);
-  if (found) showFound("The folder is valid. You can build it.", found);
+  if (found) showFound("Folder checked. Ready to build a package.", found);
 });
 
 const build = (name) => buildActivity.only(async () => {
   forget();
   const built = await buildActivity.run(`Building ${name}`, "build-app", name);
   if (!built) return;
-  showFound(`${built.name} is ready, ${bytes(built.bytes)}. It is kept here for ten minutes.`, built.package,
+  showFound(`${built.name} (${bytes(built.bytes)}) is ready to download for 10 minutes.`, built.package,
     button("Download", () => save(built), null, built.name));
 });
 
 async function save(built) {
-  const report = (fraction) => buildActivity.progress("Sending the file", { fraction });
+  const report = (fraction) => buildActivity.progress("Downloading package", { fraction });
   report(0);
   try {
     const link = h("a", { href: URL.createObjectURL(await download(built.file, built.bytes, report)), download: built.name });
@@ -416,11 +426,11 @@ async function save(built) {
 
 const inspectFile = () => choose((file) => buildActivity.only(async () => {
   forget();
-  buildActivity.progress("Receiving the file", { fraction: 0 });
+  buildActivity.progress("Uploading package", { fraction: 0 });
   try {
-    const id = await upload(file, (fraction) => buildActivity.progress("Receiving the file", { fraction }), "/api/uploads/app");
+    const id = await upload(file, (fraction) => buildActivity.progress("Uploading package", { fraction }), "/api/uploads/app");
     const found = await buildActivity.run("Checking the package", "inspect-upload", { upload: id });
-    if (found) showFound("The package is valid.", found);
+    if (found) showFound("Package checks passed. Checksums verify file integrity only. RustHost verifies signatures separately before installation.", found);
   } catch (error) {
     buildActivity.clear();
     if (error.code !== "signed-out") buildActivity.show("error", error.message);
@@ -440,16 +450,16 @@ async function drawFolders() {
   draw(target, folders, () => {
     if (!names.length) {
       return h("p", { class: "quiet" }, isAllowed
-        ? "The allowed folders have no application. One is a folder with an app.toml."
-        : ["To build here, allow the folder of your applications in settings.toml and restart: ", h("code", {}, "[packages] build_folders = [\"/path/to/apps\"]"), ". Without that, use ", h("code", {}, "rusthost-engine package build <folder>"), "."]);
+        ? "No applications found. Check that an allowed folder or a direct subfolder contains app.toml."
+        : ["In settings.toml under [packages], set ", h("code", {}, "build_folders = [\"/path/to/apps\"]"), " and restart RustHost. You can also run ", h("code", {}, "rusthost-engine package build <folder>"), "."]);
     }
     const select = h("select", { id: "build-folder" }, names.map((name) => h("option", { value: name }, name)));
     return [
-      h("div", { class: "field" }, h("label", { for: "build-folder" }, "Folder of the application"), select,
-        h("p", { class: "quiet" }, "Supply a compiled WebAssembly component. Building a package never runs Cargo or application source.")),
+      h("div", { class: "field" }, h("label", { for: "build-folder" }, "Application folder"), select,
+        h("p", { class: "quiet" }, "Compile any WebAssembly component first. RustHost packages the files without running Cargo or application code.")),
       buttons(
         button("Build package", () => build(select.value), "primary"),
-        button("Check the folder", () => check(`Checking ${select.value}`, "inspect-folder", select.value))),
+        button("Check folder", () => check(`Checking ${select.value}`, "inspect-folder", select.value))),
     ];
   });
 }

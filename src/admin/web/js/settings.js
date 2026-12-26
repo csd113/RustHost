@@ -71,11 +71,11 @@ export class SettingsForm {
       h("div", { class: "fields" }, limits.map((setting) => this.field(setting))));
     const values = settings.filter((setting) => !setting.secret);
     replace(this.body, h("form", { onsubmit: (event) => { event.preventDefault(); this.save(); } },
-      own.length ? h("div", { class: "fields" }, own.map((setting) => this.field(setting))) : h("p", { class: "quiet" }, "It has no settings of its own."),
+      own.length ? h("div", { class: "fields" }, own.map((setting) => this.field(setting))) : h("p", { class: "quiet" }, "No custom settings."),
       this.limits || null,
       values.length > 0 && h("div", { class: "buttons" },
         h("button", { type: "submit", class: "primary" }, "Save settings"),
-        values.some((setting) => setting.changed) && button("Reset all to defaults", () => this.resetAll()))));
+        values.some((setting) => setting.changed) && button("Reset all settings", () => this.resetAll()))));
     // The button beside the field went with the change it made.
     if (document.activeElement !== this.body || !settled || others.length) return;
     [...this.body.querySelectorAll("[data-key]")].find((node) => node.dataset.key === settled)?.focus({ preventScroll: true });
@@ -119,7 +119,7 @@ export class SettingsForm {
   }
 
   secretField(setting, id, hints, describe, problem) {
-    const input = h("input", { id, type: "password", autocomplete: "new-password", placeholder: setting.changed ? "Set. Type a new value to replace it" : "Not set", ...describe });
+    const input = h("input", { id, type: "password", autocomplete: "new-password", placeholder: setting.changed ? "Enter a new value" : "Not set", ...describe });
     const save = (value) => this.activity.only(async () => {
       const saved = await this.activity.run("Saving", this.scope.secret, this.data({ name: setting.key, value }));
       if (saved !== undefined) await this.saved(saved, [setting.key]);
@@ -127,27 +127,27 @@ export class SettingsForm {
     const submit = button(setting.changed ? "Replace" : "Set", () => (input.value ? save(input.value) : input.focus()), null, label(setting));
     submit.dataset.key = `set ${setting.key}`;
     return h("div", { class: "field" },
-      h("label", { for: id }, label(setting), " ", h("span", { class: "badge" }, setting.changed ? "Secret, set" : "Secret, not set")),
+      h("label", { for: id }, label(setting), " ", h("span", { class: "badge" }, setting.changed ? "Secret saved" : "Secret not set")),
       h("div", { class: "with-unit" }, input,
         submit,
         setting.changed && button("Clear", async () => {
-          if (await confirm(`Clear ${label(setting)}?`, "The secret is deleted. Whatever needs it stops working until you set it again.", "Clear", "danger")) save(null);
+          if (await confirm(`Clear ${label(setting)}?`, "Clearing this secret deletes it from the server. Features that require it will stop working until you set it again.", "Clear", "danger")) save(null);
         }, null, label(setting))),
-      h("p", { class: "quiet", id: `${id}-help` }, hints, " It is stored on this server and never shown again."),
+      h("p", { class: "quiet", id: `${id}-help` }, hints, " RustHost stores this secret on the server and won’t display it again."),
       problem);
   }
 
   save() {
     const changes = this.changes().map((field) => ({ set: { key: field.key, value: field.value } }));
     if (!changes.length && !this.activity.isBusy) {
-      this.activity.show("good", "Nothing was changed.");
+      this.activity.show("good", "No changes to save.");
       return;
     }
     this.change(changes);
   }
 
   async resetAll() {
-    if (await confirm("Reset all settings?", "Every setting and limit returns to its default. Secrets stay.", "Reset all")) this.change(["reset-all"]);
+    if (await confirm("Reset all settings?", "This clears saved settings and limits, including unused values. Defaults apply where available. Secrets are kept.", "Reset all")) this.change(["reset-all"]);
   }
 
   change(changes) {
@@ -188,7 +188,7 @@ export class SettingsForm {
     await this.load(settled);
     this.after.replaceChildren();
     if (saved?.restart_needed && this.scope.restart) {
-      this.after.replaceChildren(notice("warning", "Saved. Some values take effect after a restart.", button("Restart now", async () => {
+      this.after.replaceChildren(notice("warning", "Settings saved. Restart the plugin to apply all changes.", button("Restart now", async () => {
         this.after.replaceChildren();
         await this.scope.restart();
       })));
@@ -204,18 +204,18 @@ export function drawConfiguration(rows, account) {
   draw(byId("access"), [rows, account.url], () => {
     const isLocal = !account.url?.startsWith("https:");
     return h("dl", { class: "facts single" },
-      fact("This page", account.url ?? "Not known", isLocal
-        ? "Only this computer can connect. It is not part of your website, HTTPS or Tor."
-        : "Computers in your private network can connect over HTTPS. It is not part of your website or Tor."),
-      fact("From elsewhere", h("code", {}, `ssh -L ${value("admin.port")}:127.0.0.1:${value("admin.port")} you@server`),
-        "Then open this address on your own computer. A VPN works as well. A private network protects the connection but does not replace the sign-in."),
-      fact("To change it", ["Edit ", code("[admin]"), " in ", code("settings.toml"), ", then restart RustHost."],
-        ["RustHost never opens a firewall or router port. If this page is off, ", code("rusthost-engine admin status"), " says why."]));
+      fact("Administration", account.url ?? "Not known", isLocal
+        ? "Only this computer can connect directly. Visitors can’t reach administration through your website or Tor."
+        : "Private network access uses HTTPS. Visitors can’t reach administration through your website or Tor."),
+      fact("SSH tunnel", h("code", {}, `ssh -L ${value("admin.port")}:127.0.0.1:${value("admin.port")} you@server`),
+        "For the default local setup, replace you@server with your SSH login and host, then open the address above on your computer. Sign-in is required even over a VPN."),
+      fact("Change access", ["Edit ", code("[admin]"), " in ", code("settings.toml"), ", then restart RustHost."],
+        ["RustHost never opens firewall or router ports. If this page is unavailable, run ", code("rusthost-engine admin status"), " on the server."]));
   });
   draw(byId("settings-body"), rows, () => {
     const origins = { default: "Default", "command-line": "Command line" };
     return [
-      h("p", { class: "quiet" }, "The values this RustHost started with. Changes in ", code("settings.toml"), " count after a restart and are not shown here before."),
+      h("p", { class: "quiet" }, "Settings in effect at startup. Changes to ", code("settings.toml"), " take effect after a restart."),
       h("div", {}, h("table", {},
         h("thead", {}, h("tr", {}, ["Setting", "Value", "Set by"].map((name) => h("th", { scope: "col" }, name)))),
         h("tbody", {}, rows.map((row) => h("tr", {},
@@ -240,5 +240,6 @@ function show({ value, unit }) {
   if (value === null || value === "") return "Not set";
   if (Array.isArray(value)) return value.length ? value.join(", ") : "None";
   if (typeof value === "boolean") return value ? "On" : "Off";
+  if (value === 1 && (unit === "folders" || unit === "rules")) return `1 ${unit.slice(0, -1)}`;
   return unit ? `${value} ${unit}` : String(value);
 }

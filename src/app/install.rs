@@ -87,7 +87,7 @@ struct Signer {
 }
 
 fn cancelled() -> CallError {
-    refuse(code::CANCELLED, "cancelled; nothing was changed")
+    refuse(code::CANCELLED, "cancelled. Nothing changed")
 }
 
 /// Report real progress under one sentence, and end the work when it is
@@ -123,23 +123,22 @@ fn check_replacement(package: &AppPackage, kind: ChangeKind, before: &Approved) 
         return Err(refuse(
             CONFLICT,
             format!(
-                "this package is {}, and {} is installed; another application needs the removal \
-                 of the installed one first",
+                "this package is for {}, but {} is installed. Remove the installed application \
+                 before switching to a different one",
                 manifest.id, before.id
             ),
         ));
     }
     let problem = match (kind, manifest.version.cmp_precedence(&before.version)) {
         (_, std::cmp::Ordering::Equal) => {
-            format!("{} {} is installed already", before.id, before.version)
+            format!("{} {} is already installed", before.id, before.version)
         }
         (ChangeKind::Update, std::cmp::Ordering::Less) => format!(
-            "{} is older than the installed {}; an update never goes back. Use the downgrade if \
-             you want that",
+            "version {} is older than the installed version ({}). Use Downgrade to install it",
             manifest.version, before.version
         ),
         (ChangeKind::Downgrade, std::cmp::Ordering::Greater) => format!(
-            "{} is newer than the installed {}; use the update",
+            "version {} is newer than the installed version ({}). Use Update to install it",
             manifest.version, before.version
         ),
         _ => return Ok(()),
@@ -299,7 +298,7 @@ impl Host {
         let (Some(name), true) = (names.pop(), names.is_empty()) else {
             return Err(refuse(
                 CONFLICT,
-                "there is more than one package in the site folder; leave only the one to install",
+                "more than one package found. Leave only the package you want in the site folder",
             ));
         };
         let request = AppPackageRequest {
@@ -319,7 +318,7 @@ impl Host {
         if !self.records.is_static() {
             return Err(refuse(
                 CONFLICT,
-                "this site has an application already; update it, or remove it first",
+                "an application is already installed. Update it or remove it first",
             ));
         }
         let content = site_folder::content(&self.site_root())
@@ -333,16 +332,15 @@ impl Host {
                 _ => Err(refuse(
                     CONFLICT,
                     format!(
-                        "the site folder holds {}; move it away first, or install it: \
-                         rusthost-engine app approve",
+                        "the site folder contains {}. Move other packages out of the folder \
+                         before installing",
                         names.join(", ")
                     ),
                 )),
             },
             Content::Other => Err(refuse(
                 CONFLICT,
-                "the site folder has content, and an installation never replaces it; move your \
-                 files away first",
+                "the site folder has content. Move your files to another folder before installing",
             )),
         }
     }
@@ -362,7 +360,7 @@ impl Host {
         if before.is_none() && (request.kind != ChangeKind::Install || basis.is_some()) {
             return Err(refuse(
                 NOT_FOUND,
-                "no application is installed that could be replaced",
+                "no application is installed. Install one before changing versions",
             ));
         }
         let limits = self.limits();
@@ -435,9 +433,9 @@ impl Host {
         if let Some(before) = &before {
             self.compare(&mut planned, &folder, before)?;
         } else if shown.plan.keeps_data {
-            planned.warnings.push(
-                "Data of an earlier installation of this application is used again".to_owned(),
-            );
+            planned
+                .warnings
+                .push("This application will reuse data from an earlier installation".to_owned());
         }
         shown.plan.package = Some(planned);
         shown.package = Some(Prepared {
@@ -472,8 +470,8 @@ impl Host {
         if kind == ChangeKind::Downgrade && migrations > 0 {
             return Err(refuse(
                 code::INCOMPATIBLE,
-                "the older version has other migrations than the installed one; it cannot be \
-                 used with this database",
+                "the older version requires different migrations. A downgrade must keep \
+                 the current database schema",
             ));
         }
         Ok(migrations)
@@ -519,13 +517,14 @@ impl Host {
             }
             return Ok(Signer {
                 key: None,
-                trust: "not signed; nothing proves who made it".to_owned(),
+                trust: "Unsigned".to_owned(),
                 warnings: vec![if before.is_some() {
-                    "Neither version is signed, so nothing proves that both come from the same \
-                     publisher"
+                    "Both versions are unsigned. RustHost can’t verify that they came from \
+                     the same publisher"
                         .to_owned()
                 } else {
-                    "Nobody signed this package, so its origin cannot be checked".to_owned()
+                    "Checksums match, but this unsigned package has no verified publisher"
+                        .to_owned()
                 }],
             });
         }
@@ -547,8 +546,8 @@ impl Host {
                 NOT_TRUSTED,
                 if is_unknown {
                     format!(
-                        "{id} is signed by an unknown publisher with key ID {}. If you trust \
-                         them, get their full public key from them and name it with the package",
+                        "{id} lists an unknown publisher (key ID {}). To verify the signature, \
+                         provide the full public key from a trusted source",
                         claimed.as_deref().unwrap_or("(unreadable)")
                     )
                 } else {
@@ -562,23 +561,23 @@ impl Host {
             Some(installed) if installed != key => Err(refuse(
                 NOT_TRUSTED,
                 format!(
-                    "the installed {id} is signed by {}, and this package by {}",
+                    "signing keys differ. Installed {id} key: {}. Package key: {}",
                     show_key(installed),
                     show_key(key)
                 ),
             )),
             Some(_) => Ok(Signer {
                 key: Some(key.clone()),
-                trust: "signed by the publisher of the installed version".to_owned(),
+                trust: "Signature verified with the installed version’s key".to_owned(),
                 warnings: Vec::new(),
             }),
             None => Ok(Signer {
                 key: Some(key.clone()),
-                trust: "signed; later versions must be signed with the same key".to_owned(),
+                trust: "Signature verified. Future versions must use this key".to_owned(),
                 warnings: before
                     .map(|_unsigned| {
-                        "The installed version is not signed, so nothing proves that it comes \
-                         from this publisher"
+                        "The installed version is unsigned. RustHost can’t verify that it \
+                         came from this publisher"
                             .to_owned()
                     })
                     .into_iter()
@@ -609,13 +608,13 @@ impl Host {
             planned.removed.extend(old.difference(&new).cloned());
         }
         planned.edited = match &before.package {
-            None => vec!["the whole folder, which was unpacked by hand".to_owned()],
+            None => vec!["The entire unpacked application folder".to_owned()],
             Some(package) => {
                 let found = edits(&self.site_root(), &package.digest)
                     .map_err(failed("The installed application could not be read"))?;
                 if found.is_unknown {
                     vec![
-                        "the whole folder, because its package.sums is not the installed one"
+                        "The entire folder because package.sums differs from the installed copy"
                             .to_owned(),
                     ]
                 } else {
@@ -625,14 +624,15 @@ impl Host {
         };
         if planned.kind == ChangeKind::Downgrade {
             planned.warnings.push(format!(
-                "This is a downgrade. {version} may misunderstand what {} stored, although both \
-                 use the same database schema. RustHost cannot check that",
+                "Downgrading won’t reverse database migrations. RustHost can’t verify that \
+                 {version} can read data saved by {}. Back up your data before downgrading",
                 before.version
             ));
         } else if planned.migrations > 0 {
             planned.warnings.push(format!(
-                "The update changes the database, so {} cannot be used again afterwards. RustHost \
-                 copies the database first, and restores it if the update fails",
+                "This update changes the database. You won’t be able to downgrade to {}. \
+                 Back up your data first. Before migrating an existing database, RustHost \
+                 makes a temporary copy for recovery if the update fails",
                 before.version
             ));
         }
@@ -640,7 +640,7 @@ impl Host {
         let unused = self.data(&before.id).settings()?.unused(folder);
         if !unused.is_empty() {
             planned.warnings.push(format!(
-                "{version} does not know these settings. They are kept and have no effect: {}",
+                "Version {version} keeps these settings but ignores them: {}",
                 unused.join(", ")
             ));
         }
@@ -703,7 +703,7 @@ impl Host {
         let out_of_date = || {
             refuse(
                 CONFLICT,
-                "the site was changed after the preview; ask for a new one",
+                "the site was changed after the preview. Review the package again",
             )
         };
         self.recover()?;
@@ -741,7 +741,7 @@ impl Host {
         if found != Edits::default() {
             return Err(refuse(
                 CONFLICT,
-                "the unpacked package was changed after the preview; ask for a new one",
+                "the unpacked package was changed after the preview. Review the package again",
             ));
         }
         let folder = self.reviewed(&staged.code, from)?;
@@ -768,7 +768,7 @@ impl Host {
             if host.packages_in_site()?.is_none() {
                 return Err(refuse(
                     CONFLICT,
-                    "the site folder has other content, which an installation never replaces",
+                    "the site folder has other content. Move it elsewhere before installing",
                 ));
             }
             host.prepare_dropped(&phase, &CancellationToken::new())
@@ -847,8 +847,7 @@ fn is_same_file(left: &Path, right: &Path) -> bool {
 fn explain_schema(kind: ChangeKind, mut error: CallError) -> CallError {
     if kind == ChangeKind::Downgrade && error.code == code::UNAVAILABLE {
         error.message = format!(
-            "this version cannot use the database of the installed one: {}. RustHost never \
-             reverses a migration; nothing was changed",
+            "downgrade blocked because {}. RustHost never reverses a migration. Nothing changed",
             error.message
         );
     }

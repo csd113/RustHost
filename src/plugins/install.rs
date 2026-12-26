@@ -200,8 +200,9 @@ fn judge(
         None if known.is_empty() => Err(refuse(
             NOT_TRUSTED,
             format!(
-                "{id} is signed by an unknown publisher with key ID {}. If you trust them, get \
-                 their full public key from them and name it when you install",
+                "{id} lists an unknown publisher (key ID {}). To verify the signature, \
+                 provide the full public key from a trusted source. Confirming installation \
+                 saves the matching key for future packages, even if the plugin fails to start",
                 claimed.as_deref().unwrap_or("(unreadable)")
             ),
         )),
@@ -373,17 +374,15 @@ fn check_replacement(candidate: &Candidate, entry: &Entry, sources: &Sources) ->
     if !record.installed || continues(record, candidate, sources) {
         return Ok(());
     }
-    let show = |key: &Option<PublisherKey>| {
-        key.as_ref()
-            .map_or_else(|| "nobody, it is not signed".to_owned(), show_key)
-    };
+    let show =
+        |key: &Option<PublisherKey>| key.as_ref().map_or_else(|| "unsigned".to_owned(), show_key);
     Err(refuse(
         NOT_TRUSTED,
         format!(
-            "{id} is installed from another publisher and is not replaced\n\
-             Installed: signed by {}\n\
-             This one:  signed by {}\n\
-             Remove the plugin first if you want this one; its settings and state are kept",
+            "RustHost won’t replace {id} with a package from another publisher.\n\
+             Installed key: {}\n\
+             Package key: {}\n\
+             To switch publishers, remove the plugin first. Settings, secrets and state are kept",
             show(&record.publisher),
             show(&candidate.publisher)
         ),
@@ -740,7 +739,7 @@ impl Manager {
                     return Err(refuse(
                         CONFLICT,
                         format!(
-                            "{} {} is installed already",
+                            "{} {} is already installed",
                             candidate.id, candidate.version
                         ),
                     ));
@@ -748,7 +747,7 @@ impl Manager {
             }
             let id = candidate.id.clone();
             if goals.insert(id.clone(), candidate).is_some() {
-                return Err(refuse(CONFLICT, format!("{id} was named twice")));
+                return Err(refuse(CONFLICT, format!("select {id} only once")));
             }
         }
         let named: BTreeSet<PackageId> = goals.keys().cloned().collect();
@@ -768,9 +767,9 @@ impl Manager {
                 return Err(refuse(
                     super::failure::DEPENDENCY,
                     format!(
-                        "{0} {1} is needed, but {newer} was installed and left its settings or \
-                         state; delete the kept data of {0}, or name {0}@{1} as well, to go \
-                         back to it",
+                        "{0} {1} is required, but version {newer} left saved data. \
+                         Request {0}@{1} explicitly to review the downgrade. Deleting the \
+                         saved data instead is permanent",
                         candidate.id, candidate.version
                     ),
                 ));
@@ -868,20 +867,21 @@ impl Manager {
         };
         let foreign_data = self.has_foreign_data(staged, record);
         let mut warnings = vec![
-            "Plugins are native programs. RustHost does not confine them: this one can do \
-             anything the account that runs RustHost can do"
+            "Plugins are native programs with the same privileges as the account running \
+             RustHost. Each plugin runs during installation, even if you leave it disabled"
                 .to_owned(),
         ];
         if candidate.publisher.is_none() {
-            warnings.push("Nobody signed this package, so its origin cannot be checked".to_owned());
+            warnings
+                .push("Unsigned package. Checksums alone cannot verify the publisher".to_owned());
         }
         if foreign_data {
             warnings.push(if candidate.publisher.is_none() {
-                "Settings or state of another package with this ID exist, and nothing proves that \
-                 this one is from the same publisher"
+                "Another package used this ID. RustHost can’t verify that this unsigned \
+                 package and the saved data are from the same publisher"
                     .to_owned()
             } else {
-                "Settings or state from another publisher's plugin with this ID exist".to_owned()
+                "Another publisher’s plugin used this ID and left saved data".to_owned()
             });
         }
         warnings.extend(app_dependencies::impact(
@@ -937,16 +937,16 @@ impl Manager {
         let id = &package.manifest.id;
         let version = &package.manifest.version;
         let mut warnings = vec![format!(
-            "This is a downgrade. {from} may have changed the plugin's state, such as its keys \
-             and identity, in a way that {version} cannot read or damages. RustHost cannot check \
-             that. Copy {} first, while the plugin is disabled, unless you can lose it",
+            "Version {version} may fail to read or may damage state saved by {from}, including \
+             keys and identity. RustHost cannot verify compatibility. Disable the plugin and \
+             back up {} before downgrading",
             self.engine.store.state_dir(id).display()
         )];
         let settings = self.engine.store.settings(id)?.unwrap_or_default();
         let unused = settings.unused(package);
         if !unused.is_empty() {
             warnings.push(format!(
-                "{version} does not know these settings. They are kept and have no effect: {}",
+                "Version {version} keeps these settings but ignores them: {}",
                 unused.join(", ")
             ));
         }
@@ -1003,7 +1003,12 @@ impl Manager {
         let place = waiting
             .iter()
             .position(|prepared| prepared.plan.id == request.plan)
-            .ok_or_else(|| refuse(NOT_FOUND, "this installation expired; prepare it again"))?;
+            .ok_or_else(|| {
+                refuse(
+                    NOT_FOUND,
+                    "this installation review expired. Start a new review",
+                )
+            })?;
         if let Some(prepared) = waiting.get_mut(place) {
             // Another installation or removal may have left data since.
             for (item, staged) in prepared.plan.items.iter_mut().zip(&prepared.staged) {
@@ -1031,7 +1036,7 @@ impl Manager {
         if prepared.basis != basis(&self.engine.entries()) {
             return Err(refuse(
                 CONFLICT,
-                "the installed plugins changed in the meantime; prepare the installation again",
+                "the installed plugins changed during review. Review the installation again",
             ));
         }
         verified_offers(&prepared.staged, &self.sources())?;
@@ -1242,7 +1247,7 @@ impl Manager {
             Ok(plugin)
         })
         .await?;
-        phase(format!("Starting {} once to check it", plugin.id), None);
+        phase(format!("Testing {} at startup", plugin.id), None);
         let process = self.engine.probe(&plugin).await?;
         process.stop(PROBE_STOP).await;
         blocking(move || {
@@ -1423,8 +1428,8 @@ fn unconfirmed_downgrade(id: &PackageId, version: &Version) -> CallError {
     refuse(
         CONFLICT,
         format!(
-            "{id} {version} is older than the version that is installed or left its data; confirm \
-             the downgrade"
+            "{id} {version} is older than the installed version or the one that saved this data. \
+             Confirm the downgrade"
         ),
     )
 }
@@ -1437,12 +1442,14 @@ fn check_confirmation(plan: &Plan, request: &CommitRequest) -> Result<()> {
         let needs = |consent| open.contains(&consent);
         let explain = |what: &str| Err(refuse(NOT_TRUSTED, format!("{id}: {what}")));
         if needs(Consent::Unverified) {
-            return explain("nobody signed this package; confirm that you trust it anyway");
+            return explain(
+                "this package is unsigned. Confirm that you trust it before installing",
+            );
         }
         if needs(Consent::ReuseData) {
             return explain(
-                "settings or state exist that another publisher may have left; confirm that it may \
-                 use them, or delete them first",
+                "saved settings, secrets or state may come from another publisher. Confirm \
+                 that this plugin may reuse them or delete the data first",
             );
         }
         if needs(Consent::Downgrade) {

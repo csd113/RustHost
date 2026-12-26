@@ -68,15 +68,15 @@ impl LimitName for AppLimit {
 
     fn description(self) -> &'static str {
         match self {
-            Self::HandlerTime => "Time one request or task may spend in the application's own code",
-            Self::RequestTimeout => "Total time of one request or task, without the upload",
-            Self::HandlerMemory => "Memory of one running request or task",
-            Self::MaxConcurrentRequests => "Requests it may answer at the same time",
-            Self::MaxUpload => "Largest request body; a route can set less",
-            Self::MaxFileStorage => "Total size of the files it stores",
-            Self::MaxDatabase => "Size of its database",
-            Self::MaxQueuedJobs => "Jobs and tasks that may wait",
-            Self::MaxActiveJobs => "Jobs and tasks that may run at the same time",
+            Self::HandlerTime => "Time allowed in application code per request or task",
+            Self::RequestTimeout => "Total time per request or task, excluding uploads",
+            Self::HandlerMemory => "WebAssembly linear memory per request or task",
+            Self::MaxConcurrentRequests => "Maximum simultaneous requests",
+            Self::MaxUpload => "Maximum request body size. Individual routes can set a lower limit",
+            Self::MaxFileStorage => "Maximum total size of stored files",
+            Self::MaxDatabase => "Maximum database size",
+            Self::MaxQueuedJobs => "Maximum number of queued jobs and tasks",
+            Self::MaxActiveJobs => "Maximum number of jobs and tasks running at once",
         }
     }
 

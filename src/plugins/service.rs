@@ -63,7 +63,7 @@ impl Supervisor {
                     );
                     let shown = self.plugin.reported_failure().map_or_else(
                         || reason.clone(),
-                        |said| format!("{reason}; it said: {said}"),
+                        |said| format!("{reason}. Plugin report: {said}"),
                     );
                     (reason, shown)
                 }
@@ -79,7 +79,7 @@ impl Supervisor {
                 );
                 self.plugin.set_state(
                     PluginState::Unhealthy,
-                    Some(format!("{shown}; it failed too often, restart it by hand")),
+                    Some(format!("{shown}. Automatic restarts stopped after repeated failures. Restart the plugin manually")),
                 );
                 self.stop.cancelled().await;
                 return;
@@ -109,7 +109,7 @@ impl Supervisor {
                 () = self.stop.cancelled() => return,
                 answers = process.ping(PING_PATIENCE) => if !answers {
                     log::warn!("Plugin {} does not answer and is stopped", self.plugin.id);
-                    process.fail("it does not answer".to_owned()).await;
+                    process.fail("the plugin isn’t responding".to_owned()).await;
                     return;
                 },
             }
