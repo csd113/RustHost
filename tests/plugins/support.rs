@@ -264,10 +264,13 @@ impl Scratch {
         let port = free_port()?;
         let admin_port = free_port()?;
         let folder = std::env::temp_dir().join(name);
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&folder)?;
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            fs::DirBuilder::new().mode(0o700).create(&folder)?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(&folder)?;
         let scratch = Self {
             folder,
             port,
