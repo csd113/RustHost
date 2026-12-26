@@ -4,6 +4,7 @@ use std::{fmt::Write as _, path::Path};
 
 use super::ui;
 use crate::{
+    app::views::MISSING_FOLDER,
     config::Config,
     logging,
     management::{AdminView, AppView, SiteState, TorState, TorView, text},
@@ -79,12 +80,20 @@ pub fn render_dashboard(
         " Directory : {}\r",
         display_path(&layout::site_root(data_dir, config))
     );
-    if let Some(app) = app {
-        let _ = writeln!(out, " Served : {}\r", served(app));
-    }
-    if let Some(site) = &status.site {
-        let _ = writeln!(out, " Files : {}\r", site.file_count);
-        let _ = writeln!(out, " Size : {}\r", format_bytes(site.total_bytes));
+    if app.is_some_and(|view| view.problem.as_deref() == Some(MISSING_FOLDER)) {
+        let _ = writeln!(
+            out,
+            " Served : {}\r",
+            ui::red(&format!("503, {MISSING_FOLDER}"))
+        );
+    } else {
+        if let Some(app) = app {
+            let _ = writeln!(out, " Served : {}\r", served(app));
+        }
+        if let Some(site) = &status.site {
+            let _ = writeln!(out, " Files : {}\r", site.file_count);
+            let _ = writeln!(out, " Size : {}\r", format_bytes(site.total_bytes));
+        }
     }
     out.push_str("\r\n");
     // ── Activity ─────────────────────────────────────────────────────────────
