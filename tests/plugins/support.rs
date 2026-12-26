@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -514,6 +514,11 @@ impl<'a> Operator<'a> {
         })
     }
 
+    /// Whether requests go to a live instance rather than an offline manager.
+    pub fn is_remote(&self) -> bool {
+        self.client.as_ref().is_some_and(Client::is_remote)
+    }
+
     pub fn ask(&self, request: Request) -> TestResult<Response> {
         let client = self.client.as_ref().ok_or("the client was closed")?;
         let answer = client.request(request, Arc::new(|_, _| {}), CancellationToken::new());
@@ -614,7 +619,21 @@ pub fn names(folder: &str) -> TestResult<Vec<String>> {
 }
 
 fn free_port() -> TestResult<u16> {
-    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+    // The OS can offer a previous test's port while that test has stopped
+    // its instance for a restart. Keep allocations unique for this suite.
+    static USED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    for _ in 0..128 {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        if USED
+            .lock()
+            .map_err(|error| format!("test port allocation: {error}"))?
+            .insert(port)
+        {
+            return Ok(port);
+        }
+    }
+    Err("could not allocate an unused test port".into())
 }
 
 /// A running `RustHost`, stopped at the end.
@@ -637,16 +656,21 @@ impl Instance {
             port: scratch.port,
         };
         let start = Instant::now();
-        while instance.get("/ready").is_err() {
+        loop {
             if let Some(status) = instance.process.try_wait()? {
                 return Err(format!("RustHost ended with {status}").into());
+            }
+            if instance.get("/ready").is_ok() {
+                if let Some(status) = instance.process.try_wait()? {
+                    return Err(format!("RustHost ended with {status}").into());
+                }
+                return Ok(instance);
             }
             if start.elapsed() > PATIENCE {
                 return Err("RustHost did not become ready".into());
             }
             std::thread::sleep(RETRY);
         }
-        Ok(instance)
     }
 
     /// The body of a successful answer.

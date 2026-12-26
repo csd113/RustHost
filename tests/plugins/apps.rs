@@ -639,10 +639,34 @@ fn a_failed_migration_keeps_the_data() -> TestResult {
     assert_eq!(visitor.get("/")?.status, 503);
     instance.stop()?;
     let mut instance = Instance::start(&scratch)?;
-    wait("the second try", || {
-        let status = scratch.ok(&["app", "status"])?;
-        Ok(status.contains("Problem").then_some(()))
-    })?;
+    {
+        // Keep a connection to this data directory's running manager. A CLI
+        // started afresh for each poll can fall back to an offline manager,
+        // which has the deployment record but not the pending startup error.
+        use crate::support::Operator;
+        use rusthost::management::{Request, Response, SiteState};
+        let operator = Operator::new(&scratch)?;
+        assert!(
+            operator.is_remote(),
+            "the restarted instance is not running"
+        );
+        let mut last = None;
+        wait("the second migration failure", || {
+            let Response::App(view) = operator.ask(Request::App)? else {
+                return Err("the application status was not returned".into());
+            };
+            last = Some(view.clone());
+            match view.problem {
+                Some(problem) => {
+                    assert_eq!(view.state, SiteState::Unavailable);
+                    assert!(problem.contains("0002_more.sql"), "{problem}");
+                    Ok(Some(()))
+                }
+                None => Ok(None),
+            }
+        })
+        .map_err(|error| format!("{error}: {last:?}"))?;
+    }
     assert_eq!(visitor.get("/probe/ok")?.status, 503);
 
     // Long enough to be interrupted.

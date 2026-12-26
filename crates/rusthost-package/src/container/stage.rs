@@ -36,13 +36,13 @@ impl Stage {
             .fill(&mut nonce)
             .map_err(|_error| io::Error::other("no random numbers for staging"))?;
         let folder = parent.join(format!(".rusthost-build-{}", hex(&nonce)));
-        let mut create = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
-            create.mode(0o700);
+            fs::DirBuilder::new().mode(0o700).create(&folder)?;
         }
-        create.create(&folder)?;
+        #[cfg(not(unix))]
+        fs::create_dir(&folder)?;
         let directory = Tree::open(&folder)?;
         let path = folder.join("archive");
         // Arm cleanup only for a directory we created and still hold.
