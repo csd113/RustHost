@@ -37,6 +37,12 @@ The same input bytes give the same archive. A different toolchain can produce di
 
 Keep source, account data, credentials and the instance directory out of the input tree. The builder checks the supplied component with Wasmtime. It never invokes Cargo or runs the application to make the package.
 
+### Distribute an application through GitHub Releases
+
+For your own application, attach the finished `.rha` to a release in the application's repository. Include the archive SHA-256, required host API, requested permissions and any required or optional plugin versions in the release notes. One archive works across supported hosts. Native plugins are separate downloads for each platform.
+
+Download the `.rha` from the release assets. Check its origin and SHA-256, then [inspect and validate it](../../docs/operations.md#packages) before approving installation or an update. GitHub's automatic source archives are not installable application packages.
+
 ## 2. Install on a clean host
 
 Use an existing `rusthost-engine` binary for the host platform. Copy `notes-0.1.0.rha` into a new working directory alongside the binary. The operator needs no compiler, plugin or source checkout. For a local trial, start in that directory with two free loopback ports.
