@@ -29,10 +29,8 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_rusthost-engine");
 pub const PATIENCE: Duration = Duration::from_secs(60);
 pub const RETRY: Duration = Duration::from_millis(50);
 
-const AMOUNT: &str = r#"{"type":"object","additionalProperties":false,
-"properties":{"count":{"type":"integer","minimum":0}}}"#;
-const ANSWER: &str = r#"{"type":"object","additionalProperties":false,
-"properties":{"bops":{"type":"integer"},"greeting":{"type":"string"},"version":{"type":"string"}}}"#;
+const AMOUNT: &str = include_str!("../fixtures/thing/schemas/amount.json");
+const ANSWER: &str = include_str!("../fixtures/thing/schemas/answer.json");
 const STATUS: &str = r#"{"type":"object","additionalProperties":false,
 "properties":{"page":{"type":"string"},"threads":{"type":"integer"}}}"#;
 /// `LIMIT` is replaced.
@@ -334,12 +332,17 @@ impl Scratch {
         }
         self.write("source/README.md", "A test plugin")?;
         self.write("source/LICENSE", "MIT")?;
+        self.build_manifest(&manifest, target)
+    }
+
+    /// The Notes walkthrough and its integration test use the same fixture.
+    pub fn build_manifest(&self, manifest: &str, target: &str) -> TestResult<String> {
         let binary = built("examples/test-plugin")?;
         let out = self.path("packages");
         let built = pack(&[
             "plugin",
             "--manifest",
-            &manifest,
+            manifest,
             "--binary",
             &binary,
             "--target",

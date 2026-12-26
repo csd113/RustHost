@@ -319,14 +319,16 @@ impl Management {
                 typed,
                 approval,
             } => {
+                // One attempt per password check, even for a mistyped ID.
+                self.access
+                    .redeem(approval, &Protected::DeleteAppData(id.clone()))?;
                 if typed.trim() != id.as_str() {
                     return Err(refuse(
                         code::INVALID_ARGUMENTS,
                         format!("the typed ID is not {id}; nothing was deleted"),
                     ));
                 }
-                self.access
-                    .redeem(approval, &Protected::DeleteAppData(id.clone()))
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -495,9 +497,12 @@ async fn answer(
                 .await
                 .map(Response::Overview)
         }
-        Request::Plugin(id) => manager
-            .details(&id)
-            .map(|details| Response::Plugin(Box::new(details))),
+        Request::Plugin(id) => {
+            let manager = Arc::clone(manager);
+            blocking(move || manager.details(&id))
+                .await
+                .map(|details| Response::Plugin(Box::new(details)))
+        }
         Request::Available => Ok(Response::Available(manager.available())),
         Request::Prepare(request) => manager
             .prepare(request, progress, &cancel)
@@ -516,7 +521,10 @@ async fn answer(
         Request::Restart(id) => manager.restart(&id).await.map(done),
         Request::Remove { id, confirmed } => manager.remove(&id, confirmed).await.map(done),
         Request::DeleteData(id) => manager.delete_data(&id).await.map(done),
-        Request::Dependents(id) => Ok(Response::Dependents(manager.dependents(&id))),
+        Request::Dependents(id) => {
+            let manager = Arc::clone(manager);
+            blocking(move || Ok(Response::Dependents(manager.dependents(&id)))).await
+        }
         Request::Settings(id) => manager.settings(&id).map(Response::Settings),
         Request::ChangeSettings {
             id,

@@ -109,12 +109,22 @@ impl Host {
         Ok(aside)
     }
 
-    /// Data of applications that are not installed. Blocking.
+    /// Settings may be entered before the first approval. Do not treat
+    /// data in use by that review as abandoned. Discard it explicitly first.
+    fn reviewing(&self) -> Option<PackageId> {
+        self.discard_old();
+        lock(&self.shown)
+            .as_ref()
+            .map(|shown| shown.plan.id.clone())
+    }
+
+    /// Data of applications that are not installed or under review. Blocking.
     pub fn kept_data(&self) -> Result<Vec<KeptData>> {
         let installed = match self.current_record()? {
             Some(record) => record.app.map(|app| app.id),
             None => None,
         };
+        let reviewing = self.reviewing();
         let all = self.app_data_root();
         files::check_dir(&all).map_err(failed("Unsafe application data folder"))?;
         let entries = match fs::read_dir(&all) {
@@ -130,7 +140,7 @@ impl Host {
                 .and_then(|name| name.parse().ok());
             let Some(id) = id else { continue };
             let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
-            if is_folder && Some(&id) != installed.as_ref() {
+            if is_folder && Some(&id) != installed.as_ref() && Some(&id) != reviewing.as_ref() {
                 found.push(self.data(&id).summary(&id)?);
             }
         }
@@ -159,8 +169,12 @@ impl Host {
                     format!("{id} is installed; remove the application first"),
                 ));
             }
-            // A waiting package was checked with this data.
-            drop(lock(&host.shown).take_if(|shown| shown.plan.id == id));
+            if host.reviewing().as_ref() == Some(&id) {
+                return Err(refuse(
+                    CONFLICT,
+                    format!("{id} is under review; cancel the review before deleting its data"),
+                ));
+            }
             let folder = layout::app_data(host.data_dir(), id.as_str());
             files::check_dir(&host.app_data_root()).map_err(failed(INCOMPLETE))?;
             if !files::check_dir(&folder).map_err(failed(INCOMPLETE))? {

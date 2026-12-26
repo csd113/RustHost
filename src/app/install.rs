@@ -797,7 +797,9 @@ impl Host {
             log::warn!("{name} waits for approval");
             say(&format!(
                 "\nAn application in the site folder waits for your approval. The site is as \
-                 before.\n\n{}\nTo approve or discard it: rusthost-engine app approve\n",
+                 before.\n\n{}\nUse the same --data-dir or --config as this server.\n    \
+                 rusthost-engine app approve\n    rusthost-engine app cancel\n\
+                 Cancelling keeps the archive. Move it out of the site folder before restarting.\n",
                 crate::management::app_text::plan(&plan)
             ));
             return;
@@ -833,7 +835,7 @@ fn say(text: &str) {
     use std::io::Write as _;
     let mut output = std::io::stdout();
     // A closed standard output must not stop the server.
-    let _ = output.write_all(text.as_bytes());
+    let _ = output.write_all(crate::management::text::printable(text).as_bytes());
     let _ = output.flush();
 }
 
@@ -855,22 +857,34 @@ fn explain_schema(kind: ChangeKind, mut error: CallError) -> CallError {
 
 /// What an operator grants, one sentence each.
 fn grants(declaration: &Declaration) -> BTreeSet<String> {
+    let required = |needed| if needed { "required" } else { "optional" };
     let capabilities = declaration
         .capabilities
         .iter()
-        .map(|capability| capability.permission().to_owned());
+        .map(|(capability, needed)| format!("{} ({})", capability.permission(), required(*needed)));
     let operations = declaration.plugins.iter().flat_map(|(id, plugin)| {
         let version = &plugin.version;
-        plugin
-            .operations
-            .iter()
-            .map(move |operation| format!("Use {operation} of the plugin {id} {version}"))
+        let importance = required(plugin.required);
+        let publisher = plugin
+            .publisher
+            .as_ref()
+            .map_or_else(String::new, |key| format!(", publisher {}", show_key(key)));
+        plugin.operations.iter().map(move |operation| {
+            format!("Use {operation} of the plugin {id} {version} ({importance}{publisher})")
+        })
     });
     let routes = declaration
         .cross_origin
         .iter()
         .map(|route| format!("Accept requests from other sites on the route {route}"));
-    capabilities.chain(operations).chain(routes).collect()
+    let handler = declaration
+        .has_handler
+        .then(|| "Run a WebAssembly component".to_owned());
+    capabilities
+        .chain(operations)
+        .chain(routes)
+        .chain(handler)
+        .collect()
 }
 
 /// What visitors and the schedule can reach.

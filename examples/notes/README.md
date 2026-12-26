@@ -1,71 +1,131 @@
-# Notes: an example application
+# Portable Notes
 
-A small dynamic site for RustHost, written in Rust and compiled to WebAssembly. Visitors create an account, keep private notes and attach a file to each. It exists to show how the parts fit together, not to be run for real users.
+Notes is a small example for the private engine alpha. Each account has its own notes, attachments and copy history. The application works offline without plugins. Use disposable accounts and files.
 
-It uses routes, forms, an upload, a protected download, the database with a migration, sessions, a scheduled task and, if it is there, one plugin. [The specification](../../docs/architecture/application-and-plugin-platform.md) describes the rules, and [`wit/app.wit`](../../wit/app.wit) every function an application can call.
+## 1. Make the archive on a developer machine
 
-## Try it
-
-From the root of the RustHost repository. The compiler for WebAssembly is an extra target of the pinned toolchain:
+Run these shell commands from the repository root on macOS or Linux. Set `DEMO` to the absolute path of a fresh, private directory outside the checkout. If the pinned toolchain lacks the target, add it with `rustup target add wasm32-wasip2` on this machine.
 
 ```sh
-rustup target add wasm32-wasip2
-cargo build --release --target wasm32-wasip2 --manifest-path examples/notes/Cargo.toml --target-dir target/apps
-cargo build --locked --release
+mkdir -p "$DEMO"
+cargo build --locked --release --target wasm32-wasip2 --manifest-path examples/notes/Cargo.toml --target-dir target/apps
+cargo build --locked --release --workspace --all-features
+cp -R examples/notes/app "$DEMO/notes"
+mkdir -p "$DEMO/notes/handlers"
+cp target/apps/wasm32-wasip2/release/notes.wasm "$DEMO/notes/handlers/app.wasm"
+
+builder="$PWD/target/release/rusthost-engine"
+"$builder" --data-dir "$DEMO/tools" package validate "$DEMO/notes"
+"$builder" --data-dir "$DEMO/tools" package build "$DEMO/notes" --out "$DEMO/dist"
+"$builder" --data-dir "$DEMO/tools" package build "$DEMO/notes" --out "$DEMO/repeat"
+archive="$DEMO/dist/notes-0.1.0.rha"
+cmp "$archive" "$DEMO/repeat/notes-0.1.0.rha"
+"$builder" --data-dir "$DEMO/tools" package inspect "$archive"
+unzip -Z1 "$archive"
+shasum -a 256 "$archive"
 ```
 
-Put the application and the compiled module together in a folder of their own, and build the package:
+The same input bytes give the same archive. A different toolchain can produce different component bytes. **Package digest** identifies the contents through `package.sums`. The last command hashes the whole file, including its ZIP representation. Neither establishes who made an unsigned file. Distribute only the finished archive to an operator who can verify its origin.
+
+| In the archive | Purpose |
+| --- | --- |
+| [`app.toml`](app/app.toml) | The stable ID `notes`, routes, tasks, runtime and grants |
+| [`public/`](app/public/) | The stylesheet and a small progress script, accessible to visitors |
+| [`assets/page.html`](app/assets/page.html), `handlers/app.wasm` | Private template and the component built from [`src/`](src/) for [`app-with-tasks`](../../wit/app.wit) |
+| [`migrations/`](app/migrations/), [`schemas/settings.json`](app/schemas/settings.json) | Application SQL and the operator settings schema |
+| `package.sums` | Hashes of the files supplied by the developer |
+
+Keep source, account data, credentials and the instance directory out of the input tree. The builder checks the supplied component with Wasmtime. It never invokes Cargo or runs the application to make the package.
+
+## 2. Install on a clean host
+
+Use an existing `rusthost-engine` binary for the host platform. Copy `notes-0.1.0.rha` into a new working directory alongside the binary. The operator needs no compiler, plugin or source checkout. For a local trial, start in that directory with two free loopback ports.
 
 ```sh
-mkdir -p target/apps/notes
-cp -R examples/notes/app/. target/apps/notes/
-mkdir -p target/apps/notes/handlers
-cp target/apps/wasm32-wasip2/release/notes.wasm target/apps/notes/handlers/app.wasm
-target/release/rusthost-engine package build target/apps/notes --out target/apps
+mkdir -m 700 notes-data
+cat >notes-data/settings.toml <<'TOML'
+[server]
+bind = "127.0.0.1"
+port = 31153
+auto_port_fallback = false
+open_browser_on_start = false
+[admin]
+bind = "127.0.0.1"
+port = 31154
+[site]
+[logging]
+[console]
+[identity]
+TOML
+./rusthost-engine --data-dir notes-data package validate ./notes-0.1.0.rha
+./rusthost-engine --data-dir notes-data app install ./notes-0.1.0.rha --without thing
+./rusthost-engine --data-dir notes-data --headless
 ```
 
-This writes `target/apps/notes-0.1.0.rha`. Building it again from the same folder gives the same file, byte for byte. A compiler on another system can produce another module, and then the package differs too.
+Review the unsigned origin, digest, database migration, sessions, files and tasks before confirming. Decline the optional text plugin for now. Wasmtime compiles the portable component internally and caches compiled code under `runtime/app/cache/`.
 
-Install it, which shows what it may do and asks, then start RustHost:
+Open [Notes](http://127.0.0.1:31153/) and create a synthetic account with a password of at least ten characters. Save a note with a small UTF-8 `.txt` attachment. Edit the text, download the original and compare it with the input. Create and delete a second note. **Copy in capitals** explains when the plugin is unavailable. Sign out and back in. A second account in a private window should see an empty list and get a 404 for the first account's note and attachment.
+
+Use a second terminal in the same host directory for management. These commands reach the running instance.
 
 ```sh
-target/release/rusthost-engine app install target/apps/notes-0.1.0.rha --data-dir notes-data
-target/release/rusthost-engine --data-dir notes-data
+./rusthost-engine --data-dir notes-data app status
+./rusthost-engine --data-dir notes-data app settings --set open_registration=false
 ```
 
-Open `http://localhost:8080`. The plugin named in the review is a test program of this repository. Without it everything works except **Copy in capitals**, which then says so.
+Sign out to see registration close. Existing accounts can still sign in. Stop the server with Ctrl+C and repeat the last server start command. The database, private files and settings live in `notes-data/app-data/notes/`, separate from the code in `site/`. Check the saved note and attachment after the restart. The [local administration page](http://127.0.0.1:31154/) has the same application settings and a separate operator login.
 
-While you develop, you can skip the package: copy the folder to `site/` in a data directory, without the starter page `index.html`, and run `app approve`. Until you approve it, that is an ordinary static site and all of its files are public. Approve first and start RustHost afterwards to avoid that.
+For unpacked development, place the contents of the assembled directory in an otherwise empty `site/` on a separate, stopped instance. Run `app approve` with its data directory before starting the listener. **An unactivated folder is public**, including `app.toml`, handlers, migrations and templates. The manifest alone never switches modes. [Operations](../../docs/operations.md#activation-and-operation) explains cancellation and reload.
 
-## What is where
+## 3. Try a native plugin on a disposable host
 
-| Path | Contents | Who can read it |
-| --- | --- | --- |
-| `app/app.toml` | Identity, routes, tasks, and what the application asks for | RustHost |
-| `app/public/` | Style sheet | Everybody |
-| `app/assets/` | The page around every answer | The application |
-| `app/migrations/` | The tables, as plain SQL | RustHost |
-| `app/schemas/settings.json` | The settings an operator can change | RustHost |
-| `src/` | The handlers. Not part of the site | You |
+This optional step uses the repository's [SDK test program](../../tests/fixtures/test_plugin.rs) and [fixture manifest](../../tests/fixtures/thing/plugin.toml). It exercises generic calls with benign text. It performs no media conversion. A native plugin runs with the host account's privileges. Use only a fixture you built and trust.
 
-The database, the attachments and the settings are in `notes-data/app-data/notes/`, so you can replace the application without losing them.
-
-## Things worth copying
-
-- **Every query names the account.** RustHost does not know who owns a note, a file or a job. `src/lib.rs` looks each one up together with the signed-in account, and answers "not found" for those of others.
-- **Every form has a token** from `sessions.form-token`. Without it, a browser on plain HTTP cannot prove that a form came from this site.
-- **A note and its file are stored together**, with `transaction.keep-file`. If anything fails, neither is.
-- **A copy is started once and finished by a task**, `store-copy`, which runs when the job has ended in whatever way.
-- **Sign-in attempts are limited** with `sessions.allow`.
-
-## Change it
-
-Edit the source, build it, copy the module again, raise `version` in `app.toml`, and build a new package. `app update` installs it and keeps the notes:
+On the developer machine, build for the same operating system and architecture as the test host. The example uses the developer machine's native target.
 
 ```sh
-target/release/rusthost-engine app update target/apps/notes-0.2.0.rha --data-dir notes-data
+cargo build --locked --release --example test-plugin
+target=$(rustc -vV | sed -n 's/^host: //p')
+target/release/rusthost-pack plugin --manifest tests/fixtures/thing/plugin.toml \
+  --binary target/release/examples/test-plugin --target "$target" --out "$DEMO/dist"
 ```
 
-A new version that needs other tables adds `migrations/0002_….sql` and raises `schema` in `app.toml`. If anything fails, the old version and its database are back. Never edit a migration that a published version has applied: RustHost refuses it and keeps the data as it is. After a migration there is no way back to the older version with the same database.
+Transfer the resulting `.rhp` to the disposable host as `text-test.rhp`. Review its two operations, explicitly trust this unsigned test build and enable it separately. Reapprove Notes so the application may call those operations.
 
-`app remove notes` takes the application away and keeps the notes. `app delete-data notes` deletes them for good.
+```sh
+./rusthost-engine --data-dir notes-data plugin install ./text-test.rhp --no-enable --trust-unverified
+./rusthost-engine --data-dir notes-data plugin enable thing
+./rusthost-engine --data-dir notes-data plugin settings thing --set limits.max_concurrent_jobs=2
+./rusthost-engine --data-dir notes-data app approve
+```
+
+- Open the note and select **Check plugin (JSON)**. The immediate `thing.bops` answer includes `"bops":3`.
+- Start **Copy in capitals**. The `thing.copy` job takes the original as `source` and returns `copy`. Watch measured progress, cancel a running attempt, then choose **Retry copy**. With scripts disabled, use **Refresh status**. Automatic updates stop after 60 sequential checks or a fetch failure.
+- Download the result and the original. Use ASCII input for a byte comparison with `LC_ALL=C tr '[:lower:]' '[:upper:]'`. Run copies for two accounts, cancel one, then repeat with `limits.max_concurrent_jobs=1` to see queuing.
+- Under **Plugins** in administration, switch off the fixture after reading the impact. Notes and earlier downloads still work. Re-enable it to restore the calls. To decline both calls explicitly, run `app approve --without thing`.
+
+[`src/lib.rs`](src/lib.rs) checks sessions, limits sign-in attempts and stores each note with its file in one transaction. Every form includes a token. [`src/copies.rs`](src/copies.rs) checks the account through the note before showing a job, changing it or returning its file. Each attempt gets a separate row. The `store-copy` task records the outcome even when the browser leaves. The page and scheduled task can reconcile unfinished rows. Deletion queues the original and results for cleanup, including late outputs. The application keeps its history independently of RustHost's limited list of finished jobs.
+
+## 4. Replace the package without replacing its data
+
+On the developer machine, use a disposable copy to simulate a compatible patch. Only this test input changes version.
+
+```sh
+cp -R "$DEMO/notes" "$DEMO/patch"
+sed 's/^version = "0.1.0"$/version = "0.1.1"/' "$DEMO/notes/app.toml" >"$DEMO/patch/app.toml"
+printf 'First patch\n' >"$DEMO/patch/public/edition.txt"
+"$builder" --data-dir "$DEMO/tools" package build "$DEMO/patch" --out "$DEMO/dist"
+```
+
+Transfer the new archive to the host directory. Review the update and check [the added public file](http://127.0.0.1:31153/edition.txt), the same account, original, history, results and registration setting.
+
+```sh
+./rusthost-engine --data-dir notes-data app update ./notes-0.1.1.rha
+./rusthost-engine --data-dir notes-data app status
+```
+
+An optional grant declined for an earlier version stays off on update unless explicitly requested with `--with thing`. Update refuses older versions. A separate `app downgrade ./notes-0.1.0.rha` asks for confirmation and requires the same database schema. A new application schema needs a new numbered migration. Never edit SQL that an installed copy has already applied.
+
+If activation fails before commit, RustHost restores the old deployment and database. After interruption, restart with the same data directory and keep all recovery files together. A committed change stays committed even if cleanup needs attention. Check `app status` and [recovery guidance](../../docs/operations.md#activation-and-operation) before retrying.
+
+`app remove notes` restores the starter site and retains private data. Check `app kept-data` and reinstall the matching package to use it again. Only after removal, `app delete-data notes` permanently erases those records and files. Both actions require a fresh administrator password in a terminal or the administration page. Deletion also requires typing `notes`. Use the same `--data-dir notes-data` throughout.

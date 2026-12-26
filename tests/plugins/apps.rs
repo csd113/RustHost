@@ -190,6 +190,26 @@ fn stored(scratch: &Scratch, id: &str) -> TestResult<usize> {
     Ok(count)
 }
 
+fn retire_while_copying(scratch: &Scratch) -> TestResult {
+    // While this copy runs, enough shorter jobs finish to pass the host's
+    // retention window. Its follow-up must still receive the result.
+    let db = || rusqlite::Connection::open(scratch.path("data/app-data/notes/database.sqlite"));
+    db()?.execute(
+        "WITH RECURSIVE jobs(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM jobs WHERE n<1001) \
+         INSERT INTO _rusthost_jobs (id,name,is_task,scheduled,args,inputs,state,outputs,created,finished) \
+         SELECT 'quick-'||n,'count-notes',1,0,'{}','[]','succeeded','[]',unixepoch(),unixepoch() FROM jobs",
+        [],
+    )?;
+    wait("the completion task to finish and release the job", || {
+        let pending: i64 = db()?.query_row(
+            "SELECT count(*) FROM _rusthost_jobs WHERE name = 'thing.copy' OR finished IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((pending == 0).then_some(()))
+    })
+}
+
 /// Detects an account that reads or changes what belongs to another, and data
 /// that a restart loses. The example application is used as its users do.
 #[test]
@@ -197,11 +217,16 @@ fn stored(scratch: &Scratch, id: &str) -> TestResult<usize> {
 fn accounts_keep_their_notes_files_and_jobs_apart() -> TestResult {
     let scratch = with_notes()?;
     let mut instance = Instance::start(&scratch)?;
-    install_thing(&scratch)?;
+    let fixture = scratch.build_manifest(
+        "tests/fixtures/thing/plugin.toml",
+        &crate::support::target(),
+    )?;
+    scratch.ok(&install_all(&[&fixture]))?;
     approve(&scratch)?;
 
     let (mut ann, mut ben) = (Visitor::new(&scratch), Visitor::new(&scratch));
     assert_eq!(ann.get("/notes")?.header("location"), "/", "not signed in");
+    assert_eq!(ann.get("/greeting")?.header("location"), "/");
     let made = ann.post("/account", "name=ann&password=correct+horse")?;
     assert_eq!((made.status, made.header("location")), (303, "/notes"));
     let cookie = made.header("set-cookie").to_owned();
@@ -235,22 +260,43 @@ fn accounts_keep_their_notes_files_and_jobs_apart() -> TestResult {
         "/notes/1/copy",
         "/notes/1/copy/cancel",
     ] {
-        assert_eq!(ben.post(path, "text=changed")?.status, 404, "{path}");
+        assert_eq!(
+            ben.post(path, "text=changed&attempt=1")?.status,
+            404,
+            "{path}"
+        );
     }
     assert!(!ben.get("/notes")?.body.contains("secret"));
 
-    ann.post("/notes/1/copy/cancel", "")?;
-    wait_for_page(&mut ann, "/notes/1/copy", "Stored: cancelled")?;
+    assert_eq!(ann.post("/notes/1/copy/cancel", "attempt=1")?.status, 303);
+    wait_for_page(&mut ann, "/notes/1/copy", "Cancelled")?;
     assert_eq!(ann.get("/notes/1/file")?.body, "small text");
-    ann.post("/notes/1/copy/retry", "")?;
-    wait_for_page(&mut ann, "/notes/1/copy", "Stored: done")?;
-    assert_eq!(ann.get("/notes/1/file")?.body, "SMALL TEXT");
+    assert_eq!(ann.get("/notes/1/results/1")?.status, 404);
+    assert_eq!(ann.post("/notes/1/copy/retry", "attempt=1")?.status, 303);
+    assert_eq!(ann.post("/notes/1/copy/cancel", "attempt=1")?.status, 409);
+    retire_while_copying(&scratch)?;
+    let finished = ann.get("/notes/1/copy")?.body;
+    assert!(finished.contains("Succeeded"), "the result was lost");
+    assert_eq!(ann.get("/notes/1/file")?.body, "small text");
+    assert_eq!(ann.get("/notes/1/results/2")?.body, "SMALL TEXT");
+    assert_eq!(ben.get("/notes/1/results/2")?.status, 404);
+    assert_eq!(ben.post("/notes/1/copy/retry", "attempt=2")?.status, 404);
     assert!(ann.get("/greeting")?.body.contains("\"bops\":3"));
 
     instance.stop()?;
     let _instance = Instance::start(&scratch)?;
-    wait_for_page(&mut ann, "/notes/1", "secret")?;
-    assert_eq!(ann.get("/notes/1/file")?.body, "SMALL TEXT");
+    let history = wait_for_page(&mut ann, "/notes/1", "secret")?;
+    assert!(history.contains("Cancelled") && history.contains("Succeeded"));
+    assert_eq!(ann.get("/notes/1/file")?.body, "small text");
+    assert_eq!(ann.get("/notes/1/results/2")?.body, "SMALL TEXT");
+    assert!(
+        ann.get("/notes/1/copy?attempt=1")?
+            .body
+            .contains("Cancelled")
+    );
+    assert_eq!(ann.post("/notes/1/delete", "")?.status, 303);
+    assert_eq!(ann.get("/notes/1/results/2")?.status, 404);
+    assert_eq!(stored(&scratch, "notes")?, 0);
     ann.post("/session/end", "")?;
     let mut old = Visitor {
         cookie: cookie.split(';').next().unwrap_or_default().to_owned(),
@@ -262,6 +308,62 @@ fn accounts_keep_their_notes_files_and_jobs_apart() -> TestResult {
     scratch.ok(&["plugin", "disable", "thing", "--yes"])?;
     assert_eq!(ben.get("/greeting")?.status, 503);
     assert_eq!(ben.get("/notes")?.status, 200);
+    Ok(())
+}
+
+/// Operator calls between plugins do not cover the application's own
+/// grant or the effect of an indirect dependency on its public listener.
+#[test]
+#[ignore = "needs the test application, built for wasm32-wasip2"]
+fn an_application_uses_and_can_recover_its_indirect_dependency() -> TestResult {
+    let scratch = with_probe()?;
+    let path = "data/site/app.toml";
+    let manifest = scratch.read(path)?;
+    let (head, _) = manifest.split_once("[[plugins]]").ok_or("missing plugin")?;
+    let manifest = format!(
+        "{head}[[plugins]]\nid = \"thing\"\nversion = \"^0.1\"\noperations = [\"thing.relay\"]\n\
+         required = false\nreason = \"Relay a request\"\n"
+    );
+    scratch.write(path, &manifest)?;
+    let relay = Package::new("thing", "0.1.0", &["relay"]).needs("leaf", &["bops"]);
+    let leaf = scratch.build(&Package::new("leaf", "0.1.0", &["bops"]))?;
+    scratch.ok(&install_all(&[&scratch.build(&relay)?, &leaf]))?;
+    let _instance = Instance::start(&scratch)?;
+    let mut visitor = Visitor::new(&scratch);
+    let call = "/probe/call?text=thing.relay";
+    for required in [false, true] {
+        if required {
+            scratch.write(
+                path,
+                &manifest.replace("required = false", "required = true"),
+            )?;
+        }
+        approve(&scratch)?;
+        assert!(visitor.get(call)?.body.contains("\"bops\":2"));
+        let impact = scratch.refused(
+            &["plugin", "disable", "leaf"],
+            "Application probe via thing",
+        )?;
+        let effect = if required {
+            "will not work"
+        } else {
+            "loses a feature"
+        };
+        assert!(
+            impact.contains(&format!("Application probe via thing: {effect}"))
+                && impact.contains("thing.relay")
+                && impact.contains("leaf.bops"),
+            "{impact}"
+        );
+        scratch.ok(&["plugin", "disable", "leaf", "--yes"])?;
+        assert_eq!(
+            visitor.get("/probe/ok")?.status,
+            if required { 503 } else { 200 }
+        );
+        assert_ne!(visitor.get(call)?.status, 200);
+        scratch.ok(&["plugin", "enable", "leaf"])?;
+        wait_for_page(&mut visitor, call, "\"bops\":2")?;
+    }
     Ok(())
 }
 

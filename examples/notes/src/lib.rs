@@ -3,14 +3,13 @@
 //! `RustHost` keeps the data apart from other applications. Which account may
 //! see which note is decided here: every query names the owner.
 
+mod copies;
 mod pages;
 
 use rusthost::app::{
-    database::{self, Transaction, Value},
-    files,
+    database::{self, Value},
     http::{Content, Form, Request, Response, Upload},
-    jobs::{self, Input, State},
-    log, sessions, settings,
+    jobs, sessions, settings,
     types::{Error, Field},
 };
 
@@ -58,8 +57,15 @@ impl Guest for App {
             Err(Refusal::Status(status, words)) => pages::problem(status, words),
             Err(Refusal::SignIn) => Ok(redirect("/")),
             Err(Refusal::Host(error)) => match error.code.as_str() {
-                "not-approved" | "not-installed" | "disabled" | "unavailable" => {
-                    pages::problem(503, "This part of the site is not available.")
+                "not-approved" | "not-installed" | "disabled" | "unavailable" | "incompatible"
+                | "unknown-operation" => pages::problem(
+                    503,
+                    "The optional text plugin is unavailable. You can still use your notes and download the originals.",
+                ),
+                "unsupported-input" => pages::problem(422, "Use a plain text file for this copy."),
+                "queue-full" => pages::problem(503, "The queue is full. Try copying again later."),
+                "limit-exceeded" => {
+                    pages::problem(413, "The site limit was reached. Try a smaller attachment.")
                 }
                 _ => Err(error),
             },
@@ -68,8 +74,9 @@ impl Guest for App {
 
     fn run_task(name: String, payload: String) -> Result<(), Error> {
         match name.as_str() {
-            "store-copy" => store_copy(&payload),
+            "store-copy" => copies::store(&payload),
             "count-notes" => {
+                copies::maintain()?;
                 let sql = "INSERT INTO counts (notes) SELECT count(*) FROM notes";
                 database::execute(sql, &[]).map(drop)
             }
@@ -80,7 +87,13 @@ impl Guest for App {
 
 fn answer(request: &Request) -> Answer {
     match (request.route.as_str(), request.method.as_str()) {
-        ("start", _) => Ok(pages::start(&sessions::form_token()?)?),
+        ("start", _) => {
+            if sessions::current()?.is_some() {
+                return Ok(redirect("/notes"));
+            }
+            let open = settings::get("open_registration")? == "true";
+            Ok(pages::start(&sessions::form_token()?, open)?)
+        }
         ("account", _) => register(&request.body.form()?),
         ("session", _) => sign_in(&request.body.form()?),
         ("sign-out", _) => {
@@ -88,6 +101,7 @@ fn answer(request: &Request) -> Answer {
             Ok(redirect("/"))
         }
         ("greeting", _) => {
+            owner()?;
             let answer = jobs::call("thing.bops", r#"{"count":3}"#)?;
             Ok(response(
                 200,
@@ -99,14 +113,15 @@ fn answer(request: &Request) -> Answer {
             let owner = owner()?;
             match (route, method) {
                 ("notes", "POST") => add(owner, &request.body.form()?),
-                ("notes", _) => list(owner),
+                ("notes", _) => list(owner, before(request)?),
                 ("note", "POST") => change(owner, note_id(request)?, &request.body.form()?),
-                ("note", _) => show(owner, note_id(request)?),
+                ("note", _) => show(owner, note_id(request)?, before(request)?),
                 ("delete", _) => delete(owner, note_id(request)?),
                 ("file", _) => download(owner, note_id(request)?),
-                ("copy", "POST") => copy(owner, note_id(request)?),
-                ("copy", _) => copy_state(owner, note_id(request)?),
-                ("copy-action", _) => control_copy(owner, note_id(request)?, request),
+                ("copy", "POST") => copies::start(owner, note_id(request)?),
+                ("copy", _) => copies::show(owner, note_id(request)?, request),
+                ("copy-action", _) => copies::control(owner, note_id(request)?, request),
+                ("result", _) => copies::download(owner, note_id(request)?, request),
                 _ => Err(NOT_FOUND),
             }
         }
@@ -179,9 +194,23 @@ fn sign_in(form: &Form) -> Answer {
 
 // ── Notes ────────────────────────────────────────────────────────────────────
 
-fn list(owner: i64) -> Answer {
-    let sql = "SELECT id, text FROM notes WHERE owner = ?1 ORDER BY id DESC LIMIT 100";
-    let found = database::query(sql, &[Value::Integer(owner)])?;
+fn before(request: &Request) -> Result<i64, Refusal> {
+    query(request, "before").map(|id| id.unwrap_or(i64::MAX))
+}
+
+fn query(request: &Request, name: &str) -> Result<Option<i64>, Refusal> {
+    request
+        .query
+        .iter()
+        .find(|item| item.name == name)
+        .map(|item| item.value.parse().map_err(|_| NOT_FOUND))
+        .transpose()
+}
+
+fn list(owner: i64, before: i64) -> Answer {
+    let sql = "SELECT id, substr(text, 1, 80) FROM notes WHERE owner = ?1 AND id < ?2 \
+               ORDER BY id DESC LIMIT 26";
+    let found = database::query(sql, &[Value::Integer(owner), Value::Integer(before)])?;
     let notes: Vec<_> = found
         .rows
         .into_iter()
@@ -190,7 +219,7 @@ fn list(owner: i64) -> Answer {
             _ => None,
         })
         .collect();
-    Ok(pages::list(&notes, &sessions::form_token()?)?)
+    Ok(pages::list(&notes, before, &sessions::form_token()?)?)
 }
 
 fn add(owner: i64, form: &Form) -> Answer {
@@ -222,12 +251,10 @@ struct Note {
     text: String,
     file: Option<String>,
     file_name: Option<String>,
-    job: Option<String>,
-    copy_result: Option<String>,
 }
 
 fn find(owner: i64, id: i64) -> Result<Note, Refusal> {
-    let sql = "SELECT text, file, file_name, job, copy_result FROM notes \
+    let sql = "SELECT text, file, file_name FROM notes \
                WHERE id = ?1 AND owner = ?2";
     let found = database::query(sql, &[Value::Integer(id), Value::Integer(owner)])?;
     let row = first(found.rows).ok_or(NOT_FOUND)?;
@@ -240,15 +267,17 @@ fn find(owner: i64, id: i64) -> Result<Note, Refusal> {
         text: next().unwrap_or_default(),
         file: next(),
         file_name: next(),
-        job: next(),
-        copy_result: next(),
     })
 }
 
-fn show(owner: i64, id: i64) -> Answer {
+fn show(owner: i64, id: i64, before: i64) -> Answer {
+    let note = find(owner, id)?;
+    let history = copies::history(owner, id, before)?;
     Ok(pages::note(
         id,
-        &find(owner, id)?,
+        &note,
+        &history,
+        before,
         &sessions::form_token()?,
     )?)
 }
@@ -269,7 +298,6 @@ fn change(owner: i64, id: i64, form: &Form) -> Answer {
 }
 
 fn delete(owner: i64, id: i64) -> Answer {
-    let note = find(owner, id)?;
     let changed = database::execute(
         "DELETE FROM notes WHERE id = ?1 AND owner = ?2",
         &[Value::Integer(id), Value::Integer(owner)],
@@ -277,104 +305,29 @@ fn delete(owner: i64, id: i64) -> Answer {
     if changed == 0 {
         return Err(NOT_FOUND);
     }
-    // Only after the note is gone, so that no note names a missing file.
-    if let Some(file) = note.file {
-        files::delete(&file)?;
-    }
+    // The deletion and its file list have now both committed.
+    copies::cleanup()?;
     Ok(redirect("/notes"))
 }
 
 fn download(owner: i64, id: i64) -> Answer {
     let note = find(owner, id)?;
     let file = note.file.ok_or(NOT_FOUND)?;
-    let name = note.file_name.unwrap_or_default().replace(['"', '\\'], "_");
+    let name = note.file_name.as_deref().unwrap_or("attachment");
+    Ok(attachment(file, name))
+}
+
+fn attachment(file: String, name: &str) -> Response {
     let mut response = response(200, "application/octet-stream", Content::File(file));
-    if name.is_ascii() {
-        response.headers.push(header(
-            "content-disposition",
-            &format!("attachment; filename=\"{name}\""),
-        ));
-    }
-    Ok(response)
-}
-
-// ── Copies by a plugin ───────────────────────────────────────────────────────
-
-fn copy(owner: i64, id: i64) -> Answer {
-    let file = find(owner, id)?.file.ok_or(NOT_FOUND)?;
-    let input = Input {
-        slot: "source".to_owned(),
-        file,
-    };
-    let job = jobs::start(
-        "thing.copy",
-        r#"{"count":100}"#,
-        &[input],
-        Some("store-copy"),
-    )?;
-    database::execute(
-        "UPDATE notes SET job = ?1, copy_result = NULL WHERE id = ?2 AND owner = ?3",
-        &[Value::Text(job), Value::Integer(id), Value::Integer(owner)],
-    )?;
-    Ok(redirect(&format!("/notes/{id}/copy")))
-}
-
-fn copy_state(owner: i64, id: i64) -> Answer {
-    let note = find(owner, id)?;
-    let job = note.job.as_deref().ok_or(NOT_FOUND)?;
-    let status = jobs::status(job)?;
-    Ok(pages::copy(id, &note, &status, &sessions::form_token()?)?)
-}
-
-fn control_copy(owner: i64, id: i64, request: &Request) -> Answer {
-    let job = find(owner, id)?.job.ok_or(NOT_FOUND)?;
-    match param(request, "action") {
-        "cancel" => jobs::cancel(&job)?,
-        "retry" => {
-            let job = jobs::retry(&job)?;
-            database::execute(
-                "UPDATE notes SET job = ?1, copy_result = NULL WHERE id = ?2 AND owner = ?3",
-                &[Value::Text(job), Value::Integer(id), Value::Integer(owner)],
-            )?;
-        }
-        _ => return Err(NOT_FOUND),
-    }
-    Ok(redirect(&format!("/notes/{id}/copy")))
-}
-
-/// Attach the finished copy to its note, in place of the original.
-fn store_copy(payload: &str) -> Result<(), Error> {
-    // `{"job":"<id>"}`, and an ID needs no escapes.
-    let job = payload.split('"').nth(3).unwrap_or_default();
-    let status = jobs::status(job)?;
-    let transaction = database::begin()?;
-    let result = match (status.state, status.outputs.first()) {
-        (State::Succeeded, Some(output)) => {
-            replace_file(&transaction, job, &output.file)?;
-            "done"
-        }
-        (State::Cancelled, _) => "cancelled",
-        _ => "failed",
-    };
-    transaction.execute(
-        "UPDATE notes SET copy_result = ?1 WHERE job = ?2",
-        &[text(result), text(job)],
-    )?;
-    transaction.commit()?;
-    log::write(log::Level::Info, &format!("A copy ended: {result}."));
-    Ok(())
-}
-
-fn replace_file(transaction: &Transaction, job: &str, file: &str) -> Result<(), Error> {
-    let changed = transaction.execute(
-        "UPDATE notes SET file = ?1 WHERE job = ?2",
-        &[text(file), text(job)],
-    )?;
-    // The note may have been deleted meanwhile. Then nobody needs the copy.
-    if changed > 0 {
-        transaction.keep_file(file)?;
-    }
-    Ok(())
+    let name = name.replace(
+        |c: char| !c.is_ascii() || c.is_control() || matches!(c, '"' | '\\' | '/'),
+        "_",
+    );
+    response.headers.push(header(
+        "content-disposition",
+        &format!("attachment; filename=\"{name}\""),
+    ));
+    response
 }
 
 // ── Small helpers ────────────────────────────────────────────────────────────

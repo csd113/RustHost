@@ -28,6 +28,7 @@ use tokio::task::spawn_blocking;
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    app_dependencies,
     endpoint::random_name,
     engine::Entry,
     failure::{
@@ -46,7 +47,10 @@ use super::{
         plain_text, trust_label,
     },
 };
-use crate::storage::{files, layout, private_dir::restrict_to_owner};
+use crate::{
+    app::record::Approved,
+    storage::{files, layout, private_dir::restrict_to_owner},
+};
 
 const LOCAL_FILE: &str = "local file";
 /// A prepared installation is deleted after this time.
@@ -114,6 +118,7 @@ pub struct CommitRequest {
 
 /// What to install, in the order of activation.
 struct Choice {
+    application: Result<Option<Approved>>,
     entries: BTreeMap<PackageId, Entry>,
     candidates: Vec<Candidate>,
     /// The opened local packages.
@@ -386,7 +391,7 @@ fn check_replacement(candidate: &Candidate, entry: &Entry, sources: &Sources) ->
 }
 
 /// Whether a publisher is the one of an installed or removed plugin.
-fn continues(record: &Record, candidate: &Candidate, sources: &Sources) -> bool {
+pub(super) fn continues(record: &Record, candidate: &Candidate, sources: &Sources) -> bool {
     let old = (record.publisher.as_ref(), record.source.as_ref());
     same_publisher(old, candidate, sources)
 }
@@ -594,6 +599,7 @@ impl Manager {
         let trust_key = request.trust_key.clone();
         let manager = Arc::clone(self);
         let Choice {
+            application,
             entries,
             candidates,
             mut files,
@@ -656,7 +662,7 @@ impl Manager {
             dependencies,
             items: staged
                 .iter()
-                .map(|item| self.describe(item, &staged, &entries))
+                .map(|item| self.describe(item, &staged, &entries, &application))
                 .collect::<Result<_>>()?,
         };
         let is_used = |key: &PublisherKey| {
@@ -771,6 +777,7 @@ impl Manager {
             }
         }
         Ok(Choice {
+            application: self.app.approved_application(),
             entries,
             candidates,
             files,
@@ -844,6 +851,7 @@ impl Manager {
         staged: &Staged,
         plan: &[Staged],
         entries: &BTreeMap<PackageId, Entry>,
+        application: &Result<Option<Approved>>,
     ) -> Result<PlanItem> {
         let (candidate, manifest) = (&staged.candidate, &staged.package.manifest);
         let id = &candidate.id;
@@ -876,6 +884,12 @@ impl Manager {
                 "Settings or state from another publisher's plugin with this ID exist".to_owned()
             });
         }
+        warnings.extend(app_dependencies::impact(
+            application,
+            manifest,
+            candidate,
+            &self.sources(),
+        ));
         let mut affected = Vec::new();
         if let Change::Downgrade { from } = &change {
             affected = affected_by(staged, plan, entries)?;

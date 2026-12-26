@@ -394,7 +394,7 @@ fn tor_with_advice(view: &TorView) -> String {
 pub fn dependents(plugins: &[Dependent]) -> String {
     let mut out = String::new();
     if plugins.is_empty() {
-        line!(out, "No other plugin uses it.");
+        line!(out, "No application or plugin uses it.");
         return out;
     }
     line!(out, "Used by:");
@@ -405,7 +405,10 @@ pub fn dependents(plugins: &[Dependent]) -> String {
             "loses a feature without it"
         };
         let state = if plugin.enabled { "" } else { " (disabled)" };
-        line!(out, "    {}{state}: {effect}", plugin.id);
+        line!(out, "    {}{state}: {effect}", plugin.label());
+        for operation in &plugin.operations {
+            line!(out, "        {operation}");
+        }
     }
     out
 }
@@ -583,7 +586,7 @@ fn installed(results: &[InstallResult]) -> String {
     out
 }
 
-fn settings(settings: &[SettingView]) -> String {
+pub(crate) fn settings(settings: &[SettingView]) -> String {
     let mut out = String::new();
     for setting in settings {
         let unit = setting

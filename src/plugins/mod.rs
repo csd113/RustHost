@@ -13,6 +13,7 @@
 //! | [`tor`] | Tor hosting, by the one plugin that core knows by name |
 
 pub mod app_calls;
+mod app_dependencies;
 pub mod calls;
 pub mod endpoint;
 pub mod engine;

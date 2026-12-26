@@ -63,6 +63,11 @@ path = "/notes/{id}/copy/{action}"
 methods = ["POST"]
 
 [[routes]]
+name = "result"
+path = "/notes/{id}/results/{attempt}"
+methods = ["GET"]
+
+[[routes]]
 name = "greeting"
 path = "/greeting"
 methods = ["GET"]

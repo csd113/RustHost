@@ -218,22 +218,31 @@ fn record_end(
             (state, None, "[]", Some(to_json(error)?))
         }
     };
-    let run = || -> rusqlite::Result<()> {
-        link.connection.execute(
+    if let Some((id, request)) = next {
+        insert(link, id, request)?;
+    }
+    link.connection
+        .execute(
             "UPDATE _rusthost_jobs SET state = ?2, result = ?3, outputs = ?4, error = ?5, \
-             finished = unixepoch() WHERE id = ?1",
+         finished = unixepoch() WHERE id = ?1",
             (id, state.label(), result, outputs, error),
-        )?;
-        link.connection
-            .execute(
-                "DELETE FROM _rusthost_jobs WHERE finished IS NOT NULL AND sequence <= \
-                 (SELECT max(sequence) FROM _rusthost_jobs) - ?1",
-                [MAX_FINISHED],
-            )
-            .map(drop)
-    };
-    run().map_err(|error| link.explain(&error))?;
-    next.map_or(Ok(()), |(id, request)| insert(link, id, request))
+        )
+        .map_err(|error| link.explain(&error))?;
+
+    // A long job may already be outside the history window when it ends.
+    // Keep its result while the task created by following() can still need
+    // it, including across a restart. Finishing that task releases the row.
+    link.connection
+        .execute(
+            "DELETE FROM _rusthost_jobs WHERE finished IS NOT NULL AND sequence <= \
+             (SELECT max(sequence) FROM _rusthost_jobs) - ?1 AND \
+             (next IS NULL OR NOT EXISTS (SELECT 1 FROM _rusthost_jobs task \
+              WHERE task.is_task = 1 AND task.finished IS NULL AND task.name = _rusthost_jobs.next \
+              AND task.args = json_object('job', _rusthost_jobs.id)))",
+            [MAX_FINISHED],
+        )
+        .map(drop)
+        .map_err(|error| link.explain(&error))
 }
 
 fn new_id() -> Result<String> {

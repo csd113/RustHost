@@ -25,7 +25,7 @@ use crate::{
     units::format_size,
 };
 
-pub use build::{Built, build_app};
+pub use build::{Built, build_app, build_app_checked};
 pub use edits::{Edits, edits};
 pub use package::{AppPackage, EXTENSION};
 
@@ -283,6 +283,21 @@ fn check_inventory(files: &BTreeMap<String, u64>, sums: &Sums, signed: bool) -> 
         .filter(private)
         .eq(files.keys().map(String::as_str).filter(private))
     {
+        // A drop is only for first setup. Keep the private inventory strict
+        // and tell the operator how to restore this deployment.
+        if let Some(name) = files.keys().find(|name| {
+            !name.contains('/')
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
+        }) {
+            return Err(Problems::one(
+                "sums-mismatch",
+                name.as_str(),
+                "is outside the installed package. Move the archive out of the site folder and reload. Use Update to change versions",
+            )
+            .into());
+        }
         return Err(changed(SUMS));
     }
     Ok(())

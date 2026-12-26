@@ -29,7 +29,7 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     for ancestor in absolute.ancestors() {
         match ancestor.symlink_metadata() {
-            Ok(_) => {
+            Ok(metadata) => {
                 let tail = absolute.strip_prefix(ancestor).map_err(io::Error::other)?;
                 if tail
                     .components()
@@ -37,7 +37,19 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
                 {
                     return Err(io::Error::other("ambiguous path under a missing directory"));
                 }
-                let mut path = ancestor.canonicalize()?;
+                let mut path = match ancestor.canonicalize() {
+                    // A connecting client can see a run directory just
+                    // before startup removes it. Only a vanished entry
+                    // counts as absent. Never accept a dangling link.
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            && !files::is_link(&metadata)
+                            && matches!(ancestor.symlink_metadata(), Err(gone) if gone.kind() == io::ErrorKind::NotFound) =>
+                    {
+                        continue;
+                    }
+                    result => result?,
+                };
                 if !tail.as_os_str().is_empty() {
                     path.push(tail);
                 }

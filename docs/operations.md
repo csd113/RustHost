@@ -84,34 +84,45 @@ rusthost-engine app status
 rusthost-engine app settings --set limits.max_upload="50 MiB"
 ```
 
-The console's Application page (`M`, then Application) and the [administration page](#administration-page) do the same.
+Use the same `--data-dir` for each command and server start. Commands can work with a stopped instance or contact the running one over its local control socket. The console's Application page (`M`, then Application) and the [administration page](#administration-page) use the same management service.
+
+On the Application page, press `P` to check a compiled folder or package, `B` to build and `I` to install. During review, scroll with the arrows or `j` and `k`. Use `T` to cycle through optional grants and Space to change the selected decision. `Y` approves and `N` backs out. If the package needs settings, use `S` and select a value with the arrows. Enter edits it, including hidden input for secrets. In settings, `D` asks to reset that value or clear the secret. Back on Application, use `A` to review again or `C` to discard a waiting package. The management actions are `U` for update, `G` for downgrade, `X` for removal and `D` for deleting retained data.
 
 ### Packages
 
-Everything here works offline, and the package file that you name is only read, never changed.
+Local package operations work offline. Review the ID, version, content digest, signer, runtime, routes, task schedule, grants, plugin operations, migrations and any retained data. The package file you select is read without modification. A first installation and an update have separate controls.
 
 | Topic | Behavior |
 | --- | --- |
 | `app install <file>` | Only into an empty site: nothing but the untouched starter page. Existing files are never replaced. RustHost checks a copy, shows who made the package, what it may do and which plugins it uses, and asks. The site stays as it is until you agree, and also if anything fails. Missing plugins are named, never installed for you. If only settings or secrets are missing, the package waits for ten minutes: set them with `app settings` and `app secret`, then run `app approve`. RustHost has to be running for that |
-| Dropped file | One `.rha` file in an otherwise empty `site/` is found at the next start. Only a static package without a handler, routes, tasks, capabilities or plugin requests qualifies for automatic installation. A handler alone requires approval. For a waiting package, approve it with `app approve` or discard it with `app cancel`. With several files, an invalid one or other content, nothing changes and the log says why. Such a file is never served. After the installation it is in `runtime/app/imported/` |
+| Dropped file | One `.rha` file in an otherwise empty `site/` is found at the next start. Only a static package without a handler, routes, tasks, capabilities or plugin requests qualifies for automatic installation. A handler alone requires approval. So does adopting earlier application data. For a waiting package, approve it with `app approve` or discard it with `app cancel`. With several files, an invalid one or other content, nothing changes and the log says why. Such a file is never served. After installation the original is in `runtime/app/imported/`. Cancellation leaves it in place for the next start. Move it out to prevent rediscovery. Dropping an archive into an installed application never updates it. The extra private file can cause a 503 on reload. Move it outside the site, reload, then use Update |
 | `app update <file>` | Needs a higher version of the same application ID, from the same publisher. The name of the file does not matter. Shows new permissions, changes to the database and files that you edited. Optional parts that you refused before stay refused unless you add `--with <name>` |
 | `app downgrade <file>` | Back to an older version, with a confirmation of its own. Only if both versions have the same database schema. Otherwise it is refused, because RustHost never reverses a migration |
 | If a change fails | The old version, its database and its settings are back, also when RustHost or the computer stopped in the middle: the next start finishes or undoes the change before anything is served. Files that you added or changed in the new version until then are not in the restored site. They are in `runtime/app/removed/`, and the log names the folder. If they cannot be moved there, the site stays closed and nothing is deleted: `app status` says why, and `app approve` or a restart tries again. The copy of the database exists only during the change. It is no backup. A change that is complete is never undone. If files of yours could not be moved to `runtime/app/removed/` after it, the application keeps running, but nothing else can be changed until RustHost can read and move them: the log and every refused change say so |
 | New required setting | If a newer version requires a setting without a default, the review says so and nothing changes. Add it to `app-data/<app-id>/settings.toml` and try again |
 | Signatures | An unsigned package is installed after a warning. A signed one needs the publisher's full key once, with `--trust-key <key>` or when the console or page asks for it. After that, only packages with this signature can replace it or use its data |
 | Your files | Files that you added or changed in the site folder are not deleted by an update or a removal. They move to `runtime/app/removed/`, and RustHost lists them |
-| `app remove <id>` | Stops the application, takes its code away and brings the starter page back. Database, uploads, settings and secrets stay, and `app kept-data` lists them. The same application uses them again if you install it later |
-| `app delete-data <id>` | Deletes them for good, after the application was removed. You also type the ID. Nothing else is touched. There is no undo, and no command that resets everything |
-| Password | Removing and deleting ask for the password of the administration page every time, also when you are signed in there. The commands read it only from a terminal, not from an option, a variable or a pipe |
+| `app remove <id>` | Stops the application, takes its code away and brings the starter page back. Database, uploads, settings and secrets stay, and `app kept-data` lists them. Review the saved owner, publisher and schema before reinstalling. An unsigned package with the same ID has no proof of authorship |
+| `app delete-data <id>` | After removal, review the retained data and type the exact ID to delete it permanently. A waiting review using those data must be cancelled first. There is no undo |
+| Password | Removing and deleting ask for the password of the administration page every time, also when you are signed in there. An authorization covers one action on one ID and is consumed even if the typed ID is wrong. The commands require a terminal. A pipe, option, environment variable or `--yes` cannot supply the password |
 
-Authors build a package from a folder whose handler is compiled already:
+For a dynamic application the developer supplies a compiled WebAssembly component. The host checks the imports and exports and makes the package without invoking a compiler toolchain or running application source. An inert static package needs no handler.
 
 ```sh
+rusthost-engine package validate ./my-app
 rusthost-engine package build ./my-app --out ./dist
 rusthost-engine package inspect ./dist/my-app-1.0.0.rha
 ```
 
-The console's Application page builds (`B`) and checks (`P`) packages as well. The same folder always gives the same file. All problems are listed at once. Data, settings and secrets are not in that folder and never become part of a package, and a file that does not belong there is an error. `rusthost-pack sign` adds a signature, on a computer that is not the server: see [rusthost-package](../crates/rusthost-package/README.md#signing).
+Use an output directory outside the input tree. The same input gives the same archive bytes. The package digest covers the checksum list. A SHA-256 of the archive covers the exact file transferred. Keep all deployment data and secrets outside the input folder, even under private paths such as `assets/`. For signing away from the server, see [rusthost-package](../crates/rusthost-package/README.md#signing).
+
+### Reviewing plugin access
+
+A local `.rha` carries declarations, never the native plugins themselves. To stay offline, install trusted local `.rhp` files under Plugins, including any required dependencies, and enable them. An optional part can be declined by name with `--without`. A missing required part blocks approval.
+
+Application review can also list compatible stable versions in previously checked, trusted catalogues. It shows the source and publisher and makes no network request. In the browser choose a source explicitly and use **Download and review** to see the plugin manager's separate plan. A catalogue match alone cannot establish which operations are available. After installation RustHost checks the application again and asks for its approval. In the console or CLI use the displayed plugin command, then review again. A package update that you leave to install a dependency may need to be selected again.
+
+A changed publisher, source, version, capability or operation may need a fresh review. Check the plugin settings and the dependency chain in the administration page. The impact list shows approved operations and indirect users before disablement or removal. A required failure returns 503 for the site, including its public files. Administration stays independent. Restore a compatible plugin, then use **Check and approve** if its identity or grant changed. For an optional feature previously declined, use **Check it again** and select the grant. A fresh `app approve` from the CLI approves available optional requests unless you specify `--without`.
 
 ### Activation and operation
 
@@ -129,7 +140,7 @@ During an interrupted installation, keep the original directories, the deploymen
 | Migrations | Pending application SQL requires the database grant. Declining it blocks the migration. Core sessions and jobs do not give an application SQL access. Migrations run together while the site is closed. RustHost copies the database first, and refuses if the disk is known to have too little free space for that. If the free space cannot be determined, this check is skipped, and a copy that fails still leaves the database as it was. If one fails or RustHost is stopped in between, the database is as it was before. A changed migration that had already been applied is refused |
 | Settings and secrets | `app settings`, and `app secret <name>`, which reads the value from the terminal or a pipe. New values apply to the next request |
 | Plugins | An application calls only the operations you approved. An optional plugin that is missing makes those calls fail, not the application. Disabling a plugin that it requires asks first and then closes the site |
-| Jobs and tasks | Kept in the database. After a stop, waiting work resumes and running work is marked failed. RustHost checks the current task declaration and permission on dispatch, including retries and follow-ups. A scheduled task that is still running skips its next turn |
+| Jobs and tasks | Kept in the database. After a stop, waiting work resumes and running work is marked failed. RustHost checks the current task declaration and permission on dispatch, including retries and follow-ups. A scheduled task that is still running skips its next turn. A job result stays available while its completion task waits or runs. Applications must save their own durable history |
 | Logs | What the application writes goes to `runtime/logs/app.log`. RustHost adds no addresses, and cannot check what the application writes |
 | Privacy | The application never learns a visitor's address, nor the cookies of RustHost |
 
@@ -179,6 +190,7 @@ rusthost-engine plugin disable thing
 | Secrets | `plugin secret <id> <name>` reads the value from the terminal or a pipe and stores it in `secrets.toml`. It is never shown again |
 | Removal | `plugin remove` keeps settings, secrets and state. `plugin delete-data` deletes them |
 | Crashes | A crash ends the calls of that process only. A persistent plugin restarts after growing delays, at most five times in ten minutes, and then waits for `plugin restart` |
+| Operator jobs | `job list`, `job cancel <number>`, `job retry <number>` and Overview manage work started by `plugin call`. Application status shows an aggregate count. The application authenticates its own users and controls access to individual jobs, files and history |
 | Monitoring | Off by default. `plugin monitor <id> on` samples CPU and memory in RAM. `plugin report <id>` prints them without names, paths or addresses, for you to share or not |
 | Logs | Standard error of a plugin goes to `runtime/logs/plugins/<id>.log`. RustHost cannot check what a plugin writes there |
 
@@ -233,7 +245,7 @@ Open `http://127.0.0.1:9080` on the computer that runs RustHost. The dashboard's
 | Lost connection | An action that has begun goes on. The page asks again for about two minutes, and after a reload it finds what still runs or what ended within the last ten minutes. It never sends an action or a file a second time by itself |
 | Charts | CPU and memory of the RustHost process during the last five minutes. They are kept in memory and measured only while somebody is signed in. Plugins are separate processes; watching one is off until you switch it on in its details |
 | Files | A package that you drop on the page stays on this server, and is checked and reviewed like any other. It is deleted when it was installed or when you cancel, and otherwise after ten minutes. The page cannot name or open other files of the server |
-| Application packages | While the site is empty, a drop zone installs the first application. Later there are buttons to update, downgrade and remove it, and to delete the data of a removed one |
+| Application packages | With an empty site, drag one `.rha` onto the page, choose a file or skip for now. If the first package lacks settings or secrets, use **Settings and limits of the application** and **Review it** to check the staged copy again. After installation only management actions are offered. Data deletion has a separate control after removal |
 | Building packages | Off until you allow it, because it reads folders of the server. List them in `settings.toml`, `[packages] build_folders = ["/home/me/apps"]`, and restart. The page then offers the applications in these folders and directly below them, builds a package and sends it to your browser. Checking a file works without this |
 
 ![The review of an application update, in the dark theme](images/admin-app-update-dark.jpg)
@@ -313,6 +325,11 @@ RustHost itself has no database. Each application has one, `app-data/<app-id>/da
 ## Known limitations
 
 - **Filesystem and OS stalls:** cancellation cannot force a blocked synchronous syscall or filesystem worker to finish. Power-cut, disk-full, ACL, symlink-race, and platform-specific recovery behavior require deployment-specific testing.
+- **Reference integrations** for [#62](https://github.com/csd113/RustHost/issues/62) and [#64](https://github.com/csd113/RustHost/issues/64) still need real media. The [Notes text fixture](../examples/notes/README.md#3-try-a-native-plugin-on-a-disposable-host) exercises generic dispatch only. The remaining sequence is described below.
+  - **B. Image** — On an unpackaged dynamic page, accept JPEG and PNG by drop and picker. Show actual progress, produce valid WebP, preview, download and clean up.
+  - **C. Transcode** — On that page, convert real video to playable WebM. Verify progress, preview and download, timeouts, cancellation, worker limits and child-process cleanup.
+  - **D. Concurrency** — Run both at once from one page. Check associations, independent progress and outputs, observed workers and multicore use, reduced limits, and site and administration responsiveness.
+  - **E. Media Workshop** — After B–D, package the proven demo with both dependencies, private persistent history or a gallery, metadata, previews and downloads. Install on a clean host, repeat concurrent jobs, update with data intact and recover a disabled dependency through administration.
 - **Validation scope:** compiler/build checks and isolated release probes do not establish public reachability or production throughput. See [Contributing](../CONTRIBUTING.md) for current checks and dependency exceptions.
 
 Superseded migration plans and audit narratives were removed from the working tree. Their historical evidence remains in Git history; [CHANGELOG.md](../CHANGELOG.md) retains release history. This page describes current operational constraints without treating old test runs as current coverage.

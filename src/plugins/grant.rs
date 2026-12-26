@@ -4,7 +4,7 @@
 use rusthost_package::{
     VersionReq,
     id::OperationId,
-    manifest::{CallerKind, OperationKind, PluginDependency},
+    manifest::{CallerKind, OperationKind, PluginDependency, PluginManifest},
     signature::PublisherKey,
 };
 use serde::{Deserialize, Serialize};
@@ -106,41 +106,34 @@ impl PluginGrant {
                 .iter()
                 .all(|id| self.operations.contains(id))
     }
-}
 
-impl Engine {
-    /// Check the same immutable activation that will receive the arguments.
-    pub(super) fn check_recipient(
+    /// A staged package offers all its operations for approval. A running
+    /// plugin is limited further to the ones actually granted.
+    pub(super) fn check_target(
         &self,
-        grant: &PluginGrant,
-        plugin: &Plugin,
+        manifest: &PluginManifest,
+        (publisher, source): (Option<&PublisherKey>, Option<&SourceId>),
+        sources: &Sources,
         caller: CallerKind,
+        approved: impl Fn(&OperationId) -> bool,
     ) -> Result<()> {
-        let id = &plugin.id;
-        let manifest = &plugin.package.manifest;
-        if !grant.version.matches(&manifest.version) {
+        let id = &manifest.id;
+        if !self.version.matches(&manifest.version) {
             return Err(refuse(
                 code::INCOMPATIBLE,
-                format!("{id} needs to be in the version range {}", grant.version),
+                format!("{id} needs to be in the version range {}", self.version),
             ));
         }
-        if !grant.permits(
-            plugin.publisher.as_ref(),
-            plugin.source.as_ref(),
-            &*self.sources()?,
-        ) {
+        if !self.permits(publisher, source, sources) {
             return Err(refuse(
                 code::NOT_APPROVED,
                 format!("{id} now comes from another publisher or source. Review the caller again"),
             ));
         }
-        for wanted in &grant.operations {
+        for wanted in &self.operations {
             let operation = manifest
                 .operation(wanted.as_str())
-                .filter(|operation| {
-                    operation.kind != OperationKind::Service
-                        && plugin.approved.operations.contains(wanted)
-                })
+                .filter(|operation| operation.kind != OperationKind::Service && approved(wanted))
                 .ok_or_else(|| {
                     refuse(
                         code::UNKNOWN_OPERATION,
@@ -153,6 +146,24 @@ impl Engine {
             check_caller(operation, caller)?;
         }
         Ok(())
+    }
+}
+
+impl Engine {
+    /// Check the same immutable activation that will receive the arguments.
+    pub(super) fn check_recipient(
+        &self,
+        grant: &PluginGrant,
+        plugin: &Plugin,
+        caller: CallerKind,
+    ) -> Result<()> {
+        grant.check_target(
+            &plugin.package.manifest,
+            (plugin.publisher.as_ref(), plugin.source.as_ref()),
+            &*self.sources()?,
+            caller,
+            |wanted| plugin.approved.operations.contains(wanted),
+        )
     }
 
     pub(super) fn check_dependency(

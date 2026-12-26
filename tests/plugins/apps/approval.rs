@@ -3,7 +3,7 @@
 
 use std::{io::Write as _, process::Stdio};
 
-use rusthost::management::{AppPlan, Request, Response};
+use rusthost::management::{AppPlan, Protected, Request, Response};
 
 use super::{
     TestResult, Visitor, fs, install_all, install_thing,
@@ -64,6 +64,8 @@ fn only_its_removal_ends_an_installed_package() -> TestResult {
     let scratch = empty_site()?;
     let mut instance = Instance::start(&scratch)?;
     scratch.ok(&install("install", &pages(&scratch, "pages", "1.0.0")?))?;
+    let status = scratch.ok(&["app", "status"])?;
+    assert!(status.contains("Runtime: Static files"), "{status}");
     let is_as_before = || -> TestResult {
         assert_eq!(instance.get("/")?, "page pages 1.0.0");
         for path in ["/app.toml", "/assets/private.txt", "/package.sums"] {
@@ -146,6 +148,29 @@ fn a_package_waits_for_its_settings() -> TestResult {
     drop(input);
     assert!(secret.wait()?.success());
 
+    // These settings and secrets belong to a pending installation. They
+    // cannot be mistaken for data left behind by a removed application.
+    let id = first.id.clone();
+    let Response::Authorized { approval } = operator.ask(Request::Authorize {
+        action: Protected::DeleteAppData(id.clone()),
+        password: "admin".to_owned(),
+    })?
+    else {
+        return Err("no approval".into());
+    };
+    assert!(
+        operator
+            .ask(Request::DeleteAppData {
+                typed: id.to_string(),
+                id,
+                approval,
+            })
+            .is_err()
+    );
+    assert!(
+        matches!(operator.ask(Request::KeptAppData)?, Response::KeptAppData(items) if items.is_empty())
+    );
+
     // The same package under the same name, and only its problems are gone.
     let second = preview(&operator)?;
     let solved = AppPlan {
@@ -223,14 +248,24 @@ fn an_approval_is_for_the_plugins_that_were_shown() -> TestResult {
     assert_ne!(second.plan, plan);
     assert!(approve(&operator, &plan).is_err());
     // An optional one that was missing.
-    scratch.ok(&install_all(&[&plugin("extra", "0.1.0")?]))?;
+    let extra =
+        scratch.build(&Package::new("extra", "0.1.0", &["bops"]).needs("leaf", &["bops"]))?;
+    scratch.ok(&install_all(&[&extra, &plugin("leaf", "0.1.0")?]))?;
     is_refused(&second.plan, "extra")?;
-    let third = preview(&operator)?;
+    // Re-enabling the plugin or one of its requirements must not let
+    // a review showing it as unavailable silently add a grant.
+    for id in ["extra", "leaf"] {
+        scratch.ok(&["plugin", "disable", id, "--yes"])?;
+        let disabled = preview(&operator)?;
+        scratch.ok(&["plugin", "enable", id])?;
+        is_refused(&disabled.plan, "extra")?;
+    }
     // The other way round.
+    let enabled = preview(&operator)?;
     operator.remove("extra")?;
-    is_refused(&third.plan, "extra")?;
+    is_refused(&enabled.plan, "extra")?;
     // One that is refused anyway may be anything.
-    scratch.ok(&install_all(&[&plugin("extra", "0.1.0")?]))?;
+    scratch.ok(&install_all(&[&extra]))?;
     let last = preview(&operator)?;
     operator.remove("extra")?;
     operator.ask(Request::ApproveApp {
@@ -240,6 +275,20 @@ fn an_approval_is_for_the_plugins_that_were_shown() -> TestResult {
     assert_eq!(instance.get("/")?, "it runs");
     let status = scratch.ok(&["app", "status"])?;
     assert!(status.contains("Plugins: thing\n"), "{status}");
+
+    // Keeping the version range does not help when an operation disappears.
+    let changed = scratch.build(&Package::new("thing", "0.1.2", &["work"]))?;
+    let warning = scratch.refused(
+        &[
+            "plugin",
+            "install",
+            &changed,
+            "--trust-unverified",
+            "--reuse-data",
+        ],
+        "Application asking will be unavailable",
+    )?;
+    assert!(warning.contains("thing.bops"), "{warning}");
     Ok(())
 }
 

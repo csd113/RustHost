@@ -336,6 +336,8 @@ fn removal_and_deletion_need_the_password_each_time() -> TestResult {
 
     let approval = authorize(may_delete(), "admin")?;
     assert!(delete("page", &approval).is_err());
+    // A mistyped ID must use up the authorization too.
+    assert!(delete("pages", &approval).is_err());
     assert_eq!(scratch.read("data/app-data/pages/files/note.txt")?, "kept");
     let approval = authorize(may_delete(), "admin")?;
     delete("pages", &approval)?;
@@ -757,6 +759,12 @@ module = "handlers/app.wasm"
         if start == 2 {
             approve(&scratch)?;
             assert_eq!(instance.get("/")?, "only after approval");
+            assert_eq!(
+                scratch
+                    .json(&["app", "status"])?
+                    .text("/data/app/has_handler"),
+                "true"
+            );
             assert!(Path::new(&database).is_file());
             assert!(Path::new(&scratch.path("data/runtime/app/cache")).exists());
         }

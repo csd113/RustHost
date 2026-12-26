@@ -84,6 +84,17 @@ impl InUse<'_> {
         });
     }
 
+    /// This operation will not read the original again. Preserve it if
+    /// another reader or review still needs it.
+    pub async fn release(self) {
+        let uploads = self.uploads;
+        uploads.change(&self.id, |upload| {
+            upload.is_unwanted |= upload.users == 1 && upload.plans.is_empty();
+        });
+        drop(self);
+        uploads.clean().await;
+    }
+
     /// All of it has arrived. Its age counts from now.
     fn complete(&self) {
         self.uploads.change(&self.id, |upload| {

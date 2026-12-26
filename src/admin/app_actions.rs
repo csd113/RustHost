@@ -20,7 +20,7 @@ use crate::{
         packages::{self, Inspected, PackagesConfig},
     },
     plugins::{
-        failure::{NOT_FOUND, PACKAGE_INVALID, Result, failed, refuse},
+        failure::{NOT_FOUND, PACKAGE_INVALID, Result, code, failed, refuse},
         install::blocking,
     },
 };
@@ -170,11 +170,21 @@ impl AppAction {
                     kind,
                     trust_key: trust_key.as_ref().map(TypedKey::read).transpose()?,
                 };
-                let response = context.ask(Request::PrepareApp(request)).await?;
-                if let Response::AppPlan(plan) = &response {
-                    file.keep_for(&plan.plan);
+                let response = context.ask(Request::PrepareApp(request)).await;
+                match &response {
+                    // Initial reviews, including after a settings change,
+                    // read the checked stage. Updates can need the upload
+                    // again after a separate plugin installation.
+                    Ok(Response::AppPlan(plan)) if kind != ChangeKind::Install => {
+                        file.keep_for(&plan.plan);
+                    }
+                    // An unknown publisher needs a second attempt with
+                    // the key that the operator supplies.
+                    Err(error)
+                        if !matches!(error.code.as_str(), PACKAGE_INVALID | code::CANCELLED) => {}
+                    _ => file.release().await,
                 }
-                return describe(response);
+                return describe(response?);
             }
             Self::ApproveApp { plan, without } => {
                 let request = Request::ApproveApp {

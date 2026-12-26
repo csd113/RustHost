@@ -74,9 +74,9 @@ function drawApplication(reading) {
         !isStatic && view.problem && ["Reason", view.problem],
         app && ["Application", app.id, h("span", { class: "quiet" }, `Version ${app.version}`)],
         app && ["Installed from", app.package ? "A package" : "The site folder", app.package && h("span", { class: "quiet" }, view.publisher ? ["Signed with ", h("code", {}, view.publisher)] : "Nobody signed it"), app.package && h("span", { class: "quiet" }, "Package digest ", h("code", {}, app.package))],
-        app && ["Runs as", "WebAssembly, in a sandbox", h("span", { class: "quiet" }, `Database schema ${app.schema}, ${app.jobs} open jobs and tasks`)],
+        app && ["Runtime", packages.runtime(app), h("span", { class: "quiet" }, `Database schema ${app.schema}, ${app.jobs} open jobs and tasks`)],
         app && ["May use", app.capabilities.join(", ") || "Nothing beyond its own files"],
-        app && ["Plugins", app.plugins.join(", ") || "None"],
+        app && ["Approved plugins", app.plugins.join(", ") || "None", h("span", { class: "quiet" }, "Check the application again to review availability and change permissions.")],
       ], true),
       !isMissing && (!isStatic || view.state === "static") && h("div", { class: "inner" },
         isStatic && view.has_manifest && notice("warning", "The site folder has an app.toml. It is served as an ordinary file, like everything else in the folder, and starts nothing. Approve the application before you put anything secret into the folder."),
@@ -100,8 +100,7 @@ export function renew() {
 
 // Apart from the rest, which changes with every job, because people type here.
 function drawSettings(view) {
-  const isWaiting = view?.state === "awaiting-approval";
-  const app = isWaiting ? { id: "waiting" } : view?.state === "requested" ? null : view?.app;
+  const app = view?.app ?? (["awaiting-approval", "requested"].includes(view?.state) ? { id: view.state } : null);
   draw(byId("application-settings"), app ? [app.id, app.version] : null, () => {
     if (!app) return null;
     const target = h("div", {});

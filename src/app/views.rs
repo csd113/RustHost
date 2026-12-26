@@ -65,6 +65,7 @@ impl SiteState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSummary {
     pub id: PackageId,
+    pub has_handler: bool,
     pub version: Version,
     pub capabilities: Vec<AppCapability>,
     pub plugins: Vec<PackageId>,
@@ -140,6 +141,7 @@ pub struct AppPlan {
     pub id: PackageId,
     pub name: String,
     pub version: Version,
+    pub has_handler: bool,
     pub description: Option<String>,
     pub license: Option<String>,
     pub homepage: Option<String>,
@@ -199,6 +201,16 @@ pub struct PlannedCapability {
     pub declined: bool,
 }
 
+/// A compatible stable release from a verified, cached catalogue. The
+/// plugin manager checks the actual operations and files after download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginOffer {
+    pub version: Version,
+    pub source: String,
+    pub publisher: PublisherKey,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedPlugin {
     pub id: PackageId,
@@ -208,6 +220,12 @@ pub struct PlannedPlugin {
     /// The operator declined it for the installed version.
     pub declined: bool,
     pub installed: Option<Version>,
+    pub enabled: bool,
+    /// Publisher named by the application, if any.
+    pub publisher: Option<PublisherKey>,
+    pub source: Option<String>,
+    pub size: Option<u64>,
+    pub offers: Vec<PluginOffer>,
     /// Whose plugin is approved.
     pub trust: Option<String>,
     /// Operation and the sentence that describes it.

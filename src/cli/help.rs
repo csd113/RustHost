@@ -54,14 +54,14 @@ APPLICATION (one for each site; without one the site is static):
     app kept-data                    What removed applications left behind
     app delete-data <id>             Delete that for good. Asks for the ID and
                                      the administrator password
-    app approve                      Approve the package that waits in the site
-           [--without <name>]        folder, or the application unpacked there,
-                                     for which the site is closed meanwhile
+    app approve                      Review a waiting package or unpacked app.
+           [--without <name>]        An unpacked site stays closed until you
+                                     approve or cancel
     app cancel [--publish-files]     Discard a package that waits, or serve the
                                      folder of an unpacked application as files
     app settings                     Show its settings and limits
            [--set <key>=<value>] [--reset <key>] [--reset-all] [--check]
-    app secret <name> [--clear]      Set a secret from standard input
+    app secret <name> [--clear]      Set a secret from standard input or clear it
 
 PLUGINS:
     plugin list                      Installed plugins and their state
@@ -87,7 +87,7 @@ PLUGINS:
     plugin monitor <id> on|off       Watch its CPU and memory use
     plugin usage <id>                Show the use that was measured
     plugin report <id>               The same as an anonymous report
-    job list                         Running and recent jobs
+    job list                         Operator jobs from plugin call
     job cancel|retry <number>
 
 TOR HOSTING (needs the optional Arti plugin):

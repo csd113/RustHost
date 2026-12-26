@@ -12,7 +12,7 @@ use std::{
 };
 
 use rusthost_package::{
-    app::{AppFolder, AppPackage, Edits, build_app, edits},
+    app::{AppFolder, AppPackage, Edits, build_app, build_app_checked, edits},
     container::{
         ContainerLimits, Work,
         sums::{Sums, sha256},
@@ -247,6 +247,8 @@ fn a_package_is_built_from_the_application_alone() -> TestResult {
     let build = |out: &str, work: &mut Work<'_>| {
         build_app(&source, &folder.0.join(out), &ContainerLimits::APP, work)
     };
+    assert!(build("app/dist/out", &mut Work::unwatched()).is_err());
+    assert!(!source.join("dist").try_exists()?);
     let mut last = (0, 0);
     let first = build(
         "one",
@@ -530,6 +532,31 @@ fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
         }
     }
     result
+}
+
+/// Both writer passes can agree on a substituted handler. Only the host
+/// has seen the earlier bytes it accepted as a usable component.
+#[test]
+fn only_the_checked_component_can_be_published() -> TestResult {
+    let folder = small_app()?;
+    let source = folder.0.join("app");
+    let out = folder.0.join("out");
+    let original = build_app(&source, &out, &ContainerLimits::APP, &mut Work::unwatched())?;
+    let result = build_app_checked(
+        &source,
+        &out,
+        &ContainerLimits::APP,
+        &mut Work::unwatched(),
+        |checked| {
+            assert_eq!(checked.module.as_deref(), Some(b"module".as_slice()));
+            fs::write(source.join("handlers/app.wasm"), b"second")?;
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(&out)?.count(), 1);
+    assert_eq!(open(&original.path)?.digest(), original.package.digest());
+    Ok(())
 }
 
 /// A second, byte-for-byte identical tree would pass digest checks. Switch

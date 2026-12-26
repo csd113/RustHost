@@ -1,0 +1,35 @@
+format = 1
+id = "thing"
+name = "Notes text fixture"
+version = "0.1.0"
+description = "Test immediate calls and background jobs with synthetic text"
+license = "MIT"
+settings = "schemas/settings.json"
+
+[compatibility]
+protocol = [1]
+
+[process]
+executable = "bin/test-plugin"
+
+[[operations]]
+id = "thing.bops"
+summary = "Return a test count, greeting and version"
+permission = "Read the test greeting"
+since = "0.1.0"
+kind = "request"
+callers = ["app", "operator"]
+params = "schemas/amount.json"
+result = "schemas/answer.json"
+
+[[operations]]
+id = "thing.copy"
+summary = "Copy text in capitals with measured progress"
+permission = "Read a text attachment and write its uppercase copy"
+since = "0.1.0"
+kind = "job"
+callers = ["app", "operator"]
+params = "schemas/amount.json"
+result = "schemas/amount.json"
+inputs = [{ slot = "source", media = ["text/plain"] }]
+outputs = [{ slot = "copy", media = ["text/plain"] }]

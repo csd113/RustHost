@@ -1,7 +1,7 @@
 //! What an operator can do with plugins, independent of any interface.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
@@ -91,42 +91,76 @@ impl Manager {
         Ok((entry, plugin))
     }
 
-    /// Installed plugins that use `id`, and the application if it does.
+    /// Trace approved calls back to their users. A path is required only
+    /// when every edge is required. A second, stronger path supersedes the
+    /// first, so even damaged cycles cannot make the walk unbounded.
     pub fn dependents(&self, id: &PackageId) -> Vec<Dependent> {
-        self.engine
-            .entries()
-            .into_values()
-            .filter(|entry| entry.record.installed)
-            .filter_map(|entry| {
-                let plugin = entry.plugin.ok()?;
-                let needs = &plugin.package.manifest.plugins;
-                let need = needs.iter().find(|need| need.id == *id)?;
-                Some(Dependent {
-                    id: entry.record.id,
-                    required: need.required,
-                    enabled: entry.record.enabled,
-                })
-            })
-            .chain(self.app.dependent_on(id))
-            .collect()
+        let entries = self.engine.entries();
+        let mut users = BTreeMap::<_, Vec<_>>::new();
+        for entry in entries.values().filter(|entry| entry.record.installed) {
+            let Ok(plugin) = &entry.plugin else { continue };
+            for need in &plugin.package.manifest.plugins {
+                if let Some(grant) = entry.record.approved.calls.get(&need.id) {
+                    users.entry(&need.id).or_default().push((
+                        &entry.record,
+                        need.required,
+                        &grant.operations,
+                    ));
+                }
+            }
+        }
+        let mut pending = VecDeque::from([(id, true)]);
+        let mut affected = BTreeMap::<PackageId, Dependent>::new();
+        while let Some((child, required)) = pending.pop_front() {
+            for &(record, direct, operations) in users.get(child).into_iter().flatten() {
+                let required = required && direct;
+                if record.id == *id
+                    || affected
+                        .get(&record.id)
+                        .is_some_and(|old| old.required || !required)
+                {
+                    continue;
+                }
+                affected.insert(
+                    record.id.clone(),
+                    Dependent {
+                        id: record.id.clone(),
+                        application: false,
+                        via: (child != id).then(|| child.clone()),
+                        operations: operations.clone(),
+                        required,
+                        enabled: record.enabled,
+                    },
+                );
+                if record.enabled {
+                    pending.push_back((&record.id, required));
+                }
+            }
+        }
+        let application = self.app.dependent_on(id, &affected);
+        affected.into_values().chain(application).collect()
     }
 
     /// # Errors
     /// Fails if enabled plugins need `id` and the operator did not confirm.
-    fn check_dependents(&self, id: &PackageId, confirmed: bool) -> Result<()> {
-        let affected: Vec<String> = self
-            .dependents(id)
+    async fn check_dependents(self: &Arc<Self>, id: &PackageId, confirmed: bool) -> Result<()> {
+        if confirmed {
+            return Ok(());
+        }
+        let (manager, target) = (Arc::clone(self), id.clone());
+        let affected: Vec<String> = blocking(move || Ok(manager.dependents(&target)))
+            .await?
             .into_iter()
             .filter(|dependent| dependent.enabled)
             .map(|dependent| {
                 if dependent.required {
-                    format!("{} will stop working", dependent.id)
+                    format!("{} will stop working", dependent.label())
                 } else {
-                    format!("{} will lose a feature", dependent.id)
+                    format!("{} will lose a feature", dependent.label())
                 }
             })
             .collect();
-        if affected.is_empty() || confirmed {
+        if affected.is_empty() {
             return Ok(());
         }
         Err(refuse(
@@ -165,13 +199,13 @@ impl Manager {
         Ok(())
     }
 
-    pub async fn disable(&self, id: &PackageId, confirmed: bool) -> Result<()> {
+    pub async fn disable(self: &Arc<Self>, id: &PackageId, confirmed: bool) -> Result<()> {
         let _changes = self.changes.lock().await;
         let mut entry = self.checked_entry(id)?;
         if !entry.record.enabled {
             return Ok(());
         }
-        self.check_dependents(id, confirmed)?;
+        self.check_dependents(id, confirmed).await?;
         entry.record.enabled = false;
         self.engine.store.save_record(&entry.record)?;
         self.engine.set_entry(entry.clone());
@@ -190,10 +224,10 @@ impl Manager {
     }
 
     /// Remove the package. Settings, secrets and state stay.
-    pub async fn remove(&self, id: &PackageId, confirmed: bool) -> Result<()> {
+    pub async fn remove(self: &Arc<Self>, id: &PackageId, confirmed: bool) -> Result<()> {
         let _changes = self.changes.lock().await;
         let mut entry = self.checked_entry(id)?;
-        self.check_dependents(id, confirmed)?;
+        self.check_dependents(id, confirmed).await?;
         if let Ok(plugin) = &entry.plugin {
             self.engine.stop(plugin).await;
         }

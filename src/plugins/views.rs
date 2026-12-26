@@ -201,12 +201,29 @@ pub struct PluginDetails {
     pub size: u64,
 }
 
-/// An installed plugin that uses another one.
+/// An application or plugin that depends on another plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dependent {
     pub id: PackageId,
+    pub application: bool,
+    /// First dependency on an indirect path, absent for a direct user.
+    pub via: Option<PackageId>,
+    /// Operations approved on this direct link, or on the first hop via `via`.
+    pub operations: BTreeSet<OperationId>,
     pub required: bool,
     pub enabled: bool,
+}
+
+impl Dependent {
+    #[must_use]
+    pub fn label(&self) -> String {
+        let kind = if self.application { "Application " } else { "" };
+        let via = self
+            .via
+            .as_ref()
+            .map_or_else(String::new, |id| format!(" via {id}"));
+        format!("{kind}{}{via}", self.id)
+    }
 }
 
 /// A package somebody put into the plugins folder.

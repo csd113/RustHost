@@ -73,15 +73,20 @@ pub fn gate(data_dir: &Path) -> Gate {
 #[derive(PartialEq, Eq)]
 pub(super) struct SeenPlugin {
     version: Version,
+    enabled: bool,
+    /// A required dependency or setting may have been missing at preview.
+    usable: bool,
     digest: String,
     publisher: Option<PublisherKey>,
     source: Option<crate::plugins::sources::SourceId>,
 }
 
 impl SeenPlugin {
-    fn of(entry: &Entry) -> Self {
+    fn of(entry: &Entry, usable: bool) -> Self {
         Self {
             version: entry.record.version.clone(),
+            enabled: entry.record.enabled,
+            usable,
             digest: entry.record.digest.clone(),
             publisher: entry.record.publisher.clone(),
             source: entry.record.source.clone(),
@@ -323,15 +328,21 @@ impl Host {
         let mut plugins = Vec::new();
         for need in &manifest.plugins {
             let installed = self.engine.installed(&need.id);
-            plugins.push(PlannedPlugin {
+            let planned = PlannedPlugin {
                 declined: before.is_some_and(|before| {
                     before.declaration.plugins.contains_key(&need.id)
                         && !before.plugins.contains_key(&need.id)
                 }),
                 ..self.planned_plugin(need, &installed)
-            });
-            seen.insert(need.id.clone(), installed.ok().as_ref().map(SeenPlugin::of));
+            };
+            let identity = installed
+                .as_ref()
+                .ok()
+                .map(|entry| SeenPlugin::of(entry, planned.problem.is_none()));
+            seen.insert(need.id.clone(), identity);
+            plugins.push(planned);
         }
+        self.engine.suggest_plugins(&manifest.plugins, &mut plugins);
         problems.extend(
             plugins
                 .iter()
@@ -345,6 +356,7 @@ impl Host {
             plan: random_name(8).map_err(failed("The preview could not be named"))?,
             id: manifest.id.clone(),
             name: plain_text(&manifest.name),
+            has_handler: manifest.module.is_some(),
             version: manifest.version.clone(),
             description: manifest.description.as_deref().map(plain_text),
             license: manifest.license.as_deref().map(plain_text),
@@ -360,7 +372,7 @@ impl Host {
                         before
                             .declaration
                             .capabilities
-                            .contains(&request.capability)
+                            .contains_key(&request.capability)
                             && !before.capabilities.contains(&request.capability)
                     }),
                 })
@@ -435,9 +447,20 @@ impl Host {
             trust: entry.and_then(|entry| {
                 let publisher = entry.record.publisher.as_ref();
                 let sources = self.engine.sources().ok()?;
-                Some(trust_label(&need.id, publisher, &sources))
+                let mut label = trust_label(&need.id, publisher, &sources);
+                drop(sources);
+                if let Some(key) = publisher {
+                    label.push_str(", ");
+                    label.push_str(key.as_str());
+                }
+                Some(label)
             }),
             installed: entry.map(|entry| entry.record.version.clone()),
+            enabled: entry.is_some_and(|entry| entry.record.enabled),
+            publisher: need.publisher.clone(),
+            source: entry.and_then(|entry| Some(entry.record.source.as_ref()?.name.clone())),
+            size: entry.and_then(|entry| Some(entry.plugin.as_ref().ok()?.package.size())),
+            offers: Vec::new(),
             problem: problem.map(|error| error.message),
         }
     }
@@ -522,7 +545,14 @@ impl Host {
             let name = need.id.to_string();
             if need.required || !without.contains(&name) {
                 let installed = self.engine.installed(&need.id);
-                let now = installed.as_ref().ok().map(SeenPlugin::of);
+                let grant = installed
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|entry| self.grant(need, entry));
+                let now = installed
+                    .as_ref()
+                    .ok()
+                    .map(|entry| SeenPlugin::of(entry, grant.is_ok()));
                 if shown.plugins.get(&need.id) != Some(&now) {
                     return Err(refuse(
                         CONFLICT,
@@ -532,7 +562,7 @@ impl Host {
                         ),
                     ));
                 }
-                match installed.and_then(|entry| self.grant(need, &entry)) {
+                match grant {
                     Ok(grant) => drop(plugins.insert(need.id.clone(), grant)),
                     Err(error) if need.required => return Err(error),
                     // The application works without it, and a later approval
@@ -934,6 +964,7 @@ impl Host {
             app: deployment
                 .and_then(|deployment| deployment.app)
                 .map(|app| AppSummary {
+                    has_handler: app.declaration.has_handler,
                     id: app.id,
                     version: app.version,
                     capabilities: app.capabilities.into_iter().collect(),
@@ -952,20 +983,47 @@ impl Host {
         }
     }
 
-    /// The application as a user of a plugin.
-    pub fn dependent_on(&self, id: &PackageId) -> Option<Dependent> {
-        let approved = self.records.load().ok()??.app?;
-        approved.plugins.get(id)?;
+    /// Read the application's approved grants for a plugin change. Blocking.
+    pub(crate) fn approved_application(&self) -> Result<Option<Approved>> {
+        Ok(self.current_record()?.and_then(|deployment| deployment.app))
+    }
+
+    /// Use the approved declaration even while a required plugin is down.
+    /// A refused optional grant has no impact on the application.
+    pub fn dependent_on(
+        &self,
+        id: &PackageId,
+        affected: &BTreeMap<PackageId, Dependent>,
+    ) -> Option<Dependent> {
         let active = self.active();
-        let required = active.as_ref().is_none_or(|app| {
-            let mut needs = app.manifest.plugins.iter();
-            needs.any(|need| need.id == *id && need.required)
-        });
-        Some(Dependent {
-            id: approved.id,
-            required,
-            enabled: true,
-        })
+        let saved;
+        let approved = if let Some(app) = &active {
+            &app.approved
+        } else {
+            saved = self.approved_application().ok()??;
+            &saved
+        };
+        approved
+            .plugins
+            .iter()
+            .filter_map(|(root, grant)| {
+                let need = approved.declaration.plugins.get(root)?;
+                let (via, required) = if root == id {
+                    (None, need.required)
+                } else {
+                    let child = affected.get(root).filter(|child| child.enabled)?;
+                    (Some(root.clone()), need.required && child.required)
+                };
+                Some(Dependent {
+                    id: approved.id.clone(),
+                    application: true,
+                    via,
+                    operations: grant.operations.clone(),
+                    required,
+                    enabled: true,
+                })
+            })
+            .max_by_key(|item| (item.required, item.via.is_none()))
     }
 
     /// The application whose settings can be changed: also before its approval,

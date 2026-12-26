@@ -39,18 +39,26 @@ pub fn build_app(
     limits: &ContainerLimits,
     work: &mut Work<'_>,
 ) -> Result<Built, Error> {
+    build_app_checked(source, out, limits, work, |_| Ok(()))
+}
+
+/// Like [`build_app`], with a host check of the component before writing.
+/// The checked manifest and component must match the finished archive.
+///
+/// # Errors
+/// Also fails if the host refuses the component or either input changes.
+pub fn build_app_checked(
+    source: &Path,
+    out: &Path,
+    limits: &ContainerLimits,
+    work: &mut Work<'_>,
+    check: impl FnOnce(&AppFolder) -> Result<(), Error>,
+) -> Result<Built, Error> {
     let tree = Tree::open(source)?;
     let folder = AppFolder::open(source, limits)?;
     folder.check_programs()?;
-    fs::create_dir_all(out)?;
-    if out.canonicalize()?.starts_with(source.canonicalize()?) {
-        return Err(Problems::one(
-            "build-output",
-            out.display().to_string(),
-            "is inside the application; choose another folder for the package",
-        )
-        .into());
-    }
+    check(&folder)?;
+    prepare_output(source, out)?;
     let files = folder
         .files
         .iter()
@@ -69,6 +77,14 @@ pub fn build_app(
     let staged = staged.read_only()?;
     // The installer's own checks decide whether the result is valid.
     let package = AppPackage::check(Contents::archive(staged.file()?, limits)?, work)?;
+    if package.manifest != folder.manifest || package.module != folder.module {
+        return Err(Problems::one(
+            "file-changed",
+            "application",
+            "the manifest or handler changed during the build",
+        )
+        .into());
+    }
     let bytes = staged.file()?.metadata()?.len();
     staged.publish(&path)?;
     Ok(Built {
@@ -76,4 +92,38 @@ pub fn build_app(
         bytes,
         package,
     })
+}
+
+/// Check the nearest existing directory before creating anything. A
+/// rejected destination must not leave new folders inside the source.
+fn prepare_output(source: &Path, out: &Path) -> Result<(), Error> {
+    let source = source.canonicalize()?;
+    let absolute = std::path::absolute(out)?;
+    let mut existing = absolute.as_path();
+    while !existing.try_exists()? {
+        // Do not resolve ".." through an as yet nonexistent directory.
+        if existing.file_name().is_none() {
+            return Err(std::io::Error::other("ambiguous package output folder").into());
+        }
+        existing = existing
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing output root"))?;
+    }
+    let check = |path: &Path| -> Result<(), Error> {
+        if path.canonicalize()?.starts_with(&source) {
+            return Err(Problems::one(
+                "build-output",
+                out.display().to_string(),
+                "is inside the application; choose another folder for the package",
+            )
+            .into());
+        }
+        Ok(())
+    };
+    check(existing)?;
+    if existing != absolute {
+        fs::create_dir_all(out)?;
+        check(out)?;
+    }
+    Ok(())
 }

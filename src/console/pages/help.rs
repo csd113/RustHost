@@ -62,7 +62,9 @@ impl HelpTopic {
             Self::SiteFiles => &[
                 "Site shows the active site and the files the next reload would use.",
                 "A folder with an app.toml stays a static site until you approve it.",
-                "Application, in the menu, installs, updates and removes .rha packages.",
+                "Application builds [B], checks [P], installs [I] and manages .rha packages.",
+                "During review, [T] selects the next optional grant and [Space] toggles it.",
+                "[S] opens application settings, secrets and limits, including for a waiting package.",
                 "Configured error pages must exist, or a reload keeps the previous site.",
                 "Large directory scans are bounded to keep the console responsive.",
             ],

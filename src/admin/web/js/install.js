@@ -63,7 +63,7 @@ export async function proceed(activity, type, data) {
     const results = await activity.run("Installing", "commit", { plan: prepared.plan.id, ...answer.commit });
     if (results) report(activity, results, prepared.plan);
     changed();
-    return;
+    return results?.length > 0 && results.every((result) => !result.error);
   }
 }
 
@@ -121,7 +121,7 @@ function review({ plan, consents }, canAdd, chosen) {
     h("p", { class: "quiet" }, `From ${item.source}, ${bytes(item.size)} on disk, for ${item.target}, ${item.lifecycle === "persistent" ? "runs all the time" : "runs only for a job"}`),
     (item.operations.length > 0 || item.host.length > 0 || item.calls.length > 0) && h("h4", {}, "What it may do"),
     list([
-      ...item.operations.map((operation) => point([operation.permission, operation.new && item.change !== "install" && [" ", h("span", { class: "badge accent" }, "New")]], quoted(operation.summary))),
+      ...item.operations.map((operation) => point([`${operation.permission} [${operation.id}]`, operation.new && item.change !== "install" && [" ", h("span", { class: "badge accent" }, "New")]], quoted(operation.summary))),
       ...item.host.filter((host) => host.required).map((host) => point(quoted(host.reason), `Service of RustHost: ${host.capability}`)),
       ...item.calls.map((call) => point(`Use ${call} of another plugin`)),
     ]),

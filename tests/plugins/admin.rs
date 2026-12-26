@@ -669,6 +669,8 @@ fn local_files_never_download_cached_dependencies() -> TestResult {
         "Add --yes to confirm.",
     )?;
     assert_eq!(requests()?, warm + 1);
+    check_app_offer(&scratch, &browser, &key.public)?;
+    assert_eq!(requests()?, warm + 1);
     check_stale_offer(&scratch, requests)?;
     assert_eq!(
         scratch
@@ -677,6 +679,33 @@ fn local_files_never_download_cached_dependencies() -> TestResult {
             .len(),
         0
     );
+    Ok(())
+}
+
+/// The application may see trusted choices without requesting a download.
+/// An incompatible release must not be proposed even from the same source.
+fn check_app_offer(scratch: &Scratch, browser: &Browser, publisher: &str) -> TestResult {
+    scratch.write("data/site/public/index.html", "only after approval")?;
+    fs::remove_file(scratch.path("data/site/index.html"))?;
+    for version in ["^0.1", "^0.2"] {
+        scratch.write("data/site/app.toml", &format!(
+            "format = 1\nid = \"asking\"\nname = \"Asking\"\nversion = \"1.0.0\"\n\
+             [[plugins]]\nid = \"helper\"\nversion = \"{version}\"\noperations = [\"helper.bops\"]\n\
+             required = true\nreason = \"Requests\"\n"
+        ))?;
+        let result = browser.act(&json!({"type":"preview-app"}))?;
+        let offers = result.list("/result/plan/plugins/0/offers");
+        if version == "^0.1" {
+            let [offer] = offers.as_slice() else {
+                return Err("expected a single compatible release".into());
+            };
+            assert_eq!(offer.text("/source"), "test");
+            assert_eq!(offer.text("/publisher"), publisher);
+            assert_eq!(offer.text("/version"), "0.1.0");
+        } else {
+            assert_eq!(offers.len(), 0);
+        }
+    }
     Ok(())
 }
 

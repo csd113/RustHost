@@ -2,9 +2,11 @@
 // removing an application or its data.
 
 import { Activity, ask, button, buttons, byId, bytes, changed, count, download, draw, duration, facts, h, notice, openDialog, quoted, run, upload } from "./core.js";
-import { askForKey } from "./install.js";
+import { askForKey, proceed } from "./install.js";
 
 const activity = new Activity(byId("packages-activity"));
+
+export const runtime = (app) => app.has_handler ? "WebAssembly component, in a sandbox" : "Static files from public/";
 
 const list = (items) => h("ul", { class: "items" }, items.map(([text, sub]) => h("li", {}, text, sub && h("span", { class: "sub" }, sub))));
 const section = (title, items) => items.length > 0 && [h("h4", {}, title), list(items.map((item) => [item].flat()))];
@@ -20,15 +22,63 @@ const WORDS = {
 
 const discard = (plan) => run("discard-app", { plan }).catch(() => {});
 
-export async function review(shown, { plan, permissions, publisher }, approved) {
+function pluginDetails(plugin) {
+  const installed = [
+    plugin.installed,
+    plugin.enabled ? "enabled" : "disabled",
+    plugin.source ?? "local file",
+    plugin.size != null && bytes(plugin.size),
+    plugin.trust ?? "publisher unknown",
+  ].filter(Boolean).join(", ");
+  const advice = plugin.installed && !plugin.enabled
+    ? "Enable it under Plugins, then check the application again"
+    : "You can install a compatible .rhp and its dependencies under Plugins, then check the application again";
+  return [
+    quoted(plugin.reason),
+    ...plugin.operations.map(([operation, permission]) => permission ? `${permission} [${operation}]` : operation),
+    plugin.publisher && `Publisher requested: ${plugin.publisher}`,
+    plugin.installed && `Installed: ${installed}`,
+    plugin.problem,
+    plugin.problem && advice,
+  ].filter(Boolean).join(". ");
+}
+
+// Only releases in trusted, locally cached catalogues. The plugin manager
+// resolves their own dependencies and asks before running any native code.
+function downloads(plugins) {
+  const selections = [];
+  const fields = plugins.filter((plugin) => plugin.offers.length).map(({ id, offers }) => {
+    const select = h("select", {}, h("option", {}, "No download"),
+      offers.map((offer) => h("option", {}, `${offer.version} from ${offer.source} (${bytes(offer.size)})`)));
+    const selected = () => offers[select.selectedIndex - 1];
+    selections.push(() => selected() && { id, version: selected().version, source: selected().source });
+    return h("div", { class: "field wide" }, h("label", {}, `Get ${id}`, select),
+      offers.map((offer) => h("p", { class: "quiet" }, `Publisher for ${offer.source} `, h("code", {}, offer.publisher))));
+  });
+  const wanted = () => selections.map((choice) => choice()).filter(Boolean);
+  const any = () => selections.some((choice) => choice());
+  return {
+    any,
+    fields: fields.length > 0 && [
+      h("h4", {}, "Available from trusted sources"),
+      h("p", {}, "Choose a download to review it separately. RustHost checks the operations again after installation."),
+      ...fields,
+    ],
+    actions: fields.length ? [{ text: "Download and review", ready: any, value: () => ({ wanted: wanted() }) }] : [],
+  };
+}
+
+export async function review(shown, { plan, permissions, publisher }, approved, uploadData, choices = new Map()) {
   const boxes = new Map();
+  const offers = downloads(plan.plugins);
   const item = plan.package;
   const digest = item?.digest ?? plan.installed?.digest;
   // What was not allowed before stays off until somebody allows it.
   const before = !item && approved?.id === plan.id ? new Set([...approved.capabilities, ...approved.plugins]) : null;
-  const choice = (name, { required, declined }, text, sub) => {
+  const choice = (name, { required, declined, problem }, text, sub) => {
     if (required) return h("li", {}, text, h("span", { class: "sub" }, sub));
-    const box = h("input", { type: "checkbox", checked: item ? !declined : before?.has(name) ?? true });
+    const checked = choices.get(name) ?? (item ? !declined : before?.has(name) ?? true);
+    const box = h("input", { type: "checkbox", checked: !problem && checked, disabled: Boolean(problem) });
     boxes.set(name, box);
     return h("li", {}, h("label", { class: "check" }, box, h("span", {}, text, h("span", { class: "sub" }, `Optional. ${sub}${item && declined ? ". Off for the installed version" : ""}.`))));
   };
@@ -42,38 +92,59 @@ export async function review(shown, { plan, permissions, publisher }, approved) 
     item?.from && h("p", {}, h("strong", {}, `From ${item.from} to ${plan.version}`)),
     plan.description && h("p", {}, quoted(plan.description)),
     h("p", { class: "quiet" }, `${plan.id}. ${plan.license ? `License: ${plan.license}. ` : ""}`,
-      item ? `${bytes(item.size)} on disk. ${publisher ? `The package is ${item.trust}.` : ""}` : plan.installed ? (publisher ? "Installed from a signed package." : "Installed from an unsigned package.") : "It is unpacked in the site folder, and nobody signed it."),
+      item ? `${bytes(item.size)} on disk. ${item.trust}.` : plan.installed ? (publisher ? "Installed from a signed package." : "Installed from an unsigned package.") : "It is unpacked in the site folder, and nobody signed it."),
     publisher && h("p", { class: "quiet" }, "Signed with ", h("code", {}, publisher)),
     digest && h("p", { class: "quiet" }, "Package digest ", h("code", {}, digest)),
 
-    section("New permissions", item?.added ?? []),
-    section("No longer there", item?.removed ?? []),
+    facts([
+      ["Runtime", runtime(plan)],
+      ["Database", `Schema ${plan.schema}`, item && h("span", { class: "quiet" }, `${count(item.migrations, "migration", "migrations")} to apply`)],
+      ["Private data", plan.keeps_data ? "Reuse existing data, settings and stored files." : "Start with new application data."],
+    ], true),
+    section("New or changed requirements", item?.added ?? []),
+    section("Requirements removed or replaced", item?.removed ?? []),
     section("Files that you added or changed. They move to runtime/app/removed", item?.edited ?? []),
     plan.capabilities.length > 0 && h("h4", {}, "What it may do"),
-    h("ul", { class: "items" }, plan.capabilities.map((need, index) => choice(need.capability, need, permissions[index], quoted(need.reason)))),
+    h("ul", { class: "items" }, plan.capabilities.map((need, index) => choice(need.capability, need, `${permissions[index]} [${need.capability}]`, quoted(need.reason)))),
     plan.plugins.length > 0 && h("h4", {}, "Plugins it uses"),
-    h("ul", { class: "items" }, plan.plugins.map((plugin) => choice(plugin.id, plugin, `${plugin.id} ${plugin.needs}`, [
-      quoted(plugin.reason),
-      ...plugin.operations.map(([operation, permission]) => permission ?? operation),
-      plugin.installed ? `Installed: ${plugin.installed}, ${plugin.trust ?? "publisher not known"}` : "Not installed. Install it under Plugins first",
-      plugin.installed && plugin.problem,
-    ].filter(Boolean).join(". ")))),
+    h("ul", { class: "items" }, plan.plugins.map((plugin) => choice(plugin.id, plugin, `${plugin.id} ${plugin.needs}`, pluginDetails(plugin)))),
+    offers.fields,
     section("Addresses it answers", plan.routes.map((route) => [`${route.methods.join(", ")} ${route.path}`, route.cross_origin && "Pages of other sites may send requests for a visitor here"])),
     section("Work in the background", plan.tasks.map((task) => [task.name, task.every ? `Every ${duration(task.every / 1000)}` : "When the application asks for it"])),
-    item && !plan.capabilities.length && !plan.plugins.length && !plan.routes.length && h("p", {}, "It has only files and asks for nothing."),
-    !item && plan.keeps_data && h("p", {}, "Data of an earlier activation is used again."),
+    !plan.has_handler && !plan.capabilities.length && !plan.plugins.length && h("p", {}, "It has only files and asks for nothing."),
     risk && [h("h4", {}, "Please confirm"), h("label", { class: "check" }, risk, h("span", {}, `I want the older version ${plan.version}. What ${item.from} stored may not make sense to it.`))],
   ].flat(Infinity).filter(Boolean), [
     { text: "Not now", value: null },
-    { text: action, kind: isDowngrade ? "danger" : "primary", value: () => [...boxes].filter(([, box]) => !box.checked).map(([name]) => name), ready: () => !isBlocked && (!risk || risk.checked) },
+    ...offers.actions,
+    { text: action, kind: isDowngrade ? "danger" : "primary", value: () => [...boxes].filter(([, box]) => !box.checked).map(([name]) => name), ready: () => !isBlocked && !offers.any() && (!risk || risk.checked) },
   ]);
+  if (answer?.wanted) {
+    const installed = await proceed(shown, "prepare-plugins", answer);
+    changed();
+    const replace = item && item.kind !== "install";
+    if (installed) {
+      for (const [name, box] of boxes) if (!box.disabled) choices.set(name, box.checked);
+      // A replacement needs its upload again. First installs can use the
+      // checked, waiting package, even when discovered in the site folder.
+      if (replace) return prepare(uploadData, choices, plan.plan);
+      const checked = await shown.run("Checking the application again", "preview-app");
+      if (checked) {
+        if (item && checked.plan.plan !== plan.plan) await discard(plan.plan);
+        checked.plan.waits = plan.waits;
+        await review(shown, checked, approved, uploadData, choices);
+      }
+    } else if (replace) {
+      await discard(plan.plan);
+    }
+    return;
+  }
   if (!answer) {
     // A new application can still get the settings that it lacks. A package in
     // the site folder waits there anyway.
     if (item && isBlocked && item.kind === "install") {
       shown.show("warning", "It waits for you. Solve what the review says, such as missing settings above, and review it again.");
     } else if (item && !plan.waits) {
-      discard(plan.plan);
+      await discard(plan.plan);
     }
     changed();
     return;
@@ -98,16 +169,21 @@ async function takePackage(file, kind) {
   await prepare(data);
 }
 
-async function prepare(data) {
+async function prepare(data, choices, previous) {
   for (;;) {
     try {
       const prepared = await activity.run("Checking the package", "prepare-app", data, ["not-trusted"]);
       changed();
-      if (prepared) await review(activity, prepared);
+      if (previous) {
+        await discard(previous);
+        previous = null;
+      }
+      if (prepared) await review(activity, prepared, null, data, choices);
       return;
     } catch (error) {
       const key = /unknown publisher/.test(error.message) ? await askForKey(error.message) : null;
       if (!key) {
+        if (previous) await discard(previous);
         activity.show("error", error.message);
         return;
       }
@@ -147,7 +223,8 @@ async function withPassword(title, content, text, action, needed) {
     ]);
     if (password === null) return null;
     try {
-      return (await ask("/api/authorize", { password, action })).approval;
+      const { approval } = await ask("/api/authorize", { password, action });
+      return { approval, typed: typed?.value };
     } catch (error) {
       if (error.code === "signed-out") return null;
       problem = error.message;
@@ -156,23 +233,23 @@ async function withPassword(title, content, text, action, needed) {
 }
 
 const remove = (app) => activity.only(async () => {
-  const approval = await withPassword(`Remove ${app.id}?`, [
+  const confirmed = await withPassword(`Remove ${app.id}?`, [
     h("p", {}, "The application stops, and its code leaves the site folder. Visitors see the placeholder page."),
     h("p", {}, "Its database, stored files, settings and secrets are kept. You can install it again or delete them later."),
   ], "Remove the application", { action: "remove-app", app: app.id });
-  if (approval === null) return;
-  const result = await activity.run(`Removing ${app.id}`, "remove-app", { id: app.id, approval });
+  if (!confirmed) return;
+  const result = await activity.run(`Removing ${app.id}`, "remove-app", { id: app.id, approval: confirmed.approval });
   if (result !== undefined) activity.show("good", [`${app.id} was removed. Its data was kept.`, ...(result ? aside(result) : [])]);
   changed();
 });
 
 const deleteData = (kept) => activity.only(async () => {
-  const approval = await withPassword(`Delete all data of ${kept.id}?`, [
+  const confirmed = await withPassword(`Delete all data of ${kept.id}?`, [
     notice("error", "This cannot be undone, and RustHost keeps no copy."),
     list(contents(kept).map((text) => [text])),
   ], "Delete for good", { action: "delete-app-data", app: kept.id }, kept.id);
-  if (approval === null) return;
-  if ((await activity.run(`Deleting the data of ${kept.id}`, "delete-app-data", { id: kept.id, typed: kept.id, approval })) !== undefined) {
+  if (!confirmed) return;
+  if ((await activity.run(`Deleting the data of ${kept.id}`, "delete-app-data", { id: kept.id, ...confirmed })) !== undefined) {
     activity.show("good", `The data of ${kept.id} was deleted.`);
   }
   keptFor = undefined;
@@ -198,10 +275,21 @@ function choose(take) {
 
 const chooseFor = (kind) => () => choose((file) => activity.only(() => takePackage(file, kind)));
 
-function dropZone() {
+let skipped = false;
+
+function skip(view, value) {
+  skipped = value;
+  drawActions(view);
+  byId("packages-body").querySelector("button")?.focus();
+}
+
+function dropZone(view) {
+  if (skipped) return h("div", { class: "inner" },
+    h("p", {}, "You can use the site folder for static files. You can install an application here while it is empty."),
+    button("Install application", () => skip(view, false)));
   const zone = h("div", { class: "drop" },
     h("p", {}, "Drop an ", h("code", {}, ".rha"), " file here, or"),
-    button("Choose file", chooseFor("install"), null, "application package"),
+    buttons(button("Choose file", chooseFor("install"), null, "application package"), button("Skip for now", () => skip(view, true))),
     h("p", { class: "quiet" }, "Nothing starts before you have seen what the application may do. The site stays as it is until then."));
   const over = (isOver) => (event) => {
     event.preventDefault();
@@ -211,6 +299,10 @@ function dropZone() {
   zone.addEventListener("dragleave", over(false));
   zone.addEventListener("drop", (event) => {
     over(false)(event);
+    if (event.dataTransfer.files.length !== 1) {
+      activity.show("error", "Drop one .rha file at a time.");
+      return;
+    }
     const [file] = event.dataTransfer.files;
     if (file) activity.only(() => takePackage(file, "install"));
   });
@@ -218,9 +310,9 @@ function dropZone() {
 }
 
 function drawActions(view) {
-  draw(byId("packages-body"), view && [view.state, view.app?.id, view.app?.version, view.packages, view.problem], () => {
+  draw(byId("packages-body"), view && [view.state, view.app?.id, view.app?.version, view.packages, view.problem, skipped], () => {
     if (!view) return h("p", { class: "quiet" }, "Not known yet.");
-    if (view.state === "empty") return view.problem ? [notice("error", view.problem), dropZone()] : dropZone();
+    if (view.state === "empty") return view.problem ? [notice("error", view.problem), dropZone(view)] : dropZone(view);
     if (view.state === "awaiting-approval") {
       return h("div", { class: "panel" }, h("div", { class: "inner" },
         h("p", {}, "A package is ready to be installed."),
@@ -275,10 +367,13 @@ function describe({ kind, permissions, ...found }) {
       ["Size", bytes(found.size), isApp && h("span", { class: "quiet" }, count(found.files, "file", "files"))],
       found.digest && ["Package digest", h("code", {}, found.digest)],
       ["Signature", found.signature],
-      isApp && ["May use", found.capabilities.length ? list(found.capabilities.map((need, index) => [permissions[index], `${need.required ? "" : "Optional. "}${quoted(need.reason)}`])) : "Nothing beyond its own files"],
+      isApp && ["Runtime", runtime(found)],
+      isApp && found.license && ["License", found.license],
+      isApp && ["May use", found.capabilities.length ? list(found.capabilities.map((need, index) => [`${permissions[index]} [${need.capability}]`, `${need.required ? "" : "Optional. "}${quoted(need.reason)}`])) : "Nothing beyond its own files"],
       isApp && found.plugins.length > 0 && ["Plugins", list(found.plugins.map((text) => [text]))],
       isApp && found.routes.length > 0 && ["Answers", list(found.routes.map((text) => [text]))],
-      isApp && found.schema > 0 && ["Database", `Schema ${found.schema}`],
+      isApp && found.tasks.length > 0 && ["Background tasks", list(found.tasks.map((text) => [text]))],
+      isApp && found.schema > 0 && ["Database", `Schema ${found.schema}, ${count(found.schema, "migration", "migrations")} in the package`],
     ], true),
   ];
 }
@@ -351,7 +446,7 @@ async function drawFolders() {
     const select = h("select", { id: "build-folder" }, names.map((name) => h("option", { value: name }, name)));
     return [
       h("div", { class: "field" }, h("label", { for: "build-folder" }, "Folder of the application"), select,
-        h("p", { class: "quiet" }, "Its handler must be compiled already. RustHost never compiles anything.")),
+        h("p", { class: "quiet" }, "Supply a compiled WebAssembly component. Building a package never runs Cargo or application source.")),
       buttons(
         button("Build package", () => build(select.value), "primary"),
         button("Check the folder", () => check(`Checking ${select.value}`, "inspect-folder", select.value))),

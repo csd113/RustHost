@@ -45,6 +45,14 @@ pub fn needs_removal(app: &AppSummary) -> Option<String> {
     ))
 }
 
+const fn runtime(has_handler: bool) -> &'static str {
+    if has_handler {
+        "WebAssembly component"
+    } else {
+        "Static files"
+    }
+}
+
 #[must_use]
 pub fn view(view: &AppView) -> String {
     let mut out = String::new();
@@ -93,6 +101,7 @@ pub fn view(view: &AppView) -> String {
     }
     if let Some(app) = &view.app {
         line!(out, "Application: {} {}", app.id, app.version);
+        line!(out, "Runtime: {}", runtime(app.has_handler));
         match (&app.package, &app.publisher) {
             (None, _) => line!(out, "Installed from: an unpacked folder"),
             (Some(digest), None) => line!(out, "Installed from: package {digest}, not signed"),
@@ -133,6 +142,7 @@ pub fn manifest_note() -> String {
 pub fn plan(plan: &AppPlan) -> String {
     let mut out = String::new();
     line!(out, "{} {} ({})", plan.name, plan.version, plan.id);
+    line!(out, "    Runtime: {}", runtime(plan.has_handler));
     for text in [&plan.description, &plan.homepage].into_iter().flatten() {
         line!(out, "    {text}");
     }
@@ -166,28 +176,7 @@ pub fn plan(plan: &AppPlan) -> String {
         }
     }
     for plugin in &plan.plugins {
-        line!(out);
-        line!(
-            out,
-            "It may use the plugin {} {}{}:",
-            plugin.id,
-            plugin.needs,
-            optional(plugin.required)
-        );
-        line!(out, "        {}", plugin.reason);
-        for (operation, permission) in &plugin.operations {
-            let meaning = permission.as_deref().unwrap_or("not known here");
-            line!(out, "    {meaning} [{operation}]");
-        }
-        match (&plugin.installed, &plugin.trust) {
-            (Some(version), Some(trust)) => {
-                line!(out, "    Installed: {version}, {trust}");
-            }
-            _ => line!(out, "    Not installed"),
-        }
-        if let Some(problem) = &plugin.problem {
-            line!(out, "    Cannot be used now: {problem}");
-        }
+        push_plugin(&mut out, plugin);
     }
     if !plan.routes.is_empty() {
         line!(out);
@@ -210,6 +199,8 @@ pub fn plan(plan: &AppPlan) -> String {
                 task.name,
                 every.checked_div(1000).unwrap_or(0)
             );
+        } else {
+            line!(out, "It can run {} on request.", task.name);
         }
     }
     line!(out);
@@ -233,6 +224,74 @@ pub fn plan(plan: &AppPlan) -> String {
     out
 }
 
+fn push_plugin(out: &mut String, plugin: &super::PlannedPlugin) {
+    line!(out);
+    line!(
+        out,
+        "It may use the plugin {} {}{}:",
+        plugin.id,
+        plugin.needs,
+        optional(plugin.required)
+    );
+    line!(out, "        {}", plugin.reason);
+    for (operation, permission) in &plugin.operations {
+        let meaning = permission.as_deref().unwrap_or("not known here");
+        line!(out, "    {meaning} [{operation}]");
+    }
+    if let Some(key) = &plugin.publisher {
+        line!(out, "    Publisher requested: {}", show_key(key));
+    }
+    if let Some(version) = &plugin.installed {
+        let source = plugin.source.as_deref().unwrap_or("local file");
+        let trust = plugin.trust.as_deref().unwrap_or("publisher unknown");
+        let size = plugin
+            .size
+            .map_or_else(String::new, |bytes| format!(", {}", size_text(bytes)));
+        let state = if plugin.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        line!(
+            out,
+            "    Installed: {version} from {source}{size}, {state}, {trust}"
+        );
+    }
+    if let Some(problem) = &plugin.problem {
+        line!(out, "    Cannot be used now: {problem}");
+        if plugin.installed.is_some() && !plugin.enabled {
+            line!(out, "    rusthost-engine plugin enable {}", plugin.id);
+        } else {
+            line!(
+                out,
+                "    For offline installation, use Plugins with a compatible {} {} .rhp and its dependencies.",
+                plugin.id,
+                plugin.needs
+            );
+        }
+        for offer in &plugin.offers {
+            line!(
+                out,
+                "    Available from {} ({}), signed by {}",
+                offer.source,
+                size_text(offer.size),
+                show_key(&offer.publisher)
+            );
+            line!(
+                out,
+                "    rusthost-engine plugin install {}@{} --source {}",
+                plugin.id,
+                offer.version,
+                offer.source
+            );
+        }
+        line!(
+            out,
+            "    Review the application again after resolving its dependencies."
+        );
+    }
+}
+
 fn push_package(out: &mut String, package: &PlannedPackage) {
     line!(out, "    Digest: {}", package.digest);
     line!(out, "    Unpacked size: {}", size_text(package.size));
@@ -245,16 +304,14 @@ fn push_package(out: &mut String, package: &PlannedPackage) {
         (ChangeKind::Downgrade, Some(from)) => line!(out, "    DOWNGRADE from {from}"),
         _ => {}
     }
-    if package.from.is_some() {
-        line!(
-            out,
-            "    New migrations of the database: {}",
-            package.migrations
-        );
-    }
+    line!(
+        out,
+        "    New migrations of the database: {}",
+        package.migrations
+    );
     for (title, items) in [
-        ("New permissions:", &package.added),
-        ("No longer there:", &package.removed),
+        ("New or changed requirements:", &package.added),
+        ("Requirements removed or replaced:", &package.removed),
         (
             "Set aside in runtime/app/removed, because you added or changed it:",
             &package.edited,
@@ -340,8 +397,19 @@ pub fn package(package: &AppPackageView) -> String {
         line!(out, "Digest:     {digest}");
     }
     line!(out, "Signature:  {}", package.signature);
+    line!(out, "Runtime:    {}", runtime(package.has_handler));
     if package.schema > 0 {
-        line!(out, "Schema:     {}", package.schema);
+        line!(
+            out,
+            "Schema:     {} ({} {})",
+            package.schema,
+            package.schema,
+            if package.schema == 1 {
+                "migration"
+            } else {
+                "migrations"
+            }
+        );
     }
     for item in &package.capabilities {
         line!(
@@ -362,11 +430,12 @@ pub fn package(package: &AppPackageView) -> String {
             line!(out, "{title} {item}");
         }
     }
-    let kind = if package.has_handler {
-        "Valid."
-    } else {
-        "Valid. It has only files, and asks for nothing."
-    };
+    let kind =
+        if package.has_handler || !package.capabilities.is_empty() || !package.plugins.is_empty() {
+            "Valid."
+        } else {
+            "Valid. It has only files, and asks for nothing."
+        };
     line!(out, "{kind}");
     printable(&out)
 }

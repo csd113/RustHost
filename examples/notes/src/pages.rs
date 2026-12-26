@@ -3,11 +3,13 @@
 use std::fmt::Write as _;
 
 use super::{
-    Note, response,
+    Note,
+    copies::Entry,
+    response,
     rusthost::app::{
         assets,
         http::{Content, Response},
-        jobs::{JobStatus, State},
+        jobs::{Progress, State},
         types::Error,
     },
 };
@@ -37,68 +39,114 @@ fn page(status: u16, content: &str) -> Result<Response, Error> {
 pub fn problem(status: u16, words: &str) -> Result<Response, Error> {
     page(
         status,
-        &format!("<p>{words}</p>\n<p><a href=\"/notes\">Notes</a></p>"),
+        &format!(
+            r#"<h1>Notes</h1><p role="alert">{words}</p><a href="/notes">Return to Notes</a>"#
+        ),
     )
 }
 
 fn button(action: &str, label: &str, token: &str) -> String {
     format!(
-        "<form method=\"post\" action=\"{action}\">\
-         <input type=\"hidden\" name=\"_token\" value=\"{token}\"><button>{label}</button></form>\n"
+        r#"<form method="post" action="{action}">
+        <input type="hidden" name="_token" value="{token}"><button>{label}</button></form>"#
     )
 }
 
-fn account_form(action: &str, title: &str, token: &str) -> String {
+fn account_form(action: &str, title: &str, token: &str, password: &str) -> String {
     format!(
-        "<form method=\"post\" action=\"{action}\">\n<h2>{title}</h2>\n\
-         <input type=\"hidden\" name=\"_token\" value=\"{token}\">\n\
-         <label>Name <input name=\"name\" autocomplete=\"username\" required></label>\n\
-         <label>Password <input name=\"password\" type=\"password\" required></label>\n\
-         <button>{title}</button>\n</form>\n"
+        r#"<form method="post" action="{action}">
+        <h2>{title}</h2>
+        <input type="hidden" name="_token" value="{token}">
+        <label>Name <input name="name" autocomplete="username" maxlength="40" required></label>
+        <label>Password <input name="password" type="password" autocomplete="{password}-password"
+          minlength="10" required></label>
+        <button>{title}</button></form>"#
     )
 }
 
-pub fn start(token: &str) -> Result<Response, Error> {
-    let sign_in = account_form("/session", "Sign in", token);
-    let register = account_form("/account", "Create an account", token);
-    page(200, &format!("<h1>Notes</h1>\n{sign_in}{register}"))
+pub fn start(token: &str, open: bool) -> Result<Response, Error> {
+    let sign_in = account_form("/session", "Sign in", token, "current");
+    let register = if open {
+        account_form("/account", "Create an account", token, "new")
+    } else {
+        String::from("<p>Registration is closed. Sign in with your existing account.</p>")
+    };
+    page(
+        200,
+        &format!(
+            r#"<h1>Notes</h1><p>Keep notes and attachments in your own account.</p>
+        <div class="accounts">{sign_in}{register}</div>"#
+        ),
+    )
 }
 
-pub fn list(notes: &[(i64, String)], token: &str) -> Result<Response, Error> {
-    let mut out = format!(
-        "<h1>Notes</h1>\n<form method=\"post\" action=\"/notes\" enctype=\"multipart/form-data\">\n\
-         <input type=\"hidden\" name=\"_token\" value=\"{token}\">\n\
-         <label>Note <textarea name=\"text\" required></textarea></label>\n\
-         <label>File <input type=\"file\" name=\"file\"></label>\n\
-         <button>Add</button>\n</form>\n<ul>\n"
+fn navigation(token: &str) -> String {
+    let sign_out = button("/session/end", "Sign out", token);
+    format!(r#"<nav><a href="/notes">All notes</a>{sign_out}</nav>"#)
+}
+
+const PAGE_SIZE: usize = 25;
+
+pub fn list(notes: &[(i64, String)], before: i64, token: &str) -> Result<Response, Error> {
+    let mut out = navigation(token);
+    out.push_str("<h1>Notes</h1>");
+    let _ = write!(
+        out,
+        r#"<form method="post" action="/notes" enctype="multipart/form-data">
+        <input type="hidden" name="_token" value="{token}">
+        <label>New note <textarea name="text" required></textarea></label>
+        <div class="actions"><label>Attachment <small>(optional)</small>
+        <input type="file" name="file"></label>
+        <button>Add note</button></div></form>
+        <h2>Saved notes</h2>"#
     );
-    for (id, text) in notes {
-        let start: String = text.chars().take(80).collect();
-        // Writing to a string cannot fail.
-        let _ = writeln!(
-            out,
-            "<li><a href=\"/notes/{id}\">{}</a></li>",
-            escape(&start)
-        );
+    if notes.is_empty() {
+        out.push_str("<p>Your list is empty. Write a note above to get started.</p>");
+    } else {
+        out.push_str("<ul>");
+        for (id, text) in notes.iter().take(PAGE_SIZE) {
+            let _ = write!(
+                out,
+                r#"<li><a href="/notes/{id}">{}</a></li>"#,
+                escape(text)
+            );
+        }
+        out.push_str("</ul>");
     }
-    out.push_str("</ul>\n");
-    out.push_str(&button("/session/end", "Sign out", token));
+    if notes.len() > PAGE_SIZE
+        && let Some((last, _)) = notes.get(PAGE_SIZE - 1)
+    {
+        let _ = write!(out, r#"<a href="/notes?before={last}">Older notes</a> "#);
+    }
+    if before != i64::MAX {
+        out.push_str(r#"<a href="/notes">Latest notes</a>"#);
+    }
     page(200, &out)
 }
 
-pub fn note(id: i64, note: &Note, token: &str) -> Result<Response, Error> {
-    let mut out = format!(
-        "<h1>Note {id}</h1>\n<form method=\"post\" action=\"/notes/{id}\">\n\
-         <input type=\"hidden\" name=\"_token\" value=\"{token}\">\n\
-         <label>Note <textarea name=\"text\" required>\n{}</textarea></label>\n\
-         <button>Save</button>\n</form>\n",
+pub fn note(
+    id: i64,
+    note: &Note,
+    history: &[Entry],
+    before: i64,
+    token: &str,
+) -> Result<Response, Error> {
+    let mut out = navigation(token);
+    let _ = write!(
+        out,
+        r#"<h1>Note {id}</h1><form method="post" action="/notes/{id}">
+        <input type="hidden" name="_token" value="{token}">
+        <label>Note text <textarea name="text" required>
+{}</textarea></label><button>Save changes</button></form>"#,
         escape(&note.text)
     );
     if note.file.is_some() {
         let name = note.file_name.as_deref().unwrap_or("file");
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "<p><a href=\"/notes/{id}/file\">{}</a></p>",
+            r#"<h2>Attachment</h2><p><a href="/notes/{id}/file" download>Download original ({})</a></p>
+            <p>The optional text plugin makes an uppercase copy of a plain text file.
+            <a href="/greeting">Check plugin (JSON)</a></p>"#,
             escape(name)
         );
         out.push_str(&button(
@@ -106,43 +154,120 @@ pub fn note(id: i64, note: &Note, token: &str) -> Result<Response, Error> {
             "Copy in capitals",
             token,
         ));
+        show_history(&mut out, id, history, before);
     }
-    out.push_str(&button(&format!("/notes/{id}/delete"), "Delete", token));
-    out.push_str("<p><a href=\"/notes\">All notes</a></p>");
+    out.push_str("<details><summary>Delete note</summary><p>This also deletes its attachment and all copies.</p>");
+    out.push_str(&button(
+        &format!("/notes/{id}/delete"),
+        "Delete permanently",
+        token,
+    ));
+    out.push_str("</details>");
     page(200, &out)
 }
 
-pub fn copy(id: i64, note: &Note, status: &JobStatus, token: &str) -> Result<Response, Error> {
-    let state = match status.state {
-        State::Queued => "waiting",
-        State::Running => "running",
-        State::Succeeded => "finished",
-        State::Failed => "failed",
-        State::Cancelled => "cancelled",
-    };
-    let mut out = format!("<h1>Copy for note {id}</h1>\n<p>State: {state}</p>\n");
-    if let Some(progress) = &status.progress {
-        let part = progress
-            .fraction
-            .map_or_else(String::new, |part| format!(" {:.0}%", part * 100.0));
-        let _ = writeln!(out, "<p>{}{part}</p>", escape(&progress.stage));
-    }
-    if let Some(error) = &status.error {
-        let _ = writeln!(out, "<p>{}</p>", escape(&error.message));
-    }
-    if let Some(result) = &note.copy_result {
-        let _ = writeln!(out, "<p>Stored: {}</p>", escape(result));
-    }
-    let action = if matches!(status.state, State::Queued | State::Running) {
-        ("cancel", "Cancel")
+fn show_history(out: &mut String, id: i64, history: &[Entry], before: i64) {
+    out.push_str(r#"<h2 id="history">Copy history</h2>"#);
+    if history.is_empty() {
+        out.push_str("<p>No copies here yet. Your original stays available after copying.</p>");
     } else {
-        ("retry", "Copy again")
+        out.push_str("<ul>");
+        for entry in history.iter().take(PAGE_SIZE) {
+            let attempt = entry.id;
+            let state = entry.outcome.map_or("View progress", label);
+            let _ = write!(
+                out,
+                r#"<li><div><a href="/notes/{id}/copy?attempt={attempt}">Copy {attempt} · {state}</a>
+                <small>{} UTC</small></div>"#,
+                escape(&entry.started)
+            );
+            if matches!(entry.outcome, Some(State::Succeeded)) {
+                let _ = write!(
+                    out,
+                    r#"<a href="/notes/{id}/results/{attempt}" download>Download copy {attempt}</a>"#
+                );
+            }
+            out.push_str("</li>");
+        }
+        out.push_str("</ul>");
+    }
+    if history.len() > PAGE_SIZE
+        && let Some(last) = history.get(PAGE_SIZE - 1)
+    {
+        let _ = write!(
+            out,
+            r#"<a href="/notes/{id}?before={}#history">Older copies</a> "#,
+            last.id
+        );
+    }
+    if before != i64::MAX {
+        let _ = write!(out, r#"<a href="/notes/{id}#history">Latest copies</a>"#);
+    }
+}
+
+const fn label(state: State) -> &'static str {
+    match state {
+        State::Queued => "Queued",
+        State::Running => "Running",
+        State::Succeeded => "Succeeded",
+        State::Failed => "Failed",
+        State::Cancelled => "Cancelled",
+    }
+}
+
+pub fn copy(
+    id: i64,
+    attempt: i64,
+    state: State,
+    progress: Option<&Progress>,
+    token: &str,
+) -> Result<Response, Error> {
+    let mut out = navigation(token);
+    let active = matches!(state, State::Queued | State::Running);
+    let _ = write!(
+        out,
+        r#"<h1>Copy {attempt}</h1><p><a href="/notes/{id}#history">Note {id} and copy history</a></p>
+        <section id="copy" data-active="{active}">
+        <div id="reading" role="status"><h2>{}</h2>"#,
+        label(state)
+    );
+    match state {
+        State::Queued | State::Running => {
+            if let Some(info) = progress {
+                let _ = write!(out, "<p>{}</p>", escape(&info.stage));
+            }
+            if let Some(part) = progress.and_then(|info| info.fraction) {
+                let _ = write!(out,
+                    r#"<progress aria-label="Copy progress" value="{part}" max="1"></progress> {:.0}%"#, part * 100.0
+                );
+            } else {
+                out.push_str(r#"<progress aria-label="Waiting for copy progress"></progress>"#);
+            }
+        }
+        State::Succeeded => {
+            let _ = write!(out, r#"<a href="/notes/{id}/results/{attempt}" download>Download uppercase copy</a>"#);
+        }
+        State::Failed => out.push_str("<p>No result was saved. Check the text plugin and available storage before retrying.</p>"),
+        State::Cancelled => out.push_str("<p>No result was saved. Your original is unchanged.</p>"),
+    }
+    let (action, title) = if active {
+        ("cancel", "Cancel copy")
+    } else {
+        ("retry", "Retry copy")
     };
-    out.push_str(&button(
-        &format!("/notes/{id}/copy/{}", action.0),
-        action.1,
-        token,
-    ));
-    let _ = writeln!(out, "<p><a href=\"/notes/{id}\">Back to the note</a></p>");
+    let _ = write!(
+        out,
+        r#"</div><div class="actions"><form method="post" action="/notes/{id}/copy/{action}">
+        <input type="hidden" name="_token" value="{token}">
+        <input type="hidden" name="attempt" value="{attempt}">
+        <button>{title}</button></form>"#
+    );
+    if active {
+        let _ = write!(
+            out,
+            r#"<a href="/notes/{id}/copy?attempt={attempt}">Refresh status</a>"#
+        );
+    }
+    out.push_str("</div></section>");
     page(200, &out)
 }

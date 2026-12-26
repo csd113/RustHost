@@ -27,6 +27,11 @@ const latest = { app: null, available: null, sources: null, installed: null };
 
 const list = (items) => h("ul", { class: "items" }, items);
 const point = (text, sub) => h("li", {}, text, sub && h("span", { class: "sub" }, sub));
+const dependentName = (other) => {
+  const via = other.via ? ` via ${other.via}` : "";
+  const calls = other.operations.length ? ` (${other.operations.join(", ")})` : "";
+  return `${other.application ? "Application " : ""}${other.id}${via}${calls}`;
+};
 const offerOf = (id, source) => latest.available?.find((offer) => offer.id === id && (!source || offer.source === source));
 
 // Installed
@@ -98,10 +103,10 @@ class Row {
 
   // Who stops working without this plugin.
   users(details) {
-    const app = latest.app?.app?.plugins.includes(this.id) ? latest.app.app.id : null;
-    return details.dependents.filter((other) => other.enabled).map((other) => (other.id === app
-      ? point(`The application ${other.id}`, other.required ? "It cannot work without it, and visitors get an error page (503)" : "It does less without it")
-      : point(other.id, `It ${other.required ? "cannot work" : "does less"} without ${this.view.name}`)));
+    return details.dependents.filter((other) => other.enabled).map((other) =>
+      point(dependentName(other), other.application && other.required
+        ? "Visitors will get an error page (503)."
+        : `It ${other.required ? "cannot work" : "loses a feature"} without ${this.view.name}.`));
   }
 
   async switchTo(isOn) {
@@ -212,7 +217,7 @@ class Row {
       (details.dependencies.length > 0 || details.dependents.length > 0) && h("details", { class: "plain" }, h("summary", {}, "Plugins it works with"),
         list([
           ...details.dependencies.map((need) => point(`Needs ${need.id} ${need.requirement}, ${need.required ? "required" : "optional"}`, `${need.state}. ${need.publisher ? `Publisher for calls ${need.publisher}. ` : ""}${quoted(need.reason)}`)),
-          ...details.dependents.map((other) => point(`Used by ${other.id}`, `${other.required ? "Required" : "Optional"}, ${other.enabled ? "on" : "off"}`)),
+          ...details.dependents.map((other) => point(`Used by ${dependentName(other)}`, `${other.required ? "Required" : "Optional"}, ${other.enabled ? "on" : "off"}`)),
         ])),
       others.length > 0 && h("details", { class: "plain" }, h("summary", {}, "Install another version"),
         h("p", { class: "quiet" }, "An older version may lack fixes, and may not read the state that a newer one wrote."),

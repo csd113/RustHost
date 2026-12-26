@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rusthost_package::{
     Error as PackageError, Version,
-    app::{AppFolder, build_app},
+    app::{AppFolder, build_app_checked},
     id::PackageId,
     manifest::{
         PLUGIN_MANIFEST,
@@ -105,11 +105,20 @@ fn describe(manifest: &AppManifest) -> AppPackageView {
             .plugins
             .iter()
             .map(|need| {
+                let operations = need
+                    .operations
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>();
+                let publisher = need.publisher.as_ref().map_or_else(String::new, |key| {
+                    format!(", publisher {}", super::show_key(key))
+                });
                 format!(
-                    "{} {}{}: {}",
+                    "{} {}{}{publisher} [{}]: {}",
                     need.id,
                     need.version,
                     optional(need.required),
+                    operations.join(", "),
                     plain_text(&need.reason)
                 )
             })
@@ -117,12 +126,29 @@ fn describe(manifest: &AppManifest) -> AppPackageView {
         routes: manifest
             .routes
             .iter()
-            .map(|route| format!("{} {}", route.methods.join(", "), route.path))
+            .map(|route| {
+                let warning = if route.cross_origin {
+                    " (cross-origin requests allowed)"
+                } else {
+                    ""
+                };
+                format!(
+                    "{} {} [{}]{warning}",
+                    route.methods.join(", "),
+                    route.path,
+                    route.name
+                )
+            })
             .collect(),
         tasks: manifest
             .tasks
             .iter()
-            .map(|task| task.name.clone())
+            .map(|task| {
+                task.every.map_or_else(
+                    || format!("{} on request", task.name),
+                    |ms| format!("{} every {ms} ms", task.name),
+                )
+            })
             .collect(),
     }
 }
@@ -144,13 +170,20 @@ pub struct SourceFolder {
 /// them. Links are not followed. Blocking.
 #[must_use]
 pub fn source_folders(limits: &PackagesConfig) -> Vec<SourceFolder> {
-    let has_manifest = |path: &Path| path.join(APP_MANIFEST).is_file();
+    let has_manifest = |path: &Path| {
+        path.join(APP_MANIFEST)
+            .symlink_metadata()
+            .is_ok_and(|file| file.is_file() && !crate::storage::files::is_link(&file))
+    };
     let name = |path: &Path| {
         path.file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
     };
     let mut found: Vec<SourceFolder> = Vec::new();
     for allowed in &limits.build_folders {
+        if !matches!(crate::storage::files::check_dir(allowed), Ok(true)) {
+            continue;
+        }
         if has_manifest(allowed) {
             found.push(SourceFolder {
                 name: name(allowed),
@@ -159,7 +192,7 @@ pub fn source_folders(limits: &PackagesConfig) -> Vec<SourceFolder> {
         }
         for entry in std::fs::read_dir(allowed).into_iter().flatten().flatten() {
             let path = entry.path();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) && has_manifest(&path) {
+            if matches!(crate::storage::files::check_dir(&path), Ok(true)) && has_manifest(&path) {
                 found.push(SourceFolder {
                     name: format!("{}/{}", name(allowed), name(&path)),
                     path,
@@ -195,14 +228,18 @@ pub fn build(
     cancel: &CancellationToken,
 ) -> Result<BuiltPackage> {
     let limits = limits.app_limits();
-    // Before anything is written. Every problem is found in one go.
-    let source = AppFolder::open(folder, &limits).map_err(|error| package_error(cancel, error))?;
-    phase("Checking the handler".to_owned(), None);
-    check_handler(source.module.as_deref(), &source.manifest)?;
-    drop(source);
     let mut work = watch(phase, cancel, "Building the package");
-    let built =
-        build_app(folder, out, &limits, &mut work).map_err(|error| package_error(cancel, error))?;
+    let built = build_app_checked(folder, out, &limits, &mut work, |source| {
+        phase("Checking the handler".to_owned(), None);
+        check_handler(source.module.as_deref(), &source.manifest).map_err(|error| {
+            Problems::one("handler-unusable", "app.toml: module", error.message)
+        })?;
+        if cancel.is_cancelled() {
+            return Err(std::io::Error::other("the build was cancelled").into());
+        }
+        Ok(())
+    })
+    .map_err(|error| package_error(cancel, error))?;
     let package = &built.package;
     Ok(BuiltPackage {
         file: built.path,

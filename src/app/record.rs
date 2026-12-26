@@ -48,7 +48,9 @@ pub use crate::plugins::grant::PluginGrant;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Declaration {
-    pub capabilities: BTreeSet<AppCapability>,
+    pub has_handler: bool,
+    /// Whether each request is required, including those not granted.
+    pub capabilities: BTreeMap<AppCapability, bool>,
     #[serde(default)]
     pub plugins: BTreeMap<PackageId, DeclaredPlugin>,
     /// Routes without protection against requests from other sites.
@@ -59,6 +61,7 @@ pub struct Declaration {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeclaredPlugin {
+    pub required: bool,
     pub version: VersionReq,
     pub operations: BTreeSet<OperationId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,16 +71,18 @@ pub struct DeclaredPlugin {
 impl Declaration {
     pub fn of(manifest: &AppManifest) -> Self {
         Self {
+            has_handler: manifest.module.is_some(),
             capabilities: manifest
                 .capabilities
                 .iter()
-                .map(|request| request.capability)
+                .map(|request| (request.capability, request.required))
                 .collect(),
             plugins: manifest
                 .plugins
                 .iter()
                 .map(|need| {
                     let declared = DeclaredPlugin {
+                        required: need.required,
                         version: need.version.clone(),
                         operations: need.operations.iter().cloned().collect(),
                         publisher: need.publisher.clone(),
@@ -98,12 +103,18 @@ impl Declaration {
     pub fn covers(&self, wanted: &Self) -> bool {
         let plugin_seen = |(id, wanted): (&PackageId, &DeclaredPlugin)| {
             self.plugins.get(id).is_some_and(|seen| {
-                seen.version == wanted.version
+                (!wanted.required || seen.required)
+                    && seen.version == wanted.version
                     && seen.publisher == wanted.publisher
                     && wanted.operations.is_subset(&seen.operations)
             })
         };
-        wanted.capabilities.is_subset(&self.capabilities)
+        (!wanted.has_handler || self.has_handler)
+            && wanted.capabilities.iter().all(|(cap, required)| {
+                self.capabilities
+                    .get(cap)
+                    .is_some_and(|seen| !required || *seen)
+            })
             && wanted.cross_origin.is_subset(&self.cross_origin)
             && wanted.plugins.iter().all(plugin_seen)
     }
@@ -140,7 +151,9 @@ pub struct Approved {
 impl Approved {
     /// A damaged receipt must not grant undeclared authority on restart.
     pub(super) fn valid_grants(&self) -> bool {
-        self.capabilities.is_subset(&self.declaration.capabilities)
+        self.capabilities
+            .iter()
+            .all(|cap| self.declaration.capabilities.contains_key(cap))
             && self.plugins.iter().all(|(id, grant)| {
                 self.declaration.plugins.get(id).is_some_and(|need| {
                     grant.version == need.version
@@ -164,7 +177,7 @@ impl Approved {
             ));
         }
         self.capabilities
-            .retain(|cap| wanted.capabilities.contains(cap));
+            .retain(|cap| wanted.capabilities.contains_key(cap));
         self.plugins.retain(|id, grant| {
             if let Some(need) = wanted.plugins.get(id) {
                 grant.operations.retain(|op| need.operations.contains(op));
