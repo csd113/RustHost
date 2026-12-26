@@ -74,7 +74,7 @@ RustHost's HTTP/HTTPS access log preserves the conventional field order, but sto
 
 ## Applications
 
-An application is a site with code on the server. Its author compiles it to WebAssembly, and RustHost runs it in a sandbox: it gets no files, network, environment or programs of this computer, only what the [host API](../wit/app.wit) offers. One RustHost runs at most one application. The [notes example](../examples/notes/README.md) shows a complete one. It comes as one package, an `.rha` file, or as a folder that you unpack in `site/` yourself.
+An application is a site with code on the server. Its author compiles it to WebAssembly, and RustHost runs it in a sandbox: it gets no files, network, environment or programs of this computer, only what the [host API](../wit/app.wit) offers. One RustHost runs at most one application. [Notes](../demos/notes/README.md) works without plugins. [Media Workshop](../demos/media-workshop/README.md) keeps private conversion results and needs separate native plugins. It comes as one package, an `.rha` file, or as a folder that you unpack in `site/` yourself.
 
 **The site is static until you activate an application.** An `app.toml` in `site/` changes nothing by itself, and is then served like every other file.
 
@@ -325,11 +325,7 @@ RustHost itself has no database. Each application has one, `app-data/<app-id>/da
 ## Known limitations
 
 - **Filesystem and OS stalls:** cancellation cannot force a blocked synchronous syscall or filesystem worker to finish. Power-cut, disk-full, ACL, symlink-race, and platform-specific recovery behavior require deployment-specific testing.
-- **Reference integrations** for [#62](https://github.com/csd113/RustHost/issues/62) and [#64](https://github.com/csd113/RustHost/issues/64) still need real media. The [Notes text fixture](../examples/notes/README.md#3-try-a-native-plugin-on-a-disposable-host) exercises generic dispatch only. The remaining sequence is described below.
-  - **B. Image** — On an unpackaged dynamic page, accept JPEG and PNG by drop and picker. Show actual progress, produce valid WebP, preview, download and clean up.
-  - **C. Transcode** — On that page, convert real video to playable WebM. Verify progress, preview and download, timeouts, cancellation, worker limits and child-process cleanup.
-  - **D. Concurrency** — Run both at once from one page. Check associations, independent progress and outputs, observed workers and multicore use, reduced limits, and site and administration responsiveness.
-  - **E. Media Workshop** — After B–D, package the proven demo with both dependencies, private persistent history or a gallery, metadata, previews and downloads. Install on a clean host, repeat concurrent jobs, update with data intact and recover a disabled dependency through administration.
+- **Media plugins.** The [reference demos](../demos/README.md) use separately installed native Image and Transcode packages. Development acceptance used unsigned builds on Apple Silicon. Official signed distribution, other native targets and codec licensing review remain separate. The portable application contains no codecs. A missing required Image plugin closes Media Workshop, including its assets. Missing optional Transcode blocks only new video conversions. [Recovery and settings](../demos/media-workshop/README.md#settings-jobs-and-recovery)
 - **Validation scope:** compiler/build checks and isolated release probes do not establish public reachability or production throughput. See [Contributing](../CONTRIBUTING.md) for current checks and dependency exceptions.
 
 Superseded migration plans and audit narratives were removed from the working tree. Their historical evidence remains in Git history; [CHANGELOG.md](../CHANGELOG.md) retains release history. This page describes current operational constraints without treating old test runs as current coverage.

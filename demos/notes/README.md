@@ -8,9 +8,9 @@ Run these shell commands from the repository root on macOS or Linux. Set `DEMO` 
 
 ```sh
 mkdir -p "$DEMO"
-cargo build --locked --release --target wasm32-wasip2 --manifest-path examples/notes/Cargo.toml --target-dir target/apps
+cargo build --locked --release --target wasm32-wasip2 --manifest-path demos/notes/Cargo.toml --target-dir target/apps
 cargo build --locked --release --workspace --all-features
-cp -R examples/notes/app "$DEMO/notes"
+cp -R demos/notes/app "$DEMO/notes"
 mkdir -p "$DEMO/notes/handlers"
 cp target/apps/wasm32-wasip2/release/notes.wasm "$DEMO/notes/handlers/app.wasm"
 

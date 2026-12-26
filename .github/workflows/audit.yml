@@ -12,8 +12,10 @@ on:
       - Cargo.lock
       - "crates/*/Cargo.toml"
       - "crates/*/Cargo.lock"
-      - examples/notes/Cargo.toml
-      - examples/notes/Cargo.lock
+      - demos/notes/Cargo.toml
+      - demos/notes/Cargo.lock
+      - demos/media-workshop/Cargo.toml
+      - demos/media-workshop/Cargo.lock
       - tests/fixtures/test_app/Cargo.toml
       - tests/fixtures/test_app/Cargo.lock
       - rust-toolchain.toml
@@ -48,14 +50,14 @@ jobs:
           tool: cargo-deny
       - run: cargo deny --locked check advisories bans licenses sources
 
-  # Audit each complete lock on PRs as well. The two guest applications have
+  # Audit each complete lock on PRs as well. The guest applications have
   # independent dependency trees outside the root workspace.
   audit:
     name: Full lockfile (${{ matrix.lockfile }})
     strategy:
       fail-fast: false
       matrix:
-        lockfile: [Cargo.lock, examples/notes/Cargo.lock, tests/fixtures/test_app/Cargo.lock]
+        lockfile: [Cargo.lock, demos/notes/Cargo.lock, demos/media-workshop/Cargo.lock, tests/fixtures/test_app/Cargo.lock]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

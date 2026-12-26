@@ -1,0 +1,104 @@
+format = 1
+id = "media-workshop"
+name = "Media Workshop"
+description = "Convert images and videos and keep a private gallery of your results"
+version = "0.1.0"
+license = "MIT"
+settings = "schemas/settings.json"
+
+[runtime]
+type = "wasm"
+api = "1.0"
+module = "handlers/app.wasm"
+
+[[routes]]
+name = "workshop-session"
+path = "/session"
+methods = ["GET"]
+
+[[routes]]
+name = "image"
+path = "/images"
+methods = ["POST"]
+max_body = "65 MiB"
+
+[[plugins]]
+id = "rusthost-image"
+version = "^0.1"
+operations = ["rusthost-image.convert"]
+required = true
+reason = "Convert JPEG and PNG to WebP without identifying metadata"
+
+[[routes]]
+name = "video"
+path = "/videos"
+methods = ["POST"]
+max_body = "129 MiB"
+
+[[plugins]]
+id = "rusthost-transcode"
+version = "^0.1"
+operations = ["rusthost-transcode.video"]
+required = false
+reason = "Convert MP4 and WebM to VP9 video with Opus for the soundtrack"
+
+[[routes]]
+name = "register"
+path = "/account"
+methods = ["POST"]
+
+[[routes]]
+name = "sign-in"
+path = "/session"
+methods = ["POST"]
+
+[[routes]]
+name = "sign-out"
+path = "/session/end"
+methods = ["POST"]
+
+[[routes]]
+name = "history"
+path = "/conversions"
+methods = ["GET"]
+
+[[routes]]
+name = "status"
+path = "/conversions/{id}"
+methods = ["GET"]
+
+[[routes]]
+name = "cancel"
+path = "/conversions/{id}/cancel"
+methods = ["POST"]
+
+[[routes]]
+name = "preview"
+path = "/conversions/{id}/preview"
+methods = ["GET"]
+
+[[routes]]
+name = "download"
+path = "/conversions/{id}/download"
+methods = ["GET"]
+
+[database]
+provider = "sqlite"
+schema = 1
+
+[[tasks]]
+name = "record-conversion"
+
+[[tasks]]
+name = "maintain"
+every = "10 min"
+
+[[capabilities]]
+name = "files"
+required = true
+reason = "Accept uploads and serve private results"
+
+[[capabilities]]
+name = "sessions"
+required = true
+reason = "Keep each account’s conversions private"

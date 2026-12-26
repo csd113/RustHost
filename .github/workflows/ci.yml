@@ -95,7 +95,8 @@ jobs:
       - name: Build the applications for the tests
         run: &guests |
           rustup target add wasm32-wasip2
-          for app in examples/notes tests/fixtures/test_app; do
+          for app in demos/notes demos/media-workshop tests/fixtures/test_app; do
+            cargo fmt --manifest-path "$app/Cargo.toml" --check
             cargo build --locked --release --target wasm32-wasip2 \
               --manifest-path "$app/Cargo.toml" --target-dir target/apps
           done
@@ -109,7 +110,7 @@ jobs:
             echo "Expected one successful, nonempty Wasm guest suite" >&2
             exit 1
           fi
-          printf 'Wasm guest suite (notes and probe) passed %s tests on %s %s at %s.\n' \
+          printf 'Wasm guest suite (Notes, Media Workshop and probe) passed %s tests on %s %s at %s.\n' \
             "$passed" "$RUNNER_OS" "$RUNNER_ARCH" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   platform:

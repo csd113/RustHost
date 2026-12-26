@@ -43,26 +43,30 @@ cargo doc --locked --workspace --all-features --no-deps --document-private-items
 cargo build --locked --release --workspace --all-features
 cargo deny --locked check advisories bans licenses sources
 cargo audit --deny unsound --file Cargo.lock
-cargo audit --deny unsound --file examples/notes/Cargo.lock
+cargo audit --deny unsound --file demos/notes/Cargo.lock
+cargo audit --deny unsound --file demos/media-workshop/Cargo.lock
 cargo audit --deny unsound --file tests/fixtures/test_app/Cargo.lock
 ```
 
-The workspace uses the root lockfile. Each standalone guest has its own. Check for a nonzero dependency count in all three reports. The dependency audit runs cargo-deny on the workspace and cargo-audit on each complete lockfile, including optional dependencies. Pull requests to `main` or `rusthost-engine-alpha-1` that change a root, member or guest manifest or lockfile, the toolchain, deny policy or audit workflow run both checks. The weekly schedule covers the default branch only.
+The workspace uses the root lockfile. Each standalone guest has its own. Check for a nonzero dependency count in all four reports. The dependency audit runs cargo-deny on the workspace and cargo-audit on each complete lockfile, including optional dependencies. Pull requests to `main` or `rusthost-engine-alpha-1` that change a root, member or guest manifest or lockfile, the toolchain, deny policy or audit workflow run both checks. The weekly schedule covers the default branch only.
 
 [rustfmt.toml](rustfmt.toml) pins both parsing and formatting to 2024. To verify the style explicitly, run `cargo fmt --all -- --check --config style_edition=2024`. Check standalone Rust files outside the Cargo module trees with `rustfmt --check`. The `rusthost` package declares no features. Those of the two library crates are linted together, in one all-feature Clippy run per operating system, and compiled once with their defaults.
 
 `tests/plugins/` builds, signs, installs and runs packages of a small fixture program through the real binaries. It needs `rusthost-pack` and the fixture, which `cargo test --locked --workspace --all-features` builds first.
 
-The tests in `tests/plugins/apps.rs` and `tests/plugins/apps/` that run real applications are ignored by default, because they need two WebAssembly modules. Build these with the extra target of the pinned toolchain and run them whenever you change `src/app/`, `wit/`, the router or the broker:
+The tests in `tests/plugins/apps.rs` and `tests/plugins/apps/` that run real applications are ignored by default, because they need separately built WebAssembly components. Build these with the extra target of the pinned toolchain and run them whenever you change `src/app/`, `wit/`, the router or the broker:
 
 ```sh
 rustup target add wasm32-wasip2
-cargo build --locked --release --target wasm32-wasip2 --manifest-path examples/notes/Cargo.toml --target-dir target/apps
+cargo build --locked --release --target wasm32-wasip2 --manifest-path demos/notes/Cargo.toml --target-dir target/apps
+cargo build --locked --release --target wasm32-wasip2 --manifest-path demos/media-workshop/Cargo.toml --target-dir target/apps
 cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/test_app/Cargo.toml --target-dir target/apps
 cargo test --locked --workspace --all-features --test plugins -- --ignored apps::
 ```
 
-CI builds and runs them on Linux and Windows. The hosted Mac does not, so run them on a Mac yourself. The two are not members of the workspace, because they only build for WebAssembly. The code that `wit-bindgen` generates into them contains `unsafe`. For both guests the workspace Clippy groups flag `same_length_and_capacity` and `too_many_arguments` in `wit_bindgen::generate!`. The selected restriction lints also flag `mem_forget` in that expansion. The guest code written by hand follows the workspace policy.
+CI builds and runs them on Linux and Windows. The hosted Mac does not, so run them on a Mac yourself. Notes, Media Workshop and the test guest each have a standalone manifest. Check each with `cargo fmt --manifest-path <path>/Cargo.toml --check`. The [Media Workshop test](tests/plugins/apps/media.rs) uses synthetic stored records to check ownership and cleanup after a restart. Run [real media conversions](demos/combined/README.md) locally with compatible native packages. Hosted tests need no media plugins.
+
+The guests build for WebAssembly outside the workspace. The code that `wit-bindgen` generates into them contains `unsafe`. The workspace Clippy groups flag `same_length_and_capacity` and `too_many_arguments` in `wit_bindgen::generate!`. The selected restriction lints also flag `mem_forget` in that expansion. The guest code written by hand follows the workspace policy.
 
 Keep unit tests in `tests/unit/<subsystem>/`. A module that needs access to private items declares its test file with `#[cfg(test)]`, `#[path = "..."]` and `mod tests;`; do not make items public for a test. Add a test only for a regression, security boundary or contract that nothing else covers, and say which failure it detects. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
 
@@ -112,7 +116,7 @@ These duplicates came with Wasmtime and SQLite and were approved on 2026-12-24. 
 
 Wasmtime is used without its default features. Follow its long-term releases, 48.x now, and do not add a feature without approval: each one adds code to every binary.
 
-There are no advisory exceptions. The `Active dependencies (cargo-deny)` job checks what RustHost builds. Three `Full lockfile` jobs identify the lockfile they audit and include optional crates that are never compiled.
+There are no advisory exceptions. The `Active dependencies (cargo-deny)` job checks what RustHost builds. Four `Full lockfile` jobs identify the lockfile they audit and include optional crates that are never compiled.
 
 `process-wrap` is pinned to 11.0.0 because 11.1.0 uses other Windows bindings than `sysinfo`, which would build both. The `zip` crate only makes archives for tests. `rusthost-package` writes and reads packages with its own strict code, so that the bytes the server checks are the bytes it unpacks.
 
@@ -143,7 +147,7 @@ There are no advisory exceptions. The `Active dependencies (cargo-deny)` job che
 | `src/platform/` | Browser launch, local time and Windows integration |
 | `tests/unit/` | Tests, in the same folders as the code they cover |
 | `tests/plugins/`, `tests/fixtures/` | Plugins and applications end to end, the program inside the test plugins, and a misbehaving application |
-| `examples/notes/` | A complete application, also used by the tests |
+| [`demos/`](demos/README.md) | Notes, Image, Transcode, combined conversion and the portable Media Workshop application |
 | `.github/` | Smoke check, quality, audit and release automation |
 
 Core never knows an operation of a plugin. Everything the broker checks comes from the manifest and schemas of the installed package. The [platform specification](docs/architecture/application-and-plugin-platform.md) is the contract for packages, the protocol and management.

@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "open_registration": {
+      "type": "boolean",
+      "default": true,
+      "title": "Allow new accounts",
+      "description": "Turn this off after creating your accounts. Existing accounts can still sign in."
+    }
+  }
+}
