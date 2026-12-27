@@ -21,6 +21,7 @@ pub mod failure;
 mod fetch;
 mod found;
 mod generation;
+mod github;
 pub mod grant;
 pub mod install;
 pub mod job_files;

@@ -16,7 +16,7 @@ use super::{
     failure::CallError,
     install::Consent,
     plugin::{CallCounts, PluginState},
-    sources::Sources,
+    sources::{SourceId, Sources},
 };
 
 /// IDs with this prefix look official.
@@ -96,6 +96,8 @@ pub struct PlanItem {
     pub description: String,
     pub change: Change,
     pub publisher: Option<PublisherKey>,
+    /// Requires explicit consent even with general installation approval.
+    pub unverified: bool,
     /// Who made it, in words.
     pub trust: String,
     pub source: String,
@@ -124,7 +126,7 @@ impl PlanItem {
     #[must_use]
     pub fn consents(&self) -> BTreeSet<Consent> {
         [
-            (self.publisher.is_none(), Consent::Unverified),
+            (self.unverified, Consent::Unverified),
             (self.foreign_data, Consent::ReuseData),
             (self.is_downgrade(), Consent::Downgrade),
         ]
@@ -250,7 +252,7 @@ pub struct AvailablePlugin {
     pub summary: String,
     pub source: String,
     pub trust: String,
-    pub publisher: PublisherKey,
+    pub publisher: Option<PublisherKey>,
     /// The newest version for this computer, if there is one.
     pub version: Option<Version>,
     /// Every version for this computer, newest first.
@@ -291,17 +293,21 @@ pub struct PackageView {
 }
 
 /// Who is responsible for a package, in words.
-pub fn trust_label(id: &PackageId, publisher: Option<&PublisherKey>, sources: &Sources) -> String {
+pub fn trust_label(
+    id: &PackageId,
+    publisher: Option<&PublisherKey>,
+    source: Option<&SourceId>,
+    sources: &Sources,
+) -> String {
     let label = match publisher {
         Some(key) if sources.is_revoked(key) => "signed by a revoked key",
-        Some(key) if sources.is_official(key) => {
-            return "the RustHost project (verified)".to_owned();
+        None if source.is_some_and(SourceId::is_official) => {
+            return "the RustHost project (immutable GitHub release)".to_owned();
         }
         Some(_) => "signature verified",
         None => "unverified publisher",
     };
-    let was_official = publisher.is_some_and(|key| sources.was_official(key));
-    if id.as_str().starts_with(OFFICIAL_PREFIX) && !was_official {
+    if id.as_str().starts_with(OFFICIAL_PREFIX) {
         format!("{label}, not from the RustHost project")
     } else {
         label.to_owned()

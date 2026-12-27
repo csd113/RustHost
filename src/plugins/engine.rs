@@ -192,7 +192,12 @@ impl Engine {
             Some(key) => package
                 .verify_signature(key)
                 .map_err(|problem| refuse(super::failure::NOT_TRUSTED, problem.to_string()))?,
-            None if package.is_signed() || record.source.is_some() => {
+            None if package.is_signed()
+                || record
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| !source.is_official()) =>
+            {
                 return Err(refuse(
                     super::failure::NOT_TRUSTED,
                     "the recorded publisher is missing",

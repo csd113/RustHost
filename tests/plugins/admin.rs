@@ -137,17 +137,6 @@ pub fn request_counter(server: &Scratch) -> TestResult<impl Fn() -> TestResult<u
     })
 }
 
-pub fn check_tor_offer(scratch: &Scratch) -> TestResult {
-    let browser = Browser::signed_in(scratch)?;
-    let result = browser.act(&json!({"type":"prepare-tor"}))?;
-    assert!(
-        result
-            .get("error")
-            .is_some_and(|error| error.to_string().contains("no official signing key yet"))
-    );
-    Ok(())
-}
-
 /// Detects answers for guests, for pages of other sites and ports, and for
 /// other servers of this computer that got the cookie; a cookie of another
 /// server that hides the session; a way from the browser

@@ -414,7 +414,7 @@ function drawAvailable() {
           h("p", { class: "sub" }, [offer.id, offer.version ?? "no compatible version", offer.size !== null && bytes(offer.size), offer.target, `source: ${offer.source}`, `catalogue: ${offer.trust}`].filter(Boolean).join(", ")),
           h("details", { class: "plain quiet" }, h("summary", { "data-key": `${offer.id} ${offer.source}` }, "Details", h("span", { class: "visually-hidden" }, ` of ${offer.name}`)),
             offer.version && h("p", { class: "notes" }, h("strong", {}, `What's new in ${offer.version}`), "\n", offer.notes || "No release notes provided."),
-            h("p", {}, "Publisher key ", h("code", {}, offer.publisher)))),
+            offer.publisher && h("p", {}, "Publisher key ", h("code", {}, offer.publisher)))),
         h("div", { class: "row-side" },
           offer.installed && h("span", { class: "quiet" }, isCurrent ? "Installed" : `Installed: ${offer.installed}`),
           offer.version && !isCurrent && button("Download and review", get, null, `${offer.name} from ${offer.source}`),
@@ -511,7 +511,7 @@ function sourceRow(source, key, act) {
     if (await confirm("Revoke this signing key?", ["RustHost will reject new installations and updates signed with this key from any source. Installed plugins keep running. You can’t undo this here.", h("code", {}, key)], "Revoke key", "danger")) await act("Revoking the key", "revoke-key", source.key, "The key was revoked.")();
   };
   const exchange = async () => {
-    const input = h("input", { id: "new-key", value: source.replacement ?? "", autocomplete: "off", spellcheck: "false" });
+    const input = h("input", { id: "new-key", autocomplete: "off", spellcheck: "false" });
     const answer = await openDialog(`Change the key for ${source.name}?`, [
       h("p", {}, "Verify the change directly with the publisher. Compare the entire new key before trusting it for this source and local packages."),
       h("p", {}, "Current public key"), h("code", {}, key),
@@ -524,14 +524,13 @@ function sourceRow(source, key, act) {
       h("div", { class: "row-main" },
         h("p", {}, source.name, " ", isOfficial && h("span", { class: "badge" }, "The RustHost project")),
         h("p", { class: "sub" }, source.url),
-        h("p", { class: "sub" }, "Key: ", key ? h("code", {}, key) : "unavailable in this build"),
+        h("p", { class: "sub" }, isOfficial ? "Immutable GitHub releases with SHA-256 checks" : ["Key: ", h("code", {}, key)]),
         h("p", { class: "sub" }, source.checked ? `Last checked ${date(source.checked)}, ${count(source.plugins, "plugin", "plugins")}` : "Never checked")),
       h("div", { class: "row-side" },
-        (source.key && (!isOfficial || source.replacement)) && button("Change key", exchange, null, source.name),
+        source.key && button("Change key", exchange, null, source.name),
         source.key && button("Revoke key", revoke, "danger", source.name),
         !isOfficial && button("Remove", remove, "danger", source.name))),
-    source.problem && (source.checked || !source.key) && notice("warning", sentence(source.problem)),
-    source.replacement && notice("warning", "A new signing key is available. RustHost will use it for this source only after your confirmation."));
+    source.problem && source.checked && notice("warning", sentence(source.problem)));
 }
 
 function addSource() {

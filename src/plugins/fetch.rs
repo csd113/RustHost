@@ -51,6 +51,27 @@ impl Fetcher {
         })
     }
 
+    /// GitHub metadata authenticates the digest. Never follow a redirect
+    /// from this API, even to another HTTPS server.
+    pub(super) async fn github_api(&self, url: &str, max: u64) -> Result<Vec<u8>> {
+        let url = url
+            .parse::<Uri>()
+            .map_err(|_invalid| refuse(SOURCE_FAILED, "invalid GitHub URL"))?;
+        let mut bytes = Vec::new();
+        if url.authority().map(hyper::http::uri::Authority::as_str) != Some("api.github.com")
+            || self
+                .request(&url, max, &mut bytes, &mut |_| {})
+                .await?
+                .is_some()
+        {
+            return Err(refuse(
+                SOURCE_FAILED,
+                "unexpected GitHub API redirect or host",
+            ));
+        }
+        Ok(bytes)
+    }
+
     /// Download into memory.
     ///
     /// # Errors
@@ -75,7 +96,19 @@ impl Fetcher {
         let mut url: Uri = url
             .parse()
             .map_err(|_invalid| refuse(SOURCE_FAILED, "the address is not valid"))?;
+        let release = url.host() == Some("github.com")
+            && url
+                .path()
+                .starts_with("/csd113/RustHost-Plugins/releases/download/");
         for _ in 0..=MAX_REDIRECTS {
+            if release
+                && !matches!(
+                    url.authority().map(hyper::http::uri::Authority::as_str),
+                    Some("github.com" | "release-assets.githubusercontent.com")
+                )
+            {
+                return Err(refuse(SOURCE_FAILED, "unexpected GitHub release redirect"));
+            }
             match self.request(&url, max, output, &mut progress).await? {
                 Some(location) => url = follow(&url, &location)?,
                 None => return Ok(()),
@@ -124,7 +157,13 @@ impl Fetcher {
         }));
         let authority = url.authority().map_or(host, |authority| authority.as_str());
         let request = Request::get(url.path_and_query().map_or("/", |path| path.as_str()))
-            .header(HOST, authority)
+            .header(HOST, authority);
+        let request = if host == "api.github.com" {
+            request.header(hyper::header::USER_AGENT, "RustHost")
+        } else {
+            request
+        };
+        let request = request
             .body(Empty::<Bytes>::new())
             .map_err(|error| broken("the request failed")(&error))?;
         let mut response = timeout(IDLE_TIMEOUT, sender.send_request(request))
@@ -137,6 +176,12 @@ impl Fetcher {
                 .and_then(|location| location.to_str().ok())
                 .map(|location| Some(location.to_owned()))
                 .ok_or_else(|| refuse(SOURCE_FAILED, format!("{host}: broken redirect")));
+        }
+        if response.status() == StatusCode::NOT_FOUND && url == super::github::latest().as_str() {
+            return Err(refuse(
+                SOURCE_FAILED,
+                "no stable official plugin release is available on GitHub",
+            ));
         }
         if response.status() != StatusCode::OK {
             return Err(refuse(

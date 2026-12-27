@@ -72,7 +72,7 @@ Stay in this directory for management and startup. Use the same `--data-dir data
 
 ## Install a native plugin
 
-Obtain a compatible `.rhp` for the **host's operating system and CPU** from a developer you trust. It runs with the host account's privileges, including during installation. The development packages used here were unsigned. There is no official signed release yet. Verify the publisher and expected archive SHA-256 through an independent channel. The internal package digest identifies the contents. Neither checksum authenticates a publisher.
+Obtain a compatible `.rhp` for the **host's operating system and CPU** from a developer you trust. It runs with the host account's privileges, including during installation. The development packages used here were unsigned. There is no official release yet. Verify the publisher and expected archive SHA-256 through an independent channel. The internal package digest identifies the contents. Neither checksum authenticates a publisher.
 
 For each plugin the selected demo needs, set `RHP` to the verified absolute file path and `ID` to `rusthost-image` or `rusthost-transcode`. Review its target, version, permissions and origin. These commands are for an unsigned package on a **disposable local instance**.
 

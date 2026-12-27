@@ -207,7 +207,7 @@ pub struct PlannedCapability {
 pub struct PluginOffer {
     pub version: Version,
     pub source: String,
-    pub publisher: PublisherKey,
+    pub publisher: Option<PublisherKey>,
     pub size: u64,
 }
 

@@ -249,10 +249,11 @@ impl Session {
                 let checked = matches!(request, Request::CheckUpdates { source: _ });
                 let response = self.ask_or_explain(request).await?;
                 self.show(&response)?;
+                failures(&response)?;
                 if checked && !self.json {
                     self.list_updates().await?;
                 }
-                failures(&response)
+                Ok(())
             }
             Command::Confirm(request, question) => {
                 self.confirm(&question)?;
@@ -380,7 +381,10 @@ impl Session {
         let source = sources.iter().find(|source| source.name == name);
         let source = source.ok_or_else(|| format!("there is no source named '{name}'"))?;
         let Some(old) = source.key.clone() else {
-            return Err(source.problem.clone().unwrap_or_default());
+            return Err(
+                "The official source uses immutable GitHub releases and has no signing key"
+                    .to_owned(),
+            );
         };
         self.confirm(&text::key_change(source, &old, &key))?;
         let request = Request::ChangeSourceKey { name, old, key };

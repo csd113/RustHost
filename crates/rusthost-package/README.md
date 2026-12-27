@@ -33,7 +33,7 @@ The tool asks for the password of an encrypted key, or reads it from `RUSTHOST_P
 
 ### Publishing a catalogue
 
-A catalogue lets operators install and update by name. Put the signed packages into one folder with a `catalogue.toml`:
+A custom catalogue lets operators install and update by name. Put the signed packages into one folder with a `catalogue.toml`:
 
 ```toml
 url = "https://github.com/you/your-plugins/releases/download/<id>-<version>/<file>"
@@ -53,7 +53,7 @@ Raise the serial with every publication; RustHost refuses an older one. For `sou
 
 Use regular files in the catalogue folder. The publisher checks each signature and hashes the same open package. It stages both outputs and replaces the catalogue last. If interrupted, regenerate and check the pair before publishing it.
 
-Every package in a catalogue must be signed with the key of the catalogue. After a change of keys, sign the older packages again or leave them out. Operators see both keys and accept the new one with `source change-key`; until then they get no updates, so announce the change where they can compare the key.
+Every package in a custom catalogue must be signed with the key of the catalogue. After a change of keys, sign the older packages again or leave them out. Operators see both keys and accept the new one with `source change-key`; until then they get no updates, so announce the change where they can compare the key.
 
 ## As a library
 

@@ -33,6 +33,9 @@ pub struct PluginGrant {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 enum Recipient {
     Unsigned,
+    Official {
+        source: SourceId,
+    },
     File {
         publisher: PublisherKey,
     },
@@ -52,7 +55,8 @@ impl PluginGrant {
             version: need.version.clone(),
             operations: need.operations.iter().cloned().collect(),
             recipient: match (publisher, source) {
-                (None, _) => Recipient::Unsigned,
+                (None, Some(source)) => Recipient::Official { source },
+                (None, None) => Recipient::Unsigned,
                 (Some(publisher), None) => Recipient::File { publisher },
                 (Some(publisher), Some(source)) => Recipient::Catalogue { publisher, source },
             },
@@ -61,7 +65,7 @@ impl PluginGrant {
 
     pub(crate) const fn publisher(&self) -> Option<&PublisherKey> {
         match &self.recipient {
-            Recipient::Unsigned => None,
+            Recipient::Unsigned | Recipient::Official { source: _ } => None,
             Recipient::File { publisher }
             | Recipient::Catalogue {
                 publisher,
@@ -78,6 +82,9 @@ impl PluginGrant {
     ) -> bool {
         match (&self.recipient, publisher) {
             (Recipient::Unsigned, None) => source.is_none(),
+            (Recipient::Official { source: approved }, None) => {
+                approved.is_official() && source == Some(approved)
+            }
             (Recipient::File { publisher }, Some(new)) => {
                 sources.is_successor(None, source, publisher, new)
             }
@@ -95,10 +102,21 @@ impl PluginGrant {
         }
     }
 
-    /// Cross-check the stored approval against the signed declaration.
-    pub fn covers(&self, need: &PluginDependency, default: Option<&PublisherKey>) -> bool {
-        let declared = need.publisher.as_ref().or(default);
-        declared.is_none_or(|key| self.publisher() == Some(key))
+    /// Cross-check a restored approval against the declaration and its default publisher.
+    pub(super) fn covers(
+        &self,
+        need: &PluginDependency,
+        default: Option<&PublisherKey>,
+        source: Option<&SourceId>,
+    ) -> bool {
+        let matches = match need.publisher.as_ref().or(default) {
+            Some(key) => self.publisher() == Some(key),
+            None if source.is_some_and(SourceId::is_official) => {
+                matches!(&self.recipient, Recipient::Official { source: approved } if Some(approved) == source)
+            }
+            None => true,
+        };
+        matches
             && self.version == need.version
             && self.operations.len() == need.operations.len()
             && need
@@ -176,7 +194,7 @@ impl Engine {
             .approved
             .calls
             .get(&need.id)
-            .filter(|grant| grant.covers(need, parent.publisher.as_ref()))
+            .filter(|grant| grant.covers(need, parent.publisher.as_ref(), parent.source.as_ref()))
             .ok_or_else(|| {
                 refuse(
                     code::NOT_APPROVED,

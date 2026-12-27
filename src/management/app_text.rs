@@ -272,10 +272,13 @@ fn push_plugin(out: &mut String, plugin: &super::PlannedPlugin) {
         for offer in &plugin.offers {
             line!(
                 out,
-                "    Available from {} ({}), signed by {}",
+                "    Available from {} ({}), {}",
                 offer.source,
                 size_text(offer.size),
-                show_key(&offer.publisher)
+                offer.publisher.as_ref().map_or_else(
+                    || "immutable GitHub release".to_owned(),
+                    |key| format!("signed by {}", show_key(key))
+                )
             );
             line!(
                 out,

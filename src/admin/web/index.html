@@ -101,7 +101,7 @@
       <details class="panel" id="sources">
         <summary>Plugin sources <span class="quiet">Advanced</span></summary>
         <div class="inner">
-          <p class="quiet">Each source publishes a plugin catalogue. RustHost checks the catalogue and packages against the key you trust for that source. It won’t switch publishers during an update.</p>
+          <p class="quiet">Each source publishes a plugin catalogue. RustHost checks official packages against immutable GitHub releases and SHA-256 digests. Custom sources use your trusted signing keys. It won’t switch publishers during an update.</p>
           <div class="activity" id="sources-activity"></div>
           <div id="sources-list"><p class="quiet">Loading…</p></div>
           <div id="add-source"></div>

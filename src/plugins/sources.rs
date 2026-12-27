@@ -16,8 +16,9 @@ use rusthost_package::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    failure::{CONFLICT, CallError, NOT_FOUND, NOT_TRUSTED, Result, SOURCE_FAILED, failed, refuse},
+    failure::{CONFLICT, NOT_FOUND, NOT_TRUSTED, Result, SOURCE_FAILED, failed, refuse},
     fetch::Fetcher,
+    github,
 };
 use crate::storage::files;
 
@@ -25,16 +26,8 @@ const FILE: &str = "sources.toml";
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 4096;
 
-/// The one source every installation has. It is a location and its keys, never
-/// a list of plugins.
+/// The only built-in source. Custom sources always require a publisher key.
 pub const OFFICIAL: &str = "official";
-const OFFICIAL_LOCATION: &str = "csd113/RustHost-Plugins";
-/// Minisign public keys of the `RustHost` project, newest first, each with
-/// whether it was revoked. Empty until the project has a production key.
-///
-/// Knowing a key is not a permission to change to it: see
-/// [`Sources::official_key_changed`].
-const OFFICIAL_KEYS: &[(&str, bool)] = &[];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,8 +56,12 @@ impl SourceId {
         }
     }
 
-    fn official() -> Self {
-        Self::new(OFFICIAL, OFFICIAL_LOCATION, "")
+    pub(super) fn official() -> Self {
+        Self::new(OFFICIAL, github::REPOSITORY, "")
+    }
+
+    pub(crate) fn is_official(&self) -> bool {
+        self.name == OFFICIAL && *self == Self::official()
     }
 }
 
@@ -82,9 +79,9 @@ struct KeyChange {
 #[serde(deny_unknown_fields)]
 struct Checked {
     source: SourceId,
-    key: PublisherKey,
+    key: Option<PublisherKey>,
     digest: String,
-    signature: String,
+    signature: Option<String>,
     serial: u64,
     /// Seconds since 1970.
     at: u64,
@@ -96,9 +93,6 @@ struct SourcesFile {
     /// Publishers of local packages the operator trusts.
     trusted: BTreeSet<PublisherKey>,
     revoked: BTreeSet<PublisherKey>,
-    /// The key of the official source that this installation accepts. Settled by
-    /// the first use, and changed only by the operator.
-    official_key: Option<PublisherKey>,
     key_changes: Vec<KeyChange>,
     sources: Vec<Source>,
     checked: BTreeMap<String, Checked>,
@@ -111,9 +105,6 @@ pub struct SourceView {
     /// The address that is contacted.
     pub url: String,
     pub key: Option<PublisherKey>,
-    /// A newer key that this `RustHost` version knows for the source. It counts
-    /// only after the operator confirmed the change.
-    pub replacement: Option<PublisherKey>,
     pub serial: Option<u64>,
     /// When the cached catalogue was downloaded, in seconds since 1970.
     pub checked: Option<u64>,
@@ -125,7 +116,7 @@ pub struct SourceView {
 /// A verified catalogue and where it came from.
 pub struct Offer {
     pub source: SourceId,
-    pub key: PublisherKey,
+    pub key: Option<PublisherKey>,
     pub catalogue: Catalogue,
 }
 
@@ -135,8 +126,6 @@ pub struct Sources {
     file: SourcesFile,
     /// The on-disk record from which this snapshot was opened.
     revision: Option<String>,
-    /// [`OFFICIAL_KEYS`], which tests replace by throwaway keys.
-    official: Vec<(PublisherKey, bool)>,
 }
 
 /// `owner/repo` on GitHub, or the full address of a `catalogue.json`.
@@ -217,15 +206,10 @@ impl Sources {
             }
             None => SourcesFile::default(),
         };
-        let official = OFFICIAL_KEYS
-            .iter()
-            .filter_map(|(key, revoked)| Some((key.parse().ok()?, *revoked)))
-            .collect();
         Ok(Self {
             folder,
             file,
             revision,
-            official,
         })
     }
 
@@ -266,42 +250,25 @@ impl Sources {
         Ok(())
     }
 
-    /// Name, location and keys of every source. The official one comes first.
-    fn all(&self) -> Vec<(String, String, Vec<PublisherKey>)> {
-        let official = (
-            OFFICIAL.to_owned(),
-            OFFICIAL_LOCATION.to_owned(),
-            self.accepted_official_keys(),
-        );
-        std::iter::once(official)
-            .chain(self.file.sources.iter().map(|source| {
-                (
-                    source.name.clone(),
-                    source.location.clone(),
-                    vec![source.key.clone()],
-                )
-            }))
-            .collect()
-    }
-
     pub fn names(&self) -> Vec<String> {
-        self.all().into_iter().map(|(name, _, _)| name).collect()
+        std::iter::once(OFFICIAL.to_owned())
+            .chain(self.file.sources.iter().map(|source| source.name.clone()))
+            .collect()
     }
 
     pub fn views(&self) -> Vec<SourceView> {
         let current = self.check_current();
-        self.all()
+        self.names()
             .into_iter()
-            .map(|(name, location, keys)| {
+            .map(|name| {
+                let custom = self.file.sources.iter().find(|source| source.name == name);
                 let offer = current.clone().and_then(|()| self.cached(&name));
                 let checked = self.file.checked.get(&name);
                 SourceView {
-                    url: catalogue_url(&location).unwrap_or(location),
-                    key: self.current_key(&name, &keys),
-                    replacement: self
-                        .official_replacement()
-                        .filter(|_| name == OFFICIAL)
-                        .map(|(_, new)| new.clone()),
+                    url: custom
+                        .and_then(|source| catalogue_url(&source.location).ok())
+                        .unwrap_or_else(github::latest),
+                    key: custom.map(|source| source.key.clone()),
                     serial: checked.map(|checked| checked.serial),
                     checked: checked.map(|checked| checked.at),
                     plugins: offer
@@ -339,7 +306,7 @@ impl Sources {
     }
 
     fn cached(&self, name: &str) -> Result<Offer> {
-        let (_, keys) = self.find(name)?;
+        let key = self.key(name)?;
         let source = self.identity(name)?;
         let stale = || {
             refuse(
@@ -351,73 +318,83 @@ impl Sources {
             self.file.checked.get(name).ok_or_else(|| {
                 refuse(NOT_FOUND, "no cached catalogue. Check for plugin updates")
             })?;
-        if checked.source != source
-            || !keys.contains(&checked.key)
-            || self.current_key(name, &keys).as_ref() != Some(&checked.key)
-        {
+        if checked.source != source || checked.key.as_ref() != key {
             return Err(stale());
         }
         let file = self.folder.join(cache_name(checked));
-        let read = |path: PathBuf, max| {
-            files::read_bounded(&path, max).map_err(|_unreadable| {
+        let read = |path: &Path, max| {
+            files::read_bounded(path, max).map_err(|_unreadable| {
                 refuse(NOT_FOUND, "no cached catalogue. Check for plugin updates")
             })
         };
-        let bytes = read(file.clone(), MAX_CATALOGUE_BYTES)?;
-        let signature = read(file.with_extension("json.minisig"), MAX_SIGNATURE_BYTES)?;
-        if sha256(&bytes) != checked.digest || sha256(&signature) != checked.signature {
+        let bytes = read(&file, MAX_CATALOGUE_BYTES)?;
+        if sha256(&bytes) != checked.digest {
             return Err(stale());
         }
-        let (key, catalogue) = verify(&bytes, &signature, std::slice::from_ref(&checked.key))?;
+        let catalogue = match (key, &checked.signature) {
+            (Some(key), Some(digest)) => {
+                let signature = read(&file.with_extension("json.minisig"), MAX_SIGNATURE_BYTES)?;
+                if sha256(&signature) != *digest {
+                    return Err(stale());
+                }
+                verify(&bytes, &signature, key)?
+            }
+            (None, None) => github::parse(&bytes)?,
+            _ => return Err(stale()),
+        };
         if catalogue.serial != checked.serial {
             return Err(stale());
         }
         Ok(Offer {
             source,
-            key,
+            key: key.cloned(),
             catalogue,
         })
     }
 
-    /// The address and the usable keys of a source.
-    ///
-    /// # Errors
-    /// Fails if it is unknown or has no key that is still trusted.
-    fn find(&self, name: &str) -> Result<(String, Vec<PublisherKey>)> {
-        let (_, location, mut keys) = self
-            .all()
-            .into_iter()
-            .find(|(known, _, _)| known == name)
-            .ok_or_else(|| refuse(NOT_FOUND, format!("there is no source named '{name}'")))?;
-        if name == OFFICIAL && self.official.is_empty() {
+    fn key(&self, name: &str) -> Result<Option<&PublisherKey>> {
+        if name == OFFICIAL {
+            return Ok(None);
+        }
+        let key = &self.custom(name)?.key;
+        if self.is_revoked(key) {
             return Err(refuse(
                 NOT_TRUSTED,
-                "this build has no official signing key yet. RustHost can’t install plugins \
-                 from the official source",
+                "this source’s signing key has been revoked",
             ));
         }
-        keys.retain(|key| !self.is_revoked(key));
-        if keys.is_empty() {
-            return Err(match self.official_replacement() {
-                Some((old, new)) if name == OFFICIAL => self.official_key_changed(old, new),
-                _ => refuse(NOT_TRUSTED, "this source’s signing key has been revoked"),
-            });
-        }
-        Ok((catalogue_url(&location)?, keys))
+        Ok(Some(key))
     }
 
-    /// Where to download the catalogue of a source.
     pub fn address(&self, name: &str) -> Result<String> {
         self.check_current()?;
-        self.find(name).map(|(url, _)| url)
+        if name == OFFICIAL {
+            return Ok(github::latest());
+        }
+        self.key(name)?;
+        catalogue_url(&self.custom(name)?.location)
     }
 
-    /// Verify a downloaded catalogue and keep it. The last good copy stays if
-    /// anything is wrong.
+    /// Custom sources always authenticate both the catalogue and every package.
     pub fn accept(&mut self, name: &str, bytes: &[u8], signature: &[u8]) -> Result<()> {
-        let (_, keys) = self.find(name)?;
-        let (key, catalogue) = verify(bytes, signature, &keys)
-            .map_err(|error| self.explain_new_official_key(name, bytes, signature, error))?;
+        let key = self
+            .key(name)?
+            .ok_or_else(|| refuse(NOT_TRUSTED, "expected a custom source"))?;
+        let catalogue = verify(bytes, signature, key)?;
+        self.cache(name, bytes, Some(signature), &catalogue)
+    }
+
+    pub(super) fn accept_official(&mut self, release: &github::VerifiedCatalogue) -> Result<()> {
+        self.cache(OFFICIAL, release.bytes(), None, &release.catalogue)
+    }
+
+    fn cache(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        signature: Option<&[u8]>,
+        catalogue: &Catalogue,
+    ) -> Result<()> {
         let last = self.file.checked.get(name).map(|checked| checked.serial);
         if let Some(last) = last.filter(|last| catalogue.serial < *last) {
             return Err(refuse(
@@ -429,23 +406,11 @@ impl Sources {
             ));
         }
         let source = self.identity(name)?;
-        if name == OFFICIAL
-            && self
-                .file
-                .official_key
-                .as_ref()
-                .is_some_and(|current| *current != key)
-        {
-            return Err(refuse(
-                NOT_TRUSTED,
-                "the catalogue must use the current official key",
-            ));
-        }
         let checked = Checked {
             source,
-            key: key.clone(),
+            key: self.key(name)?.cloned(),
             digest: sha256(bytes),
-            signature: sha256(signature),
+            signature: signature.map(sha256),
             serial: catalogue.serial,
             at: now(),
         };
@@ -464,37 +429,26 @@ impl Sources {
             .filter(|old| old.source == checked.source)
             .map(cache_name);
         self.save(&file, bytes)?;
-        self.save(&format!("{file}.minisig"), signature)?;
+        if let Some(signature) = signature {
+            self.save(&format!("{file}.minisig"), signature)?;
+        }
         self.change(|file| {
             file.checked.insert(name.to_owned(), checked);
-            if name == OFFICIAL {
-                file.official_key.get_or_insert(key);
-            }
         })?;
         if let Some(previous) = old.filter(|old| old != &file) {
-            self.discard_cache(&previous);
+            self.discard_cache(&previous, signature.is_some());
         }
         Ok(())
     }
 
-    fn discard_cache(&self, name: &str) {
-        for path in [
-            self.folder.join(name),
-            self.folder.join(format!("{name}.minisig")),
-        ] {
+    fn discard_cache(&self, name: &str, signed: bool) {
+        let file = self.folder.join(name);
+        let signature = signed.then(|| file.with_extension("json.minisig"));
+        for path in std::iter::once(file).chain(signature) {
             if let Err(error) = files::remove(&path) {
                 log::warn!("An obsolete catalogue file could not be removed: {error}");
             }
         }
-    }
-
-    /// The official key of the first package that is installed is the accepted one
-    /// from then on, as with the first catalogue.
-    pub fn settle_official(&mut self, key: &PublisherKey) -> Result<()> {
-        if self.file.official_key.is_some() || !self.is_official(key) {
-            return Ok(());
-        }
-        self.change(|file| file.official_key = Some(key.clone()))
     }
 
     pub fn add(&mut self, name: Option<String>, location: String, key: PublisherKey) -> Result<()> {
@@ -543,7 +497,7 @@ impl Sources {
             file.key_changes.retain(|change| change.source.name != name);
         })?;
         if let Some(file) = old {
-            self.discard_cache(&file);
+            self.discard_cache(&file, true);
         }
         Ok(())
     }
@@ -567,28 +521,12 @@ impl Sources {
     /// revoked.
     ///
     /// # Errors
-    /// Fails if the operator did not see the key that is used now, if the new one
-    /// is revoked, and for the official source if this build does not know it.
+    /// Fails for the built-in source, a stale confirmation or a revoked key.
     pub fn change_key(&mut self, name: &str, old: &PublisherKey, key: PublisherKey) -> Result<()> {
         if self.is_revoked(&key) {
             return Err(refuse(NOT_TRUSTED, "this key is revoked"));
         }
-        let current = if name != OFFICIAL {
-            self.custom(name)?.key.clone()
-        } else if !self.is_official(&key) {
-            return Err(refuse(
-                NOT_TRUSTED,
-                "the official source only accepts keys that are part of RustHost; a new one \
-                 arrives with a RustHost update",
-            ));
-        } else {
-            self.file.official_key.clone().ok_or_else(|| {
-                refuse(
-                    CONFLICT,
-                    "no key has been accepted for the official source yet",
-                )
-            })?
-        };
+        let current = self.custom(name)?.key.clone();
         if current != *old {
             return Err(refuse(
                 CONFLICT,
@@ -602,9 +540,6 @@ impl Sources {
         }
         let source = self.identity(name)?;
         self.change(|file| {
-            if name == OFFICIAL {
-                file.official_key = Some(key.clone());
-            }
             for source in &mut file.sources {
                 if source.name == name {
                     source.key = key.clone();
@@ -635,121 +570,10 @@ impl Sources {
     }
 
     pub fn is_revoked(&self, key: &PublisherKey) -> bool {
-        self.file.revoked.contains(key) || self.official.contains(&(key.clone(), true))
+        self.file.revoked.contains(key)
     }
 
-    /// Whether this build knows `key` as one of the project's, and not as revoked.
-    pub fn is_official(&self, key: &PublisherKey) -> bool {
-        self.official.contains(&(key.clone(), false))
-    }
-
-    /// Whether `key` was ever one of the project's.
-    pub fn was_official(&self, key: &PublisherKey) -> bool {
-        self.official.iter().any(|(known, _)| known == key)
-    }
-
-    fn official_keys(&self) -> impl Iterator<Item = &PublisherKey> {
-        let active = self.official.iter().filter(|(_, revoked)| !revoked);
-        active.map(|(key, _)| key)
-    }
-
-    /// Official keys that count here: any that this build trusts until the first
-    /// use, then the accepted one and those it replaced.
-    fn accepted_official_keys(&self) -> Vec<PublisherKey> {
-        self.official_keys()
-            .filter(|key| self.is_accepted_official(key))
-            .cloned()
-            .collect()
-    }
-
-    fn is_accepted_official(&self, key: &PublisherKey) -> bool {
-        self.file.official_key.as_ref().is_none_or(|accepted| {
-            self.is_successor(Some(&SourceId::official()), None, key, accepted)
-        })
-    }
-
-    /// The key a source uses now, even if it is not trusted any more.
-    fn current_key(&self, name: &str, keys: &[PublisherKey]) -> Option<PublisherKey> {
-        let settled = self.file.official_key.as_ref();
-        settled
-            .filter(|_| name == OFFICIAL)
-            .or_else(|| keys.first())
-            .cloned()
-    }
-
-    /// The accepted official key and the newest one of this build, if the
-    /// operator has not accepted that one yet.
-    fn official_replacement(&self) -> Option<(&PublisherKey, &PublisherKey)> {
-        let old = self.file.official_key.as_ref()?;
-        let new = self.official_keys().find(|key| !self.is_revoked(key))?;
-        (!self.is_accepted_official(new)).then_some((old, new))
-    }
-
-    /// Why nothing is accepted from an official key that is not the accepted one.
-    fn official_key_changed(&self, old: &PublisherKey, new: &PublisherKey) -> CallError {
-        // The newest comes first. Nobody is asked to go back to an earlier one.
-        let is_earlier = self
-            .official_keys()
-            .skip_while(|key| *key != old)
-            .any(|key| key == new);
-        if is_earlier && !self.is_revoked(old) {
-            return refuse(
-                NOT_TRUSTED,
-                format!(
-                    "this is signed with an earlier key of the RustHost project, which this \
-                     installation never accepted; nothing was installed\n\
-                     Accepted key: {}\n\
-                     Signed with:  {}\n\
-                     Get the current package instead",
-                    show_key(old),
-                    show_key(new)
-                ),
-            );
-        }
-        let revoked = if self.is_revoked(old) {
-            ", which is revoked"
-        } else {
-            ""
-        };
-        refuse(
-            NOT_TRUSTED,
-            format!(
-                "the RustHost project signs with another key now, and you have not accepted it\n\
-                 Accepted key: {}{revoked}\n\
-                 New key:      {}\n\
-                 Nothing is installed or updated with the new key before you confirm the change; \
-                 installed plugins keep running. Compare the key with the project's notice, then \
-                 run: rusthost-engine source change-key {OFFICIAL} --key {new}",
-                show_key(old),
-                show_key(new)
-            ),
-        )
-    }
-
-    /// Say so if a catalogue is signed with an official key that is new here.
-    fn explain_new_official_key(
-        &self,
-        name: &str,
-        bytes: &[u8],
-        signature: &[u8],
-        error: CallError,
-    ) -> CallError {
-        let signer = self
-            .official_keys()
-            .filter(|_| name == OFFICIAL)
-            .filter(|key| !self.is_revoked(key))
-            .find(|key| verify(bytes, signature, &[(*key).clone()]).is_ok());
-        match (&self.file.official_key, signer) {
-            (Some(old), Some(new)) => self.official_key_changed(old, new),
-            _ => error,
-        }
-    }
-
-    /// Whether a package signed by `key` may be installed at all.
-    ///
-    /// # Errors
-    /// Refuses a revoked key, and an official one that the operator did not accept
-    /// in place of the one used so far.
+    /// Check local package trust against the current revocation list.
     pub fn check_signer(&self, id: &PackageId, key: &PublisherKey) -> Result<()> {
         self.check_current()?;
         if self.is_revoked(key) {
@@ -758,12 +582,7 @@ impl Sources {
                 format!("{id} is signed by a revoked key: {key}"),
             ));
         }
-        match &self.file.official_key {
-            Some(old) if self.is_official(key) && !self.is_accepted_official(key) => {
-                Err(self.official_key_changed(old, key))
-            }
-            _ => Ok(()),
-        }
+        Ok(())
     }
 
     /// Whether a package that was checked before is still acceptable: `source` is
@@ -778,7 +597,7 @@ impl Sources {
         source: Option<&SourceId>,
     ) -> Result<()> {
         let is_trusted = if let Some(source) = source {
-            self.identity(&source.name)? == *source && self.find(&source.name)?.1.contains(key)
+            self.identity(&source.name)? == *source && self.key(&source.name)? == Some(key)
         } else {
             self.check_signer(id, key)?;
             self.trusted().any(|trusted| trusted == *key)
@@ -794,9 +613,10 @@ impl Sources {
 
     /// Every key that is trusted to sign packages.
     fn trusted(&self) -> impl Iterator<Item = PublisherKey> {
-        self.official_keys()
-            .cloned()
-            .chain(self.file.sources.iter().map(|source| source.key.clone()))
+        self.file
+            .sources
+            .iter()
+            .map(|source| source.key.clone())
             .chain(self.file.trusted.iter().cloned())
             .filter(|key| !self.is_revoked(key))
     }
@@ -806,7 +626,6 @@ impl Sources {
     pub fn candidates(&self, short_id: &str) -> Vec<PublisherKey> {
         self.trusted()
             .chain(self.file.revoked.iter().cloned())
-            .chain(self.official.iter().map(|(key, _)| key.clone()))
             .filter(|key| key.short_id().as_deref() == Some(short_id))
             .collect()
     }
@@ -840,38 +659,21 @@ pub async fn download(fetcher: &Fetcher, url: &str) -> Result<(Vec<u8>, Vec<u8>)
     Ok((bytes, signature))
 }
 
-fn verify(
-    bytes: &[u8],
-    signature: &[u8],
-    keys: &[PublisherKey],
-) -> Result<(PublisherKey, Catalogue)> {
+fn verify(bytes: &[u8], signature: &[u8], key: &PublisherKey) -> Result<Catalogue> {
     let signature = std::str::from_utf8(signature)
         .map_err(|_binary| refuse(NOT_TRUSTED, "the catalogue's signature is damaged"))?;
-    let mut problem = None;
-    for key in keys {
-        match Catalogue::verify(bytes, signature, key) {
-            Ok((catalogue, skipped)) => {
-                for entry in &skipped {
-                    log::warn!("Catalogue entry ignored: {entry}");
-                }
-                return Ok((key.clone(), catalogue));
-            }
-            Err(found) => problem = Some(found),
+    let (catalogue, skipped) = Catalogue::verify(bytes, signature, key).map_err(|problem| {
+        match claimed_key_id(signature) {
+            Some(claimed) if Some(&claimed) != key.short_id().as_ref() => refuse(NOT_TRUSTED, format!(
+                "the catalogue is signed with another key ({claimed}); if the publisher announced a new key, change the key of this source"
+            )),
+            _ => refuse(NOT_TRUSTED, problem.to_string()),
         }
+    })?;
+    for entry in &skipped {
+        log::warn!("Catalogue entry ignored: {entry}");
     }
-    let claimed = claimed_key_id(signature);
-    let known = keys.iter().any(|key| key.short_id() == claimed);
-    Err(refuse(
-        NOT_TRUSTED,
-        match (problem, claimed) {
-            (_, Some(claimed)) if !known => format!(
-                "the catalogue is signed with another key ({claimed}); if the publisher \
-                 announced a new key, change the key of this source"
-            ),
-            (Some(problem), _) => problem.to_string(),
-            (None, _) => "the catalogue has no usable key".to_owned(),
-        },
-    ))
+    Ok(catalogue)
 }
 
 /// No names or paths from a restored file are used as path components.
@@ -879,7 +681,9 @@ fn cache_name(checked: &Checked) -> String {
     let digest = sha256(
         format!(
             "{}\0{}\0{}",
-            checked.source.fingerprint, checked.digest, checked.signature
+            checked.source.fingerprint,
+            checked.digest,
+            checked.signature.as_deref().unwrap_or_default()
         )
         .as_bytes(),
     );

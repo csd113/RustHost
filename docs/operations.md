@@ -166,7 +166,7 @@ The first start of an application compiles it, which can take a second and tens 
 
 Plugins are optional programs that add operations to RustHost. A website needs none, and none is installed or updated without your confirmation. No official plugin has been released yet. To write one, see the [plugin author guide](../crates/rusthost-plugin/README.md).
 
-**A plugin is not sandboxed.** It can do anything the account that runs RustHost can do. The installation shows who signed a package, what it declares and what it asks for. Install only what you trust.
+**A plugin is not sandboxed.** It can do anything the account that runs RustHost can do. The installation shows how RustHost verified the publisher, what it declares and what it asks for. Install only what you trust.
 
 Every command works while RustHost runs, which then does the work itself, and also while it is stopped. `rusthost-engine --help` lists all of them. The console's Plugins page covers installing, updating, settings, switching and removing; sources, jobs and optional dependencies are managed on the command line.
 
@@ -181,10 +181,11 @@ rusthost-engine plugin disable thing
 | Topic | Behavior |
 | --- | --- |
 | Offline packages | `plugin install` takes one or more `.rhp` files in any order. A file-only review never downloads dependencies, even with cached offers. Supply missing files together or name a catalogue ID to request an online installation. Browser administration can review up to four uploaded files together in any order. For larger sets use the command line. Files in `plugins/` are listed as found and need approval |
-| Sources | `source add <owner/repo> --key <public key>` adds a publisher's signed catalogue. Compare the key with one from the publisher directly. RustHost contacts a source only for `plugin check-updates` and downloads |
-| Unsigned packages | Need `--trust-unverified`, or a separate yes when asked. `--yes` does not cover it. Without a signature, only the very same package counts as known: any other one with the same ID, an update included, also needs `--reuse-data` before it gets the settings, secrets and state that exist |
+| Official source | `plugin check-updates --source official` checks the latest stable catalogue from [RustHost-Plugins](https://github.com/csd113/RustHost-Plugins/releases). Review `plugin available` and run `plugin install <id> --source official`. RustHost checks the selected immutable release using GitHub’s public API and verifies the downloaded size and SHA-256. No login or signing key is required |
+| Custom sources | `source add <owner/repo> --key <public key>` adds a publisher's signed catalogue. Compare the key with one from the publisher directly. RustHost contacts a source only for `plugin check-updates` and downloads |
+| Unsigned local files, including offline copies of release assets | Need `--trust-unverified`, or a separate yes when asked. `--yes` does not cover it. Without a signature, only the very same package counts as known: any other one with the same ID, an update included, also needs `--reuse-data` before it gets the settings, secrets and state that exist |
 | Publisher | Fixed by the first installation. A package from another publisher is refused, also under the same name |
-| A publisher's new key | Counts only after you accept it, once for each source: `source change-key <name> --key <public key>` shows the old and the new key and asks. That includes the official source: a key that a new RustHost version brings along is shown by `source list` and on the Plugins page (`A`), and is not used before you confirm. Until then nothing is installed or updated with it |
+| A custom publisher’s new key | `source change-key <name> --key <public key>` shows both keys and asks for confirmation once per source. No installation or update under the new key proceeds until you accept |
 | Revoked keys | `source revoke-key <public key>`. Nothing signed with it is installed or updated any more, and accepting a successor does not change that. What is installed keeps running and is marked "signed by a revoked key" |
 | Dependencies | Review the publisher, source, version range and operations. An optional install uses `--with <id>`. A later replacement still has to match the grant or an explicitly confirmed key change for that source |
 | Updates | `plugin update` checks the new version by starting it. If that fails, the previous version, its settings and its state stay in use. If it works, the version it replaced stays in `plugins/<id>/package.previous/`, and any older one is deleted. An update never installs an older version |
@@ -209,7 +210,7 @@ If the plugin store or `runtime/plugins/sources.toml` cannot be read, the admini
 
 RustHost has no Tor code. The optional Arti plugin, `rusthost-arti`, publishes the same public site at a `.onion` address. It is a separate program with its own version and updates. [Setup](../SETUP.md#publish-the-site-over-tor) describes the installation.
 
-**There is no official release yet.** This build has no official signing key, so the recommended path stops before downloading anything. For a custom source, use `plugin check-updates --source <name>` and then `plugin install rusthost-arti --source <name>`. A local `.rhp` can be installed offline through the same plugin manager.
+**There is no official release yet.** Until an official release is available, the recommended path cannot install Arti. It never falls back to another source. For a custom source, use `plugin check-updates --source <name>` and then `plugin install rusthost-arti --source <name>`. A local `.rhp` can be installed offline through the same plugin manager.
 
 | Topic | Behavior |
 | --- | --- |
@@ -330,7 +331,7 @@ RustHost itself has no database. Each application has one, `app-data/<app-id>/da
 ## Known limitations
 
 - **Filesystem and OS stalls:** cancellation cannot force a blocked synchronous syscall or filesystem worker to finish. Power-cut, disk-full, ACL, symlink-race, and platform-specific recovery behavior require deployment-specific testing.
-- **Media plugins.** The [reference demos](../demos/README.md) use separately installed native Image and Transcode packages. Development acceptance used unsigned builds on Apple Silicon. Official signed distribution, other native targets and codec licensing review remain separate. The portable application contains no codecs. A missing required Image plugin closes Media Workshop, including its assets. Missing optional Transcode blocks only new video conversions. [Recovery and settings](../demos/media-workshop/README.md#settings-jobs-and-recovery)
+- **Media plugins.** The [reference demos](../demos/README.md) use separately installed native Image and Transcode packages. Development acceptance used unsigned builds on Apple Silicon. Official distribution, other native targets and codec licensing review remain separate. The portable application contains no codecs. A missing required Image plugin closes Media Workshop, including its assets. Missing optional Transcode blocks only new video conversions. [Recovery and settings](../demos/media-workshop/README.md#settings-jobs-and-recovery)
 - **Validation scope:** compiler/build checks and isolated release probes do not establish public reachability or production throughput. See [Contributing](../CONTRIBUTING.md) for current checks and dependency exceptions.
 
 Superseded migration plans and audit narratives were removed from the working tree. Their historical evidence remains in Git history; [CHANGELOG.md](../CHANGELOG.md) retains release history. This page describes current operational constraints without treating old test runs as current coverage.

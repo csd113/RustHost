@@ -1,6 +1,6 @@
 # Application and plugin platform specification
 
-> **Status: approved design. Checkpoint 1 ([#62](https://github.com/csd113/RustHost/issues/62)), the core part of checkpoint 2 ([#68](https://github.com/csd113/RustHost/issues/68)), checkpoint 3 ([#58](https://github.com/csd113/RustHost/issues/58)), the administration page ([#39](https://github.com/csd113/RustHost/issues/39)) and the application packages of checkpoint 7 ([#64](https://github.com/csd113/RustHost/issues/64)) are implemented**: plugins and their packages, applications as a package or an unpacked folder, the management of both from the command line, the terminal console and the browser, and Tor hosting through the Arti plugin. The [unpacked media demos and portable Media Workshop](../../demos/README.md) implement the reference applications of checkpoints 4–7. Development integration used unsigned native packages. Official signed releases remain separate. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions, and what was amended or added since, are listed in [section 14](#14-approved-decisions).
+> **Status: approved design. Checkpoint 1 ([#62](https://github.com/csd113/RustHost/issues/62)), the core part of checkpoint 2 ([#68](https://github.com/csd113/RustHost/issues/68)), checkpoint 3 ([#58](https://github.com/csd113/RustHost/issues/58)), the administration page ([#39](https://github.com/csd113/RustHost/issues/39)) and the application packages of checkpoint 7 ([#64](https://github.com/csd113/RustHost/issues/64)) are implemented**: plugins and their packages, applications as a package or an unpacked folder, the management of both from the command line, the terminal console and the browser, and Tor hosting through the Arti plugin. The [unpacked media demos and portable Media Workshop](../../demos/README.md) implement the reference applications of checkpoints 4–7. Development integration used unsigned native packages. Official publication remains separate. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions, and what was amended or added since, are listed in [section 14](#14-approved-decisions).
 
 This document defines how RustHost packages and runs web applications (`.rha`), how it installs and supervises native plugins (`.rhp`), and the one contract that connects them. It covers [#58](https://github.com/csd113/RustHost/issues/58) (runtime), [#62](https://github.com/csd113/RustHost/issues/62) (plugins), [#64](https://github.com/csd113/RustHost/issues/64) (application packages), [#39](https://github.com/csd113/RustHost/issues/39) (administration) and [#68](https://github.com/csd113/RustHost/issues/68) (Arti).
 
@@ -255,7 +255,7 @@ Every package contains `package.sums`: one line per other entry, sorted by path 
 - Only prehashed Ed25519 signatures are accepted.
 - An invalid signature is always an error. It is never treated as "unsigned".
 
-A hash shows the content is intact. Only a signature from a known key shows who published it. The interface must keep those statements separate.
+A hash shows the content is intact. Publisher identity comes from a verified signature or, for a managed official plugin, the immutable GitHub release described in section 10.6. The interface must keep those statements separate.
 
 ### 4.3 Reproducible output
 
@@ -1055,9 +1055,9 @@ Email, Search, Documents, Storage, Image and Transcode need none: operations, fi
 
 ### 10.1 Sources
 
-A source is a name, an HTTPS location and one minisign public key. Core contains exactly one source, the official one, with its key. It contains no list of plugins.
+The built-in `official` source points to immutable releases in [csd113/RustHost-Plugins](https://github.com/csd113/RustHost-Plugins/releases). Core contains no plugin list. See section 10.6 for how it verifies the source and each package.
 
-A GitHub repository `owner/repo` maps to `catalogue/catalogue.json` and `catalogue.json.minisig` on its default branch. Operators can add more sources under an advanced menu. RustHost shows the location and the full public key and requires confirmation. Adding a source installs nothing. Removing one leaves installed plugins alone.
+A custom source has a name, an HTTPS location and one minisign public key. A custom GitHub repository `owner/repo` maps to `catalogue/catalogue.json` and `catalogue.json.minisig` on its default branch. RustHost shows the location and full public key and requires confirmation. Adding a source installs nothing. Removing one leaves installed plugins alone.
 
 ### 10.2 Catalogue
 
@@ -1091,15 +1091,15 @@ A GitHub repository `owner/repo` maps to `catalogue/catalogue.json` and `catalog
 - `serial` increases with each publication. RustHost refuses a catalogue older than the last one it verified for that source.
 - `host` and `plugins` list the same entries, with the same keys, as `[[host]]` and `[[plugins]]` in the plugin manifest. If the downloaded manifest differs, the package is refused.
 - Unknown fields are ignored, so an older host can read a newer catalogue. An unknown `format` is refused.
-- An invalid entry is reported and skipped. An invalid signature rejects the whole file and keeps the last good copy.
-- RustHost contacts a source only when the operator presses **Check for Plugin Updates** or installs something. An installation can ask for the newest catalogues first, as the Tor setup does. If a source with a usable key then cannot be read, nothing is installed, because another publisher could look like the only one that offers the plugin. Requests carry no identifier. Results are cached per source and shown with their age.
+- For custom sources an invalid entry is reported and skipped. An invalid signature or an incomplete official catalogue rejects the whole file and keeps the last good copy.
+- RustHost contacts a source only when the operator presses **Check for Plugin Updates** or installs something. An installation can ask for the newest catalogues first, as the Tor setup does. If a usable source then cannot be read, nothing is installed, because another publisher could look like the only one that offers the plugin. Requests carry no identifier. Results are cached per source and shown with their age.
 - Release notes are rendered as plain text or a safe Markdown subset, with no remote content.
 
 ### 10.3 Trust rules
 
 | Case | Result |
 | --- | --- |
-| Catalogue download: signature, size, SHA-256 and manifest all match | Install offered, publisher shown as verified |
+| Official download with a matching GitHub release, or custom download with a matching signature, plus matching size, SHA-256 and manifest | Install offered, publisher shown as verified |
 | Catalogue download: anything does not match | Refused. No "install anyway" |
 | Local `.rhp` signed by a key RustHost already trusts | Publisher shown as verified, even offline |
 | Local `.rhp` signed by an unknown key | "Signed by an unknown publisher", with the key. Needs explicit trust. Does not add a source |
@@ -1107,12 +1107,12 @@ A GitHub repository `owner/repo` maps to `catalogue/catalogue.json` and `catalog
 | Local `.rhp` with an invalid signature, or signed by a revoked key | Refused |
 | Replacing a plugin with one from another key, or unsigned after signed | Refused as an update, except after a confirmed key change (10.6). Otherwise the operator removes the plugin first; its settings and state are kept, and reusing them needs confirmation |
 | A local or catalogue package older than the installed version, or than the one that left settings or state | Refused, unless the operator confirms a downgrade for exactly this package (10.4). Every other rule of this table still applies |
-| A key that this RustHost version knows as official, but that is not the one this installation accepted | Refused until the operator confirms the change (10.6) |
+| Switching between an official installation, a custom publisher and an unsigned file | Refused as an update. Removal keeps settings and state. Reuse by a different publisher requires confirmation |
 | A newer unsigned local `.rhp` over an unsigned installation | Allowed as an update, with the same warning and approval. Nothing proves who made it, so reusing the settings and state needs confirmation as well |
 | An unsigned local `.rhp` after an unsigned one with this ID was removed | The very same package gets its settings and state back. For any other one, reusing them needs confirmation |
-| A plugin named `rusthost-…` without the official key | Marked "not from the RustHost project" |
+| A plugin named `rusthost-…` outside the official source | Marked "not from the RustHost project" |
 
-Managed downloads must be signed inside as well, by the same key as the catalogue. Keys are compared in full; minisign's short key ID is only a hint. Private keys never enter a repository, a package, a log or a RustHost installation. Key changes and revocation are covered in 10.6.
+Custom downloads must be signed inside as well, by the same key as the catalogue. Keys are compared in full; minisign's short key ID is only a hint. Private keys never enter a repository, a package, a log or a RustHost installation. Key changes and revocation are covered in 10.6.
 
 ### 10.4 Installing, updating and removing
 
@@ -1144,71 +1144,17 @@ An `.rhp` copied into `plugins/`, or unpacked by hand into `plugins/<plugin-id>/
 - Offline, RustHost lists the exact files that are missing and accepts them in any order.
 - The same resolver handles plugins that an application requires.
 
-### 10.6 Official signing and key management
+### 10.6 Official releases and custom signing keys
 
-Official packages and the official catalogue are signed in GitHub Actions in the RustHost-Plugins repository. **This section is a requirement for a later task.** No workflow, environment, secret or production key is created by this specification. The signing setup must exist before the first official release; the checkpoints use disposable test keys, which no released core trusts.
+**Official releases.** The [publishing workflow](https://github.com/csd113/RustHost-Plugins/blob/main/.github/workflows/release.yml) builds only the selected plugin. A protected tag on the approved main commit, successful ordinary CI and owner review gate publication. The workflow checks the native builds, packages, platform and manifest against the installer reader. It compares draft assets with the reviewed bytes before publishing. It then checks the immutable release, downloads the assets again and verifies [GitHub release attestations](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases) for each. A post-publication failure requires operator investigation. Never replace a published asset.
 
-**Who can reach the key**
+A stable release carries an updated `catalogue.json` alongside its packages. The catalogue advances one serial and retains earlier versions and other plugins. A prerelease does not advance the stable catalogue. There is no separate catalogue commit, PR, project signing key or password.
 
-- The encrypted minisign key and its password are secrets of one dedicated GitHub environment, `release-signing`. They are not repository or organization secrets.
-- The environment requires Connor's approval for every run, does not let administrators bypass it, and accepts only the default branch and protected `rusthost-*-v*` tags. Only Connor may create those tags.
-- Connor is the only reviewer, so GitHub's option to prevent self-review stays off.
-- Only the two signing jobs, for packages and for the catalogue, use that environment. Ordinary CI, pull requests, forks, development branches, and build and publish jobs never name it, so they never receive the secrets. Release workflows do not use `pull_request_target`.
-- A signing job compiles nothing, runs no plugin code and restores no cache. It uses a GitHub-hosted runner, actions pinned by full commit, and a `rusthost-pack` built earlier from the pinned RustHost revision. It writes the key only to a temporary file, never to a log or artifact, and deletes it.
+**Managed installation.** RustHost uses HTTPS and the public GitHub API. It checks the repository name and numeric ID, the immutable published stable release, GitHub Actions author and uploader, exact tag and asset location, size and SHA-256. It checks the latest catalogue before caching it and queries the selected package's own tag at download time, including for older versions. The cache cannot authorize a package by itself. The normal archive, manifest, content, compatibility, permission, preview and activation checks still apply. RustHost requires no GitHub client or login and does not verify attestations locally.
 
-**Release sequence**
+The official source is a distinct publisher for updates, data reuse and grants. An offline copy has no GitHub provenance. An unsigned local file still needs a separate approval, even if the same bytes were released on GitHub.
 
-```text
-build     per platform, no secrets     unsigned .rhp, package digest and SHA-256
-check     no secrets                   validate manifest, platform and contents
-sign      release-signing, approved    compare digests with the build, then sign
-verify    no secrets                   check signature against the committed public key,
-                                       and check that the package digest is unchanged
-publish   approved, no signing key     upload a draft, download it again, compare, publish
-catalogue release-signing, approved    list only published files, sign, verify
-```
-
-A mismatch at any step stops the release, and nothing is published. Packages are published before the catalogue that lists them, so a catalogue never points to a missing file. The run shows the signed files' digests to the approver before publication.
-
-The workflow delivers `catalogue.json` and its signature as an artifact. Connor commits both to the default branch. CI needs no permission to write to the repository's branches, and ordinary CI there checks the committed signature with the public key. `serial` goes up by one with each approved publication. It is a counter, not a schema or release version.
-
-Today the release workflow has separate build and publish jobs and does not sign anything. Its publish job names an environment, `release`, that is not configured in the repository and therefore protects nothing. Before the first official release, both `release` and `release-signing` must be created with the rules above, and the workflow gains the signing steps and the `.rhp` format.
-
-**Backup**
-
-- Connor creates the production key pair on a trusted computer, offline, with the standard minisign tool and a strong password.
-- Two encrypted copies are kept on separate offline media in separate places. The password is stored apart from them.
-- A backup counts only after a restore test: sign a test file with it and verify the result with the public key. Repeat after each rotation.
-- GitHub cannot show a stored secret again, so the environment is never the backup.
-
-**Planned rotation**
-
-1. Create and back up the new key as above.
-2. Release a core version that trusts both official keys. Core stores official keys as a short list, each marked active or revoked.
-3. Switch `release-signing` to the new key. From then on, sign the catalogue and packages with it. Older packages still offered get a new signature; their package digest does not change, because the signature is not part of `package.sums`.
-4. In a later core release, remove the old key.
-
-A core that predates step 2 reports the new catalogue as signed by an unknown key and asks the operator to update RustHost.
-
-**What the operator confirms.** For every source, official or custom, the operator sees both keys and confirms once before anything signed with the new one is installed or updated. Nothing rotates automatically, not even after a revocation.
-
-- That core knows a key as official makes it eligible, not accepted. An installation accepts the official key it uses first, and records it. For a new installation that is a key built into its core, without a question.
-- The confirmation is recorded for one source and exactly these two keys. It covers plugins from this source, and those installed from a file under the old key, because a file has no source. It fails if the key in use is no longer the one that was shown. An installation that was prepared earlier checks the keys again when it is confirmed.
-- While a change is pending or after it was declined, nothing is installed or updated under the new key. Installed plugins keep running, and packages under the accepted key are still accepted until it is revoked.
-- Accepting a successor does not bring back a revoked key. Nothing signed with it is installed again.
-
-**Revocation after a suspected leak**
-
-1. Delete the environment's secrets and stop all releases.
-2. Withdraw the catalogue and any release that cannot be matched to a trusted build record.
-3. Release a core version that marks the key revoked and trusts a new one. Publish a security notice with the affected dates and digests.
-4. Compare the remaining packages with their build records, sign them again with the new key and publish a new catalogue.
-
-Core refuses to install or update from a revoked key. Plugins already installed under it keep running, marked "signed by a revoked key", so that the operator decides whether to disable them. An operator can also mark any key as revoked locally at once.
-
-RustHost makes no background requests, so an installation learns of a revocation only when it is updated or its operator reads the notice. The notice must say so.
-
-**Third parties** use their own key pairs, repositories and processes with the same tools and formats. They never receive or share the official key. Each custom source is trusted for its own key only.
+**Custom sources.** Publishers manage their own keys. For a change the operator sees both keys and confirms once for the source and exact pair. This covers plugins from that source and files signed by the old key. Stale confirmations fail. Installation rechecks trust after review. A revoked key remains revoked even after approval of its successor. Already installed plugins stay under operator control. There are no background requests.
 
 ---
 
@@ -1263,7 +1209,7 @@ rusthost-pack sign dist/rusthost-image-0.1.0-aarch64-apple-darwin.rhp --key publ
 rusthost-pack catalogue dist/ --serial 7 --key publisher.key
 ```
 
-`sign` works for both formats. Signing stays in this tool so that a RustHost server never handles a private key. Third-party authors run it wherever they keep their key; official releases run it only as described in 10.6.
+`sign` works for both formats. Signing stays in this tool so that a RustHost server never handles a private key. Third-party authors run it wherever they keep their key. Official publication uses GitHub release attestations (10.6).
 
 **Crates.** Two library crates join the RustHost repository, which becomes a Cargo workspace:
 
@@ -1513,6 +1459,12 @@ Approved by Connor on 2026-12-25 for [RustHost #64](https://github.com/csd113/Ru
 | --- | --- | --- | --- | --- | --- |
 | A11 | ZIP container writer | Retain the existing strict, deterministic writer in `rusthost-package` shared by the engine and `rusthost-pack`, alongside the strict reader. The `zip` crate remains test-only. Preserve the approved archive format, limits, integrity and signing boundaries | Section 2's original writer choice; resolves P13 | 2, 4.1, 11.2 | Implemented |
 
+Connor requested GitHub-native release provenance and SHA-256 checks for official plugin publishing on 2026-12-27.
+
+| # | Topic | Decision | Replaces | Section | State |
+| --- | --- | --- | --- | --- | --- |
+| A12 | Official plugin publishing | Use immutable GitHub releases and verify their attestations during publication. RustHost checks the pinned repository over HTTPS, immutable release metadata and package SHA-256 at installation without a client tool or login. Keep custom-source key approval, local warnings, operator controls and ordinary CI | Official catalogue and official signing in 14.1, official-key provisions of A2. P5 and P9 no longer apply | 10.1–10.6 | Implementation in the private alpha. Live publication remains separate |
+
 ### 14.3 Edits after the approval
 
 Reviewed on 2026-12-24: every change to this document since 14.1, and the behaviour behind it. Being listed here approves nothing.
@@ -1541,6 +1493,13 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | #39 | Administration page (11.5): port 9080, on by default. A session ends after 12 hours, or 60 minutes without use; at most 16 at a time. Ten attempts to sign in or to change the account within five minutes per address, or per /64 network with IPv6. 64 connections, 32 per address. Twenty seconds for the head of a request, ten for a JSON body, 30 between two parts of an uploaded file, and a minute for the next request on an open connection. At most three seconds of the shutdown time. An uploaded package is kept for ten minutes at most, and deleted when it was installed or its review was cancelled |
 | #64 | `[packages] max_app_size`: 512 MiB, the value of 4.1. `[packages] build_folders`: the folders from which the administration page may build (11.2), none by default. A package that it built is kept for ten minutes. The password, entered again for a removal or a deletion (7.5), allows that one action for two minutes; at most 16 such approvals exist at a time |
 
+**Superseded by A12.** The official signing key questions under A2 no longer apply.
+
+| # | Decision | Former question |
+| --- | --- | --- |
+| P5 | A2 | An installation accepts the official key it uses first. A package under an earlier official key is then refused, even if core still lists that key as active. Should the choice be tied to something else, or earlier active keys be accepted? |
+| P9 | A2 | An operator can add a custom source that uses an official key which is still unconfirmed for the official source, such as a mirror. Adding it with that key counts as the confirmation for this source, so new plugins install from it. Should the pending official change block that too? |
+
 **Pending.** Each question still needs a decision. Current behavior and historical proposals do not establish owner policy.
 
 | # | Commit | Question |
@@ -1549,11 +1508,9 @@ Reviewed on 2026-12-24: every change to this document since 14.1, and the behavi
 | P2 | `cf10314` | An earlier implementation searched every trusted catalogue. The recommendation now requires the official one as specified by #68. Should the recommendation ever include other sources (11.5)? |
 | P3 | `cf10314` | If a source with a usable key cannot be read during an installation that refreshes the catalogues, nothing is installed (10.2). Is that the wanted trade between safety and availability? |
 | P4 | `4bb0d41` | Reusing settings and state for another unsigned package needs `--reuse-data`, also for a newer version of the same plugin (10.3). Is that wanted for developers who work without a key? |
-| P5 | A2 | An installation accepts the official key it uses first. A package under an earlier official key is then refused, even if core still lists that key as active. Should the choice be tied to something else, or earlier active keys be accepted? |
 | P6 | A3 | The place of checkpoint 8 in the order, its issue, and its limits |
 | P7 | A4 | The names of the states `requested` and `awaiting-approval`, and whether `status` should warn more loudly about an unpacked application in a static site |
 | P8 | A5 | How an application declares a supported downgrade path. This would be a new manifest field. Also, whether core or the backup plugin takes the compatible backup. Until this is decided, every downgrade to an older schema is refused |
-| P9 | A2 | An operator can add a custom source that uses an official key which is still unconfirmed for the official source, such as a mirror. Adding it with that key counts as the confirmation for this source, so new plugins install from it. Should the pending official change block that too? |
 | P10 | #39 | Which addresses may the administration page listen on, apart from loopback? Today: only a private one, that is RFC 1918, 100.64.0.0/10, link-local and unique local addresses, with a manual certificate and a changed sign-in. Public addresses, `0.0.0.0` and `::` are refused, and no setting overrides this. The approved text asks for explicit configuration and changed credentials, not for this list or for HTTPS (11.5) |
 | P11 | #39 | Are any rules wanted for the administrator's password? Today there are none, except that it has 1 to 1024 bytes and no line break, and that the password `admin` works on loopback only |
 | P12 | #39 | The page keeps the token of its session in the storage of the browser, so that a reload does not sign the operator out. The cookie, which no script can read, is needed as well. Is that wanted, or should a reload ask again? |

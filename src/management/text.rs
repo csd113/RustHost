@@ -563,12 +563,6 @@ pub fn key_change(source: &SourceView, old: &PublisherKey, new: &PublisherKey) -
         out,
         "Compare the new key with one you got from the publisher directly."
     );
-    if source.replacement.as_ref() == Some(new) {
-        line!(
-            out,
-            "This RustHost version knows it as a key of the RustHost project."
-        );
-    }
     out
 }
 
@@ -656,13 +650,10 @@ fn sources(sources: &[SourceView]) -> String {
         line!(out, "    {}", source.url);
         if let Some(key) = &source.key {
             line!(out, "    key {key}");
-        }
-        if let Some(new) = &source.replacement {
-            line!(out, "    new key, not accepted yet: {}", show_key(new));
+        } else {
             line!(
                 out,
-                "    To accept it: rusthost-engine source change-key {} --key {new}",
-                source.name
+                "    Immutable GitHub releases with SHA-256 package checks"
             );
         }
         if let Some(serial) = source.serial {

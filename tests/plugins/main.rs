@@ -466,7 +466,7 @@ fn a_signed_catalogue_installs_and_updates() -> TestResult {
         "--yes",
         "--key",
     ];
-    let check = ["plugin", "check-updates"];
+    let check = ["plugin", "check-updates", "--source", "test"];
     let other = stranger.public.clone();
     scratch.ok(&[&add[..], &[&other]].concat())?;
     scratch.refused(&check, WRONG_KEY)?;
@@ -559,7 +559,7 @@ fn only_the_operator_changes_a_publishers_key() -> TestResult {
     let old = scratch.build(&Package::new("thing", "0.1.0", &["bops"]))?;
     let old = host.publish(&old, 1, &key)?;
     let add = ["source", "add", &url, "--name", "test", "--yes", "--key"];
-    let check = ["plugin", "check-updates"];
+    let check = ["plugin", "check-updates", "--source", "test"];
     scratch.ok(&[&add[..], &[&key.public]].concat())?;
     scratch.ok(&check)?;
     scratch.ok(&["plugin", "install", "thing", "--yes"])?;

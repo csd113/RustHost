@@ -20,7 +20,7 @@ use crate::{
     management::{
         AvailablePlugin, CallError, CommitRequest, Consent, FoundPackage, Management, Overview,
         Plan, PluginDetails, PluginState, PluginView, PrepareRequest, ProgressSink, Request,
-        Response, SettingChange, SettingView, SourceView, Usage, Wanted, text,
+        Response, SettingChange, SettingView, Usage, Wanted, text,
     },
 };
 
@@ -96,8 +96,6 @@ enum View {
 pub struct PluginsPage {
     overview: Overview,
     available: Vec<AvailablePlugin>,
-    /// Sources whose publisher has a newer key that this version knows.
-    new_keys: Vec<SourceView>,
     selected: Selection,
     view: View,
     entry: Option<Entry<Purpose>>,
@@ -269,17 +267,6 @@ impl PluginsPage {
                     "Downloading catalogues",
                     Request::CheckUpdates { source: None },
                 ));
-            }
-            KeyEvent::Char('a') => {
-                let source = self.new_keys.first()?;
-                let (old, new) = (source.key.clone()?, source.replacement.clone()?);
-                let question = text::key_change(source, &old, &new);
-                let request = Request::ChangeSourceKey {
-                    name: source.name.clone(),
-                    old,
-                    key: new,
-                };
-                return Some(self.ask(question, request));
             }
             KeyEvent::Char('p') => {
                 self.entry = Some(Entry {
@@ -600,7 +587,6 @@ async fn load(console: &ConsoleHandle, management: &Management, opened: Option<P
     super::tor::load(console, management).await;
     let overview = ask(management, Request::Plugins).await;
     let available = ask(management, Request::Available).await;
-    let sources = ask(management, Request::Sources).await;
     console.update(|state| {
         let page = &mut state.plugins;
         if let Some(Response::Overview(overview)) = overview {
@@ -608,10 +594,6 @@ async fn load(console: &ConsoleHandle, management: &Management, opened: Option<P
         }
         if let Some(Response::Available(available)) = available {
             page.available = available;
-        }
-        if let Some(Response::Sources(mut sources)) = sources {
-            sources.retain(|source| source.replacement.is_some());
-            page.new_keys = sources;
         }
         let count = page.rows().len();
         page.selected.clamp(count);
@@ -703,13 +685,6 @@ fn push_row(body: &mut String, line: &str, is_selected: bool, row: &mut Option<u
 }
 
 fn render_list(body: &mut String, page: &PluginsPage, selected: &mut Option<usize>) {
-    for source in &page.new_keys {
-        let notice = format!(
-            "The publisher of '{}' has a new signing key. Press A to compare it and decide.",
-            text::printable(&source.name)
-        );
-        let _ = writeln!(body, "{}\n", ui::yellow(&notice));
-    }
     let rows = page.rows();
     if rows.is_empty() {
         body.push_str(
@@ -771,7 +746,3 @@ fn render_list(body: &mut String, page: &PluginsPage, selected: &mut Option<usiz
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/unit/console/plugins.rs"]
-mod tests;

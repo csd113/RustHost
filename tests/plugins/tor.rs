@@ -4,7 +4,6 @@ use crate::support::{Field as _, Instance, Package, Scratch, TestResult, catalog
 
 const PLUGIN: &str = "rusthost-arti";
 const STATUS: [&str; 2] = ["tor", "status"];
-const INSTALL: [&str; 3] = ["tor", "install", "--yes"];
 const CHECK: [&str; 4] = ["plugin", "check-updates", "--source", "test"];
 const CUSTOM: [&str; 5] = ["plugin", "install", PLUGIN, "--source", "test"];
 const CONFIRM: [&str; 6] = ["plugin", "install", PLUGIN, "--source", "test", "--yes"];
@@ -28,17 +27,12 @@ fn tor_hosting_comes_from_a_trusted_catalogue_or_not_at_all() -> TestResult {
         scratch.ok(&["source", "add", url, "--name", name, "--yes", "--key", key])
     };
 
-    // Without a source, nobody is asked and the reason is told.
+    // Status alone must not attempt installation.
     assert!(scratch.ok(&STATUS)?.contains("Tor hosting: not installed"));
-    scratch.refused(&INSTALL, "no official signing key yet")?;
 
     let later = scratch.build(&package("0.3.0", "watch").protocol(2))?;
     host.publish(&later, 1, &key)?;
     add("test", &host.url(), &stranger.public)?;
-    let requests = crate::admin::request_counter(host.server())?;
-    let initial = requests()?;
-    scratch.refused(&INSTALL, "no official signing key yet")?;
-    assert_eq!(requests()?, initial);
     scratch.refused(&CHECK, crate::WRONG_KEY)?;
     scratch.ok(&["source", "remove", "test"])?;
     add("test", &host.url(), &key.public)?;
@@ -48,10 +42,6 @@ fn tor_hosting_comes_from_a_trusted_catalogue_or_not_at_all() -> TestResult {
     let first = host.publish(&scratch.build(&package("0.1.0", "watch"))?, 2, &key)?;
     host.publish(&scratch.build(&package("0.2.0-beta.1", "watch"))?, 3, &key)?;
     scratch.ok(&CHECK)?;
-    let warm = requests()?;
-    scratch.refused(&["tor", "install"], "no official signing key yet")?;
-    crate::admin::check_tor_offer(&scratch)?;
-    assert_eq!(requests()?, warm);
     let shown = scratch.refused(&CUSTOM, "Add --yes to confirm.")?;
     assert!(shown.contains("not from the RustHost project"), "{shown}");
     assert!(shown.contains("(rusthost-arti)"), "{shown}");
@@ -65,9 +55,6 @@ fn tor_hosting_comes_from_a_trusted_catalogue_or_not_at_all() -> TestResult {
 
     // A catalogue that cannot be read might have offered the same plugin.
     add("silent", "https://localhost:1/catalogue.json", &key.public)?;
-    let previous = requests()?;
-    scratch.refused(&INSTALL, "no official signing key yet")?;
-    assert_eq!(requests()?, previous);
     scratch.refused(
         &["plugin", "check-updates", "--source", "silent"],
         "silent: localhost: cannot connect",

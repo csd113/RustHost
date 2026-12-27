@@ -16,6 +16,7 @@ use super::{
     },
     fetch::Fetcher,
     found::Found,
+    github,
     install::{
         Phase, Prepared, Wanted, blocking, candidates, compatible, dependency_views, installed,
         newest, unless_cancelled,
@@ -395,6 +396,10 @@ impl Manager {
             let sources = self.sources();
             (sources.identity(name)?, sources.address(name)?)
         };
+        if source.is_official() {
+            let catalogue = github::catalogue(self.fetcher()?).await?;
+            return self.sources().accept_official(&catalogue);
+        }
         let (bytes, signature) = sources::download(self.fetcher()?, &address).await?;
         let mut sources = self.sources();
         if sources.identity(name)? != source {
@@ -489,7 +494,12 @@ impl Manager {
                     name: plain_text(&entry.name),
                     summary: plain_text(&entry.summary),
                     source: offer.source.name.clone(),
-                    trust: trust_label(&entry.id, Some(&offer.key), &sources),
+                    trust: trust_label(
+                        &entry.id,
+                        offer.key.as_ref(),
+                        Some(&offer.source),
+                        &sources,
+                    ),
                     publisher: offer.key.clone(),
                     version: newest.map(|(release, _)| release.version.clone()),
                     versions: releases
@@ -570,7 +580,12 @@ impl Manager {
             enabled: record.enabled,
             state,
             message: problem.or(reported),
-            trust: trust_label(&record.id, record.publisher.as_ref(), sources),
+            trust: trust_label(
+                &record.id,
+                record.publisher.as_ref(),
+                record.source.as_ref(),
+                sources,
+            ),
             publisher: record.publisher.clone(),
             source: record
                 .source

@@ -469,7 +469,8 @@ impl Host {
             trust: entry.and_then(|entry| {
                 let publisher = entry.record.publisher.as_ref();
                 let sources = self.engine.sources().ok()?;
-                let mut label = trust_label(&need.id, publisher, &sources);
+                let mut label =
+                    trust_label(&need.id, publisher, entry.record.source.as_ref(), &sources);
                 drop(sources);
                 if let Some(key) = publisher {
                     label.push_str(", ");

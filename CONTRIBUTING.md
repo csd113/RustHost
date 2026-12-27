@@ -176,7 +176,7 @@ The release workflow builds five targets from that commit. Each binary must cont
 
 To rehearse a release without publishing, run `gh workflow run Release --ref <branch>`. The packages stay available as workflow artifacts for seven days. Tagging and publishing are separate release actions.
 
-The ZIPs are not code-signed or notarized; the checksums show only that a download is complete. Official plugins need a signing setup that does not exist yet: no environment, secret or production key has been created. [Section 10.6 of the specification](docs/architecture/application-and-plugin-platform.md#106-official-signing-and-key-management) lists what must come first.
+The ZIPs are not code-signed or notarized; the checksums show only that a download is complete. Official plugins use immutable GitHub releases. See [section 10.6](docs/architecture/application-and-plugin-platform.md#106-official-releases-and-custom-signing-keys) for the separate publication and installation checks.
 
 While the engine is unreleased, the links in `README.md` name its branch, because the ZIP contains the README without the other documents. Change them to `main` when the branch is merged.
 

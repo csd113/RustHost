@@ -35,6 +35,7 @@ use super::{
         CONFLICT, CallError, NOT_FOUND, NOT_TRUSTED, PACKAGE_INVALID, Result, SETTINGS_INVALID,
         code, failed, invalid_package, refuse,
     },
+    github,
     grant::PluginGrant,
     manage::Manager,
     platform,
@@ -234,7 +235,7 @@ pub fn candidates(offers: &[Offer]) -> Vec<Candidate> {
                 compatible(entry).map(move |(release, artifact)| Candidate {
                     id: entry.id.clone(),
                     version: release.version.clone(),
-                    publisher: Some(offer.key.clone()),
+                    publisher: offer.key.clone(),
                     needs: release.plugins.clone(),
                     origin: Origin::Catalogue(Listing {
                         source: offer.source.clone(),
@@ -304,9 +305,9 @@ pub fn newest<'a>(
                 })
         })
         .collect();
-    let publishers: BTreeSet<&PublisherKey> = matching
+    let publishers: BTreeSet<Option<&PublisherKey>> = matching
         .iter()
-        .filter_map(|candidate| candidate.publisher.as_ref())
+        .map(|candidate| candidate.publisher.as_ref())
         .collect();
     if present.is_none() && publishers.len() > 1 {
         return Err(refuse(
@@ -326,7 +327,7 @@ fn same_publisher(
     sources: &Sources,
 ) -> bool {
     match (old, candidate.publisher.as_ref()) {
-        (None, None) => true,
+        (None, None) => source == candidate.source(),
         (Some(old), Some(new)) => {
             old == new || sources.is_successor(source, candidate.source(), old, new)
         }
@@ -374,17 +375,27 @@ fn check_replacement(candidate: &Candidate, entry: &Entry, sources: &Sources) ->
     if !record.installed || continues(record, candidate, sources) {
         return Ok(());
     }
-    let show =
-        |key: &Option<PublisherKey>| key.as_ref().map_or_else(|| "unsigned".to_owned(), show_key);
+    let show = |key: &Option<PublisherKey>, source: Option<&SourceId>| {
+        key.as_ref().map_or_else(
+            || {
+                if source.is_some_and(SourceId::is_official) {
+                    github::REPOSITORY.to_owned()
+                } else {
+                    "unsigned".to_owned()
+                }
+            },
+            show_key,
+        )
+    };
     Err(refuse(
         NOT_TRUSTED,
         format!(
             "RustHost won’t replace {id} with a package from another publisher.\n\
-             Installed key: {}\n\
-             Package key: {}\n\
+             Installed publisher: {}\n\
+             Package publisher: {}\n\
              To switch publishers, remove the plugin first. Settings, secrets and state are kept",
-            show(&record.publisher),
-            show(&candidate.publisher)
+            show(&record.publisher, record.source.as_ref()),
+            show(&candidate.publisher, candidate.source())
         ),
     ))
 }
@@ -475,6 +486,15 @@ fn check_download(package: &PluginPackage, candidate: &Candidate) -> Result<()> 
                 candidate.id, listing.source.name
             ),
         ));
+    }
+    if listing.source.is_official() {
+        if candidate.publisher.is_some() || package.is_signed() {
+            return Err(refuse(
+                NOT_TRUSTED,
+                "unexpected signature in an official GitHub package",
+            ));
+        }
+        return platform::check(manifest);
     }
     let signed = candidate
         .publisher
@@ -798,6 +818,9 @@ impl Manager {
                 ),
             ));
         }
+        if listing.source.is_official() {
+            github::check(self.fetcher()?, candidate, listing).await?;
+        }
         let text = format!("Downloading {} {}", candidate.id, candidate.version);
         phase(text.clone(), None);
         let file = fs::File::create(path).map_err(failed("The download could not be saved"))?;
@@ -871,12 +894,14 @@ impl Manager {
              RustHost. Each plugin runs during installation, even if you leave it disabled"
                 .to_owned(),
         ];
-        if candidate.publisher.is_none() {
+        let unverified =
+            candidate.publisher.is_none() && !candidate.source().is_some_and(SourceId::is_official);
+        if unverified {
             warnings
                 .push("Unsigned package. Checksums alone cannot verify the publisher".to_owned());
         }
         if foreign_data {
-            warnings.push(if candidate.publisher.is_none() {
+            warnings.push(if unverified {
                 "Another package used this ID. RustHost can’t verify that this unsigned \
                  package and the saved data are from the same publisher"
                     .to_owned()
@@ -911,7 +936,13 @@ impl Manager {
             description: manifest.description.clone(),
             change,
             publisher: candidate.publisher.clone(),
-            trust: trust_label(id, candidate.publisher.as_ref(), &self.sources()),
+            unverified,
+            trust: trust_label(
+                id,
+                candidate.publisher.as_ref(),
+                candidate.source(),
+                &self.sources(),
+            ),
             source: source_name(&candidate.origin).to_owned(),
             target: manifest.target.clone(),
             size: staged.package.size(),
@@ -955,12 +986,13 @@ impl Manager {
 
     /// Whether there are settings or state that this package has no claim to.
     ///
-    /// A key proves who made two packages. Without one, only the very package
-    /// that was installed last is known.
+    /// An unsigned local file can only reclaim its own exact data.
     fn has_foreign_data(&self, staged: &Staged, record: Option<&Record>) -> bool {
         let new = staged.candidate.publisher.as_ref();
         let is_known = record.is_some_and(|record| match (&record.publisher, new) {
-            (None, None) => record.digest == staged.package.digest(),
+            (None, None) if record.source.is_none() && staged.candidate.source().is_none() => {
+                record.digest == staged.package.digest()
+            }
             _ => continues(record, &staged.candidate, &self.sources()),
         });
         !is_known && self.engine.store.has_kept_data(&staged.candidate.id)
@@ -1044,9 +1076,6 @@ impl Manager {
             self.sources().trust(key.clone())?;
         }
         for staged in &prepared.staged {
-            if let Some(key) = &staged.candidate.publisher {
-                self.sources().settle_official(key)?;
-            }
             self.recheck(&staged.candidate)?;
         }
         let mut results = Vec::new();
@@ -1388,6 +1417,12 @@ fn reviewed_calls(
                         .then_some((record.publisher.as_ref(), record.source.as_ref()))
                 });
             // A missing dependency cannot choose its own signer for an unsigned caller.
+            if need.publisher.is_none() && caller.source().is_some_and(SourceId::is_official) {
+                return Some((
+                    need.id.clone(),
+                    PluginGrant::new(need, None, caller.source().cloned()),
+                ));
+            }
             let declared = need.publisher.as_ref().or(caller.publisher.as_ref());
             if declared.is_none() && actual.is_none() {
                 return None;

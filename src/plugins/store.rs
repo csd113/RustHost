@@ -66,7 +66,7 @@ pub struct Record {
     pub version: Version,
     /// Digest of the active package.
     pub digest: String,
-    /// `None` for an unsigned package.
+    /// A custom signature key. Official releases use the pinned source instead.
     pub publisher: Option<PublisherKey>,
     /// Registered catalogue source, or `None` for a local file.
     pub source: Option<SourceId>,
@@ -226,7 +226,13 @@ impl Store {
                     return Err(refuse(CONFLICT, "install.toml belongs to another plugin"));
                 }
                 if !is_sha256(&record.digest)
-                    || (record.source.is_some() && record.publisher.is_none())
+                    || record.source.as_ref().is_some_and(|source| {
+                        if source.name == super::sources::OFFICIAL {
+                            !source.is_official() || record.publisher.is_some()
+                        } else {
+                            record.publisher.is_none()
+                        }
+                    })
                     || (!record.installed && record.enabled)
                 {
                     return Err(refuse(CONFLICT, "install.toml is inconsistent"));

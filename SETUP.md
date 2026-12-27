@@ -120,7 +120,7 @@ RustHost does not request or renew certificates. Get one with a separate certifi
 
 This is optional and needs the Arti plugin, a separate program. The first start of the dashboard offers it: **Install Arti plugin to enable Tor hosting (recommended)**. Press `Y` to look for it or `N` to skip. Skipping contacts nobody, and the offer stays in the menu under Tor. The [administration page](#manage-rusthost-in-the-browser) has the same offer.
 
-The recommendation and `tor install` check only the official source. This build has no official signing key yet, so the recommendation stops there even if a custom source offers the same ID. To choose a different publisher yourself, compare its public key, add its source and request its package explicitly.
+The recommendation and `tor install` check only the official source. RustHost checks the immutable GitHub release and the package SHA-256. If no compatible official release is available, setup stops even if a custom source offers the same ID. To choose a different publisher yourself, compare its public key, add its source and request its package explicitly.
 
 ```sh
 ./rusthost-engine source add <owner/repo> --name custom --key <public key>

@@ -77,12 +77,11 @@ impl Engine {
             let Some(need) = needs.iter().find(|need| need.id == candidate.id) else {
                 return false;
             };
-            let Some(key) = &candidate.publisher else {
-                return false;
-            };
             need.version.matches(&candidate.version)
                 && need.publisher.as_ref().is_none_or(|wanted| {
-                    sources.is_successor(None, candidate.source(), wanted, key)
+                    candidate.publisher.as_ref().is_some_and(|key| {
+                        sources.is_successor(None, candidate.source(), wanted, key)
+                    })
                 })
                 && entries.get(&need.id).is_none_or(|entry| {
                     entry.record.installed

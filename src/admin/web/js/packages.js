@@ -63,7 +63,7 @@ function downloads(plugins) {
     const selected = () => offers[select.selectedIndex - 1];
     selections.push(() => selected() && { id, version: selected().version, source: selected().source });
     return h("div", { class: "field wide" }, h("label", {}, `Download ${id}`, select),
-      offers.map((offer) => h("p", { class: "quiet" }, `Signing key for ${offer.source} `, h("code", {}, offer.publisher))));
+      offers.filter((offer) => offer.publisher).map((offer) => h("p", { class: "quiet" }, `Signing key for ${offer.source} `, h("code", {}, offer.publisher))));
   });
   const wanted = () => selections.map((choice) => choice()).filter(Boolean);
   const any = () => selections.some((choice) => choice());

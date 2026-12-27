@@ -82,8 +82,8 @@ pub struct Situation<'a> {
 struct Need<'a> {
     by: &'a PackageId,
     version: &'a VersionReq,
-    /// `None` when neither the dependency nor its declarer has a publisher.
-    /// Then only what the operator chose by hand can satisfy it.
+    /// Without a key, an official caller requires the official source.
+    /// For unsigned local callers the operator must choose the package.
     publisher: Option<PublisherKey>,
     /// The source of the plugin that needs it.
     source: Option<&'a SourceId>,
@@ -109,6 +109,9 @@ impl Situation<'_> {
     ) -> bool {
         needs.iter().all(|need| {
             need.version.matches(version)
+                && (need.publisher.is_some()
+                    || !need.source.is_some_and(SourceId::is_official)
+                    || need.source == candidate)
                 && need.publisher.as_ref().is_none_or(|wanted| {
                     publisher.is_some_and(|actual| {
                         self.same_publisher(need.source, candidate, wanted, actual)
@@ -125,7 +128,9 @@ impl Situation<'_> {
             .iter()
             .filter(|offer| offer.id == *id && offer.version.pre.is_empty())
             .filter(|offer| {
-                needs.iter().all(|need| need.publisher.is_some()) || offer.publisher.is_none()
+                needs.iter().all(|need| {
+                    need.publisher.is_some() || need.source.is_some_and(SourceId::is_official)
+                }) || (offer.publisher.is_none() && offer.source().is_none())
             })
             .filter(|offer| {
                 self.satisfied(
@@ -143,7 +148,7 @@ impl Situation<'_> {
                                 let source = present.source.as_ref();
                                 self.same_publisher(source, offer.source(), old, new)
                             }
-                            (None, None) => true,
+                            (None, None) => present.source.as_ref() == offer.source(),
                             _ => false,
                         }
                 })
