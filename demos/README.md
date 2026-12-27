@@ -9,6 +9,7 @@ Try [Notes](notes/README.md) first if you have no native plugins. For an ordinar
 | [Video to WebM](transcode/README.md) | Unpacked, `MODE=transcode` | Transcode |
 | [Both together](combined/README.md) | Unpacked, `MODE=combined` | Image and Transcode for both controls |
 | [Media Workshop](media-workshop/README.md) | Install a compiled `.rha` with a private gallery | Image required, Transcode optional |
+| [Postboard](rustpost-demo/README.md) | Install a public feed with accounts, editable posts and converted attachments | Text works alone. Image and Transcode are independently optional. |
 
 The three unpacked demos share [one WebAssembly component](media-workshop/src/) and [one browser interface](media-workshop/app/public/). The manifest chooses the routes and permissions. The combined folder is also the input to the standard package builder.
 

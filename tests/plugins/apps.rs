@@ -5,6 +5,7 @@
 mod approval;
 mod lifecycle;
 mod media;
+mod postboard;
 #[cfg(unix)]
 mod recovery;
 

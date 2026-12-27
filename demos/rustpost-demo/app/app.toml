@@ -1,0 +1,137 @@
+format = 1
+id = "rustpost-demo"
+name = "Postboard"
+version = "0.1.0"
+description = "A small public feed with text, WebP images and WebM video"
+license = "MIT"
+settings = "schemas/settings.json"
+
+[runtime]
+type = "wasm"
+api = "1.0"
+module = "handlers/app.wasm"
+
+[[routes]]
+name = "session"
+path = "/session"
+methods = ["GET"]
+
+[[routes]]
+name = "register"
+path = "/account"
+methods = ["POST"]
+max_body = "8 KiB"
+
+[[routes]]
+name = "sign-in"
+path = "/session"
+methods = ["POST"]
+max_body = "8 KiB"
+
+[[routes]]
+name = "sign-out"
+path = "/session/end"
+methods = ["POST"]
+max_body = "1 KiB"
+
+[[routes]]
+name = "feed"
+path = "/posts"
+methods = ["GET"]
+
+[[routes]]
+name = "publish"
+path = "/posts"
+methods = ["POST"]
+max_body = "16 KiB"
+
+[[routes]]
+name = "submit-image"
+path = "/posts/image"
+methods = ["POST"]
+max_body = "65 MiB"
+
+[[routes]]
+name = "submit-video"
+path = "/posts/video"
+methods = ["POST"]
+max_body = "129 MiB"
+
+[[routes]]
+name = "post"
+path = "/posts/{id}"
+methods = ["GET"]
+
+[[routes]]
+name = "media"
+path = "/posts/{id}/media"
+methods = ["GET"]
+
+[[routes]]
+name = "edit"
+path = "/posts/{id}/edit"
+methods = ["POST"]
+max_body = "16 KiB"
+
+[[routes]]
+name = "delete"
+path = "/posts/{id}/delete"
+methods = ["POST"]
+max_body = "1 KiB"
+
+[[routes]]
+name = "submissions"
+path = "/submissions"
+methods = ["GET"]
+
+[[routes]]
+name = "status"
+path = "/submissions/{id}"
+methods = ["GET"]
+
+[[routes]]
+name = "cancel"
+path = "/submissions/{id}/cancel"
+methods = ["POST"]
+max_body = "1 KiB"
+
+[[routes]]
+name = "dismiss"
+path = "/submissions/{id}/dismiss"
+methods = ["POST"]
+max_body = "1 KiB"
+
+[database]
+provider = "sqlite"
+schema = 1
+
+[[tasks]]
+name = "record-conversion"
+
+[[tasks]]
+name = "maintain"
+every = "10 min"
+
+[[capabilities]]
+name = "sessions"
+required = true
+reason = "Register accounts and manage signed-in posting sessions"
+
+[[capabilities]]
+name = "files"
+required = true
+reason = "Receive attachments and serve converted media"
+
+[[plugins]]
+id = "rusthost-image"
+version = "^0.1"
+operations = ["rusthost-image.convert"]
+required = false
+reason = "Convert image attachments to WebP, including animated GIFs"
+
+[[plugins]]
+id = "rusthost-transcode"
+version = "^0.1"
+operations = ["rusthost-transcode.video"]
+required = false
+reason = "Convert supported videos to browser-playable WebM"
