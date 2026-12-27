@@ -24,11 +24,11 @@ async function adopt(operation) {
   const activity = new Activity(target);
   lines.set(operation.id, activity);
   const title = operation.subject ? `${operation.title}, ${operation.subject}` : operation.title;
-  activity.progress(title, operation);
   let shown;
   try {
-    // The status has no result.
-    shown = outcome(title, await follow({ ...operation, is_finished: false }, (state) => activity.progress(title, state)));
+    // Even a finished status has no result. Fetch it without offering Cancel.
+    const pending = { ...operation, is_finished: false, can_cancel: !operation.is_finished && operation.can_cancel };
+    shown = outcome(title, await follow(pending, (state) => activity.progress(title, state)));
   } catch (error) {
     if (error.code === "signed-out") return;
     // The next status brings it back.
@@ -53,6 +53,8 @@ export function update(list) {
   }
   // Too old for the server to know how they ended.
   const known = new Set(list.map((operation) => operation.id));
+  // A status already on its way can predate a new action.
+  for (const id of operations.done) if (id <= operations.latest && !known.has(id)) operations.done.delete(id);
   for (const id of operations.unfinished) if (!known.has(id) && !operations.watched.has(id)) operations.unfinished.delete(id);
 }
 

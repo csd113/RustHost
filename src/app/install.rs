@@ -204,28 +204,17 @@ impl Host {
     /// # Errors
     /// A package that was changed or is not trusted any more is deleted.
     pub(super) fn waiting_plan(&self) -> Result<Option<AppPlan>> {
-        self.discard_old();
-        if !self.records.is_static() {
-            return Ok(None);
-        }
-        let waiting = lock(&self.shown).as_ref().and_then(|shown| {
-            let package = shown.package.as_ref()?;
-            Some((
-                package.staged.clone(),
-                package.from.clone(),
-                shown.owner.clone(),
-            ))
-        });
-        let Some((staged, from, owner)) = waiting else {
+        let Some((plan, waiting)) = self.waiting_package()? else {
             return Ok(None);
         };
-        let checked = self.check_staged(&staged, &from);
-        if checked.is_err() {
-            self.discard_waiting();
-        }
-        let mut now = self.describe(&checked?, None, owner)?;
+        let mut now = self.describe(
+            &waiting.folder,
+            None,
+            waiting.owner,
+            Some(ChangeKind::Install),
+        )?;
         let mut current = lock(&self.shown);
-        let Some(shown) = current.as_mut().filter(|shown| shown.package.is_some()) else {
+        let Some(shown) = current.as_mut().filter(|shown| shown.plan.plan == plan) else {
             return Ok(None);
         };
         // Saved settings alone are no data of an earlier installation.
@@ -243,32 +232,37 @@ impl Host {
         Ok(Some(plan))
     }
 
-    /// The application whose settings are changed before its first approval.
-    pub(super) fn waiting_package(&self) -> Result<Option<Configured>> {
+    /// Read the same non-expired, checked stage for a preview and its settings.
+    pub(super) fn waiting_package(&self) -> Result<Option<(String, Configured)>> {
+        self.discard_old();
         if !self.records.is_static() {
             return Ok(None);
         }
         let found = lock(&self.shown).as_ref().and_then(|shown| {
             let package = shown.package.as_ref()?;
             Some((
+                shown.plan.plan.clone(),
                 package.staged.clone(),
                 package.from.clone(),
                 shown.owner.clone(),
             ))
         });
-        let Some((staged, from, owner)) = found else {
+        let Some((plan, staged, from, owner)) = found else {
             return Ok(None);
         };
-        let folder = self.check_staged(&staged, &from)?;
-        let publisher = from.publisher;
+        let folder = self
+            .check_staged(&staged, &from)
+            .inspect_err(|_| self.discard(&plan))?;
         let data = self.data(&folder.manifest.id);
-        data.recheck(owner.as_ref())?;
-        Ok(Some(Configured {
-            folder,
-            data,
-            publisher,
-            owner,
-        }))
+        Ok(Some((
+            plan,
+            Configured {
+                folder,
+                data,
+                publisher: from.publisher,
+                owner,
+            },
+        )))
     }
 
     /// Check a package, unpack it next to the site and describe it.
@@ -416,7 +410,7 @@ impl Host {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let mut shown = self.describe(&folder, before.as_ref(), owner)?;
+        let mut shown = self.describe(&folder, before.as_ref(), owner, Some(request.kind))?;
         let mut planned = PlannedPackage {
             kind: request.kind,
             digest: package.digest(),
@@ -458,15 +452,15 @@ impl Host {
         kind: ChangeKind,
         before: Option<&Approved>,
     ) -> Result<usize> {
-        let migrations = match before {
-            // A version without a handler does not open the database. The rule
-            // of the same schema is for it, too.
-            Some(before) if kind == ChangeKind::Downgrade && before.schema > 0 => {
+        // Even a version without a handler must be able to adopt retained
+        // data. A downgrade must also keep the installed schema.
+        let migrations =
+            if before.is_none_or(|app| kind == ChangeKind::Downgrade && app.schema > 0) {
                 self.new_migrations(folder, data)
+            } else {
+                self.check_database(folder, data)
             }
-            _ => self.check_database(folder, data),
-        }
-        .map_err(|error| explain_schema(kind, error))?;
+            .map_err(|error| explain_schema(kind, error))?;
         if kind == ChangeKind::Downgrade && migrations > 0 {
             return Err(refuse(
                 code::INCOMPATIBLE,

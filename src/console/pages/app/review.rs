@@ -24,7 +24,7 @@ impl Review {
             .iter()
             .filter(|item| !item.required)
             .map(|item| Choice {
-                name: item.capability.to_string(),
+                name: format!("capability:{}", item.capability),
                 allow: !item.declined,
             });
         // An unavailable plugin cannot be granted. The plan explains why.
@@ -33,7 +33,7 @@ impl Review {
             .iter()
             .filter(|item| !item.required && item.problem.is_none())
             .map(|item| Choice {
-                name: item.id.to_string(),
+                name: format!("plugin:{}", item.id),
                 allow: !item.declined,
             });
         let choices = capabilities.chain(plugins).collect();

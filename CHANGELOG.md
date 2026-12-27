@@ -49,7 +49,7 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 - **The program is now `rusthost-engine`** (`rusthost-engine.exe` on Windows) instead of `rusthost-cli`. Release ZIP names change to match.
 - Release builds of `rusthost-engine` and `rusthost-pack` trim local source paths where Cargo can. Packaging refuses to reuse a staging folder or ZIP that could contain files from a previous build.
 - The console and Doctor report the listener that is running separately from the addresses startup would try. Long console pages scroll.
-- Reload requests that arrive during a rescan are combined into one more rescan.
+- Reload requests that arrive during a static scan or application reload combine into a single follow-up run. Application reloads skip the extra static scan.
 - HTTP to HTTPS redirects accept the names in the active certificate.
 - `--config` and `--data-dir` print a warning when `--serve` makes them irrelevant.
 - Visitor-facing failures now use one policy. An unreadable directory listing or favicon gives the same status and custom error page as an unreadable file. Every request is counted once; 404 counts as a request, and other 4xx and 5xx responses count as errors.
@@ -58,6 +58,12 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 
 ### Fixed
 
+- Application reloads track the approved version of an unpacked folder. Reviews expire consistently, kept databases are checked on installation, and optional capabilities and plugins with the same name can be selected independently.
+- Settings and secrets must pass their declared constraints and fit the files RustHost can read back. A failed validation leaves the prior file intact.
+- Applications can use the full form limit. Reading a request body, keeping uploads and counting sign-in attempts now respect the configured limits even at capacity. If saving a job result fails, RustHost retries with a compact failure and its follow-up task. Notes records copies even when they finish before registration.
+- Plugin calls respect queue closure, time spent waiting or starting, and slots still occupied after cancellation. Persistent workers retain startup values for settings that require a restart. Later saves keep the restart reminder until those changes take effect or are reverted. Services waiting on indirect dependencies can start after repairs. The Rust SDK reports oversized replies without leaving callers waiting.
+- Applications with no public directory can pass readiness checks. Static files respect repeated encoding and validator headers and return `406` when none of the available representations is acceptable.
+- Browser administration keeps edits made while saving, reports cancellation and refresh failures, and shows the latest permissions on review. Settings and the theme switch fit narrow screens with larger text. Skipping the Arti offer stays local.
 - Package builds check the compiled handler before publication, verify the checked manifest and component against the archive and reject an output folder inside the input tree before creating it.
 - Application approval checks plugin availability again. A waiting review protects the data it uses. Mistyping an ID consumes the authorization for permanent deletion.
 - Notes returns visitors to sign-in if a restored session has an invalid account ID. The page used to redirect between sign-in and the list of notes.

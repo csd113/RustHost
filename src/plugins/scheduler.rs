@@ -10,6 +10,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    ops::Bound::{Excluded, Unbounded},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -304,7 +305,7 @@ impl Scheduler {
                 format!("{plugin} is busy; its limits are in its settings"),
             ));
         }
-        let taken = state.take(plugin, slot, counted);
+        let taken = state.take(plugin.clone(), slot, counted);
         drop(state);
         Ok(Arc::clone(self).permit(taken))
     }
@@ -312,7 +313,7 @@ impl Scheduler {
     /// Wait for a slot of the called plugin only.
     pub fn nested(self: &Arc<Self>, plugin: &PackageId, slot: Slot) -> Waiting {
         let (waiter, waiting) = oneshot::channel();
-        if let Some(lane) = self.lock().lanes.get_mut(plugin) {
+        if let Some(lane) = self.lock().open_lane(plugin) {
             lane.nested(slot).push_back(waiter);
         }
         self.dispatch();
@@ -345,18 +346,25 @@ impl Scheduler {
 }
 
 impl State {
+    // A closed lane remains for returning permits, never for new waiters.
+    fn open_lane(&mut self, plugin: &PackageId) -> Option<&mut Lane> {
+        self.lanes
+            .get_mut(plugin)
+            .filter(|lane| lane.capacity.is_some())
+    }
+
     fn queue(&mut self, start: Start<'_>) -> Option<&mut VecDeque<Root>> {
         match start {
-            Start::Operator(plugin) => self.lanes.get_mut(plugin).map(|lane| &mut lane.root_jobs),
-            // Nothing waits for an application that has stopped.
             Start::AppJob(_) | Start::AppTask if self.app.share.is_none() => None,
-            Start::AppJob(plugin) => self.lanes.get_mut(plugin).map(|lane| &mut lane.root_jobs),
+            Start::Operator(plugin) | Start::AppJob(plugin) => {
+                Some(&mut self.open_lane(plugin)?.root_jobs)
+            }
             Start::AppTask => Some(&mut self.app.tasks),
         }
     }
 
-    fn take(&mut self, plugin: &PackageId, slot: Slot, counted: bool) -> Taken {
-        if let Some(lane) = self.lanes.get_mut(plugin) {
+    fn take(&mut self, plugin: PackageId, slot: Slot, counted: bool) -> Taken {
+        if let Some(lane) = self.lanes.get_mut(&plugin) {
             let active = lane.active(slot);
             *active = active.saturating_add(1);
         }
@@ -364,7 +372,7 @@ impl State {
             self.active_jobs = self.active_jobs.saturating_add(1);
         }
         Taken {
-            plugin: Some(plugin.clone()),
+            plugin: Some(plugin),
             slot,
             counted,
             by_app: false,
@@ -404,27 +412,20 @@ impl State {
 
     /// Take the slots for the next call that may start.
     fn next(&mut self, max_active_jobs: u64) -> Option<(Waiter, Taken)> {
-        let plugins: Vec<PackageId> = self.lanes.keys().cloned().collect();
-        for plugin in &plugins {
+        for (plugin, lane) in &mut self.lanes {
             for slot in [Slot::Job, Slot::Request] {
-                let waiter = self.lanes.get_mut(plugin).and_then(|lane| {
-                    let free = lane.is_free(slot);
-                    next_waiter(lane.nested(slot), free)
-                });
-                if let Some(waiter) = waiter {
+                let free = lane.is_free(slot);
+                if let Some(waiter) = next_waiter(lane.nested(slot), free) {
+                    let plugin = plugin.clone();
                     return Some((waiter, self.take(plugin, slot, false)));
                 }
             }
         }
-        self.next_root(&plugins, max_active_jobs)
+        self.next_root(max_active_jobs)
     }
 
     /// Take the slots for the next first job or task.
-    fn next_root(
-        &mut self,
-        plugins: &[PackageId],
-        max_active_jobs: u64,
-    ) -> Option<(Waiter, Taken)> {
+    fn next_root(&mut self, max_active_jobs: u64) -> Option<(Waiter, Taken)> {
         let has_app_slot = self
             .app
             .share
@@ -432,25 +433,33 @@ impl State {
         self.app.tasks.retain(Root::is_waiting);
         let task = self.app.tasks.front().filter(|_| has_app_slot);
         // Take turns, starting after the plugin that was served last.
-        let start = self
-            .last_served
-            .as_ref()
-            .map_or(0, |last| plugins.partition_point(|plugin| plugin <= last));
-        let mut turns = plugins.iter().skip(start).chain(plugins.iter().take(start));
-        let job = turns
-            .find_map(|plugin| {
-                let lane = self.lanes.get_mut(plugin)?;
-                lane.root_jobs.retain(Root::is_waiting);
-                let may_start = |root: &Root| has_app_slot || !root.by_app;
-                let place = lane.root_jobs.iter().position(may_start)?;
-                let root = lane.root_jobs.get(place)?;
-                lane.is_free(Slot::Job)
-                    .then_some((plugin, place, root.by_app, root.order))
-            })
-            .filter(|_| self.active_jobs < max_active_jobs);
+        let ready = |(plugin, lane): (&PackageId, &mut Lane)| {
+            if !lane.is_free(Slot::Job) {
+                return None;
+            }
+            lane.root_jobs.retain(Root::is_waiting);
+            let place = lane
+                .root_jobs
+                .iter()
+                .position(|root| has_app_slot || !root.by_app)?;
+            let root = lane.root_jobs.get(place)?;
+            Some((plugin.clone(), place, root.by_app, root.order))
+        };
+        let job = if self.active_jobs >= max_active_jobs {
+            None
+        } else if let Some(last) = &self.last_served {
+            self.lanes
+                .range_mut((Excluded(last), Unbounded))
+                .find_map(ready)
+                .or_else(|| self.lanes.range_mut(..=last).find_map(ready))
+        } else {
+            self.lanes.iter_mut().find_map(ready)
+        };
         // The application's own work starts in the order it was asked for.
         if let Some(task) = task
-            && job.is_none_or(|(_, _, by_app, order)| by_app && task.order < order)
+            && job
+                .as_ref()
+                .is_none_or(|(_, _, by_app, order)| *by_app && task.order < *order)
         {
             let root = self.app.tasks.pop_front()?;
             self.app.active = self.app.active.saturating_add(1);
@@ -463,7 +472,7 @@ impl State {
             return Some((root.waiter, taken));
         }
         let (plugin, place, by_app, _) = job?;
-        let root = self.lanes.get_mut(plugin)?.root_jobs.remove(place)?;
+        let root = self.lanes.get_mut(&plugin)?.root_jobs.remove(place)?;
         self.last_served = Some(plugin.clone());
         if by_app {
             self.app.active = self.app.active.saturating_add(1);

@@ -19,6 +19,24 @@ const SETTINGS: &str = "settings";
 /// How interfaces name a limit, next to the plugin's own settings.
 const LIMIT_PREFIX: &str = "limits.";
 const MISSING: &str = "needs a value";
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+pub const SETTINGS_FILE: &str = "settings.toml";
+pub const SECRETS_FILE: &str = "secrets.toml";
+
+/// The complete file, checked before a preview succeeds or an owner is claimed.
+pub struct SettingsText {
+    pub name: &'static str,
+    pub text: String,
+}
+
+impl SettingsText {
+    fn new(name: &'static str, text: String) -> Result<Self, String> {
+        if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+            return Err(format!("{name} would be too large"));
+        }
+        Ok(Self { name, text })
+    }
+}
 
 /// The limits that one kind of package has.
 pub trait LimitName: Copy + Ord + 'static {
@@ -61,6 +79,11 @@ pub trait Configurable {
     /// Whether it keeps the old value of a limit until it restarts. The host
     /// enforces the others itself.
     fn read_at_start(&self, limit: Self::Limit) -> bool;
+
+    /// Applications reload their settings when saved.
+    fn setting_at_start(&self, _schema: &Schema) -> bool {
+        false
+    }
 }
 
 impl Configurable for PluginPackage {
@@ -82,6 +105,13 @@ impl Configurable for PluginPackage {
     /// A service sets up its threads once.
     fn read_at_start(&self, limit: LimitKey) -> bool {
         limit == LimitKey::WorkerThreads && self.manifest.process.lifecycle == Lifecycle::Persistent
+    }
+
+    fn setting_at_start(&self, schema: &Schema) -> bool {
+        // Secrets travel only in the initial hello. On-demand processes
+        // are replaced automatically when any setting changes.
+        self.manifest.process.lifecycle == Lifecycle::Persistent
+            && (schema.hints.secret || schema.hints.apply == Apply::Restart)
     }
 }
 
@@ -151,6 +181,48 @@ impl<L: LimitName> Effective<L> {
 }
 
 impl Effective {
+    /// Compare all saved values with those read at startup. A later live
+    /// edit must not hide an earlier change that still needs a restart.
+    pub fn needs_restart(&self, package: &PluginPackage, started: &Self) -> bool {
+        self.secrets != started.secrets
+            || LimitKey::ALL
+                .into_iter()
+                .any(|key| package.read_at_start(key) && self.limit(key) != started.limit(key))
+            || properties(package).any(|(name, schema)| {
+                package.setting_at_start(schema)
+                    && self.settings.get(name) != started.settings.get(name)
+            })
+    }
+
+    /// A persistent process receives complete tables. Leave restart-only
+    /// fields at their original values, including absent optional fields.
+    pub fn service_settings(
+        &self,
+        package: &PluginPackage,
+        started: &Self,
+    ) -> rusthost_plugin::protocol::Settings {
+        let settings = properties(package)
+            .filter(|(_, schema)| !schema.hints.secret)
+            .filter_map(|(key, schema)| {
+                let values = if package.setting_at_start(schema) {
+                    started
+                } else {
+                    self
+                };
+                Some((key.clone(), values.settings.get(key)?.clone()))
+            })
+            .collect();
+        let mut limits = self.announced_limits();
+        for key in LimitKey::ALL {
+            if package.read_at_start(key)
+                && let Some(value) = limits.get_mut(key.name())
+            {
+                *value = Json::from(started.limit(key));
+            }
+        }
+        rusthost_plugin::protocol::Settings { settings, limits }
+    }
+
     /// The limits a plugin is told about, because it has to obey them.
     pub fn announced_limits(&self) -> Map<String, Json> {
         [
@@ -219,7 +291,7 @@ impl<L: LimitName> SettingsFile<L> {
     }
 
     /// The file's text: the operator's values, and every default as a comment.
-    pub fn render(&self, package: &impl Configurable<Limit = L>) -> String {
+    pub fn render(&self, package: &impl Configurable<Limit = L>) -> Result<SettingsText, String> {
         let mut text = format!(
             "# Settings of the {} {}.\n\
              # RustHost rewrites this file when settings are saved in its interface.\n\
@@ -257,7 +329,7 @@ impl<L: LimitName> SettingsFile<L> {
                 push_entry(&mut text, name, value, true);
             }
         }
-        text
+        SettingsText::new(SETTINGS_FILE, text)
     }
 
     /// Why the plugin cannot run with these values, one entry per setting.
@@ -288,7 +360,11 @@ impl<L: LimitName> SettingsFile<L> {
                         name.to_owned(),
                         "is a secret and belongs in secrets.toml".to_owned(),
                     );
-                } else if required.contains(name) && !secrets.contains_key(name) {
+                } else if let Some(secret) = secrets.get(name) {
+                    if let Err(message) = check_secret(schema, secret) {
+                        report(name.to_owned(), message.to_owned());
+                    }
+                } else if required.contains(name) {
                     report(name.to_owned(), MISSING.to_owned());
                 }
             } else if let Some(value) = set {
@@ -333,7 +409,7 @@ impl<L: LimitName> SettingsFile<L> {
                 .collect(),
             secrets: secrets
                 .iter()
-                .filter(|(name, _)| is_secret(package, name))
+                .filter(|(name, _)| secret_schema(package, name).is_some())
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect(),
         }
@@ -346,11 +422,34 @@ impl<L: LimitName> SettingsFile<L> {
             .unwrap_or_else(|| package.bounds(key).default)
     }
 
+    /// Apply all changes to a draft. A missing value can still be set with
+    /// the next change. Existing values must be valid before we save them.
+    pub fn edit(
+        &mut self,
+        package: &impl Configurable<Limit = L>,
+        changes: &[SettingChange],
+        secrets: &Secrets,
+    ) -> Result<SettingsText, String> {
+        for change in changes {
+            self.apply(package, change)?;
+        }
+        let problems: Vec<_> = self
+            .problems(package, secrets)
+            .into_iter()
+            .filter(|problem| !problem.missing)
+            .map(|problem| format!("{} {}", problem.key, problem.message))
+            .collect();
+        if !problems.is_empty() {
+            return Err(problems.join("; "));
+        }
+        self.render(package)
+    }
+
     /// Apply one change to this copy. Nothing is saved.
     ///
     /// # Errors
     /// Explains an unknown key or a value of the wrong form.
-    pub fn apply(
+    fn apply(
         &mut self,
         package: &impl Configurable<Limit = L>,
         change: &SettingChange,
@@ -430,7 +529,13 @@ impl<L: LimitName> SettingsFile<L> {
         });
         let mut views: Vec<_> = limits.collect();
         for (name, schema) in properties(package) {
-            views.push(self.setting_view(name, schema, secrets, problems.remove(name)));
+            views.push(self.setting_view(
+                name,
+                schema,
+                secrets,
+                problems.remove(name),
+                package.setting_at_start(schema),
+            ));
         }
         views
     }
@@ -441,6 +546,7 @@ impl<L: LimitName> SettingsFile<L> {
         schema: &Schema,
         secrets: &Secrets,
         problem: Option<String>,
+        needs_restart: bool,
     ) -> SettingView {
         let secret = schema.hints.secret;
         let set = self.settings.get(name);
@@ -484,22 +590,9 @@ impl<L: LimitName> SettingsFile<L> {
             secret,
             input,
             accepts,
-            needs_restart: schema.hints.apply == Apply::Restart,
+            needs_restart,
             problem,
         }
-    }
-
-    /// Whether going from `old` to `self` changes a value that a running
-    /// plugin reads only when it starts.
-    pub fn needs_restart(&self, old: &Self, package: &impl Configurable<Limit = L>) -> bool {
-        let limits = L::ALL.iter().copied().any(|key| {
-            package.read_at_start(key) && self.limit(package, key) != old.limit(package, key)
-        });
-        limits
-            || properties(package).any(|(name, schema)| {
-                schema.hints.apply == Apply::Restart
-                    && self.settings.get(name) != old.settings.get(name)
-            })
     }
 }
 
@@ -514,11 +607,20 @@ fn properties(package: &impl Configurable) -> impl Iterator<Item = (&String, &Sc
         .flat_map(|schema| &schema.properties)
 }
 
-pub fn is_secret(package: &impl Configurable, name: &str) -> bool {
+fn secret_schema<'a>(package: &'a impl Configurable, name: &str) -> Option<&'a Schema> {
     package
         .schema()
         .and_then(|schema| schema.properties.get(name))
-        .is_some_and(|schema| schema.hints.secret)
+        .filter(|schema| schema.hints.secret)
+}
+
+fn check_secret(schema: &Schema, value: &str) -> Result<(), &'static str> {
+    if value.is_empty() {
+        return Err("cannot be empty");
+    }
+    schema
+        .check(&Json::String(value.to_owned()))
+        .map_err(|_private| "does not meet the requirements for this secret")
 }
 
 /// Read `secrets.toml`.
@@ -530,12 +632,27 @@ pub fn parse_secrets(text: &str) -> Result<Secrets, String> {
         .map_err(|_private| "must contain only lines like name = \"value\"".to_owned())
 }
 
-pub fn render_secrets(secrets: &Secrets) -> String {
+/// Change one secret on a private copy. Other saved secrets may belong to
+/// a different version, or still need correcting.
+pub fn edit_secret(
+    package: &impl Configurable,
+    secrets: &mut Secrets,
+    name: &str,
+    value: Option<String>,
+) -> Result<SettingsText, String> {
+    let schema = secret_schema(package, name)
+        .ok_or_else(|| format!("'{name}' is not a secret of this {}", kind(package)))?;
+    if let Some(value) = value {
+        check_secret(schema, &value).map_err(|problem| format!("{name} {problem}"))?;
+        secrets.insert(name.to_owned(), value);
+    } else {
+        secrets.remove(name);
+    }
     let mut text = "# Secrets. Keep this file private.\n".to_owned();
-    for (name, value) in secrets {
+    for (name, value) in &*secrets {
         push_entry(&mut text, name, &Value::String(value.clone()), true);
     }
-    text
+    SettingsText::new(SECRETS_FILE, text)
 }
 
 fn push_entry(text: &mut String, name: &str, value: &Value, set: bool) {

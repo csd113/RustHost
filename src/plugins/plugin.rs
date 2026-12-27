@@ -14,7 +14,7 @@ use rusthost_package::{
     plugin::PluginPackage,
     signature::PublisherKey,
 };
-use rusthost_plugin::protocol::{Hello, Identity, PROTOCOL, ServiceState, Settings, Status};
+use rusthost_plugin::protocol::{Hello, Identity, PROTOCOL, ServiceState, Status};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -88,8 +88,11 @@ struct Idle {
     process: Arc<Process>,
 }
 
-#[derive(Default)]
 struct Pool {
+    /// Settings changes and worker checkout/return share this lock.
+    values: Arc<Effective>,
+    /// Captured before launching the service, through its last call.
+    service_start: Option<Arc<Effective>>,
     idle: Vec<Idle>,
     /// Every process that may still exist, for monitoring and for the end.
     all: Vec<Arc<Process>>,
@@ -112,7 +115,6 @@ pub struct Plugin {
     pub(super) retiring: CancellationToken,
     pub state_dir: PathBuf,
     pub log: Arc<PluginLog>,
-    values: Mutex<Arc<Effective>>,
     health: Mutex<Health>,
     counts: Mutex<CallCounts>,
     pool: Mutex<Pool>,
@@ -163,7 +165,6 @@ impl Plugin {
             retiring: CancellationToken::new(),
             state_dir,
             log,
-            values: Mutex::new(Arc::new(values)),
             health: Mutex::new(Health {
                 state: PluginState::Idle,
                 message: None,
@@ -171,7 +172,13 @@ impl Plugin {
                 restarts: 0,
             }),
             counts: Mutex::default(),
-            pool: Mutex::default(),
+            pool: Mutex::new(Pool {
+                values: Arc::new(values),
+                service_start: None,
+                idle: Vec::new(),
+                all: Vec::new(),
+                next_number: 0,
+            }),
             current: watch::Sender::new(None),
             service: Mutex::new(None),
             active_calls: watch::Sender::new(0),
@@ -187,7 +194,7 @@ impl Plugin {
     }
 
     pub fn values(&self) -> Arc<Effective> {
-        Arc::clone(&lock(&self.values))
+        Arc::clone(&lock(&self.pool).values)
     }
 
     pub fn capacity(&self) -> Capacity {
@@ -198,26 +205,56 @@ impl Plugin {
         }
     }
 
-    /// Use new values from the next call on. Running work keeps the old ones.
-    pub fn set_values(&self, values: Effective) {
-        let message = Settings {
-            settings: values.settings.clone(),
-            limits: values.announced_limits(),
-        };
-        *lock(&self.values) = Arc::new(values);
-        let current = self.current.borrow().clone();
-        if let Some(process) = current {
-            process.update_settings(message);
+    /// Returns whether the service needs a restart to apply all saved values.
+    pub fn set_values(&self, values: Effective) -> bool {
+        let mut pool = lock(&self.pool);
+        let restart_needed = pool
+            .service_start
+            .as_ref()
+            .is_some_and(|start| values.needs_restart(&self.package, start));
+        if values == *pool.values {
+            return restart_needed;
         }
-        // Idle processes were started with the old values.
-        let idle = std::mem::take(&mut lock(&self.pool).idle);
+        pool.values = Arc::new(values);
+        if let Some(start) = &pool.service_start
+            && let Some(process) = self.current.borrow().as_ref()
+        {
+            process.update_settings(pool.values.service_settings(&self.package, start));
+        }
+        let idle = std::mem::take(&mut pool.idle);
+        drop(pool);
         for idle in idle {
             tokio::spawn(async move { idle.process.stop(IDLE_STOP).await });
         }
+        restart_needed
     }
 
-    pub fn hello(&self) -> Hello {
-        let values = self.values();
+    pub fn begin_service(&self) -> Arc<Effective> {
+        let mut pool = lock(&self.pool);
+        let values = Arc::clone(&pool.values);
+        pool.service_start = Some(Arc::clone(&values));
+        drop(pool);
+        values
+    }
+
+    /// Publish a ready service only after catching up with edits made during
+    /// launch. A failed launch or exit releases the startup snapshot.
+    pub fn set_service(&self, process: Option<Arc<Process>>) {
+        let mut pool = lock(&self.pool);
+        if let Some(process) = &process {
+            if let Some(start) = &pool.service_start
+                && !Arc::ptr_eq(start, &pool.values)
+            {
+                process.update_settings(pool.values.service_settings(&self.package, start));
+            }
+        } else {
+            pool.service_start = None;
+        }
+        self.current.send_replace(process);
+        drop(pool);
+    }
+
+    pub fn hello(&self, values: &Effective) -> Hello {
         let manifest = &self.package.manifest;
         Hello {
             protocols: vec![PROTOCOL],
@@ -374,19 +411,28 @@ impl Plugin {
         pool.all.push(Arc::clone(process));
     }
 
-    pub fn take_idle(&self) -> Option<Arc<Process>> {
+    pub fn take_idle(&self) -> (Arc<Effective>, Option<Arc<Process>>) {
         let mut pool = lock(&self.pool);
+        let values = Arc::clone(&pool.values);
         while let Some(idle) = pool.idle.pop() {
             if !idle.process.has_ended() {
-                return Some(idle.process);
+                return (values, Some(idle.process));
             }
         }
-        None
+        (values, None)
     }
 
-    /// Keep a process for the next call, for a short time.
-    pub fn keep_idle(self: &Arc<Self>, process: Arc<Process>) {
+    /// Keep the worker briefly, or return it for shutdown if a settings
+    /// change overtook the call.
+    pub fn keep_idle(
+        self: &Arc<Self>,
+        process: Arc<Process>,
+        values: &Arc<Effective>,
+    ) -> Option<Arc<Process>> {
         let mut pool = lock(&self.pool);
+        if !Arc::ptr_eq(&pool.values, values) {
+            return Some(process);
+        }
         let number = pool.next_number;
         pool.next_number = number.saturating_add(1);
         pool.idle.push(Idle { number, process });
@@ -403,6 +449,7 @@ impl Plugin {
                 process.stop(IDLE_STOP).await;
             }
         });
+        None
     }
 
     /// Process IDs for monitoring.

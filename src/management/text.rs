@@ -45,7 +45,7 @@ pub fn response(response: &Response) -> String {
         Response::Dependents(plugins) => dependents(plugins),
         Response::Settings(settings) => self::settings(settings),
         Response::Saved { restart_needed } => if *restart_needed {
-            "Saved. Restart the plugin to use the new value.\n"
+            "Saved. Restart the plugin to apply all changes.\n"
         } else {
             "Done.\n"
         }

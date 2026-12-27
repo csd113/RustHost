@@ -115,11 +115,13 @@ impl Engine {
             kind: CallerKind::App.label().to_owned(),
             id: Some(app.to_string()),
         };
+        let tree = self.new_tree(&call.plugin, call.operation.kind, caller);
         let place = Place {
-            tree: self.new_tree(&call.plugin, call.operation.kind, caller),
+            deadline: tree.deadline,
+            tree,
             above: Vec::new(),
             depth: 0,
-            timeout: None,
+            nested: None,
             cancel,
         };
         let work = Work {

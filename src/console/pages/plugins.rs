@@ -446,13 +446,14 @@ impl PluginsPage {
         self.cancel = None;
         match outcome {
             Ok(Response::Plan(plan)) => self.show(View::Plan(plan)),
-            Ok(Response::Installed(_) | Response::Checked(_)) => {
-                self.message = outcome.ok().map(|response| text::response(&response));
-            }
-            Ok(Response::Saved {
-                restart_needed: true,
-            }) => {
-                self.message = Some("Restart the plugin to use the new value.".to_owned());
+            Ok(
+                response @ (Response::Installed(_)
+                | Response::Checked(_)
+                | Response::Saved {
+                    restart_needed: true,
+                }),
+            ) => {
+                self.message = Some(text::response(&response));
             }
             Ok(_) => {}
             Err(error) => self.explain(&error),

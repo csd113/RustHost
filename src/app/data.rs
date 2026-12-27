@@ -10,15 +10,15 @@ use serde::{Deserialize, Serialize};
 
 use super::{limits::AppLimit, record::Approved};
 use crate::{
-    config::package::{Effective, Secrets, SettingsFile, parse_secrets, render_secrets},
+    config::package::{
+        Effective, MAX_FILE_BYTES, SECRETS_FILE as SECRETS, SETTINGS_FILE as SETTINGS, Secrets,
+        SettingsFile, SettingsText, parse_secrets,
+    },
     plugins::failure::{CONFLICT, Result, SETTINGS_INVALID, failed, refuse},
     storage::{files, layout, private_dir::restrict_to_owner},
 };
 
 const OWNER: &str = "owner.toml";
-const SETTINGS: &str = "settings.toml";
-const SECRETS: &str = "secrets.toml";
-const MAX_BYTES: u64 = 1024 * 1024;
 
 /// Whose data this is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +54,7 @@ impl AppData {
 
     fn read(&self, name: &str) -> Result<Option<String>> {
         self.check_path(name)?;
-        match files::read_bounded(&self.folder.join(name), MAX_BYTES) {
+        match files::read_bounded(&self.folder.join(name), MAX_FILE_BYTES) {
             Ok(bytes) => String::from_utf8(bytes)
                 .map(Some)
                 .map_err(failed(&format!("{name} of {} is not text", self.id))),
@@ -245,12 +245,8 @@ impl AppData {
         )
     }
 
-    pub fn save_settings(
-        &self,
-        folder: &AppFolder,
-        settings: &SettingsFile<AppLimit>,
-    ) -> Result<()> {
-        self.write(SETTINGS, &settings.render(folder))
+    pub fn save_settings(&self, file: &SettingsText) -> Result<()> {
+        self.write(file.name, &file.text)
     }
 
     pub fn secrets(&self) -> Result<Secrets> {
@@ -265,10 +261,6 @@ impl AppData {
                 })
             },
         )
-    }
-
-    pub fn save_secrets(&self, secrets: &Secrets) -> Result<()> {
-        self.write(SECRETS, &render_secrets(secrets))
     }
 
     /// The values the application runs with.

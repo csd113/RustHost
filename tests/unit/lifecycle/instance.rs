@@ -6,8 +6,8 @@ use std::{
 
 use super::{
     Config, ConnectionBudget, ConsoleHandle, DashMap, EventLoop, KeyEvent, Launch, ListenerContext,
-    Metrics, ReportJobs, RuntimeState, Semaphore, Shutdown, SiteReloads, SiteSnapshot, mpsc,
-    serve_until, watch,
+    Metrics, Reload, ReportJobs, RuntimeState, Semaphore, Shutdown, SiteReloads, SiteSnapshot,
+    mpsc, serve_until, watch,
 };
 use crate::{
     app::{Mode, sessions::VisitorKeys},
@@ -109,16 +109,21 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
     };
     let (began, mut scanning) = mpsc::unbounded_channel();
     let (release, gate) = std::sync::mpsc::channel::<()>();
-    let gate = std::sync::Mutex::new(gate);
+    let gate = Arc::new(std::sync::Mutex::new(gate));
     let (finished, mut scanned) = mpsc::unbounded_channel();
     let reloads = SiteReloads::new(0, move || {
-        let _ = began.send(());
-        let _ = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .recv();
-        let _ = finished.send(());
-        Ok(Arc::clone(&replacement))
+        let gate = Arc::clone(&gate);
+        let replacement = Arc::clone(&replacement);
+        let (began, finished) = (began.clone(), finished.clone());
+        tokio::task::spawn_blocking(move || {
+            let _ = began.send(());
+            let _ = gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+            let _ = finished.send(());
+            Reload::Static(Ok(replacement))
+        })
     });
     let console = ConsoleHandle::default();
     let (keys, received) = mpsc::channel(8);

@@ -2,8 +2,7 @@
 //! The host owns scheduling, live progress and the immutable file contents.
 
 use super::{
-    Answer, NOT_FOUND, Refusal, attachment, field, find, first, pages, param, query, record_id,
-    redirect,
+    Answer, NOT_FOUND, Refusal, attachment, field, first, pages, param, query, record_id, redirect,
     rusthost::app::{
         database::{self, Value},
         files,
@@ -39,7 +38,8 @@ fn outcome(value: &Value) -> Option<State> {
 pub fn history(owner: i64, id: i64, before: i64) -> Result<Vec<Entry>, Error> {
     let found = database::query(
         "SELECT c.id, c.started, c.outcome FROM copies c JOIN notes n ON n.id = c.note \
-         WHERE n.owner = ?1 AND n.id = ?2 AND c.id < ?3 ORDER BY c.id DESC LIMIT 26",
+         WHERE n.owner = ?1 AND n.id = ?2 AND c.id < ?3 AND c.job NOT GLOB 'pending:*' \
+         ORDER BY c.id DESC LIMIT 26",
         &[
             Value::Integer(owner),
             Value::Integer(id),
@@ -63,7 +63,8 @@ pub fn history(owner: i64, id: i64, before: i64) -> Result<Vec<Entry>, Error> {
 fn lookup(owner: i64, id: i64, attempt: Option<i64>) -> Result<Attempt, Refusal> {
     let found = database::query(
         "SELECT c.id, c.job, c.outcome FROM copies c JOIN notes n ON n.id = c.note \
-         WHERE n.owner = ?1 AND n.id = ?2 AND (?3 IS NULL OR c.id = ?3) ORDER BY c.id DESC LIMIT 1",
+         WHERE n.owner = ?1 AND n.id = ?2 AND (?3 IS NULL OR c.id = ?3) \
+         AND c.job NOT GLOB 'pending:*' ORDER BY c.id DESC LIMIT 1",
         &[
             Value::Integer(owner),
             Value::Integer(id),
@@ -98,44 +99,89 @@ pub fn download(owner: i64, id: i64, request: &Request) -> Answer {
 }
 
 pub fn start(owner: i64, id: i64) -> Answer {
-    let file = find(owner, id)?.file.ok_or(NOT_FOUND)?;
+    submit(owner, id, None)
+}
+
+/// A job may finish before start or retry returns its ID. Reserve the
+/// attempt first so cleanup can wait for its result to be associated.
+fn submit(owner: i64, id: i64, previous: Option<&str>) -> Answer {
+    let transaction = database::begin()?;
+    let made = transaction.query(
+        "INSERT INTO copies (note, job) SELECT id, 'pending:' || hex(randomblob(16)) \
+         FROM notes WHERE id = ?1 AND owner = ?2 AND file IS NOT NULL \
+         RETURNING id, (SELECT file FROM notes WHERE id = ?1)",
+        &[Value::Integer(id), Value::Integer(owner)],
+    )?;
+    let Some([Value::Integer(attempt), Value::Text(file)]) =
+        first(made.rows).and_then(|row| <[Value; 2]>::try_from(row).ok())
+    else {
+        return Err(NOT_FOUND);
+    };
+    transaction.commit()?;
+
+    let registered = match launch(file, previous) {
+        Ok(job) => register(attempt, &job).inspect_err(|_| {
+            if jobs::cancel(&job).is_err() {
+                log::write(log::Level::Warn, "Could not stop an unclaimed copy.");
+            }
+        }),
+        Err(error) => Err(error.into()),
+    };
+    if registered.is_err() {
+        database::execute(
+            "DELETE FROM copies WHERE id = ?1 AND job GLOB 'pending:*'",
+            &[Value::Integer(attempt)],
+        )?;
+    }
+    // The last reservation can have delayed another note's cleanup.
+    if cleanup().is_err() {
+        log::write(
+            log::Level::Warn,
+            "Copy cleanup will be retried by maintenance.",
+        );
+    }
+    registered?;
+    Ok(redirect(&format!("/notes/{id}/copy?attempt={attempt}")))
+}
+
+fn launch(file: String, previous: Option<&str>) -> Result<String, Error> {
+    if let Some(job) = previous {
+        match jobs::retry(job) {
+            // The host may already have retired its copy of the request.
+            Err(error) if error.code == "not-found" => {}
+            result => return result,
+        }
+    }
     let input = Input {
         slot: "source".to_owned(),
         file,
     };
-    let job = jobs::start(
+    jobs::start(
         "thing.copy",
         r#"{"count":100}"#,
         &[input],
         Some("store-copy"),
-    )?;
-    register(owner, id, &job)
+    )
 }
 
-fn register(owner: i64, id: i64, job: &str) -> Answer {
-    // Starting a job and writing app rows use separate transactions. The
-    // owner may have deleted the note in between. Never recreate it.
-    let record = || -> Result<i64, Refusal> {
-        let transaction = database::begin()?;
-        let made = transaction.query(
-            "INSERT INTO copies (note, job) SELECT id, ?1 FROM notes \
-             WHERE id = ?2 AND owner = ?3 RETURNING id",
-            &[text(job), Value::Integer(id), Value::Integer(owner)],
-        )?;
-        transaction.commit()?;
-        match first(made.rows).as_deref() {
-            Some([Value::Integer(attempt)]) => Ok(*attempt),
-            _ => Err(NOT_FOUND),
-        }
-    };
-    let attempt = match record() {
-        Ok(attempt) => attempt,
-        Err(error) => {
-            jobs::cancel(job)?;
-            return Err(error);
-        }
-    };
-    Ok(redirect(&format!("/notes/{id}/copy?attempt={attempt}")))
+fn register(attempt: i64, job: &str) -> Result<(), Refusal> {
+    let transaction = database::begin()?;
+    if transaction.execute(
+        "UPDATE copies SET job = ?1 WHERE id = ?2 AND job GLOB 'pending:*'",
+        &[text(job), Value::Integer(attempt)],
+    )? != 1
+    {
+        // Deleting the note removed the reservation too. Never recreate it.
+        return Err(NOT_FOUND);
+    }
+    // The completion task either already ran or will see the registered
+    // attempt. Resolve an early result before releasing the writer.
+    let status = jobs::status(job)?;
+    if !matches!(status.state, State::Queued | State::Running) {
+        save_result(&transaction, job, status.state, &status.outputs, true)?;
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 pub fn show(owner: i64, id: i64, request: &Request) -> Answer {
@@ -162,12 +208,7 @@ pub fn control(owner: i64, id: i64, request: &Request) -> Answer {
             jobs::cancel(&attempt.job)?;
             Ok(redirect(&format!("/notes/{id}/copy?attempt={number}")))
         }
-        "retry" if attempt.outcome.is_some() => match jobs::retry(&attempt.job) {
-            Ok(job) => register(owner, id, &job),
-            // The host may already have retired its copy of the request.
-            Err(error) if error.code == "not-found" => start(owner, id),
-            Err(error) => Err(error.into()),
-        },
+        "retry" if attempt.outcome.is_some() => submit(owner, id, Some(&attempt.job)),
         "cancel" | "retry" => Err(Refusal::Status(
             409,
             "This copy changed. Refresh its status first.",
@@ -222,22 +263,31 @@ fn finish(job: &str, state: State, outputs: &[Output]) -> Result<State, Error> {
     {
         return Ok(state);
     }
-    // No matching row means the job finished after deletion or could not
-    // be associated. Retire every output we do not attach.
-    let mut kept = None;
-    if !found.rows.is_empty()
+    let result = save_result(&transaction, job, state, outputs, !found.rows.is_empty())?;
+    transaction.commit()?;
+    Ok(result)
+}
+
+fn save_result(
+    transaction: &database::Transaction,
+    job: &str,
+    state: State,
+    outputs: &[Output],
+    registered: bool,
+) -> Result<State, Error> {
+    let kept = if registered
         && matches!(state, State::Succeeded)
         && let Some(output) = outputs.iter().find(|item| item.slot == "copy")
     {
-        let retired = transaction.query(
-            "SELECT 1 FROM retired_files WHERE file = ?1",
+        transaction.keep_file(&output.file)?;
+        transaction.execute(
+            "DELETE FROM retired_files WHERE file = ?1",
             &[text(&output.file)],
         )?;
-        if retired.rows.is_empty() {
-            transaction.keep_file(&output.file)?;
-            kept = Some(output.file.as_str());
-        }
-    }
+        Some(output.file.as_str())
+    } else {
+        None
+    };
     for output in outputs {
         if kept != Some(output.file.as_str()) {
             transaction.execute(
@@ -255,14 +305,19 @@ fn finish(job: &str, state: State, outputs: &[Output]) -> Result<State, Error> {
         "UPDATE copies SET outcome = ?1, file = ?2 WHERE job = ?3",
         &[text(label), kept.map_or(Value::Null, text), text(job)],
     )?;
-    transaction.commit()?;
     Ok(result)
 }
 
 /// Do bounded work per call. Another caller or a previous interrupted pass
 /// may already have deleted the file before its row was cleared.
 pub fn cleanup() -> Result<(), Error> {
-    let found = database::query("SELECT file FROM retired_files LIMIT 32", &[])?;
+    // Unknown results can belong to a launch whose job ID is not yet
+    // available. Registration claims its own file in the same transaction.
+    let found = database::query(
+        "SELECT file FROM retired_files WHERE NOT EXISTS \
+         (SELECT 1 FROM copies WHERE job GLOB 'pending:*') LIMIT 32",
+        &[],
+    )?;
     for row in found.rows {
         if let Some(Value::Text(file)) = row.first() {
             match files::delete(file) {
@@ -277,9 +332,16 @@ pub fn cleanup() -> Result<(), Error> {
 }
 
 pub fn maintain() -> Result<(), Error> {
+    // An interrupted submission can leave a reservation without a job.
+    database::execute(
+        "DELETE FROM copies WHERE id IN (SELECT id FROM copies WHERE job GLOB 'pending:*' \
+         AND started < datetime('now', '-10 minutes') ORDER BY id LIMIT 32)",
+        &[],
+    )?;
     cleanup()?;
     let found = database::query(
-        "SELECT job FROM copies WHERE outcome IS NULL ORDER BY id LIMIT 32",
+        "SELECT job FROM copies WHERE outcome IS NULL AND job NOT GLOB 'pending:*' \
+         ORDER BY id LIMIT 32",
         &[],
     )?;
     for row in found.rows {

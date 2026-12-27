@@ -57,6 +57,21 @@ impl Guest for App {
                 let sizes: Vec<_> = form.files.iter().map(|file| file.size).collect();
                 format!("{} fields, files {sizes:?}", form.fields.len())
             }
+            "read-first" => {
+                let zero = request.body.read(0)?;
+                let first = request.body.read(1)?;
+                format!("{zero:?} {first:?} {}", outcome(request.body.form()))
+            }
+            "form-first" => {
+                let form = request.body.form()?;
+                let raw = outcome(request.body.read(1));
+                format!(
+                    "{} {raw} {}",
+                    form.fields.len(),
+                    outcome(request.body.form())
+                )
+            }
+            "form-delete" => keep_and_delete(&request)?,
             "form-trap" => {
                 let _form = request.body.form()?;
                 // Trap before the guest can release any uploads.
@@ -129,6 +144,29 @@ impl Guest for App {
         }
         act(payload.trim_matches('"'), "task").map(drop)
     }
+}
+
+fn outcome<T>(result: Result<T, Error>) -> String {
+    result
+        .err()
+        .map_or_else(|| "ok".to_owned(), |error| error.code)
+}
+
+fn keep_and_delete(request: &Request) -> Result<String, Error> {
+    let form = request.body.form()?;
+    let id = form.files.first().map_or("", |file| file.file.as_str());
+    files::keep(id)?;
+    let transaction = database::begin()?;
+    transaction.keep_file(id)?;
+    transaction.commit()?;
+    let ended = outcome(transaction.keep_file(id));
+    files::delete(id)?;
+    let deleted = outcome(files::keep(id));
+    let fresh = database::begin()?;
+    Ok(format!(
+        "{ended} {deleted} {}",
+        outcome(fresh.keep_file(id))
+    ))
 }
 
 /// What a request and a task can both do.

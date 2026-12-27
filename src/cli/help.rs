@@ -42,9 +42,9 @@ ONE-SHOT SERVING (settings.toml, --config and --data-dir are not used):
 
 APPLICATION (one for each site; without one the site is static):
     app status                       What the site serves, and any problem
-    app install <file.rha>           Show what a package may do, then install it
-           [--without <name>]        into an empty site
-           [--trust-key <key>]
+    app install <file.rha>           Review and install into an empty site
+           [--without <name>]        Use plugin:<id> or capability:<name>
+           [--trust-key <key>]       to distinguish optional parts
     app update <file.rha>            Replace the application by a newer version.
            [--with <name>]           What you declined before stays declined,
            [--without <name>]        unless you name it with --with
@@ -56,7 +56,7 @@ APPLICATION (one for each site; without one the site is static):
                                      the administrator password
     app approve                      Review a waiting package or unpacked app.
            [--without <name>]        An unpacked site stays closed until you
-                                     approve or cancel
+           [--with <name>]           approve or cancel
     app cancel [--publish-files]     Discard a package that waits, or serve the
                                      folder of an unpacked application as files
     app settings                     Show its settings and limits

@@ -425,8 +425,9 @@ export async function run(type, data, onstate) {
 export async function follow(operation, onstate = () => {}) {
   const { id, lane } = operation;
   const { era } = session;
+  const lasting = lane === "change" || lane === "job";
   operations.watched.add(id);
-  if (!operation.is_finished && (lane === "change" || lane === "job")) {
+  if (!operation.is_finished && lasting) {
     operations.unfinished.add(id);
     keepUnfinished();
   }
@@ -437,6 +438,7 @@ export async function follow(operation, onstate = () => {}) {
     while (!operation.is_finished) {
       onstate(lost ? { ...operation, phase: "Connection lost. Reconnecting", lane: null, fraction: null, can_cancel: false } : operation);
       await pause(wait);
+      if (era !== session.era) throw signedOut();
       try {
         operation = await ask(`/api/operations/${id}`);
         lost = null;
@@ -453,7 +455,7 @@ export async function follow(operation, onstate = () => {}) {
   } finally {
     if (era === session.era) {
       operations.watched.delete(id);
-      if (isKnown) {
+      if (isKnown && lasting) {
         operations.done.add(id);
         if (operations.unfinished.delete(id)) keepUnfinished();
       }
@@ -500,18 +502,37 @@ export class Activity {
     this.reveal();
   }
 
+  // The answer acknowledges the request. Only the operation can say how it
+  // ended. A late answer belongs to this line, even if another one replaced it.
+  async cancel() {
+    const { id, stop, feedback } = this;
+    if (stop.getAttribute("aria-disabled") === "true") return;
+    stop.setAttribute("aria-disabled", "true");
+    feedback.hidden = false;
+    feedback.textContent = "Requesting cancellation…";
+    try {
+      await ask(`/api/operations/${id}/cancel`, {});
+      feedback.textContent = "Cancellation requested. Waiting for the result.";
+    } catch (error) {
+      if (error.code === "signed-out") return;
+      stop.removeAttribute("aria-disabled");
+      feedback.textContent = `Couldn’t confirm cancellation. ${sentence(error.message)}`;
+    }
+  }
+
   progress(title, { phase, fraction, id, lane, can_cancel: canCancel } = {}) {
     const measured = typeof fraction === "number";
     // The phases of a job are words of its plugin.
     const text = phase ? (lane === "job" ? `${title}: ${quoted(phase)}` : phase) : title;
     const percent = measured ? ` ${Math.floor(fraction * 100)}%` : "…";
-    if (!this.line?.isConnected) {
+    if (!this.line?.isConnected || (this.id !== undefined && this.id !== id)) {
       this.label = h("span", {});
       // Not read aloud at every step; the bar has the value too.
       this.percent = h("span", { class: "numbers", "aria-hidden": "true" });
       this.bar = h("progress", { max: 1, "aria-label": title });
-      this.stop = button("Cancel", () => ask(`/api/operations/${this.id}/cancel`, {}).catch(() => {}));
-      this.line = h("div", { class: "notice" }, h("div", {}, h("p", {}, this.label, this.percent), this.bar), this.stop);
+      this.stop = button("Cancel", () => this.cancel(), null, title);
+      this.feedback = h("p", { hidden: true });
+      this.line = h("div", { class: "notice" }, h("div", {}, h("p", {}, this.label, this.percent), this.bar, this.feedback), this.stop);
       this.target.replaceChildren(this.line);
       this.reveal();
     }

@@ -101,11 +101,12 @@ impl<'a> NestedCall<'a> {
             |_error: std::io::Error| CallError::new(code::UNAVAILABLE, "RustHost is gone");
         let left = self.parent.map_or(Duration::MAX, Call::remaining);
         let timeout = self.timeout.unwrap_or(left).min(left);
+        let args = self.args?;
         let (id, events) = self.session.begin_nested();
         let call = PluginCall {
             id,
             operation: self.operation,
-            args: self.args?,
+            args,
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             parent: self.parent.map(Call::id),
             inputs: self.inputs,

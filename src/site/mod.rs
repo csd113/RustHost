@@ -40,6 +40,9 @@ pub struct SiteSnapshot {
     /// Only the standalone, loopback-only folder server is unmanaged.
     pub managed: bool,
     pub canonical_root: Arc<Path>,
+    /// The application was activated without a public directory. A directory
+    /// that disappears from an existing generation is still a failure.
+    pub handler_only: bool,
     pub favicon: Arc<FaviconConfig>,
     pub error_404_page: Option<Arc<CustomErrorPage>>,
     pub error_503_page: Option<Arc<CustomErrorPage>>,
@@ -79,6 +82,7 @@ impl SiteSnapshot {
         let canonical_root: Arc<Path> = root.into();
         Ok(Arc::new(Self {
             managed: settings.is_some(),
+            handler_only: false,
             favicon: Arc::new(FaviconConfig {
                 path: canonical_root.join(&config.site.favicon),
                 site_root: Arc::clone(&canonical_root),
@@ -116,6 +120,7 @@ impl SiteSnapshot {
         let canonical_root: Arc<Path> = root.into();
         Ok(Arc::new(Self {
             managed: true,
+            handler_only: !has_files,
             favicon: Arc::new(FaviconConfig {
                 path: canonical_root.join(favicon),
                 site_root: Arc::clone(&canonical_root),
@@ -134,6 +139,7 @@ impl SiteSnapshot {
         let root: Arc<Path> = layout::site_root(data_dir, config).into();
         Arc::new(Self {
             managed: true,
+            handler_only: false,
             favicon: Arc::new(FaviconConfig {
                 path: root.join(&config.site.favicon),
                 site_root: Arc::clone(&root),
@@ -144,6 +150,15 @@ impl SiteSnapshot {
             file_count: 0,
             total_bytes: 0,
         })
+    }
+
+    /// Only the readiness probe can use the application folder itself.
+    pub fn readiness_root(&self) -> &Path {
+        if self.handler_only {
+            self.canonical_root.parent().unwrap_or(&self.canonical_root)
+        } else {
+            &self.canonical_root
+        }
     }
 
     pub fn active(&self) -> ActiveSite {

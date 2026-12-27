@@ -72,6 +72,20 @@ fn attempts_are_counted_for_each_network() -> TestResult {
     Ok(())
 }
 
+/// At capacity an existing key must keep its window, including the one
+/// that would otherwise be evicted to admit a newcomer.
+#[test]
+fn counting_an_existing_attempt_never_evicts_a_window() {
+    let limits = RateLimits::default();
+    let count = |key: &str| limits.allow("sign-in", key.to_owned(), 1, Duration::from_mins(1));
+    assert!(count("first"));
+    for key in 1..super::MAX_COUNTERS {
+        assert!(limits.allow("sign-in", key.to_string(), 1, Duration::from_mins(2)));
+    }
+    assert!(!count("1"));
+    assert!(!count("first"));
+}
+
 /// Detects a hash whose parameters an application chose to take all memory,
 /// and a password that is accepted for the wrong hash.
 #[tokio::test]

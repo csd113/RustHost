@@ -416,6 +416,12 @@ fn sessions_cannot_be_forged_or_read() -> TestResult {
     }
     assert_eq!(visitor.send("POST", "/open", &foreign, "")?.status, 200);
 
+    // The host pre-read the token. Only the guest's fields remain and
+    // the form is still available exactly once.
+    let field = format!("{field}&title=hello");
+    let cached = visitor.send("POST", "/probe/form-first", form, &field)?;
+    assert_eq!(cached.body, "1 conflict invalid-arguments");
+
     let mut with_more = visitor.clone();
     with_more.cookie.push_str("; theme=dark; rusthost_admin=x");
     let seen = with_more
@@ -562,6 +568,14 @@ fn only_kept_uploads_stay() -> TestResult {
     let _instance = Instance::start(&scratch)?;
     approve(&scratch)?;
     let mut visitor = Visitor::new(&scratch);
+    let read = visitor.post("/probe/read-first", "a=b")?;
+    assert_eq!(read.body, "[] [97] invalid-arguments");
+    let parsed = visitor.post("/probe/form-first", "a=b")?;
+    assert_eq!(parsed.body, "1 conflict invalid-arguments");
+    // After deletion neither keep path can rely on the original upload.
+    let deleted = visitor.upload("/probe/form-delete", "a", "content")?;
+    assert_eq!(deleted.body, "conflict not-found not-found");
+    assert_eq!(stored(&scratch, "probe")?, 0);
     for (path, status) in [
         ("/probe/form", 200),
         ("/probe/form-trap", 500),
@@ -714,7 +728,7 @@ fn jobs_and_tasks_end_exactly_once() -> TestResult {
         wait_for_page(&mut visitor, &status(&task), "failed|")?;
     }
 
-    // One runs and one waits when the power goes.
+    // Interrupted running work fails. The operator can retry it after startup.
     let running = visitor.get("/probe/task?do=nap")?.body;
     wait_for_page(&mut visitor, &status(&running), "running|")?;
     instance.stop()?;

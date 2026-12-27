@@ -37,7 +37,8 @@ use tokio_util::sync::CancellationToken;
 use super::{
     calls::cancelled,
     failure::{CallError, Result, code, failed, refuse},
-    tree::CallContext,
+    scheduler::Permit,
+    tree::{CallContext, NestedGuard},
 };
 use crate::logging::PluginLog;
 
@@ -77,11 +78,20 @@ pub struct Launch {
 }
 
 /// A call the plugin is working on.
-struct Open {
+struct Active {
     context: Arc<CallContext>,
     progress: ProgressSink,
-    /// Taken when the caller stopped waiting. The late reply is then ignored.
-    reply: Option<oneshot::Sender<Outcome>>,
+    reply: oneshot::Sender<Outcome>,
+}
+
+enum Open {
+    Active(Active),
+    /// A persistent worker can still be busy after cancellation. Keep its
+    /// slots until reply or exit, without keeping the call context or files.
+    Abandoned {
+        _permit: Permit,
+        _nested: Option<NestedGuard>,
+    },
 }
 
 pub struct Process {
@@ -223,11 +233,11 @@ impl Process {
         let (reply, answer) = oneshot::channel();
         self.open().insert(
             id,
-            Open {
+            Open::Active(Active {
                 context,
                 progress,
-                reply: Some(reply),
-            },
+                reply,
+            }),
         );
         self.send_frame(frame);
         if self.ended.is_cancelled() {
@@ -242,9 +252,12 @@ impl Process {
     }
 
     /// Stop waiting for a call that ignores its cancellation.
-    pub fn abandon(&self, id: u64) {
+    pub fn abandon(&self, id: u64, permit: Permit, nested: Option<NestedGuard>) {
         if let Some(open) = self.open().get_mut(&id) {
-            open.reply = None;
+            *open = Open::Abandoned {
+                _permit: permit,
+                _nested: nested,
+            };
         }
     }
 
@@ -475,8 +488,10 @@ impl Connection {
         kill.cancel();
         tree.terminate().await;
         for (_, open) in self.process.open().drain() {
-            drop(open.reply);
-            open.context.cancel.cancel();
+            if let Open::Active(call) = open {
+                drop(call.reply);
+                call.context.cancel.cancel();
+            }
         }
         self.process.ended.cancel();
         self.process.open().clear();
@@ -509,21 +524,25 @@ impl Connection {
                 let outcome = reply
                     .into_outcome()
                     .ok_or("a reply with neither or both of result and error")?;
-                if let Some(reply) = open.reply {
+                if let Open::Active(call) = open {
                     // The caller may have left in this moment.
-                    drop(reply.send(outcome.map_err(|error| printable(&error))));
+                    drop(call.reply.send(outcome.map_err(|error| printable(&error))));
+                    // End the children second so the caller sees the answer.
+                    call.context.cancel.cancel();
                 }
-                // Whatever the call started ends with it. This comes second, or
-                // the caller would take it for a cancellation.
-                open.context.cancel.cancel();
             }
             PluginMessage::Progress(progress) => {
                 let sink = self
                     .process
                     .open()
                     .get(&progress.call)
-                    .filter(|open| open.reply.is_some())
-                    .map(|open| Arc::clone(&open.progress));
+                    .and_then(|open| match open {
+                        Open::Active(call) => Some(Arc::clone(&call.progress)),
+                        Open::Abandoned {
+                            _permit: _,
+                            _nested: _,
+                        } => None,
+                    });
                 if let Some(sink) = sink {
                     let measured = |fraction: &f64| (0.0..=1.0).contains(fraction);
                     sink(clean(&progress.stage), progress.fraction.filter(measured));
@@ -551,9 +570,16 @@ impl Connection {
         }
         let parent = match call.parent {
             Some(parent) => {
-                let open = self.process.open();
-                let context = open.get(&parent).map(|open| Arc::clone(&open.context));
-                drop(open);
+                let context = self
+                    .process
+                    .open()
+                    .get(&parent)
+                    .and_then(|open| match open {
+                        Open::Active(active) if !active.context.cancel.is_cancelled() => {
+                            Some(Arc::clone(&active.context))
+                        }
+                        _ => None,
+                    });
                 if context.is_none() {
                     // Its parent just ended, for example because it was cancelled.
                     let error = refuse(code::CANCELLED, "the parent call has ended");

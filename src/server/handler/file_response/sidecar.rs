@@ -1,6 +1,6 @@
 //! Precompressed sidecar discovery and freshness validation.
 
-use super::encoding::{Encoding, is_compressible_content_type};
+use super::encoding::Encoding;
 use super::{FileRequest, open_regular_file};
 
 pub(super) struct PrecompressedVariant {
@@ -14,54 +14,44 @@ pub(super) async fn open_precompressed_variant(
     abs_path: &std::path::Path,
     source_metadata: &std::fs::Metadata,
     preferred: Encoding,
-    content_type: &str,
     request: &FileRequest<'_>,
 ) -> Option<PrecompressedVariant> {
-    if preferred == Encoding::Identity || !is_compressible_content_type(content_type) {
+    let (suffix, content_encoding) = match preferred {
+        Encoding::Brotli => ("br", "br"),
+        Encoding::Gzip => ("gz", "gzip"),
+        Encoding::Identity => return None,
+    };
+    let variant_path = abs_path.with_added_extension(suffix);
+    let canonical_variant = match tokio::fs::canonicalize(&variant_path).await {
+        Ok(path) if crate::site::is_public_path(&path, request.canonical_root) => path,
+        Ok(_) => {
+            log::warn!("Ignoring a private or out-of-site precompressed sidecar");
+            return None;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            log::debug!("Ignoring precompressed sidecar ({:?})", e.kind());
+            return None;
+        }
+    };
+    let (file, metadata) = match open_regular_file(&canonical_variant, request.managed).await {
+        Ok(pair) => pair,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            log::debug!("Ignoring unusable precompressed sidecar ({:?})", e.kind());
+            return None;
+        }
+    };
+    if !sidecar_is_fresh(source_metadata, &metadata) {
+        log::debug!("Ignoring stale precompressed sidecar");
         return None;
     }
-
-    let candidates: &[(&str, &str)] = match preferred {
-        Encoding::Brotli => &[("br", "br")],
-        Encoding::Gzip => &[("gz", "gzip")],
-        Encoding::Identity => &[],
-    };
-
-    for (suffix, content_encoding) in candidates {
-        let variant_path = abs_path.with_added_extension(suffix);
-        let canonical_variant = match tokio::fs::canonicalize(&variant_path).await {
-            Ok(path) if crate::site::is_public_path(&path, request.canonical_root) => path,
-            Ok(_) => {
-                log::warn!("Ignoring a private or out-of-site precompressed sidecar");
-                continue;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                log::debug!("Ignoring precompressed sidecar ({:?})", e.kind());
-                continue;
-            }
-        };
-        let (file, metadata) = match open_regular_file(&canonical_variant, request.managed).await {
-            Ok(pair) => pair,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                log::debug!("Ignoring unusable precompressed sidecar ({:?})", e.kind());
-                continue;
-            }
-        };
-        if !sidecar_is_fresh(source_metadata, &metadata) {
-            log::debug!("Ignoring stale precompressed sidecar");
-            continue;
-        }
-        return Some(PrecompressedVariant {
-            file,
-            metadata,
-            content_encoding,
-            encoding_token: suffix,
-        });
-    }
-
-    None
+    Some(PrecompressedVariant {
+        file,
+        metadata,
+        content_encoding,
+        encoding_token: suffix,
+    })
 }
 
 /// Treat a sidecar as fresh only when its modification time is strictly newer

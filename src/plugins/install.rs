@@ -1204,7 +1204,6 @@ impl Manager {
         });
         if enabled {
             self.engine.start(&plugin);
-            self.engine.start_waiting(id);
         }
         Ok((enabled, note))
     }
@@ -1239,10 +1238,10 @@ impl Manager {
             }
             let plugin = engine.activate(&record)?;
             if engine.store.settings(&record.id)?.is_none() {
-                engine.store.save_settings(
-                    &plugin.package,
-                    &crate::config::package::SettingsFile::default(),
-                )?;
+                let file = crate::config::package::SettingsFile::default()
+                    .render(&plugin.package)
+                    .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
+                engine.store.save_settings(&record.id, &file)?;
             }
             Ok(plugin)
         })

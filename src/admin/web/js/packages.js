@@ -12,7 +12,7 @@ const list = (items) => h("ul", { class: "items" }, items.map(([text, sub]) => h
 const section = (title, items) => items.length > 0 && [h("h4", {}, title), list(items.map((item) => [item].flat()))];
 
 // Review and approval, for a package and for an application that is unpacked in
-// the site folder. `approved` is what was approved last.
+// the site folder. The review itself carries the current grants.
 
 const WORDS = {
   install: ["Install", "Approve and install", "Application installed and running."],
@@ -78,16 +78,15 @@ function downloads(plugins) {
   };
 }
 
-export async function review(shown, { plan, permissions, publisher }, approved, uploadData, choices = new Map()) {
+export async function review(shown, { plan, permissions, publisher }, uploadData, choices = new Map()) {
   const boxes = new Map();
   const offers = downloads(plan.plugins);
   const item = plan.package;
   const digest = item?.digest ?? plan.installed?.digest;
   // What was not allowed before stays off until somebody allows it.
-  const before = !item && approved?.id === plan.id ? new Set([...approved.capabilities, ...approved.plugins]) : null;
   const choice = (name, { required, declined, problem }, text, sub) => {
     if (required) return h("li", {}, text, h("span", { class: "sub" }, `Required. ${sub}`));
-    const checked = choices.get(name) ?? (item ? !declined : before?.has(name) ?? true);
+    const checked = choices.get(name) ?? !declined;
     const box = h("input", { type: "checkbox", checked: !problem && checked, disabled: Boolean(problem) });
     boxes.set(name, box);
     return h("li", {}, h("label", { class: "check" }, box, h("span", {}, text, h("span", { class: "sub" }, `Optional. ${sub}${item && declined ? ". Not granted to the installed version" : ""}.`))));
@@ -115,9 +114,13 @@ export async function review(shown, { plan, permissions, publisher }, approved, 
     section("Requirements removed or replaced", item?.removed ?? []),
     section("Added or edited files to move to runtime/app/removed", item?.edited ?? []),
     plan.capabilities.length > 0 && h("h4", {}, "Permissions"),
-    h("ul", { class: "items" }, plan.capabilities.map((need, index) => choice(need.capability, need, `${permissions[index]} [${need.capability}]`, quoted(need.reason)))),
+    h("ul", { class: "items" }, plan.capabilities.map((need, index) => choice(
+      `capability:${need.capability}`, need, `${permissions[index]} [${need.capability}]`, quoted(need.reason),
+    ))),
     plan.plugins.length > 0 && h("h4", {}, "Plugin dependencies"),
-    h("ul", { class: "items" }, plan.plugins.map((plugin) => choice(plugin.id, plugin, `${plugin.id} ${plugin.needs}`, pluginDetails(plugin)))),
+    h("ul", { class: "items" }, plan.plugins.map((plugin) => choice(
+      `plugin:${plugin.id}`, plugin, `${plugin.id} ${plugin.needs}`, pluginDetails(plugin),
+    ))),
     offers.fields,
     section("Routes", plan.routes.map((route) => [`${route.methods.join(", ")} ${route.path}`, route.cross_origin && "Other websites may send requests here on a visitor’s behalf"])),
     section("Background tasks", plan.tasks.map((task) => [task.name, schedule(task.every)])),
@@ -141,7 +144,7 @@ export async function review(shown, { plan, permissions, publisher }, approved, 
       if (checked) {
         if (item && checked.plan.plan !== plan.plan) await discard(plan.plan);
         checked.plan.waits = plan.waits;
-        await review(shown, checked, approved, uploadData, choices);
+        await review(shown, checked, uploadData, choices);
       }
     } else if (replace) {
       await discard(plan.plan);
@@ -188,7 +191,7 @@ async function prepare(data, choices, previous) {
         await discard(previous);
         previous = null;
       }
-      if (prepared) await review(activity, prepared, null, data, choices);
+      if (prepared) await review(activity, prepared, data, choices);
       return;
     } catch (error) {
       const key = /unknown publisher/.test(error.message) ? await askForKey(error.message) : null;

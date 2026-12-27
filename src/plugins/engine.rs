@@ -39,7 +39,10 @@ use super::{
     store::{Record, Store, remove_dir},
 };
 use crate::{
-    config::{Config, package::SettingsFile},
+    config::{
+        Config,
+        package::{Effective, SettingsFile},
+    },
     logging::PluginLog,
     storage::{files, layout},
 };
@@ -220,6 +223,21 @@ impl Engine {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Take only the selected enabled activations. No registry lock is
+    /// held during process inspection, settings reads or service startup.
+    pub(super) fn enabled(&self, select: impl Fn(&Record, &Plugin) -> bool) -> Vec<Arc<Plugin>> {
+        self.entries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|entry| entry.record.enabled)
+            .filter_map(|entry| {
+                let plugin = entry.plugin.as_ref().ok()?;
+                select(&entry.record, plugin).then(|| Arc::clone(plugin))
+            })
+            .collect()
     }
 
     pub fn entry(&self, id: &PackageId) -> Option<Entry> {
@@ -448,17 +466,34 @@ impl Engine {
 
     /// Start everything that is enabled.
     pub fn start_enabled(self: &Arc<Self>) {
-        for entry in self.entries().values() {
-            if entry.record.enabled
-                && let Ok(plugin) = &entry.plugin
-            {
-                self.start(plugin);
+        for plugin in self.enabled(|_, _| true) {
+            self.start_one(&plugin);
+        }
+    }
+
+    /// An installation, enablement or settings edit can satisfy an indirect
+    /// dependency too. Retry services that never acquired a supervisor. A
+    /// running supervisor owns its restart budget, even when exhausted.
+    pub fn start(self: &Arc<Self>, plugin: &Arc<Plugin>) {
+        self.start_one(plugin);
+        if self.environment.run_services {
+            let waiting = self.enabled(|record, other| {
+                record.id != plugin.id
+                    && other.is_persistent()
+                    && other
+                        .package
+                        .manifest
+                        .plugins
+                        .iter()
+                        .any(|need| need.required)
+            });
+            for other in waiting {
+                self.start_service(&other);
             }
         }
     }
 
-    /// Accept calls, and run the service of a persistent plugin.
-    pub fn start(self: &Arc<Self>, plugin: &Arc<Plugin>) {
+    fn start_one(self: &Arc<Self>, plugin: &Arc<Plugin>) {
         self.scheduler.open(&plugin.id, plugin.capacity());
         if plugin.is_persistent() && self.environment.run_services {
             self.start_service(plugin);
@@ -467,6 +502,9 @@ impl Engine {
 
     /// Start the service of a persistent plugin unless it is running already.
     pub fn start_service(self: &Arc<Self>, plugin: &Arc<Plugin>) {
+        if lock(&plugin.service).is_some() {
+            return;
+        }
         let ready = self.check_ready(plugin);
         let mut service = lock(&plugin.service);
         if plugin.retiring.is_cancelled() {
@@ -476,25 +514,6 @@ impl Engine {
             Err(error) => log::warn!("Plugin {} was not started: {}", plugin.id, error.message),
             Ok(()) if service.is_none() => *service = Some(service::spawn(self, plugin)),
             Ok(()) => {}
-        }
-    }
-
-    /// Start persistent plugins that were waiting for `id`.
-    pub fn start_waiting(self: &Arc<Self>, id: &PackageId) {
-        for entry in self.entries().values() {
-            if entry.record.enabled
-                && let Ok(plugin) = &entry.plugin
-                && plugin.is_persistent()
-                && self.environment.run_services
-                && plugin
-                    .package
-                    .manifest
-                    .plugins
-                    .iter()
-                    .any(|need| need.id == *id)
-            {
-                self.start_service(plugin);
-            }
         }
     }
 
@@ -548,11 +567,12 @@ impl Engine {
         self: &Arc<Self>,
         plugin: &Arc<Plugin>,
         cancel: &CancellationToken,
+        values: &Effective,
     ) -> Result<Arc<Process>> {
         self.check_current(plugin)?;
         self.check_ready(plugin)?;
         let record = self.installed(&plugin.id)?.record;
-        let started = self.launch(plugin, cancel, Some(record)).await;
+        let started = self.launch(plugin, cancel, values, Some(record)).await;
         // A required on-demand dependency has no supervisor to report a
         // failed launch. Keep the application closed until a successful start.
         if !plugin.is_persistent() && !plugin.retiring.is_cancelled() {
@@ -570,16 +590,21 @@ impl Engine {
     /// Before the record is installed, the manager holds its change lock
     /// through this probe and any rollback. Use the same verified launch.
     pub(super) async fn probe(self: &Arc<Self>, plugin: &Arc<Plugin>) -> Result<Arc<Process>> {
-        self.launch(plugin, &plugin.retiring, None).await
+        self.launch(plugin, &plugin.retiring, &plugin.values(), None)
+            .await
     }
 
     async fn launch(
         self: &Arc<Self>,
         plugin: &Arc<Plugin>,
         cancel: &CancellationToken,
+        values: &Effective,
         expected: Option<Record>,
     ) -> Result<Arc<Process>> {
-        let guard = Arc::clone(&plugin.launches).read_owned().await;
+        let guard = tokio::select! {
+            guard = Arc::clone(&plugin.launches).read_owned() => guard,
+            () = cancel.cancelled() => return Err(cancelled()),
+        };
         let check = || {
             if cancel.is_cancelled() {
                 Err(cancelled())
@@ -615,7 +640,7 @@ impl Engine {
                 "the plugin state directory is missing",
             ));
         }
-        let mut hello = plugin.hello();
+        let mut hello = plugin.hello(values);
         let wanted = plugin.approved.host.contains(&HostCapability::SiteIngress);
         let endpoint = match &self.environment.ingress {
             Some(ingress) if wanted => {

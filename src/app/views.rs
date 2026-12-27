@@ -162,18 +162,18 @@ pub struct AppPlan {
 }
 
 impl AppPlan {
-    /// Optional parts that the operator refused for the installed version.
+    /// Qualified optional parts initially unchecked in this review.
     pub fn declined(&self) -> impl Iterator<Item = String> {
         let capabilities = self
             .capabilities
             .iter()
             .filter(|item| item.declined && !item.required)
-            .map(|item| item.capability.to_string());
+            .map(|item| format!("capability:{}", item.capability));
         let plugins = self
             .plugins
             .iter()
             .filter(|item| item.declined && !item.required)
-            .map(|item| item.id.to_string());
+            .map(|item| format!("plugin:{}", item.id));
         capabilities.chain(plugins)
     }
 
@@ -197,7 +197,7 @@ pub struct PlannedCapability {
     pub capability: AppCapability,
     pub required: bool,
     pub reason: String,
-    /// The operator declined it for the installed version.
+    /// Not granted in place, or declined on the version being replaced.
     pub declined: bool,
 }
 
@@ -217,7 +217,7 @@ pub struct PlannedPlugin {
     pub needs: String,
     pub required: bool,
     pub reason: String,
-    /// The operator declined it for the installed version.
+    /// Not granted in place, or declined on the version being replaced.
     pub declined: bool,
     pub installed: Option<Version>,
     pub enabled: bool,

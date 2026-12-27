@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use tokio::task::JoinHandle;
 
-type Job<R, T> = Arc<dyn Fn(R) -> T + Send + Sync>;
+type Launch<R, T> = Box<dyn Fn(R) -> JoinHandle<T> + Send + Sync>;
 
-/// Runs a blocking job without letting requests pile up behind it.
+/// Runs a background job without letting requests pile up behind it.
 ///
 /// Repeated requests replace the queued one, so whatever changed before the
 /// last request is always covered by a later run. The owner alone observes
 /// results through [`Self::next`]: dropping it discards an unfinished result.
 pub struct SingleFlight<R, T> {
-    job: Job<R, T>,
+    launch: Launch<R, T>,
     running: Option<JoinHandle<T>>,
     queued: Option<R>,
 }
@@ -23,8 +23,17 @@ pub struct JobLost;
 
 impl<R: Send + 'static, T: Send + 'static> SingleFlight<R, T> {
     pub fn new(job: impl Fn(R) -> T + Send + Sync + 'static) -> Self {
+        let job = Arc::new(job);
+        Self::with_launcher(move |request| {
+            let job = Arc::clone(&job);
+            tokio::task::spawn_blocking(move || job(request))
+        })
+    }
+
+    /// Track the task that does the work, whether blocking or asynchronous.
+    pub fn with_launcher(launch: impl Fn(R) -> JoinHandle<T> + Send + Sync + 'static) -> Self {
         Self {
-            job: Arc::new(job),
+            launch: Box::new(launch),
             running: None,
             queued: None,
         }
@@ -34,8 +43,7 @@ impl<R: Send + 'static, T: Send + 'static> SingleFlight<R, T> {
         if self.running.is_some() {
             self.queued = Some(request);
         } else {
-            let job = Arc::clone(&self.job);
-            self.running = Some(tokio::task::spawn_blocking(move || job(request)));
+            self.running = Some((self.launch)(request));
         }
     }
 

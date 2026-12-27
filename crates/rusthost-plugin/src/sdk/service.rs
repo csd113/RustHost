@@ -60,7 +60,7 @@ impl Service {
     /// # Errors
     /// Fails if `T` does not match the plugin's settings schema.
     pub fn settings<T: DeserializeOwned>(&self) -> Result<T, CallError> {
-        serde_json::from_value(Value::Object(self.session.settings()))
+        serde_json::from_value(Value::Object(self.session.values().settings.clone()))
             .map_err(|error| CallError::new(code::INTERNAL, error.to_string()))
     }
 
@@ -77,7 +77,7 @@ impl Service {
 
     #[must_use]
     pub fn worker_threads(&self) -> u64 {
-        self.session.limit("worker_threads").unwrap_or(1)
+        self.session.values().worker_threads()
     }
 
     #[must_use]

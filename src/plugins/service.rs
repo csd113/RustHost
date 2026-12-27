@@ -43,15 +43,19 @@ impl Supervisor {
         loop {
             self.plugin.set_state(PluginState::Starting, None);
             self.plugin.clear_status();
-            let started = self.engine.start_process(&self.plugin, &self.stop).await;
+            let values = self.plugin.begin_service();
+            let started = self
+                .engine
+                .start_process(&self.plugin, &self.stop, &values)
+                .await;
+            self.plugin.set_service(started.as_ref().ok().cloned());
             // The second one is for the operator only: a plugin may name addresses
             // in its own words, which do not belong in the log.
             let (reason, shown) = match started {
                 Ok(process) => {
                     self.plugin.set_state(PluginState::Running, None);
-                    self.plugin.current.send_replace(Some(Arc::clone(&process)));
                     self.watch(&process).await;
-                    self.plugin.current.send_replace(None);
+                    self.plugin.set_service(None);
                     if self.stop.is_cancelled() {
                         self.plugin.set_state(PluginState::Stopping, None);
                         process.stop(STOP_GRACE).await;

@@ -249,19 +249,29 @@ fn read_messages(
     Ok(ORPHAN_GRACE)
 }
 
-fn start_call(session: &Arc<Session>, handlers: &Arc<BTreeMap<String, Handler>>, call: HostCall) {
-    let id = call.id;
+fn start_call(
+    session: &Arc<Session>,
+    handlers: &Arc<BTreeMap<String, Handler>>,
+    mut request: HostCall,
+) {
+    let id = request.id;
+    let operation = std::mem::take(&mut request.operation);
+    let args = request.args.take();
     let (session, handlers) = (Arc::clone(session), Arc::clone(handlers));
-    // Registered before the next message is read, so a cancel always finds it.
+    // Register and snapshot before the reader can apply another settings
+    // message or cancellation, even if the worker thread starts later.
     let guard = session.begin_call(id);
+    let call = Call::new(Arc::clone(&session), request, guard.cancelled());
     std::thread::spawn(move || {
-        let outcome = match handlers.get(&call.operation) {
-            Some(handler) => run_handler(&session, handler, call, &guard),
-            None => Err(CallError::new(
-                code::UNKNOWN_OPERATION,
-                format!("{} is not known", call.operation),
-            )),
-        };
+        let outcome = handlers.get(&operation).map_or_else(
+            || {
+                Err(CallError::new(
+                    code::UNKNOWN_OPERATION,
+                    format!("{operation} is not known"),
+                ))
+            },
+            |handler| run_handler(handler, call, args),
+        );
         if session
             .send(&PluginMessage::Reply(Reply::new(id, outcome)))
             .is_err()
@@ -274,13 +284,10 @@ fn start_call(session: &Arc<Session>, handlers: &Arc<BTreeMap<String, Handler>>,
 }
 
 fn run_handler(
-    session: &Arc<Session>,
     handler: &Handler,
-    mut request: HostCall,
-    guard: &session::ActiveCall,
+    call: Call,
+    args: Value,
 ) -> std::result::Result<(Value, Vec<crate::protocol::FileRef>), CallError> {
-    let args = request.args.take();
-    let call = Call::new(Arc::clone(session), request, guard.cancelled());
     let work = std::panic::AssertUnwindSafe(|| handler(&call, args));
     let result = std::panic::catch_unwind(work).unwrap_or_else(|_panic| {
         Err(CallError::new(

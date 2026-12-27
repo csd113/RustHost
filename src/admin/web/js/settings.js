@@ -5,11 +5,14 @@ import { Activity, button, byId, changed, confirm, draw, h, notice, replace, run
 
 let lastId = 0;
 
+const valueOf = (input) => input.type === "checkbox" ? String(input.checked) : input.value;
+
 // `scope` says which actions to use: `{ load, change, secret, id }`.
 export class SettingsForm {
   constructor(target, scope) {
     this.scope = scope;
-    this.fields = [];
+    this.settled = new Map();
+    this.fields = new Map();
     this.line = h("div", { class: "activity" });
     this.body = h("div", {});
     this.after = h("div", { class: "activity" });
@@ -26,43 +29,54 @@ export class SettingsForm {
     if (!this.isLoaded) this.load();
   }
 
-  // What was typed and not saved stays, except in the `settled` fields.
-  load(settled = []) {
-    this.loading ??= this.fetch(settled).finally(() => { this.loading = null; });
+  // Compare with what was submitted, not just the previous saved value.
+  // Someone may have edited a field again while the request was in flight.
+  load() {
+    this.loading ??= this.fetch().finally(() => { this.loading = null; });
     return this.loading;
   }
 
-  async fetch(settled) {
-    const settings = this.isLoaded ? await this.again() : await this.activity.run("Loading settings", this.scope.load, this.scope.id);
-    if (settings !== undefined) {
-      const typed = this.changes().filter((field) => !settled.includes(field.key));
-      this.show(settings, settled);
-      for (const { key, value } of typed) this.fields.find((field) => field.key === key)?.write(value);
-      this.isLoaded = true;
-    } else if (!this.isLoaded) {
-      this.body.replaceChildren();
+  async fetch() {
+    const settled = this.settled;
+    let settings;
+    if (this.isLoaded) {
+      try {
+        settings = await run(this.scope.load, this.scope.id);
+        this.activity.clear();
+      } catch (error) {
+        if (error.code !== "signed-out") {
+          const prefix = settled.size ? "RustHost accepted the change but couldn’t refresh the settings. " : "";
+          this.activity.show("error", prefix + error.message, button("Retry", () => this.load()));
+        }
+        return false;
+      }
+    } else {
+      settings = await this.activity.run("Loading settings", this.scope.load, this.scope.id);
+      if (settings === undefined) return false;
     }
-  }
-
-  // Nobody waits for this, so nothing scrolls to it.
-  async again() {
-    try {
-      const settings = await run(this.scope.load, this.scope.id);
-      this.activity.clear();
-      return settings;
-    } catch (error) {
-      if (error.code !== "signed-out") this.activity.show("error", error.message);
-      return undefined;
+    const previous = this.fields;
+    const active = document.activeElement;
+    this.show(settings, settled);
+    for (const [key, { input, old }] of previous) {
+      const next = this.fields.get(key)?.input;
+      // In particular, never put a secret into a different kind of control.
+      if (!next || next.type !== input.type) continue;
+      const value = valueOf(input);
+      if (value !== (settled.get(key) ?? old)) {
+        if (next.type === "checkbox") next.checked = input.checked;
+        else next.value = value;
+      }
+      if (input === active && input.selectionStart != null) {
+        next.setSelectionRange(input.selectionStart, input.selectionEnd, input.selectionDirection);
+      }
     }
+    settled.clear();
+    this.isLoaded = true;
+    return true;
   }
 
-  // Fields whose value is not the saved one.
-  changes() {
-    return this.fields.map((field) => ({ ...field, value: field.read() })).filter((field) => field.value !== field.old);
-  }
-
-  show(settings, [settled, ...others] = []) {
-    this.fields = [];
+  show(settings, settled) {
+    this.fields = new Map();
     const own = settings.filter((setting) => !setting.key.startsWith("limits."));
     const limits = settings.filter((setting) => setting.key.startsWith("limits."));
     const isOpen = this.limits?.open;
@@ -77,8 +91,10 @@ export class SettingsForm {
         h("button", { type: "submit", class: "primary" }, "Save settings"),
         values.some((setting) => setting.changed) && button("Reset all settings", () => this.resetAll()))));
     // The button beside the field went with the change it made.
-    if (document.activeElement !== this.body || !settled || others.length) return;
-    [...this.body.querySelectorAll("[data-key]")].find((node) => node.dataset.key === settled)?.focus({ preventScroll: true });
+    if (document.activeElement === this.body && settled.size === 1) {
+      const [key] = settled.keys();
+      this.fields.get(key)?.input.focus({ preventScroll: true });
+    }
   }
 
   field(setting) {
@@ -95,12 +111,8 @@ export class SettingsForm {
     if (setting.secret) return this.secretField(setting, id, hints, describe, problem);
     describe["aria-describedby"] += ` ${id}-refused`;
     let input;
-    let read = () => input.value;
-    let write = (value) => { input.value = value; };
     if (setting.input === "switch") {
       input = h("input", { type: "checkbox", id, role: "switch", checked: setting.value === "true", ...describe });
-      read = () => String(input.checked);
-      write = (value) => { input.checked = value === "true"; };
     } else if (setting.input.choice) {
       const choices = setting.input.choice.includes(setting.value) ? setting.input.choice : [setting.value, ...setting.input.choice];
       input = h("select", { id, ...describe }, choices.map((choice) => h("option", { value: choice }, choice || "Choose")));
@@ -109,7 +121,7 @@ export class SettingsForm {
       input = h("input", { id, type: "text", inputmode: setting.input === "number" ? "decimal" : null, value: setting.value, spellcheck: "false", autocomplete: "off", ...describe });
     }
     const refused = h("div", { id: `${id}-refused`, role: "alert" });
-    this.fields.push({ key: setting.key, title: label(setting), input, refused, old: setting.input === "switch" ? String(setting.value === "true") : setting.value, read, write });
+    this.fields.set(setting.key, { title: label(setting), input, refused, old: valueOf(input) });
     const labelled = setting.input === "switch"
       ? h("label", { class: "switch", for: id }, input, label(setting))
       : [h("label", { for: id }, label(setting)), h("div", { class: "with-unit" }, input, setting.unit && h("span", { class: "quiet" }, setting.unit))];
@@ -120,12 +132,20 @@ export class SettingsForm {
 
   secretField(setting, id, hints, describe, problem) {
     const input = h("input", { id, type: "password", autocomplete: "new-password", placeholder: setting.changed ? "Enter a new value" : "Not set", ...describe });
+    this.fields.set(setting.key, { input, secret: true, old: "" });
     const save = (value) => this.activity.only(async () => {
       const saved = await this.activity.run("Saving", this.scope.secret, this.data({ name: setting.key, value }));
-      if (saved !== undefined) await this.saved(saved, [setting.key]);
+      if (saved === undefined) return;
+      if (input.value === value) input.value = "";
+      await this.saved(saved, new Map([[setting.key, ""]]));
     });
     const submit = button(setting.changed ? "Replace" : "Set", () => (input.value ? save(input.value) : input.focus()), null, label(setting));
     submit.dataset.key = `set ${setting.key}`;
+    input.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" || event.isComposing) return;
+      event.preventDefault();
+      submit.click();
+    });
     return h("div", { class: "field" },
       h("label", { for: id }, label(setting), " ", h("span", { class: "badge" }, setting.changed ? "Secret saved" : "Secret not set")),
       h("div", { class: "with-unit" }, input,
@@ -137,10 +157,27 @@ export class SettingsForm {
       problem);
   }
 
-  save() {
-    const changes = this.changes().map((field) => ({ set: { key: field.key, value: field.value } }));
-    if (!changes.length && !this.activity.isBusy) {
-      this.activity.show("good", "No changes to save.");
+  async save() {
+    if (this.activity.isBusy) return this.activity.reveal();
+    // After an accepted write a failed refresh leaves 'old' out of date.
+    // Read it again before deciding which edits still need to be sent.
+    if (this.settled.size && !(await this.load())) return;
+    const changes = [];
+    let hasSecret = false;
+    for (const [key, { input, old, secret }] of this.fields) {
+      if (secret) {
+        hasSecret ||= Boolean(input.value);
+        continue;
+      }
+      const value = valueOf(input);
+      if (value !== old) changes.push({ set: { key, value } });
+    }
+    if (!changes.length) {
+      if (hasSecret) {
+        this.activity.show("warning", "Use Set or Replace beside each secret to save it.");
+      } else {
+        this.activity.show("good", "No changes to save.");
+      }
       return;
     }
     this.change(changes);
@@ -152,7 +189,12 @@ export class SettingsForm {
 
   change(changes) {
     return this.activity.only(async () => {
-      const settled = changes.includes("reset-all") ? this.fields.map((field) => field.key) : changes.map((change) => (change.set ?? change.reset).key);
+      const keys = changes.includes("reset-all") ? this.fields.keys() : changes.map((change) => (change.set ?? change.reset).key);
+      const settled = new Map();
+      for (const key of keys) {
+        const { input, secret } = this.fields.get(key);
+        if (!secret) settled.set(key, valueOf(input));
+      }
       let saved;
       try {
         saved = await this.activity.run("Saving settings", this.scope.change, this.data({ changes, check_only: false }), ["settings-invalid"]);
@@ -165,12 +207,13 @@ export class SettingsForm {
 
   // The server begins with the name of the setting. Say it at its field.
   refuse(message) {
-    const field = this.fields.find(({ key }) => message.startsWith(`${key} `));
-    if (!field) {
+    const key = [...this.fields.keys()].find((name) => message.startsWith(`${name} `));
+    const field = this.fields.get(key);
+    if (!field || field.secret) {
       this.activity.show("error", message);
       return;
     }
-    const { key, title, input, refused } = field;
+    const { title, input, refused } = field;
     refused.replaceChildren(notice("error", `${title}${message.slice(key.length).replace(/^ '/, ": '")}`));
     input.setAttribute("aria-invalid", "true");
     input.addEventListener("input", () => {
@@ -185,15 +228,17 @@ export class SettingsForm {
   async saved(saved, settled) {
     // An answer from before this change is of no use.
     await this.loading;
-    await this.load(settled);
+    for (const [key, value] of settled) this.settled.set(key, value);
+    const refreshed = await this.load();
     this.after.replaceChildren();
     if (saved?.restart_needed && this.scope.restart) {
       this.after.replaceChildren(notice("warning", "Settings saved. Restart the plugin to apply all changes.", button("Restart now", async () => {
         this.after.replaceChildren();
         await this.scope.restart();
       })));
-    } else {
-      this.activity.show("good", "Saved.");
+    } else if (refreshed) {
+      const pending = [...this.fields.values()].some(({ input, old }) => valueOf(input) !== old);
+      this.activity.show("good", pending ? "Saved. You still have unsaved edits." : "Saved.");
     }
     changed();
   }
@@ -217,9 +262,11 @@ export function drawConfiguration(rows, account) {
     return [
       h("p", { class: "quiet" }, "Settings in effect at startup. Changes to ", code("settings.toml"), " take effect after a restart."),
       h("div", {}, h("table", {},
-        h("thead", {}, h("tr", {}, ["Setting", "Value", "Set by"].map((name) => h("th", { scope: "col" }, name)))),
-        h("tbody", {}, rows.map((row) => h("tr", {},
-          h("td", {}, h("code", {}, row.key)), h("td", {}, show(row)), h("td", {}, row.origin === "file" ? code("settings.toml") : origins[row.origin] ?? row.origin)))))),
+        // Keep the table roles when the narrow layout uses grid for each row.
+        h("thead", {}, h("tr", { role: "row" }, ["Setting", "Value", "Set by"].map((name) => h("th", { scope: "col", role: "columnheader" }, name)))),
+        h("tbody", {}, rows.map((row) => h("tr", { role: "row" },
+          h("td", { role: "cell" }, code(row.key)), h("td", { role: "cell" }, show(row)),
+          h("td", { role: "cell" }, row.origin === "file" ? code("settings.toml") : origins[row.origin] ?? row.origin)))))),
     ];
   });
 }

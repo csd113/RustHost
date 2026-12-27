@@ -110,7 +110,11 @@ Transfer the resulting `.rhp` to the disposable host as `text-test.rhp`. Review 
 - Download the result and the original. Use ASCII input for a byte comparison with `LC_ALL=C tr '[:lower:]' '[:upper:]'`. Run copies for two accounts, cancel one, then repeat with `limits.max_concurrent_jobs=1` to see queuing.
 - Under **Plugins** in administration, switch off the fixture after reading the impact. Notes and earlier downloads still work. Re-enable it to restore the calls. To decline both calls explicitly, run `app approve --without thing`.
 
-[`src/lib.rs`](src/lib.rs) checks sessions, limits sign-in attempts and stores each note with its file in one transaction. Every form includes a token. [`src/copies.rs`](src/copies.rs) checks the account through the note before showing a job, changing it or returning its file. Each attempt gets a separate row. The `store-copy` task records the outcome even when the browser leaves. The page and scheduled task can reconcile unfinished rows. Deletion queues the original and results for cleanup, including late outputs. The application keeps its history independently of RustHost's limited list of finished jobs.
+[`src/lib.rs`](src/lib.rs) checks sessions, limits sign-in attempts and stores each note with its file in one transaction. Every form includes a token. [`src/copies.rs`](src/copies.rs) checks the account through the note before showing a job, changing it or returning its file.
+
+Notes reserves a row for each attempt before it starts or retries a job. If the copy finishes before Notes records the job ID, registration saves the result. Otherwise the `store-copy` task records the outcome even when the browser leaves. The page and scheduled task can reconcile unfinished rows. The application keeps its history independently of RustHost's limited list of finished jobs.
+
+Deletion queues the original and results for cleanup, including late outputs. Cleanup waits while a job ID is still being registered. The hourly task clears abandoned reservations older than ten minutes in batches of 32.
 
 ## 4. Replace the package without replacing its data
 

@@ -31,7 +31,10 @@ use serde::{Deserialize, Serialize};
 use super::failure::{CONFLICT, Result, failed, invalid_package, refuse};
 use super::sources::SourceId;
 use crate::{
-    config::package::{Secrets, SettingsFile, parse_secrets, render_secrets},
+    config::package::{
+        MAX_FILE_BYTES, SECRETS_FILE as SECRETS, SETTINGS_FILE as SETTINGS, Secrets, SettingsFile,
+        SettingsText, parse_secrets,
+    },
     storage::{files, private_dir::restrict_to_owner},
 };
 
@@ -39,13 +42,9 @@ const PACKAGE: &str = "package";
 const PREVIOUS: &str = "package.previous";
 const OLDER: &str = "package.older";
 const RECORD: &str = "install.toml";
-const SETTINGS: &str = "settings.toml";
-const SECRETS: &str = "secrets.toml";
 const STATE: &str = "state";
 const STATE_BEFORE: &str = "state.before";
 const STATE_COPY: &str = "state.copy";
-/// Far above any real file of ours.
-const MAX_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SUMS_BYTES: u64 = 8 * 1024 * 1024;
 
 /// What the operator approved when installing the current version.
@@ -250,6 +249,9 @@ impl Store {
 
     pub fn save_record(&self, record: &Record) -> Result<()> {
         let text = toml::to_string(record).map_err(failed("install.toml could not be written"))?;
+        if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+            return Err(refuse(CONFLICT, "install.toml would be too large"));
+        }
         self.write(&record.id, RECORD, &text)
     }
 
@@ -268,8 +270,8 @@ impl Store {
             .transpose()
     }
 
-    pub fn save_settings(&self, package: &PluginPackage, settings: &SettingsFile) -> Result<()> {
-        self.write(&package.manifest.id, SETTINGS, &settings.render(package))
+    pub fn save_settings(&self, id: &PackageId, file: &SettingsText) -> Result<()> {
+        self.write(id, file.name, &file.text)
     }
 
     pub fn secrets(&self, id: &PackageId) -> Result<Secrets> {
@@ -284,10 +286,6 @@ impl Store {
                 })
             },
         )
-    }
-
-    pub fn save_secrets(&self, id: &PackageId, secrets: &Secrets) -> Result<()> {
-        self.write(id, SECRETS, &render_secrets(secrets))
     }
 
     /// Whether settings, secrets or state of an earlier installation exist.

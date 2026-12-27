@@ -177,6 +177,50 @@ fn progress() -> ProgressSink {
     })
 }
 
+impl Optional {
+    fn exclusions(self, plan: &AppPlan) -> Outcome<Vec<String>> {
+        let Self { mut without, with } = self;
+        // Plain in-place approval makes a fresh decision. An explicit
+        // --with, like an update, leaves the other declines in place.
+        if plan.package.is_none() && with.is_empty() {
+            return Ok(without);
+        }
+        for name in &with {
+            let selects = |kind: &str, part: &str| match name.split_once(':') {
+                Some((category, value)) => category == kind && value == part,
+                None => name == part,
+            };
+            let capability = plan
+                .capabilities
+                .iter()
+                .any(|item| !item.required && selects("capability", item.capability.label()));
+            let plugin = plan
+                .plugins
+                .iter()
+                .any(|item| !item.required && selects("plugin", item.id.as_str()));
+            if capability && plugin {
+                return Err(format!(
+                    "Choose --with capability:{name} or --with plugin:{name} separately"
+                ));
+            }
+            if !capability && !plugin {
+                return Err(format!(
+                    "{name} is not an optional part of this application"
+                ));
+            }
+        }
+        for name in plan.declined() {
+            let matches = |part: &String| {
+                part == &name || name.split_once(':').is_some_and(|(_, short)| part == short)
+            };
+            if !with.iter().chain(&without).any(matches) {
+                without.push(name);
+            }
+        }
+        Ok(without)
+    }
+}
+
 impl Session {
     async fn ask(&self, request: Request) -> Result<Response, CallError> {
         let cancel = CancellationToken::new();
@@ -386,15 +430,7 @@ impl Session {
                 waiting.to_owned()
             });
         }
-        let Optional { mut without, with } = optional;
-        // A new version does not get what the old one was refused.
-        if plan.package.is_some() {
-            for name in plan.declined() {
-                if !with.contains(&name) && !without.contains(&name) {
-                    without.push(name);
-                }
-            }
-        }
+        let without = optional.exclusions(&plan)?;
         if !without.is_empty() {
             note(&format!("Not approved: {}", without.join(", ")));
         }

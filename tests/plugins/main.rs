@@ -857,7 +857,8 @@ fn a_paused_download_is_complete_here_and_behind_a_plugin() -> TestResult {
 fn plain_text_tells_what_a_plugin_reports_and_when_to_restart_it() -> TestResult {
     let scratch = Scratch::new("")?;
     scratch.write("data/site/index.html", "a page\nPublisher:  somebody else")?;
-    let watcher = scratch.build(&Package::new("watcher", "0.1.0", &["watch"]).persistent())?;
+    let watcher = scratch
+        .build(&Package::new("watcher", "0.1.0", &["watch", "work", "bops"]).persistent())?;
     let quitter = scratch.build(&Package::new("quitter", "0.1.0", &["quit"]).persistent())?;
     let idle = scratch.build(&Package::new("idle", "0.1.0", &["bops"]))?;
     let _instance = Instance::start(&scratch)?;
@@ -889,16 +890,18 @@ fn plain_text_tells_what_a_plugin_reports_and_when_to_restart_it() -> TestResult
 
     // The values that a running plugin reads only when it starts.
     let set = |id: &str, value: &str| scratch.ok(&["plugin", "settings", id, "--set", value]);
-    let restart = "Restart the plugin to use the new value";
+    let restart = "Restart the plugin to apply all changes";
     let threads = |shown: &serde_json::Value| shown.text("/data/status/data/threads");
     let before = threads(&scratch.json(&show)?);
     assert_ne!(before, "3");
     for (id, value, needs_restart) in [
         ("watcher", "pace=2", true),
-        ("watcher", "greeting=good day", false),
-        ("watcher", "limits.worker_threads=3", true),
-        ("watcher", "limits.worker_threads=3", false),
+        ("watcher", "greeting=good day", true),
+        ("watcher", "pace=1", false),
         ("watcher", "limits.max_concurrent_jobs=2", false),
+        ("watcher", "limits.worker_threads=3", true),
+        ("watcher", "limits.worker_threads=3", true),
+        ("watcher", "limits.max_concurrent_jobs=1", true),
         ("idle", "limits.worker_threads=3", false),
     ] {
         let printed = set(id, value)?;
@@ -906,8 +909,10 @@ fn plain_text_tells_what_a_plugin_reports_and_when_to_restart_it() -> TestResult
     }
     for (id, needs_restart) in [("watcher", "true"), ("idle", "false")] {
         let settings = scratch.json(&["plugin", "settings", id])?;
-        let threads = settings.item("/data", "key", "limits.worker_threads");
-        assert_eq!(threads.text("/needs_restart"), needs_restart, "{id}");
+        for key in ["pace", "limits.worker_threads"] {
+            let setting = settings.item("/data", "key", key);
+            assert_eq!(setting.text("/needs_restart"), needs_restart, "{id} {key}");
+        }
     }
     let listed = scratch.ok(&["plugin", "settings", "watcher"])?;
     let threads_listed = listed
@@ -917,10 +922,16 @@ fn plain_text_tells_what_a_plugin_reports_and_when_to_restart_it() -> TestResult
         threads_listed.is_some_and(|text| text.contains("takes effect after a restart")),
         "{listed}"
     );
-    // Nothing restarts by itself.
+    // A status report can still show the startup value while new calls
+    // already see a different thread budget. Ask the worker itself.
+    let work = ["plugin", "call", "watcher.work", "--args", r#"{"count":1}"#];
+    let bops = scratch.json(&["plugin", "call", "watcher.bops"])?;
+    assert_eq!(bops.text("/data/result/greeting"), "good day");
     assert_eq!(threads(&scratch.json(&show)?), before);
+    assert_eq!(scratch.json(&work)?.text("/data/result/count"), before);
     scratch.ok(&["plugin", "restart", "watcher"])?;
     scratch.wait_for(&show, |shown| threads(shown) == "3")?;
+    assert_eq!(scratch.json(&work)?.text("/data/result/count"), "3");
 
     // The reason is shown, but the plugin's own words stay out of the log.
     let reason = "the plugin ended unexpectedly. Plugin report: the service gave up";

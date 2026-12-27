@@ -14,13 +14,14 @@ use std::{path::Path, time::Duration};
 
 const PLACEHOLDER: &str = "RustHost";
 
+fn page_manifest(id: &str, version: &str) -> String {
+    format!("format = 1\nid = \"{id}\"\nname = \"Pages\"\nversion = \"{version}\"\n")
+}
+
 /// Build a package of files only. Its page says which one it is.
 pub fn pages(scratch: &Scratch, id: &str, version: &str) -> TestResult<String> {
     let folder = format!("source-{id}-{version}");
-    scratch.write(
-        &format!("{folder}/app.toml"),
-        &format!("format = 1\nid = \"{id}\"\nname = \"Pages\"\nversion = \"{version}\"\n"),
-    )?;
+    scratch.write(&format!("{folder}/app.toml"), &page_manifest(id, version))?;
     scratch.write(
         &format!("{folder}/public/index.html"),
         &format!("page {id} {version}"),
@@ -158,6 +159,38 @@ fn only_an_empty_site_takes_a_package() -> TestResult {
         &install("install", &package),
         "an application is already installed",
     )?;
+    Ok(())
+}
+
+/// A development reload must move the baseline used to classify the next
+/// package, even across a restart. A package update exercises a different path.
+#[test]
+fn an_unpacked_reload_records_the_running_version() -> TestResult {
+    let scratch = empty_site()?;
+    let intermediate = pages(&scratch, "pages", "2.0.0")?;
+    scratch.write("data/site/public/index.html", "development")?;
+    let edit =
+        |version: &str| scratch.write("data/site/app.toml", &page_manifest("pages", version));
+    edit("1.0.0")?;
+    let mut instance = Instance::start(&scratch)?;
+    approve(&scratch)?;
+    edit("2.0.1")?;
+    Operator::new(&scratch)?.ask(Request::ReloadApp)?;
+    assert_eq!(state(&scratch)?.1, "2.0.1");
+    for record in [
+        "data/runtime/app/deployment.toml",
+        "data/app-data/pages/owner.toml",
+    ] {
+        assert!(scratch.read(record)?.contains("version = \"2.0.1\""));
+    }
+    instance.stop()?;
+    let _instance = Instance::start(&scratch)?;
+    assert_eq!(state(&scratch)?.1, "2.0.1");
+    scratch.refused(&install("update", &intermediate), "is older")?;
+    edit("2.0.0")?;
+    assert!(Operator::new(&scratch)?.ask(Request::ReloadApp).is_err());
+    assert_eq!(state(&scratch)?.0, "unavailable");
+    scratch.refused(&["app", "approve", "--yes"], "is older")?;
     Ok(())
 }
 

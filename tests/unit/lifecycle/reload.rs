@@ -8,8 +8,7 @@ use std::{
 
 use tokio::time::{sleep, timeout};
 
-use super::SiteReloads;
-use crate::AppError;
+use super::{Reload, SiteReloads};
 
 const INTERVAL: Duration = Duration::from_secs(30);
 
@@ -18,8 +17,11 @@ fn counted(interval_secs: u32) -> (SiteReloads, Arc<AtomicU32>) {
     let runs = Arc::new(AtomicU32::new(0));
     let count = Arc::clone(&runs);
     let reloads = SiteReloads::new(interval_secs, move || {
-        count.fetch_add(1, Ordering::SeqCst);
-        Err(AppError::ConfigLoad("synthetic".into()))
+        let count = Arc::clone(&count);
+        tokio::spawn(async move {
+            count.fetch_add(1, Ordering::SeqCst);
+            Reload::Application(Err("synthetic".to_owned()))
+        })
     });
     (reloads, runs)
 }
@@ -32,7 +34,10 @@ async fn a_zero_interval_never_scans_by_itself() {
     assert!(timeout(day, reloads.next()).await.is_err());
     assert_eq!(runs.load(Ordering::SeqCst), 0);
     reloads.request();
-    assert!(reloads.next().await.is_err());
+    assert!(matches!(
+        reloads.next().await,
+        Ok(Reload::Application(Err(_)))
+    ));
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
 
@@ -42,13 +47,19 @@ async fn a_zero_interval_never_scans_by_itself() {
 async fn missed_intervals_cause_one_scan() {
     let (mut reloads, runs) = counted(30);
     sleep(INTERVAL.saturating_mul(10)).await;
-    assert!(reloads.next().await.is_err());
+    assert!(matches!(
+        reloads.next().await,
+        Ok(Reload::Application(Err(_)))
+    ));
     let almost = INTERVAL.saturating_sub(Duration::from_secs(1));
     assert!(timeout(almost, reloads.next()).await.is_err());
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 
     reloads.request();
-    assert!(reloads.next().await.is_err());
+    assert!(matches!(
+        reloads.next().await,
+        Ok(Reload::Application(Err(_)))
+    ));
     assert!(timeout(almost, reloads.next()).await.is_err());
     assert_eq!(runs.load(Ordering::SeqCst), 2);
     assert!(timeout(INTERVAL, reloads.next()).await.is_ok());

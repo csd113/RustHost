@@ -36,12 +36,12 @@ use super::{
     site_folder::{self, Content},
     switch::DRAIN,
     views::{
-        AppPlan, AppSummary, AppView, MISSING_FOLDER, PlannedCapability, PlannedPlugin,
+        AppPlan, AppSummary, AppView, ChangeKind, MISSING_FOLDER, PlannedCapability, PlannedPlugin,
         PlannedRoute, PlannedTask, SetAside, SiteState,
     },
 };
 use crate::{
-    config::package::{Effective, SettingChange, SettingView, SettingsFile, is_secret},
+    config::package::{Effective, SettingChange, SettingView, SettingsFile, edit_secret},
     plugins::{
         endpoint::random_name,
         engine::{Engine, Entry},
@@ -192,7 +192,21 @@ impl Host {
         let root = self.site_root();
         let Some((app, package)) = before.and_then(|app| Some((app, app.package.as_ref()?))) else {
             self.check_unpacked_files()?;
-            return AppFolder::open(&root, &self.limits()).map_err(invalid_package);
+            let folder = AppFolder::open(&root, &self.limits()).map_err(invalid_package)?;
+            let manifest = &folder.manifest;
+            if let Some(app) = before
+                && manifest.id == app.id
+                && manifest.version.cmp_precedence(&app.version).is_lt()
+            {
+                return Err(refuse(
+                    CONFLICT,
+                    format!(
+                        "version {} is older than the approved version ({}). Use Downgrade with an application package",
+                        manifest.version, app.version
+                    ),
+                ));
+            }
+            return Ok(folder);
         };
         // An existing deployment pins its own digest and signer. Resuming
         // those bytes needs no new trust decision or working plugin store.
@@ -300,19 +314,22 @@ impl Host {
         // The code of a package can be approved again where it is.
         let publisher = before.as_ref().and_then(Approved::publisher);
         let owner = self.ownership(&folder.manifest.id, publisher)?;
-        let mut shown = self.describe(&folder, before.as_ref(), owner)?;
+        let mut shown = self.describe(&folder, before.as_ref(), owner, None)?;
         shown.plan.installed = before.and_then(|app| app.package);
         let plan = shown.plan.clone();
         *lock(&self.shown) = Some(shown);
         Ok(plan)
     }
 
-    /// Describe an application. `before` is the installed one that it replaces.
+    /// An in-place review starts with the actual grants, even after edits to
+    /// an unpacked manifest. A package change carries over prior refusals
+    /// only for items the previous version requested.
     pub(super) fn describe(
         &self,
         folder: &AppFolder,
         before: Option<&Approved>,
         owner: Option<Owner>,
+        change: Option<ChangeKind>,
     ) -> Result<Shown> {
         let manifest = &folder.manifest;
         let data = self.data(&manifest.id);
@@ -330,8 +347,8 @@ impl Host {
             let installed = self.engine.installed(&need.id);
             let planned = PlannedPlugin {
                 declined: before.is_some_and(|before| {
-                    before.declaration.plugins.contains_key(&need.id)
-                        && !before.plugins.contains_key(&need.id)
+                    !before.plugins.contains_key(&need.id)
+                        && (change.is_none() || before.declaration.plugins.contains_key(&need.id))
                 }),
                 ..self.planned_plugin(need, &installed)
             };
@@ -373,11 +390,12 @@ impl Host {
                     required: request.required,
                     reason: plain_text(&request.reason),
                     declined: before.is_some_and(|before| {
-                        before
-                            .declaration
-                            .capabilities
-                            .contains_key(&request.capability)
-                            && !before.capabilities.contains(&request.capability)
+                        !before.capabilities.contains(&request.capability)
+                            && (change.is_none()
+                                || before
+                                    .declaration
+                                    .capabilities
+                                    .contains_key(&request.capability))
                     }),
                 })
                 .collect(),
@@ -538,21 +556,25 @@ impl Host {
             ));
         }
         self.data(&manifest.id).recheck(shown.owner.as_ref())?;
+        // A plugin may have the same name as a capability. A qualified
+        // choice affects just one. A bare refusal covers both optional parts.
         let mut optional = BTreeSet::new();
+        let mut declined = |kind: &str, name: &str| {
+            let qualified = format!("{kind}:{name}");
+            let refused = without.contains(name) || without.contains(&qualified);
+            optional.insert(qualified);
+            optional.insert(name.to_owned());
+            refused
+        };
         let mut capabilities = BTreeSet::new();
         for request in &manifest.capabilities {
-            let name = request.capability.to_string();
-            if request.required || !without.contains(&name) {
+            if request.required || !declined("capability", request.capability.label()) {
                 capabilities.insert(request.capability);
-            }
-            if !request.required {
-                optional.insert(name);
             }
         }
         let mut plugins = BTreeMap::new();
         for need in &manifest.plugins {
-            let name = need.id.to_string();
-            if need.required || !without.contains(&name) {
+            if need.required || !declined("plugin", need.id.as_str()) {
                 let installed = self.engine.installed(&need.id);
                 let grant = installed
                     .as_ref()
@@ -578,9 +600,6 @@ impl Host {
                     // can add it.
                     Err(_) => {}
                 }
-            }
-            if !need.required {
-                optional.insert(name);
             }
         }
         if let Some(name) = without.difference(&optional).next() {
@@ -1038,7 +1057,8 @@ impl Host {
     /// The application whose settings can be changed: also before its approval,
     /// which may need some of them.
     fn configured(&self) -> Result<Configured> {
-        if let Some(waiting) = self.waiting_package()? {
+        if let Some((_, waiting)) = self.waiting_package()? {
+            waiting.data.recheck(waiting.owner.as_ref())?;
             return Ok(waiting);
         }
         let approved = self.deployment()?.app;
@@ -1107,26 +1127,14 @@ impl Host {
                 Err(_) if resets => SettingsFile::default(),
                 settings => settings?,
             };
-            for change in &changes {
-                settings
-                    .apply(folder, change)
-                    .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
-            }
-            // A value that is still missing may be set with the next change.
-            let problems: Vec<String> = settings
-                .problems(folder, &data.secrets()?)
-                .into_iter()
-                .filter(|problem| !problem.missing)
-                .map(|problem| format!("{} {}", problem.key, problem.message))
-                .collect();
-            if !problems.is_empty() {
-                return Err(refuse(SETTINGS_INVALID, problems.join("; ")));
-            }
+            let file = settings
+                .edit(folder, &changes, &data.secrets()?)
+                .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
             if check_only {
                 return Ok(());
             }
             host.claim_settings(&target)?;
-            data.save_settings(folder, &settings)
+            data.save_settings(&file)
         })
         .await?;
         if check_only {
@@ -1142,22 +1150,10 @@ impl Host {
         blocking(move || {
             let target = host.configured()?;
             let (folder, data) = (&target.folder, &target.data);
-            if !is_secret(folder, &name) {
-                return Err(refuse(
-                    SETTINGS_INVALID,
-                    format!("'{name}' is not a secret of this application"),
-                ));
-            }
-            let mut secrets = data.secrets()?;
-            match value {
-                Some(value) if value.is_empty() => {
-                    return Err(refuse(SETTINGS_INVALID, "a secret cannot be empty"));
-                }
-                Some(value) => drop(secrets.insert(name, value)),
-                None => drop(secrets.remove(&name)),
-            }
+            let file = edit_secret(folder, &mut data.secrets()?, &name, value)
+                .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
             host.claim_settings(&target)?;
-            data.save_secrets(&secrets)
+            data.save_settings(&file)
         })
         .await?;
         self.apply_values().await

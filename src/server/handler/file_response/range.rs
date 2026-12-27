@@ -3,11 +3,9 @@
 use hyper::{Method, Request, Response, StatusCode, header};
 
 use super::FileResponseContext;
-use super::compression::stream_body;
-use super::encoding::Encoding;
 use super::headers::security_headers;
 use super::replies::finalize_response;
-use super::{BoxBody, empty_body};
+use super::{BoxBody, empty_body, file_slice};
 
 // ─── Range request parsing ───────────────────────────────────────────────────
 
@@ -80,19 +78,16 @@ pub(super) fn parse_range<B>(
 }
 
 pub(super) async fn build_range_response(
-    mut file: tokio::fs::File,
+    file: tokio::fs::File,
     range: ByteRange,
     file_len: u64,
     ctx: &FileResponseContext<'_>,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
-    use tokio::io::AsyncSeekExt as _;
-
-    file.seek(std::io::SeekFrom::Start(range.start)).await?;
     let send_len = range.len();
     let body = if ctx.is_head {
         empty_body()
     } else {
-        stream_body(file, send_len, Encoding::Identity)
+        file_slice(file, range.start, send_len).await?
     };
 
     let mut builder = ctx

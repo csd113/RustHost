@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     App,
     files::{self, Stored},
-    forms::{Body, BodyReader, FormKind, parse_query},
+    forms::{Body, BodyReader, Form, FormKind, parse_query},
     jobs::cancelled,
     limits::AppLimit,
     runtime::{Call, Failure, GuestRequest, RequestBody},
@@ -153,7 +153,7 @@ impl App {
     async fn run_handler(
         self: Arc<Self>,
         request: Matched,
-        reader: BodyReader,
+        mut reader: BodyReader,
         cancel: CancellationToken,
     ) -> std::result::Result<Answer, Refusal> {
         let visitor = Visitor::new(
@@ -166,27 +166,24 @@ impl App {
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .and_then(FormKind::of);
-        let mut body = RequestBody {
-            reader,
-            kind,
-            form: None,
-        };
         let origin = if request.route.cross_origin {
             Origin::Trusted
         } else {
             check_origin(&request.method, &request.headers, &visitor)
         };
-        let is_allowed = match origin {
-            Origin::Trusted => true,
-            Origin::Foreign => false,
-            Origin::NeedsToken => self
-                .has_token(&visitor, &mut body, &cancel)
-                .await
-                .map_err(|error| self.refuse_body(&request.route, &body, &error))?,
+        let body = match origin {
+            Origin::Trusted => RequestBody::Stream { reader, kind },
+            Origin::Foreign => return Err(Refusal::Forbidden),
+            Origin::NeedsToken => {
+                let kind = kind.ok_or(Refusal::Forbidden)?;
+                let form = self
+                    .form_with_token(&visitor, &mut reader, &kind, &cancel)
+                    .await
+                    .map_err(|error| self.refuse_body(&request.route, &reader, &error))?
+                    .ok_or(Refusal::Forbidden)?;
+                RequestBody::Parsed(form)
+            }
         };
-        if !is_allowed {
-            return Err(Refusal::Forbidden);
-        }
         let name = request.route.name.clone();
         let call = Call::new(Some(Arc::clone(&self)), Some(visitor), cancel);
         let Ok(dynamic) = self.dynamic() else {
@@ -225,8 +222,8 @@ impl App {
         log::warn!("A request to the application failed; runtime/logs/app.log says why");
     }
 
-    fn refuse_body(&self, route: &Route, body: &RequestBody, error: &CallError) -> Refusal {
-        if body.reader.is_too_large {
+    fn refuse_body(&self, route: &Route, body: &BodyReader, error: &CallError) -> Refusal {
+        if body.is_too_large {
             return Refusal::TooLarge;
         }
         self.report(&route.name, &error.message);
@@ -238,27 +235,24 @@ impl App {
     }
 
     /// Read a form to find the token in it. The handler gets the same form.
-    async fn has_token(
+    async fn form_with_token(
         &self,
         visitor: &Visitor,
-        body: &mut RequestBody,
+        body: &mut BodyReader,
+        kind: &FormKind,
         cancel: &CancellationToken,
-    ) -> Result<bool> {
-        let Some(kind) = body.kind.take() else {
-            return Ok(false);
-        };
+    ) -> Result<Option<Form>> {
         let store = self.files().ok();
         let form = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(cancelled()),
-            form = body.reader.form(&kind, store) => form?,
+            form = body.form(kind, store) => form?,
         };
         let has_token = form
             .fields
             .iter()
             .any(|(name, value)| name == TOKEN_FIELD && visitor.is_form_token(value));
-        body.form = Some(form);
-        Ok(has_token)
+        Ok(has_token.then_some(form))
     }
 
     /// Run a task of the application.
@@ -412,7 +406,6 @@ fn to_guest(
             .map(|(name, value)| field(name, value))
             .collect(),
         query: parse_query(request.query.as_bytes())
-            .into_iter()
             .map(|(name, value)| field(name, value))
             .collect(),
         headers,

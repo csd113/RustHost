@@ -13,7 +13,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::{nested::NestedCall, session::Session};
-use crate::protocol::{CallError, Caller, FileRef, HostCall, PluginMessage, Progress, code};
+use crate::protocol::{
+    CallError, Caller, FileRef, HostCall, PluginMessage, Progress, Settings, code,
+};
 
 /// An input file of a job.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +30,7 @@ pub struct Input {
 pub struct Call {
     session: Arc<Session>,
     request: HostCall,
-    settings: serde_json::Map<String, Value>,
+    values: Arc<Settings>,
     deadline: Option<Instant>,
     cancelled: Arc<AtomicBool>,
     outputs: Mutex<Vec<FileRef>>,
@@ -41,7 +43,7 @@ impl Call {
         cancelled: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            settings: session.settings(),
+            values: session.values(),
             deadline: Instant::now().checked_add(Duration::from_millis(request.timeout_ms)),
             session,
             request,
@@ -61,7 +63,7 @@ impl Call {
     /// # Errors
     /// Fails if `T` does not match the plugin's settings schema.
     pub fn settings<T: DeserializeOwned>(&self) -> Result<T, CallError> {
-        serde_json::from_value(Value::Object(self.settings.clone()))
+        serde_json::from_value(Value::Object(self.values.settings.clone()))
             .map_err(|error| CallError::new(code::INTERNAL, error.to_string()))
     }
 
@@ -81,7 +83,7 @@ impl Call {
     /// Threads this call may use. The plugin has to obey.
     #[must_use]
     pub fn worker_threads(&self) -> u64 {
-        self.session.limit("worker_threads").unwrap_or(1)
+        self.values.worker_threads()
     }
 
     /// Report the current step, with a fraction only if it was measured.

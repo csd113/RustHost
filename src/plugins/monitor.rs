@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::Write as _,
-    sync::{Arc, Mutex, Weak},
+    sync::{Mutex, Weak},
     time::Duration,
 };
 
@@ -62,9 +62,15 @@ impl Monitor {
     }
 
     pub fn usage(&self, id: &PackageId, enabled: bool) -> Usage {
-        let samples = lock(&self.history).get(id).cloned().unwrap_or_default();
+        let history = lock(&self.history);
+        let Some(samples) = history.get(id).filter(|_| enabled) else {
+            return Usage {
+                enabled,
+                ..Usage::default()
+            };
+        };
         let covered = u64::try_from(samples.len()).unwrap_or(0);
-        Usage {
+        let usage = Usage {
             enabled,
             current: samples.back().copied().unwrap_or_default(),
             peak: Sample {
@@ -75,7 +81,9 @@ impl Monitor {
                 memory: samples.iter().filter_map(|sample| sample.memory).max(),
             },
             seconds: covered.saturating_mul(INTERVAL.as_secs()),
-        }
+        };
+        drop(history);
+        usage
     }
 }
 
@@ -93,8 +101,9 @@ pub async fn run(engine: Weak<Engine>) {
         let Some(current) = engine.upgrade() else {
             return;
         };
-        let watched = watched(&current);
+        let watched = current.enabled(|record, _| record.monitor);
         if watched.is_empty() {
+            known.clear();
             let wanted = current.monitor.wanted.notified();
             tokio::select! {
                 () = wanted => {}
@@ -104,52 +113,54 @@ pub async fn run(engine: Weak<Engine>) {
             continue;
         }
         let measured = spawn_blocking(move || {
-            system.refresh_processes_specifics(
-                ProcessesToUpdate::All,
-                true,
-                ProcessRefreshKind::nothing()
-                    .with_cpu()
-                    .with_memory()
-                    .without_tasks(),
-            );
-            let samples: Vec<(PackageId, Sample)> = watched
+            let roots: Vec<_> = watched.iter().map(|plugin| plugin.pids()).collect();
+            let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
+            let mut pids = HashSet::new();
+            if roots.iter().any(|root| !root.is_empty()) {
+                system.refresh_processes_specifics(
+                    ProcessesToUpdate::All,
+                    true,
+                    ProcessRefreshKind::nothing()
+                        .with_cpu()
+                        .with_memory()
+                        .without_tasks(),
+                );
+                // All watched plugins share one process snapshot and child index.
+                for (pid, process) in system.processes() {
+                    pids.insert(*pid);
+                    if let Some(parent) = process.parent() {
+                        children.entry(parent).or_default().push(*pid);
+                    }
+                }
+            }
+            let samples: Vec<_> = watched
                 .into_iter()
-                .map(|(id, roots)| (id, measure(&system, &roots, &known)))
+                .zip(roots)
+                .map(|(plugin, roots)| (plugin, measure(&system, &roots, &known, &children)))
                 .collect();
-            let known = system.processes().keys().copied().collect();
-            (system, known, samples)
+            (system, pids, samples)
         });
         let Ok((returned, pids, samples)) = measured.await else {
             log::error!("Resource monitoring stopped after an internal failure");
             return;
         };
         (system, known) = (returned, pids);
-        for (id, sample) in samples {
-            current.monitor.add(&id, sample);
+        for (plugin, sample) in samples {
+            current.monitor.add(&plugin.id, sample);
         }
         drop(current);
         sleep(INTERVAL).await;
     }
 }
 
-fn watched(engine: &Arc<Engine>) -> Vec<(PackageId, Vec<u32>)> {
-    engine
-        .entries()
-        .into_values()
-        .filter(|entry| entry.record.monitor && entry.record.enabled)
-        .filter_map(|entry| Some((entry.record.id, entry.plugin.ok()?.pids())))
-        .collect()
-}
-
 /// Add up the processes in `roots` and everything they started. CPU use needs
 /// two looks at a process, so one that is not `known` yet has none.
-fn measure(system: &System, roots: &[u32], known: &HashSet<Pid>) -> Sample {
-    let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
-    for (pid, process) in system.processes() {
-        if let Some(parent) = process.parent() {
-            children.entry(parent).or_default().push(*pid);
-        }
-    }
+fn measure(
+    system: &System,
+    roots: &[u32],
+    known: &HashSet<Pid>,
+    children: &HashMap<Pid, Vec<Pid>>,
+) -> Sample {
     let mut waiting: Vec<Pid> = roots.iter().copied().map(Pid::from_u32).collect();
     let mut seen = HashSet::new();
     let (mut cpu, mut memory) = (None, None);

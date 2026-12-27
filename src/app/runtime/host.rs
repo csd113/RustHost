@@ -123,13 +123,9 @@ impl Call {
     /// Whether the application has this file. The answer needs no `self`, which
     /// must not be borrowed while the guest waits.
     fn check_stored(&self, id: String) -> impl Future<Output = Result<()>> + Send + use<> {
-        let is_upload = self.uploads.contains_key(&id);
         let app = self.app().cloned();
         let cancel = self.cancel.clone();
         async move {
-            if is_upload {
-                return Ok(());
-            }
             let app = app?;
             app.files()?
                 .stored(app.database()?, &cancel, &id)
@@ -321,12 +317,13 @@ impl database::HostTransaction for Call {
     async fn keep_file(&mut self, this: Resource<OpenTransaction>, file: String) -> Answer<()> {
         self.wait(async |call| {
             call.files()?;
+            let transaction = call.open(&this)?;
             let Some(upload) = call.upload(&file) else {
                 return call.check_stored(file).await;
             };
             upload.flush().await?;
             let recorded = Arc::clone(&upload);
-            call.open(&this)?
+            transaction
                 .run(&call.cancel, move |link| recorded.record(link))
                 .await?;
             call.table
@@ -377,13 +374,11 @@ impl Call {
         work: impl AsyncFnOnce(&mut Self, &mut RequestBody) -> Result<T>,
     ) -> Result<T> {
         let unknown = "The body is not known";
-        let empty = RequestBody::spent();
         let slot = self.table.get_mut(this).map_err(failed(unknown))?;
-        let mut body = std::mem::replace(slot, empty);
+        let mut body = std::mem::replace(slot, RequestBody::Spent);
         self.clock.pause();
         let result = work(self, &mut body).await;
         self.clock.resume();
-        self.body_too_large |= body.reader.is_too_large;
         *self.table.get_mut(this).map_err(failed(unknown))? = body;
         result
     }
@@ -418,20 +413,23 @@ impl Call {
 impl http::HostBody for Call {
     async fn read(&mut self, this: Resource<RequestBody>, max: u32) -> Answer<Vec<u8>> {
         self.wait(async |call| {
-            let max = usize::try_from(max).unwrap_or(MAX_READ).clamp(1, MAX_READ);
+            let max = usize::try_from(max).unwrap_or(MAX_READ).min(MAX_READ);
             call.with_body(&this, async |call, body| {
-                if body.form.is_some() {
-                    return Err(refuse(
-                        CONFLICT,
-                        "this body was read as a form already; use form",
-                    ));
+                let RequestBody::Stream { reader, kind } = body else {
+                    return Err(refuse(CONFLICT, "this body was already read as a form"));
+                };
+                if max == 0 {
+                    return Ok(Vec::new());
                 }
                 call.check_writer()?;
-                tokio::select! {
+                *kind = None;
+                let result = tokio::select! {
                     biased;
                     () = call.cancel.cancelled() => Err(cancelled()),
-                    data = body.reader.read(max) => data,
-                }
+                    data = reader.read(max) => data,
+                };
+                call.body_too_large |= reader.is_too_large;
+                result
             })
             .await
         })
@@ -444,22 +442,31 @@ impl http::HostBody for Call {
             let store = call.files().ok();
             let form = call
                 .with_body(&this, async |call, body| {
-                    if let Some(form) = body.form.take() {
+                    if let RequestBody::Parsed(form) = body {
+                        let form = std::mem::take(form);
+                        *body = RequestBody::Spent;
                         return Ok(form);
                     }
-                    // The visitor decides how long this takes.
-                    call.check_writer()?;
-                    let kind = body.kind.take().ok_or_else(|| {
-                        refuse(
+                    let RequestBody::Stream {
+                        reader,
+                        kind: Some(kind),
+                    } = body
+                    else {
+                        return Err(refuse(
                             code::INVALID_ARGUMENTS,
                             "the request has no form, or it was read before",
-                        )
-                    })?;
-                    tokio::select! {
+                        ));
+                    };
+                    // The visitor decides how long this takes.
+                    call.check_writer()?;
+                    let result = tokio::select! {
                         biased;
                         () = call.cancel.cancelled() => Err(cancelled()),
-                        form = body.reader.form(&kind, store.as_ref()) => form,
-                    }
+                        form = reader.form(kind, store.as_ref()) => form,
+                    };
+                    call.body_too_large |= reader.is_too_large;
+                    *body = RequestBody::Spent;
+                    result
                 })
                 .await?;
             Ok(call.give_form(form))

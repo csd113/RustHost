@@ -462,7 +462,7 @@ async fn handle_app(
         Request::App => blocking(move || Ok(host.view())).await.map(Response::App),
         request => {
             answer(
-                manager.plugins.as_ref().map_err(Clone::clone)?,
+                Arc::clone(manager.plugins.as_ref().map_err(Clone::clone)?),
                 request,
                 progress,
                 cancel,
@@ -483,7 +483,7 @@ async fn call(
 }
 
 async fn answer(
-    manager: &Arc<Manager>,
+    manager: Arc<Manager>,
     request: Request,
     progress: ProgressSink,
     cancel: CancellationToken,
@@ -491,19 +491,13 @@ async fn answer(
     let done = |()| Response::Done;
     let saved = |restart_needed| Response::Saved { restart_needed };
     match request {
-        Request::Plugins => {
-            let manager = Arc::clone(manager);
-            blocking(move || manager.overview())
-                .await
-                .map(Response::Overview)
-        }
-        Request::Plugin(id) => {
-            let manager = Arc::clone(manager);
-            blocking(move || manager.details(&id))
-                .await
-                .map(|details| Response::Plugin(Box::new(details)))
-        }
-        Request::Available => Ok(Response::Available(manager.available())),
+        Request::Plugins => blocking(move || manager.overview())
+            .await
+            .map(Response::Overview),
+        Request::Plugin(id) => blocking(move || manager.details(&id))
+            .await
+            .map(|details| Response::Plugin(Box::new(details))),
+        Request::Available => blocking(move || Ok(Response::Available(manager.available()))).await,
         Request::Prepare(request) => manager
             .prepare(request, progress, &cancel)
             .await
@@ -522,10 +516,11 @@ async fn answer(
         Request::Remove { id, confirmed } => manager.remove(&id, confirmed).await.map(done),
         Request::DeleteData(id) => manager.delete_data(&id).await.map(done),
         Request::Dependents(id) => {
-            let manager = Arc::clone(manager);
             blocking(move || Ok(Response::Dependents(manager.dependents(&id)))).await
         }
-        Request::Settings(id) => manager.settings(&id).map(Response::Settings),
+        Request::Settings(id) => blocking(move || manager.settings(&id))
+            .await
+            .map(Response::Settings),
         Request::ChangeSettings {
             id,
             changes,
@@ -537,14 +532,14 @@ async fn answer(
         Request::SetSecret { id, name, value } => {
             manager.set_secret(&id, &name, value).await.map(saved)
         }
-        Request::Call(request) => call(manager, request, progress, cancel).await,
+        Request::Call(request) => call(&manager, request, progress, cancel).await,
         Request::Jobs => Ok(Response::Jobs(manager.engine.jobs.views())),
         Request::CancelJob(id) => manager.engine.jobs.cancel(id).map(done),
         Request::RetryJob(id) => {
             let request = manager.engine.jobs.request(id)?;
-            call(manager, request, progress, cancel).await
+            call(&manager, request, progress, cancel).await
         }
-        Request::Sources => Ok(Response::Sources(manager.source_views())),
+        Request::Sources => blocking(move || Ok(Response::Sources(manager.source_views()))).await,
         Request::AddSource {
             name,
             location,
@@ -564,10 +559,7 @@ async fn answer(
         Request::Usage(id) => manager.usage(&id).map(Response::Usage),
         Request::Report(id) => manager.report(&id).map(Response::Report),
         // Asked every second, and it reads files.
-        Request::Tor => {
-            let manager = Arc::clone(manager);
-            blocking(move || manager.tor()).await.map(Response::Tor)
-        }
+        Request::Tor => blocking(move || manager.tor()).await.map(Response::Tor),
         // Answered before.
         _ => Err(refuse(code::UNAVAILABLE, "this action is not available")),
     }

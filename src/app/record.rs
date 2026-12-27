@@ -166,8 +166,8 @@ impl Approved {
             })
     }
 
-    /// A developer may drop permissions without another prompt. Retire them
-    /// with this activation so even restoring the old file needs approval.
+    /// Record the version accepted for activation. Retire
+    /// dropped permissions so even restoring the old file needs approval.
     pub(super) fn restrict_to(&mut self, manifest: &AppManifest) -> Result<()> {
         let wanted = Declaration::of(manifest);
         if !self.valid_grants() || !self.declaration.covers(&wanted) {
@@ -187,6 +187,7 @@ impl Approved {
             }
         });
         self.declaration = wanted;
+        self.version.clone_from(&manifest.version);
         Ok(())
     }
 
@@ -384,12 +385,11 @@ impl Journal {
             })
     }
 
-    fn digest(&self) -> Result<String> {
+    fn encode(&self) -> Result<String> {
         if !self.valid() {
             return Err(invalid_journal());
         }
-        let text = toml::to_string(self).map_err(failed("The application journal is invalid"))?;
-        Ok(sha256(text.as_bytes()))
+        encode_record(JOURNAL, self)
     }
 
     /// Whether the change had reached its commit point. Only
@@ -419,6 +419,17 @@ pub(super) struct Deletion {
 
 pub struct Records {
     folder: PathBuf,
+}
+
+fn encode_record(name: &str, record: &impl Serialize) -> Result<String> {
+    let text = toml::to_string(record).map_err(failed("The record could not be written"))?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_BYTES {
+        return Err(refuse(
+            code::UNAVAILABLE,
+            format!("runtime/app/{name} would be too large"),
+        ));
+    }
+    Ok(text)
 }
 
 impl Records {
@@ -462,8 +473,11 @@ impl Records {
     }
 
     fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        self.write_text(name, &encode_record(name, value)?)
+    }
+
+    fn write_text(&self, name: &str, text: &str) -> Result<()> {
         self.check_parents()?;
-        let text = toml::to_string(value).map_err(failed("The record could not be written"))?;
         let write = || {
             files::create_dir_all(&self.folder)?;
             restrict_to_owner(&self.folder)?;
@@ -548,7 +562,7 @@ impl Records {
         let Some(journal) = self.read::<Journal>(JOURNAL)? else {
             return Ok(None);
         };
-        let expected = journal.digest()?;
+        let expected = sha256(journal.encode()?.as_bytes());
         let folder = self.folder.join("rollback");
         files::check_dir(&folder).map_err(failed("Unsafe journal rollback directory"))?;
         let receipt = files::read_bounded(&folder.join(RECEIPT), 64)
@@ -562,11 +576,12 @@ impl Records {
     pub fn save_journal(&self, journal: &Journal) -> Result<()> {
         // A partial restore must not pair a journal with unrelated rollback
         // files. This is a consistency check, not authentication of a backup.
-        let digest = journal.digest()?;
+        let text = journal.encode()?;
+        let digest = sha256(text.as_bytes());
         let receipt = self.folder.join("rollback").join(RECEIPT);
         files::publish_new(&receipt, digest.as_bytes())
             .map_err(failed("The journal receipt could not be written"))?;
-        self.write(JOURNAL, journal)
+        self.write_text(JOURNAL, &text)
     }
 
     pub(super) fn deletion(&self) -> Result<Option<Deletion>> {

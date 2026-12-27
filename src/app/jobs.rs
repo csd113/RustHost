@@ -119,14 +119,11 @@ fn to_json(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(failed("A job could not be recorded"))
 }
 
-/// A stored row.
+/// Only the request and state are needed for recovery or retry.
 struct Row {
     id: String,
     request: JobRequest,
     state: JobState,
-    result: Option<String>,
-    outputs: String,
-    error: Option<String>,
 }
 
 fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Row, String)> {
@@ -144,9 +141,6 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Row, String)> {
         id: row.get("id")?,
         request,
         state: parse_state(&row.get::<_, String>("state")?),
-        result: row.get("result")?,
-        outputs: row.get("outputs")?,
-        error: row.get("error")?,
     };
     Ok((row, inputs))
 }
@@ -164,6 +158,37 @@ fn load(link: &Link, id: &str) -> Result<Row> {
         .map_err(|error| link.explain(&error))?
         .ok_or_else(|| no_job(id))
         .and_then(with_inputs)
+}
+
+/// Polling a job does not need its arguments or input file list.
+fn read_status(link: &Link, id: &str) -> Result<Status> {
+    let sql = "SELECT state, CASE WHEN is_task THEN NULL ELSE result END, outputs, error \
+               FROM _rusthost_jobs WHERE id = ?1";
+    let (state, result, outputs, error) = link
+        .connection
+        .query_row(sql, [id], |row| {
+            Ok((
+                parse_state(&row.get::<_, String>(0)?),
+                row.get(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .optional()
+        .map_err(|error| link.explain(&error))?
+        .ok_or_else(|| no_job(id))?;
+    let damaged = "The record of a job is damaged";
+    Ok(Status {
+        state,
+        progress: None,
+        result,
+        outputs: serde_json::from_str(&outputs).map_err(failed(damaged))?,
+        error: error
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(failed(damaged))?,
+    })
 }
 
 fn insert(link: &Link, id: &str, request: &JobRequest) -> Result<()> {
@@ -188,11 +213,44 @@ fn insert(link: &Link, id: &str, request: &JobRequest) -> Result<()> {
         .map_err(|error| link.explain(&error))
 }
 
-/// Remember at least that a job is over, if the rest could not be stored. An
-/// open one would block its schedule and look busy for ever.
-fn record_failure(link: &mut Link, id: &str, problem: CallError) -> Result<()> {
-    log::error!("The end of a job was not recorded: {}", problem.message);
-    link.with_spare(|link| link.in_transaction(|link| record_end(link, id, None, &Err(problem))))
+/// Publish a result and its follow-up together. A result or its file rows
+/// may not fit even with the pages reserved for the host. A compact failure
+/// can still fit. Dispatch only the task that was actually committed.
+fn complete(
+    link: &mut Link,
+    id: &str,
+    next: Option<(String, JobRequest)>,
+    files: &[Arc<NewFile>],
+    outcome: &Result<(Option<String>, String)>,
+) -> Result<Option<(String, JobRequest)>> {
+    link.with_spare(|link| {
+        let recorded = link.in_transaction(|link| {
+            files.iter().try_for_each(|file| file.record(link))?;
+            record_end(link, id, next.as_ref(), outcome)
+        });
+        if let Err(problem) = recorded {
+            log::error!(
+                "The result of a job could not be saved: {}",
+                problem.message
+            );
+            let failure = Err(problem);
+            let retry = link.in_transaction(|link| record_end(link, id, next.as_ref(), &failure));
+            if let Err(error) = retry {
+                if next.is_none() {
+                    return Err(error);
+                }
+                // A job left open would block its schedule indefinitely.
+                log::error!("The follow-up task could not be saved: {}", error.message);
+                link.in_transaction(|link| record_end(link, id, None, &failure))?;
+                return Ok(None);
+            }
+        } else {
+            for file in files {
+                file.committed();
+            }
+        }
+        Ok(next)
+    })
 }
 
 /// Record how a job ended, and the task that follows it.
@@ -295,12 +353,8 @@ pub fn recover(link: &mut Link) -> Result<Vec<(String, JobRequest)>> {
             code::HOST_RESTARTED,
             "RustHost stopped while this was running",
         );
-        let recorded = link.with_spare(|link| {
-            link.in_transaction(|link| record_end(link, &row.id, next.as_ref(), &Err(interrupted)))
-        });
-        if let Err(error) = recorded {
-            record_failure(link, &row.id, error)?;
-        }
+        // The list of queued jobs below includes any committed follow-up.
+        complete(link, &row.id, next, &[], &Err(interrupted))?;
     }
     let waiting = list(link, JobState::Queued.label())?;
     Ok(waiting
@@ -556,19 +610,7 @@ impl App {
         let always = CancellationToken::new();
         self.database()?
             .write(&always, move |link| {
-                let recorded = link.with_spare(|link| {
-                    link.in_transaction(|link| {
-                        files.iter().try_for_each(|file| file.record(link))?;
-                        record_end(link, &id, follow.as_ref(), &outcome)
-                    })
-                });
-                if let Err(error) = recorded {
-                    return record_failure(link, &id, error).map(|()| None);
-                }
-                for file in &files {
-                    file.committed();
-                }
-                Ok(follow)
+                complete(link, &id, follow, &files, &outcome)
             })
             .await
     }
@@ -606,27 +648,16 @@ impl App {
 
     pub async fn job_status(&self, id: &str, cancel: &CancellationToken) -> Result<Status> {
         let wanted = id.to_owned();
-        let row = self
+        let mut status = self
             .database()?
-            .read(cancel, move |link| load(link, &wanted))
+            .read(cancel, move |link| read_status(link, &wanted))
             .await?;
-        let damaged = "The record of a job is damaged";
-        let progress = lock(&self.jobs.0)
-            .get(id)
-            .and_then(|live| live.progress.clone())
-            .filter(|_| row.state == JobState::Running);
-        Ok(Status {
-            state: row.state,
-            progress,
-            result: row.result.filter(|_| !row.request.is_task),
-            outputs: serde_json::from_str(&row.outputs).map_err(failed(damaged))?,
-            error: row
-                .error
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(failed(damaged))?,
-        })
+        if status.state == JobState::Running {
+            status.progress = lock(&self.jobs.0)
+                .get(id)
+                .and_then(|live| live.progress.clone());
+        }
+        Ok(status)
     }
 
     /// Ask a job to stop. One that has ended already stays as it is.

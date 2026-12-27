@@ -23,6 +23,40 @@ async fn add_mark(database: &Database, cancel: &CancellationToken) -> Result<u64
         .await
 }
 
+/// A failed terminal write rolls its follow-up back too. Force just that
+/// write to fail and verify that the fallback saves exactly one task with
+/// the failure. Ordinary restart tests only see successful writes.
+#[test]
+fn a_failed_job_record_keeps_its_follow_up() -> TestResult {
+    let site = TestSite::new()?;
+    let mut link = open_writer(site.data_dir(), 1024 * 1024).map_err(|error| error.message)?;
+    link.connection.execute_batch(
+        "INSERT INTO _rusthost_jobs (id, name, is_task, scheduled, args, inputs, next, state, outputs, created)
+         VALUES ('copy', 'thing.copy', 0, 0, '{}', '[]', 'done', 'running', '[]', unixepoch());
+         CREATE TEMP TRIGGER refuse_first BEFORE UPDATE ON _rusthost_jobs
+         WHEN NEW.error LIKE '%host-restarted%' BEGIN SELECT RAISE(ABORT, 'no room for result'); END;",
+    )?;
+    let recover = |link: &mut super::Link| crate::app::jobs::recover(link).map_err(|e| e.message);
+    let tasks = recover(&mut link)?;
+    let [(id, task)] = tasks.as_slice() else {
+        return Err("expected exactly one follow-up".into());
+    };
+    assert!(task.is_task);
+    assert_eq!(task.name, "done");
+    assert_eq!(task.args, r#"{"job":"copy"}"#);
+    let state: String = link.connection.query_row(
+        "SELECT state FROM _rusthost_jobs WHERE id = 'copy' AND finished IS NOT NULL",
+        (),
+        |row| row.get(0),
+    )?;
+    assert_eq!(state, "failed");
+    drop(link);
+    let mut link = open_writer(site.data_dir(), 1024 * 1024).map_err(|error| error.message)?;
+    let again = recover(&mut link)?;
+    assert!(matches!(again.as_slice(), [(same, _)] if same == id));
+    Ok(())
+}
+
 /// Cancels a write and a transaction while they wait for the writer lock.
 /// Detects one that keeps waiting, one that writes later, and a cancellation
 /// that reaches the next write. The separate check before `COMMIT`, after the

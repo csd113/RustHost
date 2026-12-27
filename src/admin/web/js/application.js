@@ -26,16 +26,13 @@ const MEANING = {
   unavailable: "Visitors see a 503 error. Fix the problem below, then reload the application or restart RustHost.",
 };
 
-// The application that was approved last, as the newest status has it.
-let approved = null;
-
 const preview = (isStatic) => activity.only(() => check(isStatic));
 
 async function check(isStatic) {
   if (isStatic && !(await confirm("Take the site offline for review?", "RustHost stops serving the site folder, including private files. Visitors see a 503 error until you approve the application or return to static hosting.", "Take offline and review"))) return;
   const checked = await activity.run("Checking the application", "preview-app");
   changed();
-  if (checked) await packages.review(activity, checked, approved);
+  if (checked) await packages.review(activity, checked);
 }
 
 const reload = () => activity.only(async () => {
@@ -102,9 +99,9 @@ export function renew() {
 function drawSettings(view) {
   const app = view?.app ?? (["awaiting-approval", "requested"].includes(view?.state) ? { id: view.state } : null);
   draw(byId("application-settings"), app ? [app.id, app.version] : null, () => {
+    form = null;
     if (!app) return null;
     const target = h("div", {});
-    form = null;
     return h("details", {
       class: "panel",
       ontoggle: (event) => {
@@ -124,18 +121,20 @@ const remembered = () => {
 };
 let isSkipped = remembered();
 
-function skip(value) {
-  isSkipped = value;
+function skip(reading) {
+  isSkipped = true;
   torActivity.clear();
-  try { localStorage.setItem(SKIPPED, value ? "yes" : "no"); } catch { /* It is only forgotten. */ }
-  changed();
+  try { localStorage.setItem(SKIPPED, "yes"); } catch { /* It is only forgotten. */ }
+  // This is a local preference. No server state or plugin catalogue changed.
+  drawTor(reading);
+  byId("tor-body").querySelector("button")?.focus();
 }
 
 function drawTor(reading) {
   draw(byId("tor-body"), [reading?.value, age(reading), isSkipped], () => {
     const view = reading?.value;
     if (!view) return h("p", { class: "quiet" }, reading?.problem ?? "Waiting for status…");
-    if (view.state === "not-installed") return offer();
+    if (view.state === "not-installed") return offer(reading);
     const [kind, label] = TOR_STATES[view.state] ?? ["", view.state];
     const act = (title, type, data) => () => torActivity.only(async () => {
       await torActivity.run(title, type, data);
@@ -178,7 +177,7 @@ async function switchTorOff(id) {
   }
 }
 
-function offer() {
+function offer(reading) {
   const start = button(isSkipped ? "Install Arti plugin" : "Download and review", () => install(torActivity, "prepare-tor"), isSkipped ? null : "primary");
   if (isSkipped) {
     return h("div", { class: "inner" }, h("p", {}, "Arti isn’t installed. You can keep hosting your site without Tor."), buttons(start));
@@ -186,11 +185,10 @@ function offer() {
   return h("div", { class: "inner" },
     h("p", {}, h("strong", {}, "Install Arti plugin to enable Tor hosting (recommended)")),
     h("p", { class: "quiet" }, "Arti can give your site a .onion address without a public server or domain. It updates separately. Choose “Download and review” to check the official source for the latest compatible stable version. You approve installation. Skip makes no network request. For an offline file or another source, use Plugins."),
-    h("div", { class: "buttons" }, start, button("Skip", () => skip(true))));
+    h("div", { class: "buttons" }, start, button("Skip", () => skip(reading))));
 }
 
 export function update(status) {
-  if (status.app?.value) approved = status.app.value.app;
   drawApplication(status.app);
   packages.update(status);
   if (status.app?.value) drawSettings(status.app.value);

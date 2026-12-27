@@ -33,7 +33,9 @@ use super::{
 };
 use crate::{
     app::activate::Host,
-    config::package::{SettingChange, SettingView, SettingsFile, is_secret},
+    config::package::{
+        Effective, SettingChange, SettingView, SettingsFile, SettingsText, edit_secret,
+    },
 };
 
 pub struct Manager {
@@ -195,7 +197,6 @@ impl Manager {
         self.engine.store.save_record(&entry.record)?;
         self.engine.set_entry(entry);
         self.engine.start(&plugin);
-        self.engine.start_waiting(id);
         Ok(())
     }
 
@@ -282,7 +283,7 @@ impl Manager {
     }
 
     /// Apply changes to the settings, all or none. With `check_only`, nothing
-    /// is saved. Returns whether a restart is needed for some of them.
+    /// is saved. Returns whether any saved value still needs a restart.
     pub async fn change_settings(
         &self,
         id: &PackageId,
@@ -293,33 +294,19 @@ impl Manager {
         let (entry, plugin) = self.plugin(id)?;
         // A damaged file can still be reset as a whole.
         let resets = matches!(changes.first(), Some(SettingChange::ResetAll));
-        let old = match self.engine.settings(&plugin) {
+        let mut settings = match self.engine.settings(&plugin) {
             Err(_) if resets => SettingsFile::default(),
             settings => settings?,
         };
-        let mut new = old.clone();
-        for change in changes {
-            new.apply(&plugin.package, change)
-                .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
-        }
         let secrets = self.engine.store.secrets(id)?;
-        // A value that is still missing may be set with the next change.
-        let problems: Vec<String> = new
-            .problems(&plugin.package, &secrets)
-            .into_iter()
-            .filter(|problem| !problem.missing)
-            .map(|problem| format!("{} {}", problem.key, problem.message))
-            .collect();
-        if !problems.is_empty() {
-            return Err(refuse(SETTINGS_INVALID, problems.join("; ")));
-        }
+        let file = settings
+            .edit(&plugin.package, changes, &secrets)
+            .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
         if check_only {
             return Ok(false);
         }
-        self.engine.store.save_settings(&plugin.package, &new)?;
-        plugin.set_values(new.effective(&plugin.package, &secrets));
-        self.apply_values(&entry, &plugin);
-        Ok(plugin.current.borrow().is_some() && new.needs_restart(&old, &plugin.package))
+        let values = settings.effective(&plugin.package, &secrets);
+        self.save_values(&entry, &plugin, &file, values)
     }
 
     /// Set a secret, or clear it with `None`.
@@ -331,32 +318,28 @@ impl Manager {
     ) -> Result<bool> {
         let _changes = self.changes.lock().await;
         let (entry, plugin) = self.plugin(id)?;
-        if !is_secret(&plugin.package, name) {
-            return Err(refuse(
-                SETTINGS_INVALID,
-                format!("'{name}' is not a secret of {id}"),
-            ));
-        }
-        let mut secrets = self.engine.store.secrets(id)?;
-        match value {
-            Some(value) if value.is_empty() => {
-                return Err(refuse(SETTINGS_INVALID, "a secret cannot be empty"));
-            }
-            Some(value) => drop(secrets.insert(name.to_owned(), value)),
-            None => drop(secrets.remove(name)),
-        }
-        self.engine.store.save_secrets(id, &secrets)?;
         let settings = self.engine.settings(&plugin)?;
-        plugin.set_values(settings.effective(&plugin.package, &secrets));
-        self.apply_values(&entry, &plugin);
-        Ok(plugin.current.borrow().is_some())
+        let mut secrets = self.engine.store.secrets(id)?;
+        let file = edit_secret(&plugin.package, &mut secrets, name, value)
+            .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
+        let values = settings.effective(&plugin.package, &secrets);
+        self.save_values(&entry, &plugin, &file, values)
     }
 
-    fn apply_values(&self, entry: &Entry, plugin: &Arc<Plugin>) {
+    fn save_values(
+        &self,
+        entry: &Entry,
+        plugin: &Arc<Plugin>,
+        file: &SettingsText,
+        values: Effective,
+    ) -> Result<bool> {
+        self.engine.store.save_settings(&plugin.id, file)?;
+        let restart_needed = plugin.set_values(values);
         if entry.record.enabled {
             // Also starts a persistent plugin that waited for a value.
             self.engine.start(plugin);
         }
+        Ok(restart_needed)
     }
 
     pub async fn set_monitor(&self, id: &PackageId, enabled: bool) -> Result<()> {
@@ -384,7 +367,9 @@ impl Manager {
     }
 
     pub fn source_views(&self) -> Vec<SourceView> {
-        self.sources().views()
+        // Release the shared lock before reading and validating cached catalogues.
+        let sources = self.sources().clone();
+        sources.views()
     }
 
     /// Ask one source, or all of them, for their catalogue. This and

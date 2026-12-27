@@ -123,7 +123,7 @@ impl BodyReader {
                     }
                     text.extend_from_slice(&data);
                 }
-                let fields = parse_query(&text);
+                let fields: Vec<_> = parse_query(&text).take(MAX_PARTS + 1).collect();
                 if fields.len() > MAX_PARTS {
                     return Err(broken("it has too many fields"));
                 }
@@ -171,8 +171,13 @@ impl FormKind {
 }
 
 /// Names and values of a query or an encoded form.
-pub fn parse_query(text: &[u8]) -> Vec<(String, String)> {
+pub fn parse_query(text: &[u8]) -> impl Iterator<Item = (String, String)> {
     let decode = |part: &[u8]| {
+        if !part.contains(&b'+') {
+            return percent_encoding::percent_decode(part)
+                .decode_utf8_lossy()
+                .into_owned();
+        }
         let spaces: Vec<u8> = part
             .iter()
             .map(|byte| if *byte == b'+' { b' ' } else { *byte })
@@ -183,12 +188,11 @@ pub fn parse_query(text: &[u8]) -> Vec<(String, String)> {
     };
     text.split(|byte| *byte == b'&')
         .filter(|pair| !pair.is_empty())
-        .map(|pair| {
+        .map(move |pair| {
             let mut parts = pair.splitn(2, |byte| *byte == b'=');
             let name = parts.next().unwrap_or_default();
             (decode(name), decode(parts.next().unwrap_or_default()))
         })
-        .collect()
 }
 
 /// A parameter such as `name="value"` of a header.
@@ -253,10 +257,11 @@ impl Multipart<'_> {
         let mut text_bytes = 0;
         // Whatever comes before the first part has no meaning.
         self.copy_part(&mut Target::Skip, &mut text_bytes).await?;
-        for _ in 0..MAX_PARTS {
-            let Some(headers) = self.next_headers().await? else {
-                return Ok(form);
-            };
+        let mut remaining = MAX_PARTS;
+        while let Some(headers) = self.next_headers().await? {
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| broken("it has too many parts"))?;
             let mut target = start_part(&headers, files).await?;
             self.copy_part(&mut target, &mut text_bytes).await?;
             match target {
@@ -276,7 +281,7 @@ impl Multipart<'_> {
                 }
             }
         }
-        Err(broken("it has too many parts"))
+        Ok(form)
     }
 
     async fn fill(&mut self) -> Result<()> {
@@ -320,6 +325,10 @@ impl Multipart<'_> {
 
     /// The headers of the next part, or `None` after the last one.
     async fn next_headers(&mut self) -> Result<Option<String>> {
+        const END: &[u8] = b"\r\n\r\n";
+        // The leading CRLF belongs to the delimiter. Neither it nor the
+        // terminating blank line counts towards the header limit.
+        const MAX_BLOCK: usize = 2 + MAX_PART_HEADER_BYTES + END.len();
         while self.buffer.len() < 2 {
             self.fill().await?;
         }
@@ -329,20 +338,24 @@ impl Multipart<'_> {
         if !self.buffer.starts_with(b"\r\n") {
             return Err(broken("its boundary is part of its content"));
         }
+        let mut from = 0;
         loop {
             // The line break after the delimiter is also the one before an
             // empty list of headers.
-            if let Some(end) = find(&self.buffer, b"\r\n\r\n") {
-                let headers = self.buffer.split_to(end);
-                drop(self.buffer.split_to(4));
+            let block = self.buffer.get(..MAX_BLOCK).unwrap_or(&self.buffer);
+            if let Some(end) = find(block.get(from..).unwrap_or_default(), END) {
+                let headers = self.buffer.split_to(from + end);
+                drop(self.buffer.split_to(END.len()));
                 // The delimiter of an empty part may start right here.
                 return String::from_utf8(headers.to_vec())
                     .map(Some)
                     .map_err(|_error| broken("a part has unreadable headers"));
             }
-            if self.buffer.len() > MAX_PART_HEADER_BYTES {
+            if self.buffer.len() >= MAX_BLOCK {
                 return Err(broken("a part has too long headers"));
             }
+            // Only a partial terminator can cross the next chunk boundary.
+            from = self.buffer.len().saturating_sub(END.len() - 1);
             self.fill().await?;
         }
     }

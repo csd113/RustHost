@@ -15,7 +15,9 @@ use tokio_util::io::ReaderStream;
 use super::super::mime;
 
 use self::compression::{acquire_live_compression_permit, encoding_header, stream_body};
-use self::encoding::{Encoding, best_encoding, should_compress};
+use self::encoding::{
+    Encoding, MIN_COMPRESS_BYTES, accepted_encodings, is_compressible_content_type,
+};
 use self::headers::{cache_control_for, security_headers};
 use self::range::{build_range_response, parse_range};
 use self::replies::finalize_response;
@@ -68,11 +70,24 @@ where
     .boxed()
 }
 
+/// Both file paths open a fresh handle. Seeking to its initial position
+/// would send an otherwise unnecessary job to the blocking pool.
+async fn file_slice(
+    mut file: tokio::fs::File,
+    start: u64,
+    length: u64,
+) -> std::io::Result<BoxBody> {
+    if start != 0 {
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+    }
+    Ok(identity_reader_body(file.take(length)))
+}
+
 /// Complete a response with a stored file, or the part of it that was asked for.
 /// Such a file never changes, so ranges always fit together.
 pub(super) async fn stored_file_response(
     mut response: Response<BoxBody>,
-    mut file: tokio::fs::File,
+    file: tokio::fs::File,
     size: u64,
     req: &Request<()>,
 ) -> std::io::Result<Response<BoxBody>> {
@@ -103,8 +118,7 @@ pub(super) async fn stored_file_response(
         headers.insert(header::CONTENT_RANGE, value);
     }
     if *req.method() != hyper::Method::HEAD && length > 0 {
-        file.seek(std::io::SeekFrom::Start(start)).await?;
-        *response.body_mut() = identity_reader_body(file.take(length));
+        *response.body_mut() = file_slice(file, start, length).await?;
     }
     Ok(response)
 }
@@ -135,6 +149,17 @@ impl FileResponseContext<'_> {
     }
 }
 
+fn not_acceptable() -> std::io::Result<Response<BoxBody>> {
+    finalize_response(
+        Response::builder()
+            .status(StatusCode::NOT_ACCEPTABLE)
+            .header(header::VARY, "Accept-Encoding")
+            .header(header::CONTENT_LENGTH, 0),
+        empty_body(),
+        "no acceptable file encoding",
+    )
+}
+
 pub(super) async fn serve_favicon(
     abs_path: &Path,
     ctx: &FileRequest<'_>,
@@ -142,6 +167,9 @@ pub(super) async fn serve_favicon(
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
     let (file, metadata) = open_regular_file(abs_path, ctx.managed).await?;
     let (req, is_head, csp) = (ctx.req, ctx.is_head, ctx.csp);
+    if !accepted_encodings(req).any(|encoding| encoding == Encoding::Identity) {
+        return not_acceptable();
+    }
     let length = metadata.len();
     let extension = abs_path
         .extension()
@@ -157,6 +185,7 @@ pub(super) async fn serve_favicon(
     if selected_representation_not_modified(req, &etag, &metadata) {
         let mut builder = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
+            .header(header::VARY, "Accept-Encoding")
             .header("ETag", &etag)
             .header("Cache-Control", cache_control);
         if let Some(last_modified) = last_modified.as_deref() {
@@ -168,6 +197,7 @@ pub(super) async fn serve_favicon(
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
+        .header(header::VARY, "Accept-Encoding")
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, length)
         .header("Cache-Control", cache_control)
@@ -234,20 +264,27 @@ pub(super) async fn serve_file(
         last_modified: last_modified.as_deref(),
     };
 
-    let accepted_encoding = best_encoding(ctx.req);
-
-    // Sidecars are optional representations. If a candidate is stale or cannot
-    // be prepared, skip it and let the request continue with the current source.
-    if let Some(sidecar) =
-        open_precompressed_variant(abs_path, &metadata, accepted_encoding, content_type, ctx).await
-    {
-        return respond_with_sidecar(sidecar, ctx, &response_ctx);
-    }
-
-    let preferred_encoding = if should_compress(content_type, file_len) {
-        accepted_encoding
-    } else {
-        Encoding::Identity
+    let compressible = is_compressible_content_type(content_type);
+    let mut accepted = accepted_encodings(ctx.req);
+    let preferred_encoding = loop {
+        let Some(encoding) = accepted.next() else {
+            return not_acceptable();
+        };
+        if encoding == Encoding::Identity {
+            break encoding;
+        }
+        if !compressible {
+            continue;
+        }
+        if let Some(sidecar) = open_precompressed_variant(abs_path, &metadata, encoding, ctx).await
+        {
+            return respond_with_sidecar(sidecar, ctx, &response_ctx);
+        }
+        if file_len >= MIN_COMPRESS_BYTES {
+            break encoding;
+        }
+        // Small files have no live compression. Try the next acceptable
+        // representation, which may have a fresh sidecar of its own.
     };
 
     // ── Conditional request ──────────────────────────────────────────────────

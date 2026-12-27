@@ -76,11 +76,16 @@ impl fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 /// The body of a request, read at most once.
-pub struct RequestBody {
-    pub reader: BodyReader,
-    pub kind: Option<FormKind>,
+pub enum RequestBody {
+    /// A positive read commits to streaming and clears the possible form kind.
+    Stream {
+        reader: BodyReader,
+        kind: Option<FormKind>,
+    },
     /// Read before the handler ran, to find the token in it.
-    pub form: Option<Form>,
+    Parsed(Form),
+    /// A form has been taken, or a read is in progress.
+    Spent,
 }
 
 /// A transaction that the guest has not ended yet.
@@ -359,19 +364,4 @@ fn explain(error: &wasmtime::Error) -> Failure {
         .downcast_ref::<Failure>()
         .cloned()
         .unwrap_or_else(|| Failure::Trapped(format!("{error:#}")))
-}
-
-impl RequestBody {
-    /// Stands in while the real one is being read.
-    pub fn spent() -> Self {
-        let nothing = http_body_util::BodyExt::boxed_unsync(http_body_util::BodyExt::map_err(
-            http_body_util::Empty::new(),
-            |never| match never {},
-        ));
-        Self {
-            reader: BodyReader::new(nothing, 0),
-            kind: None,
-            form: None,
-        }
-    }
 }

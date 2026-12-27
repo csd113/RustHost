@@ -281,6 +281,11 @@ impl Host {
                 site: staged.as_ref().map(|staged| staged.step.clone()),
                 new: Some(new.clone()),
             };
+            if entry.before.is_none() && program.is_none() {
+                // No handler opened the retained database above. Check it
+                // again before committing to its adoption.
+                self.new_migrations(&folder, &data)?;
+            }
             self.begin(&entry)?;
             *journal = Some(entry);
         }

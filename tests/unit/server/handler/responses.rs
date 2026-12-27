@@ -82,6 +82,15 @@ async fn every_request_has_exactly_one_counted_outcome() -> TestResult {
     let cases = [
         (request(Method::GET, "/page.html", &[host])?, 200, false),
         (request(Method::HEAD, "/page.html", &[host])?, 200, false),
+        (
+            request(
+                Method::HEAD,
+                "/page.html",
+                &[host, ("accept-encoding", "*;q=0")],
+            )?,
+            406,
+            true,
+        ),
         (request(Method::GET, "/", &[host])?, 200, false),
         (request(Method::OPTIONS, "/", &[host])?, 200, false),
         (request(Method::GET, "/health", &[host])?, 200, false),
@@ -256,7 +265,14 @@ async fn only_fresh_sidecars_inside_the_site_replace_the_source() -> TestResult 
         // revalidates with its own tag.
         assert_eq!(served(&source, &root, &[]).await?.2, b"source");
         let (_, etag, _) = served(&source, &root, &[accept]).await?;
-        let (status, _, _) = served(&source, &root, &[accept, ("if-none-match", &etag)]).await?;
+        // HTTP permits each list to be split across multiple field lines.
+        let headers = [
+            ("accept-encoding", "identity;q=0"),
+            accept,
+            ("if-none-match", r#""other""#),
+            ("if-none-match", &etag),
+        ];
+        let (status, _, _) = served(&source, &root, &headers).await?;
         assert_eq!(status, 304);
         std::fs::remove_file(&sidecar)?;
 

@@ -441,23 +441,22 @@ impl RateLimits {
     pub fn allow(&self, action: &str, key: String, max: u32, window: Duration) -> bool {
         let now = Instant::now();
         let mut counters = lock(&self.0);
-        if counters.len() >= MAX_COUNTERS {
+        let key = (action.to_owned(), key);
+        if counters.len() >= MAX_COUNTERS && !counters.contains_key(&key) {
             counters.retain(|_, counter| counter.ends > now);
-        }
-        // Still full of running windows: only a flood does that. Refusing the
-        // newcomers would lock out everybody, so the oldest is forgotten.
-        if counters.len() >= MAX_COUNTERS
-            && let Some(oldest) = counters
-                .iter()
-                .min_by_key(|(_, counter)| counter.ends)
-                .map(|(key, _)| key.clone())
-        {
-            counters.remove(&oldest);
+            // Only a new key needs a slot. If all windows are still active,
+            // keep accepting newcomers by forgetting the oldest one.
+            if counters.len() >= MAX_COUNTERS
+                && let Some(oldest) = counters
+                    .iter()
+                    .min_by_key(|(_, counter)| counter.ends)
+                    .map(|(key, _)| key.clone())
+            {
+                counters.remove(&oldest);
+            }
         }
         let ends = now.checked_add(window).unwrap_or(now);
-        let counter = counters
-            .entry((action.to_owned(), key))
-            .or_insert(Counter { ends, count: 0 });
+        let counter = counters.entry(key).or_insert(Counter { ends, count: 0 });
         if counter.ends <= now {
             *counter = Counter { ends, count: 0 };
         }

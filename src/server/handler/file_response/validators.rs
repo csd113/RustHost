@@ -43,20 +43,14 @@ fn http_date(modified: SystemTime) -> Option<String> {
 
 /// Return `true` when the client's `If-None-Match` header matches `etag`.
 fn client_etag_matches<B>(req: &Request<B>, etag: &str) -> bool {
+    let expected = etag.strip_prefix("W/").unwrap_or(etag);
     req.headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|client_etags| {
-            // Promote to a plain `fn` so the compiler can express the
-            // `for<'a> fn(&'a str) -> &'a str` bound that a closure cannot.
-            fn strip(s: &str) -> &str {
-                s.trim().trim_start_matches("W/").trim_matches('"')
-            }
-            client_etags
-                .split(',')
-                .map(str::trim)
-                .any(|client_etag| strip(client_etag) == strip(etag) || client_etag == "*")
-        })
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|line| line.to_str().ok())
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == expected)
 }
 
 pub(super) fn selected_representation_not_modified<B>(

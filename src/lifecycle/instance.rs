@@ -1,17 +1,17 @@
 //! One running server: prepare, start, serve events, stop.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use dashmap::DashMap;
 use futures::{Stream, StreamExt as _};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::{headless, reload::SiteReloads, services::Services};
+use super::{
+    headless,
+    reload::{Reload, SiteReloads},
+    services::Services,
+};
 use crate::{
     AppError, Result,
     admin::access::Access,
@@ -30,6 +30,7 @@ use crate::{
     runtime::{
         metrics::{Metrics, format_bytes},
         shutdown::Shutdown,
+        single_flight::JobLost,
         status::RuntimeState,
     },
     server::listeners::{ConnectionBudget, ListenerContext},
@@ -118,7 +119,9 @@ async fn operate(
     } else {
         Arc::new(watch::Sender::new(Mode::Static))
     };
-    let is_static = matches!(*gate.borrow(), Mode::Static);
+    // Subscribe before starting services so even a fast activation is seen.
+    let mode = gate.subscribe();
+    let is_static = matches!(*mode.borrow(), Mode::Static);
     let site =
         match prepare_site(Arc::clone(&config), data_dir.clone(), settings_path.clone()).await {
             Err(error) if !is_static => {
@@ -186,7 +189,7 @@ async fn operate(
         console,
         runtime,
         keys,
-        reloads: site_reloads(&context.config, &context.data_dir, settings_path.clone()),
+        reloads: site_reloads(&context, settings_path.clone(), management.clone()),
         reports: ReportJobs::new(
             &context,
             settings_path,
@@ -195,7 +198,7 @@ async fn operate(
         management,
         packages: context.config.packages.clone(),
         site: site_tx,
-        mode: gate.subscribe(),
+        mode,
     };
     tokio::select! {
         result = services.wait_for_failure(runtime) => result,
@@ -216,10 +219,36 @@ async fn open_access(data_dir: PathBuf) -> Result<Arc<Access>> {
         .map_err(|error| AppError::ServerStartup(error.message))
 }
 
-fn site_reloads(config: &Arc<Config>, data_dir: &Path, settings: Option<PathBuf>) -> SiteReloads {
-    let (config, data_dir) = (Arc::clone(config), data_dir.to_owned());
+fn site_reloads(
+    context: &ListenerContext,
+    settings: Option<PathBuf>,
+    management: Option<Management>,
+) -> SiteReloads {
+    let config = Arc::clone(&context.config);
+    let data_dir = context.data_dir.clone();
+    let mode = context.gate.subscribe();
     SiteReloads::new(config.site.rescan_interval_secs, move || {
-        SiteSnapshot::prepare(&config, &data_dir, settings.as_deref())
+        // Decide when the job actually starts. A queued request can span
+        // activation or removal of an application.
+        if !matches!(*mode.borrow(), Mode::Static)
+            && let Some(manager) = management.clone()
+        {
+            return tokio::spawn(async move {
+                let silent = Arc::new(|_, _| {});
+                let cancel = CancellationToken::new();
+                let result = manager.handle(Request::ReloadApp, silent, cancel).await;
+                Reload::Application(result.map(drop).map_err(|error| error.message))
+            });
+        }
+        let (config, data_dir, settings) =
+            (Arc::clone(&config), data_dir.clone(), settings.clone());
+        tokio::task::spawn_blocking(move || {
+            Reload::Static(SiteSnapshot::prepare(
+                &config,
+                &data_dir,
+                settings.as_deref(),
+            ))
+        })
     })
 }
 
@@ -323,35 +352,24 @@ impl EventLoop<'_> {
         }
     }
 
-    /// Let the application look for changed files, off the event loop.
-    fn reload_app(&self) {
-        let Some(management) = self.management.clone() else {
-            return;
-        };
-        let console = self.console.clone();
-        tokio::spawn(async move {
-            let silent = Arc::new(|_, _| {});
-            let never = CancellationToken::new();
-            let message = match management.handle(Request::ReloadApp, silent, never).await {
-                Ok(_) => {
-                    StatusMessage::temporary("Reload complete".to_owned(), RELOAD_STATUS_DURATION)
-                }
-                Err(error) => StatusMessage::persistent(format!(
-                    "The application is unavailable: {}",
-                    error.message
-                )),
-            };
-            console.update(|state| state.message = Some(message));
-        });
-    }
-
-    fn publish(&self, prepared: std::result::Result<Arc<SiteSnapshot>, String>) {
-        if !matches!(*self.mode.borrow(), Mode::Static) {
-            self.reload_app();
-            return;
-        }
+    fn publish(&self, prepared: std::result::Result<Reload, JobLost>) {
+        let is_static = matches!(*self.mode.borrow(), Mode::Static);
         let message = match prepared {
-            Ok(site) => {
+            // A change of mode owns publication and requests a fresh static
+            // scan when needed. Never publish an obsolete result.
+            Ok(Reload::Static(_)) if !is_static => return,
+            Ok(Reload::Application(_)) if is_static => return,
+            Ok(Reload::Application(Ok(()))) => {
+                StatusMessage::temporary("Reload complete".to_owned(), RELOAD_STATUS_DURATION)
+            }
+            Ok(Reload::Application(Err(reason))) => {
+                StatusMessage::persistent(format!("The application is unavailable: {reason}"))
+            }
+            Err(JobLost) => {
+                log::warn!("The reload stopped unexpectedly");
+                StatusMessage::persistent("The reload stopped unexpectedly".to_owned())
+            }
+            Ok(Reload::Static(Ok(site))) => {
                 let active = site.active();
                 let message = format!(
                     "Reload complete: {} files, {}",
@@ -363,7 +381,7 @@ impl EventLoop<'_> {
                 log::info!("{message}");
                 StatusMessage::temporary(message, RELOAD_STATUS_DURATION)
             }
-            Err(reason) => {
+            Ok(Reload::Static(Err(reason))) => {
                 log::warn!("Site reload failed; still serving the previous site: {reason}");
                 StatusMessage::persistent(format!(
                     "Reload failed; still serving the previous site: {reason}"

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     task::spawn_blocking,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -27,7 +27,7 @@ use super::{
     plugin::{Plugin, PluginState},
     process::{HostSide, Outcome, Process, ProgressSink},
     scheduler::{Permit, Slot, Waiting},
-    tree::{CallContext, Tree},
+    tree::{CallContext, NestedGuard, Tree},
 };
 use crate::{server::mime, storage::layout};
 
@@ -59,6 +59,8 @@ pub struct Finished {
     pub outputs: Vec<Output>,
     /// Holds the outputs until they are taken.
     folder: Option<Arc<JobFolder>>,
+    /// Delivery to the parent is still part of a nested call.
+    _nested: Option<NestedGuard>,
 }
 
 /// The place of a call in its tree.
@@ -66,8 +68,9 @@ pub(super) struct Place {
     pub(super) tree: Arc<Tree>,
     pub(super) above: Vec<rusthost_package::id::PackageId>,
     pub(super) depth: u32,
-    /// Asked for by the caller. It can only shorten the time.
-    pub(super) timeout: Option<Duration>,
+    pub(super) nested: Option<NestedGuard>,
+    /// Nested calls may shorten the deadline, including their queue time.
+    pub(super) deadline: Instant,
     pub(super) cancel: CancellationToken,
 }
 
@@ -98,6 +101,21 @@ fn timed_out(plugin: &Plugin) -> CallError {
             plugin.id
         ),
     )
+}
+
+/// Recheck after each wait, including process startup. The protocol counts
+/// whole milliseconds, so a shorter remainder cannot fund another call.
+fn remaining(plugin: &Plugin, deadline: Instant, cancel: &CancellationToken) -> Result<u64> {
+    if cancel.is_cancelled() || plugin.stopping.is_cancelled() {
+        return Err(cancelled());
+    }
+    let millis = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis();
+    if millis == 0 {
+        return Err(timed_out(plugin));
+    }
+    Ok(u64::try_from(millis).unwrap_or(u64::MAX))
 }
 
 pub(super) fn check_caller(operation: &Operation, caller: CallerKind) -> Result<()> {
@@ -236,10 +254,11 @@ impl Engine {
             out
         });
         let place = Place {
+            deadline: tree.deadline,
             tree,
             above: Vec::new(),
             depth: 0,
-            timeout: None,
+            nested: None,
             cancel,
         };
         let finished = self.execute(work, place).await?;
@@ -265,6 +284,7 @@ impl Engine {
         cancel: CancellationToken,
         progress: ProgressSink,
     ) -> Outcome {
+        let started = Instant::now();
         let id: OperationId = call
             .operation
             .parse()
@@ -306,6 +326,13 @@ impl Engine {
                 "a call can pass files only on behalf of a job",
             ));
         }
+        let allowed =
+            Duration::from_millis(call.timeout_ms).min(time_limit(&plugin, operation.kind));
+        let own = started.checked_add(allowed).unwrap_or(started);
+        let deadline = parent
+            .as_ref()
+            .map_or(own, |parent| own.min(parent.deadline));
+        remaining(&plugin, deadline, &cancel)?;
         let sources = match (&folder, call.inputs) {
             (Some(folder), inputs) if !inputs.is_empty() => {
                 let folder = Arc::clone(folder);
@@ -313,20 +340,19 @@ impl Engine {
             }
             _ => Vec::new(),
         };
-        let timeout = Some(Duration::from_millis(call.timeout_ms));
-        // Held until the call has ended.
-        let (_guard, permit, place) = if let Some(parent) = parent {
+        let (permit, place) = if let Some(parent) = parent {
             let guard = parent.enter_nested(&plugin.id, operation.kind)?;
             let waiting = self.scheduler.nested(&plugin.id, slot(operation.kind));
-            let permit = wait_nested(waiting, &plugin, &parent, &cancel).await?;
+            let permit = wait_nested(waiting, &plugin, deadline, &cancel).await?;
             let place = Place {
                 tree: Arc::clone(&parent.tree),
                 above: parent.chain.clone(),
                 depth: parent.depth.saturating_add(1),
-                timeout,
+                nested: Some(guard),
+                deadline,
                 cancel,
             };
-            (Some(guard), permit, place)
+            (permit, place)
         } else {
             let permit = self.scheduler.immediate(&plugin.id, slot(operation.kind))?;
             let caller = Caller {
@@ -336,11 +362,12 @@ impl Engine {
             let place = Place {
                 tree: self.new_tree(&plugin, operation.kind, caller),
                 above: vec![from.id.clone()],
+                nested: None,
                 depth: 0,
-                timeout,
+                deadline,
                 cancel,
             };
-            (None, permit, place)
+            (permit, place)
         };
         self.check_current(&from)?;
         self.check_dependency(&from, need, &plugin)?;
@@ -369,7 +396,7 @@ impl Engine {
         outcome
     }
 
-    async fn execute_counted(self: &Arc<Self>, work: Work, place: Place) -> Result<Finished> {
+    async fn execute_counted(self: &Arc<Self>, work: Work, mut place: Place) -> Result<Finished> {
         let Work {
             plugin,
             operation,
@@ -378,11 +405,8 @@ impl Engine {
             permit,
             progress,
         } = work;
-        let limit = time_limit(&plugin, operation.kind);
-        let allowed = place.timeout.map_or(limit, |asked| asked.min(limit));
-        let deadline = Instant::now()
-            .checked_add(allowed)
-            .map_or(place.tree.deadline, |own| own.min(place.tree.deadline));
+        let deadline = place.deadline.min(place.tree.deadline);
+        remaining(&plugin, deadline, &place.cancel)?;
         let (folder, job) = if operation.kind == OperationKind::Job {
             let root = layout::jobs(&self.environment.data_dir);
             let max_output_bytes = place.tree.output_left();
@@ -399,7 +423,7 @@ impl Engine {
             chain,
             depth: place.depth,
             kind: operation.kind,
-            folder: folder.clone(),
+            folder,
             deadline,
             cancel: place.cancel.child_token(),
         });
@@ -408,27 +432,37 @@ impl Engine {
             operation: operation.id.to_string(),
             caller: context.tree.caller.clone(),
             args,
-            timeout_ms: u64::try_from(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis(),
-            )
-            .unwrap_or(u64::MAX),
+            // Filled at dispatch, once the worker is ready.
+            timeout_ms: 0,
             job,
         };
         let outcome = if plugin.is_persistent() {
-            self.run_persistent(&plugin, &context, progress, message)
-                .await
+            self.run_persistent(
+                &plugin,
+                &context,
+                progress,
+                message,
+                permit,
+                &mut place.nested,
+            )
+            .await
         } else {
-            self.run_on_demand(&plugin, &context, progress, message)
-                .await
+            let result = self
+                .run_on_demand(&plugin, &context, progress, message)
+                .await;
+            drop(permit);
+            result
         };
         context.cancel.cancel();
-        drop(permit);
         let checked = match outcome {
-            Ok((result, files)) => {
-                check_answer(&plugin, &operation, &context, result, files, folder).await
-            }
+            Ok((result, files)) => check_answer(&plugin, &operation, &context, &result, files)
+                .await
+                .map(|outputs| Finished {
+                    result,
+                    outputs,
+                    folder: context.folder.clone(),
+                    _nested: place.nested,
+                }),
             Err(error) => Err(error),
         };
         if let Some(folder) = &context.folder {
@@ -444,20 +478,29 @@ impl Engine {
         progress: ProgressSink,
         message: HostCall,
     ) -> Outcome {
-        let values = plugin.values();
-        let process = if let Some(process) = plugin.take_idle() {
+        remaining(plugin, context.deadline, &context.cancel)?;
+        let (values, idle) = plugin.take_idle();
+        let process = if let Some(process) = idle {
             process
         } else {
-            self.start_process(plugin, &context.cancel).await?
+            let start = self.start_process(plugin, &context.cancel, &values);
+            tokio::pin!(start);
+            if let Ok(result) = timeout_at(context.deadline, &mut start).await {
+                result?
+            } else {
+                // Let the launch reap the child and its helpers before returning.
+                context.cancel.cancel();
+                if let Ok(process) = start.await {
+                    process.kill().await;
+                }
+                return Err(timed_out(plugin));
+            }
         };
-        let (outcome, answered) = drive(&process, plugin, context, progress, message).await;
-        if !answered {
+        let (outcome, missing) = drive(&process, plugin, context, progress, message).await;
+        if missing.is_some() {
             process.kill().await;
-        } else if Arc::ptr_eq(&values, &plugin.values()) {
-            plugin.keep_idle(process);
-        } else {
-            // It was started with settings that have changed since.
-            process.stop(PING_PATIENCE).await;
+        } else if let Some(stale) = plugin.keep_idle(process, &values) {
+            stale.stop(PING_PATIENCE).await;
         }
         outcome
     }
@@ -468,6 +511,8 @@ impl Engine {
         context: &Arc<CallContext>,
         progress: ProgressSink,
         message: HostCall,
+        permit: Permit,
+        nested: &mut Option<NestedGuard>,
     ) -> Outcome {
         let unavailable =
             || CallError::retryable(code::UNAVAILABLE, format!("{} is not running", plugin.id));
@@ -496,11 +541,15 @@ impl Engine {
             () = sleep_until(context.deadline) => return Err(timed_out(plugin)),
         };
         let process = process.ok_or_else(unavailable)?;
-        let (outcome, answered) = drive(&process, plugin, context, progress, message).await;
-        if !answered && !process.has_ended() && !process.ping(PING_PATIENCE).await {
-            log::warn!("Plugin {} does not answer and is stopped", plugin.id);
-            process.kill().await;
+        let (outcome, missing) = drive(&process, plugin, context, progress, message).await;
+        if let Some(id) = missing {
+            process.abandon(id, permit, nested.take());
+            if !process.has_ended() && !process.ping(PING_PATIENCE).await {
+                log::warn!("Plugin {} does not answer and is stopped", plugin.id);
+                process.kill().await;
+            }
         }
+
         outcome
     }
 }
@@ -508,37 +557,41 @@ impl Engine {
 async fn wait_nested(
     waiting: Waiting,
     plugin: &Plugin,
-    parent: &CallContext,
+    deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<Permit> {
     tokio::select! {
-        permit = waiting.permit() => permit,
+        biased;
         () = cancel.cancelled() => Err(cancelled()),
-        () = sleep_until(parent.deadline) => Err(timed_out(plugin)),
+        () = sleep_until(deadline) => Err(timed_out(plugin)),
+        permit = waiting.permit() => permit,
     }
 }
 
-/// Send the call and wait for its answer. The second value says whether the
-/// plugin answered, so that its process can be used again.
+/// If the plugin did not answer, return the outstanding call's number.
 async fn drive(
     process: &Process,
     plugin: &Plugin,
     context: &Arc<CallContext>,
     progress: ProgressSink,
-    message: HostCall,
-) -> (Outcome, bool) {
+    mut message: HostCall,
+) -> (Outcome, Option<u64>) {
+    message.timeout_ms = match remaining(plugin, context.deadline, &context.cancel) {
+        Ok(millis) => millis,
+        Err(error) => return (Err(error), None),
+    };
     let (id, mut answer) = match process.call(Arc::clone(context), progress, message) {
         Ok(sent) => sent,
-        Err(error) => return (Err(error), true),
+        Err(error) => return (Err(error), None),
     };
     let reason = tokio::select! {
         biased;
         outcome = &mut answer => return outcome.map_or_else(
             |_ended| {
                 let message = format!("{} ended while it was working", plugin.id);
-                (Err(CallError::retryable(code::PLUGIN_CRASHED, message)), false)
+                (Err(CallError::retryable(code::PLUGIN_CRASHED, message)), Some(id))
             },
-            |outcome| (outcome, true),
+            |outcome| (outcome, None),
         ),
         () = context.cancel.cancelled() => cancelled(),
         () = plugin.stopping.cancelled() => {
@@ -551,10 +604,7 @@ async fn drive(
     context.cancel.cancel();
     process.cancel(id);
     let answered = matches!(timeout(CANCEL_GRACE, &mut answer).await, Ok(Ok(_)));
-    if !answered {
-        process.abandon(id);
-    }
-    (Err(reason), answered)
+    (Err(reason), (!answered).then_some(id))
 }
 
 /// Return once the files of the whole tree exceed their budget.
@@ -597,15 +647,14 @@ async fn check_answer(
     plugin: &Plugin,
     operation: &Operation,
     context: &CallContext,
-    result: Value,
+    result: &Value,
     files: Vec<FileRef>,
-    folder: Option<Arc<JobFolder>>,
-) -> Result<Finished> {
+) -> Result<Vec<Output>> {
     let schema = operation
         .result
         .as_deref()
         .and_then(|file| plugin.package.schema(file));
-    if let Some(Err(problems)) = schema.map(|schema| schema.check(&result)) {
+    if let Some(Err(problems)) = schema.map(|schema| schema.check(result)) {
         return Err(refuse(
             code::INTERNAL,
             format!(
@@ -615,25 +664,17 @@ async fn check_answer(
             ),
         ));
     }
-    let Some(folder) = folder else {
-        return Ok(Finished {
-            result,
-            outputs: Vec::new(),
-            folder: None,
-        });
+    let Some(folder) = &context.folder else {
+        return Ok(Vec::new());
     };
     let slots = operation.outputs.clone();
-    let checked = Arc::clone(&folder);
+    let checked = Arc::clone(folder);
     let (outputs, written) =
         on_disk(move || Ok((checked.outputs(&files, &slots)?, checked.written()))).await?;
     if !context.tree.record_output(&folder.id, written) {
         return Err(context.tree.output_exceeded());
     }
-    Ok(Finished {
-        result,
-        outputs,
-        folder: Some(folder),
-    })
+    Ok(outputs)
 }
 
 /// Move the outputs of a finished call into the folder of the calling job.

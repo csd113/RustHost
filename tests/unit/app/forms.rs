@@ -6,7 +6,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, StreamBody};
 use hyper::body::Frame;
 
-use super::{Body, BodyReader, FormKind};
+use super::{Body, BodyReader, FormKind, MAX_PART_HEADER_BYTES, MAX_PARTS};
 use crate::{
     app::{database::open_writer, files::FileStore},
     test_support::TestSite,
@@ -14,9 +14,15 @@ use crate::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn body(text: &'static str, piece: usize) -> Body {
-    let pieces = text.as_bytes().chunks(piece);
-    let frames = pieces.map(|piece| Ok::<_, Infallible>(Frame::data(Bytes::from_static(piece))));
+fn body(text: &str, piece: usize) -> Body {
+    let mut bytes = Bytes::copy_from_slice(text.as_bytes());
+    let frames = std::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
+        }
+        let data = bytes.split_to(piece.min(bytes.len()));
+        Some(Ok::<_, Infallible>(Frame::data(data)))
+    });
     StreamBody::new(futures::stream::iter(frames))
         .map_err(|never| match never {})
         .boxed_unsync()
@@ -51,8 +57,70 @@ async fn pieces_of_any_size_give_the_same_form() -> TestResult {
             return Err("there is one file".into());
         };
         assert_eq!((file.field.as_str(), file.file.size()), ("two", 5));
+        assert_eq!(std::fs::read(store.locate(file.file.id())?)?, b"--a b");
         assert_eq!(file.file_name, "C:\\x\\a \"b\".txt");
     }
+    Ok(())
+}
+
+/// The closing delimiter is not a part. The delimiter and a partial blank
+/// line must never consume header space, even at the exact limit.
+#[tokio::test]
+async fn form_limits_are_independent_of_chunk_boundaries() -> TestResult {
+    const PART: &str = "---a b\r\nContent-Disposition: form-data; name=x\r\n\r\nv\r\n";
+    let kind = FormKind::of(TYPE).ok_or("not a form")?;
+    for count in [MAX_PARTS, MAX_PARTS + 1] {
+        for (text, form) in [
+            (format!("{}---a b--\r\n", PART.repeat(count)), &kind),
+            ("x=v&".repeat(count), &FormKind::Encoded),
+        ] {
+            let mut reader = BodyReader::new(body(&text, 113), 1 << 20);
+            let parsed = reader.form(form, None).await;
+            if count == MAX_PARTS {
+                assert_eq!(parsed.map_err(|e| e.message)?.fields.len(), count);
+            } else {
+                assert!(parsed.is_err());
+            }
+        }
+    }
+    let header = "Content-Disposition: form-data; name=x\r\nX-Pad: ";
+    for size in [MAX_PART_HEADER_BYTES, MAX_PART_HEADER_BYTES + 1] {
+        let pad = "x".repeat(size - header.len());
+        let text = format!("---a b\r\n{header}{pad}\r\n\r\nv\r\n---a b--\r\n");
+        for piece in [1, text.len()] {
+            let mut reader = BodyReader::new(body(&text, piece), 1 << 20);
+            assert_eq!(
+                reader.form(&kind, None).await.is_ok(),
+                size == MAX_PART_HEADER_BYTES
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Cancelling the reader while creation is still queued must leave no
+/// incoming file. A normal completed upload never exercises this ordering.
+#[test]
+fn a_cancelled_upload_cleans_up_after_delayed_creation() -> TestResult {
+    let site = TestSite::new()?;
+    let link = open_writer(site.data_dir(), 1 << 20).map_err(|e| e.message)?;
+    let store = FileStore::open(site.data_dir(), &link, 1 << 20).map_err(|e| e.message)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let busy = tokio::task::spawn_blocking(move || blocked.recv());
+        let mut create = Box::pin(store.create("text/plain"));
+        assert!(futures::poll!(create.as_mut()).is_pending());
+        drop(create);
+        release.send(())?;
+        busy.await??;
+        TestResult::Ok(())
+    })?;
+    drop(runtime);
+    let incoming = site.data_dir().join("files/incoming");
+    assert!(std::fs::read_dir(incoming)?.next().is_none());
     Ok(())
 }
 

@@ -241,30 +241,34 @@ impl FileStore {
             });
     }
 
-    fn new_file(self: &Arc<Self>, media: &str) -> Result<NewFile> {
+    fn new_file(self: &Arc<Self>, media: String) -> Result<NewFile> {
         let id = FileId::new().map_err(failed("A file could not be named"))?;
         self.check_places(&id)
             .map_err(failed("Invalid file store"))?;
         Ok(NewFile {
             store: Arc::clone(self),
             id,
-            media: clean_media(media),
+            media,
             size: 0,
             is_kept: AtomicBool::new(false),
         })
     }
 
     pub async fn create(self: &Arc<Self>, media: &str) -> Result<Writer> {
-        let new = self.new_file(media)?;
-        let path = new.incoming();
-        let file = spawn_blocking(move || files::create_new_private(&path))
-            .await
-            .map_err(failed("A file could not be created"))?
-            .map_err(failed("A file could not be created"))?;
-        Ok(Writer {
-            file: tokio::fs::File::from_std(file),
-            new,
+        let (store, media) = (Arc::clone(self), clean_media(media));
+        // Keep the cleanup guard with the actual creation, even if the
+        // request stops waiting before this worker gets to run.
+        spawn_blocking(move || {
+            let new = store.new_file(media)?;
+            let file = files::create_new_private(&new.incoming())
+                .map_err(failed("A file could not be created"))?;
+            Ok(Writer {
+                file: tokio::fs::File::from_std(file),
+                new,
+            })
         })
+        .await
+        .map_err(failed("A file could not be created"))?
     }
 
     /// Take over a finished file, such as the output of a job. Blocking.
@@ -272,7 +276,7 @@ impl FileStore {
         let not_taken = "An output file could not be stored";
         let size = fs::symlink_metadata(path).map_err(failed(not_taken))?.len();
         self.reserve(size)?;
-        let mut new = match self.new_file(media) {
+        let mut new = match self.new_file(clean_media(media)) {
             Ok(new) => new,
             Err(error) => {
                 self.release(size);

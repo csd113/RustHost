@@ -20,7 +20,7 @@ use crate::{
 
 const SCHEMA: &str = r#"{"type":"object","additionalProperties":false,
 "required":["title","token"],"properties":{"title":{"type":"string","title":"Title"},
-"token":{"type":"string","x-secret":true,"title":"Token"}}}"#;
+"token":{"type":"string","x-secret":true,"minLength":5,"title":"Token"}}}"#;
 
 /// Build an application of files only whose manifest says more.
 fn asking(scratch: &Scratch, manifest: &str) -> TestResult<String> {
@@ -139,8 +139,24 @@ fn a_package_waits_for_its_settings() -> TestResult {
     assert_eq!(first.problems.len(), 2, "{:?}", first.problems);
     assert!(approve(&operator, &first.plan).is_err());
 
+    let invalid = Request::SetAppSecret {
+        name: "token".to_owned(),
+        value: Some("zz42".to_owned()),
+    };
+    let error = refusal(operator.ask(invalid).map(drop))?;
+    assert!(
+        error.contains("token") && !error.contains("zz42"),
+        "{error}"
+    );
+    assert!(!fs::exists(
+        scratch.path("data/app-data/asking/owner.toml")
+    )?);
     scratch.ok(&["app", "settings", "--set", "title=hello"])?;
     assert_eq!(preview(&operator)?.problems.len(), 1);
+    scratch.write("data/app-data/asking/secrets.toml", "token = \"zz42\"\n")?;
+    let retained = preview(&operator)?;
+    assert_eq!(retained.problems.len(), 1);
+    assert!(!format!("{retained:?}").contains("zz42"));
     let mut secret = scratch.command(&["app", "secret", "token"]);
     let mut secret = secret.stdin(Stdio::piped()).spawn()?;
     let mut input = secret.stdin.take().ok_or("no input")?;
@@ -187,6 +203,25 @@ fn a_package_waits_for_its_settings() -> TestResult {
     Ok(())
 }
 
+/// A readable file with retained values can grow past the read limit when
+/// the settings editor adds its comments. Neither check nor save may accept it.
+#[test]
+fn saved_settings_have_to_fit_with_their_comments() -> TestResult {
+    let scratch = empty_site()?;
+    let _instance = Instance::start(&scratch)?;
+    scratch.ok(&install("install", &pages(&scratch, "pages", "1.0.0")?))?;
+    let file = "data/app-data/pages/settings.toml";
+    let saved = format!("[settings]\nunused = '{}'\n", "a".repeat(1024 * 1024 - 32));
+    scratch.write(file, &saved)?;
+    let too_large = "settings.toml would be too large";
+    scratch.refused(&["app", "settings", "--check"], too_large)?;
+    scratch.refused(&["app", "settings", "--reset", "another"], too_large)?;
+    assert_eq!(scratch.read(file)?, saved);
+    scratch.ok(&["app", "settings", "--reset-all"])?;
+    scratch.ok(&["app", "settings", "--check"])?;
+    Ok(())
+}
+
 /// Detects a waiting package that is shown again although it was changed, and
 /// one that cannot be discarded without questions about private files.
 #[test]
@@ -200,20 +235,70 @@ fn a_changed_package_does_not_wait_any_longer() -> TestResult {
     assert_eq!(state(&scratch)?.0, "empty");
     assert!(is_tidy(&scratch)?);
 
-    let plan = operator.prepare_app(&package, "install")?;
-    let staged = names(&scratch.path("data/runtime/app/staging"))?;
-    let staged = staged.first().ok_or("nothing is staged")?;
-    scratch.write(
-        &format!("data/runtime/app/staging/{staged}/site/public/index.html"),
-        "changed later",
-    )?;
-    let refused = refusal(preview(&operator).map(drop))?;
-    assert!(refused.contains("was changed after"), "{refused}");
-    assert_eq!(state(&scratch)?.0, "empty");
-    assert!(approve(&operator, &plan).is_err());
-    assert!(is_tidy(&scratch)?);
+    for request in [Request::PreviewApp, Request::AppSettings] {
+        let plan = operator.prepare_app(&package, "install")?;
+        let staged = names(&scratch.path("data/runtime/app/staging"))?;
+        let staged = staged.first().ok_or("nothing is staged")?;
+        scratch.write(
+            &format!("data/runtime/app/staging/{staged}/site/public/index.html"),
+            "changed later",
+        )?;
+        let refused = refusal(operator.ask(request).map(drop))?;
+        assert!(refused.contains("was changed after"), "{refused}");
+        assert_eq!(state(&scratch)?.0, "empty");
+        assert!(approve(&operator, &plan).is_err());
+        assert!(is_tidy(&scratch)?);
+    }
     assert!(instance.get("/").is_err());
     Ok(())
+}
+
+/// A plugin ID can also be the name of a host capability. Declining one
+/// must not grant or revoke the other, including at the next review.
+#[test]
+fn optional_plugin_and_capability_have_separate_grants() -> TestResult {
+    let scratch = empty_site()?;
+    let _instance = Instance::start(&scratch)?;
+    let operator = Operator::new(&scratch)?;
+    let plugin = scratch.build(&Package::new("files", "0.1.0", &["bops"]))?;
+    scratch.ok(&install_all(&[&plugin]))?;
+    let manifest = format!(
+        "[[capabilities]]\nname = \"files\"\nrequired = false\nreason = \"Keep files\"\n{}",
+        needs("files", false)
+    );
+    let package = asking(&scratch, &manifest)?;
+    scratch.ok(&[
+        "app",
+        "install",
+        &package,
+        "--without",
+        "capability:files",
+        "--yes",
+    ])?;
+    let check = |capability: bool, plugin: bool| -> TestResult {
+        let status = scratch.ok(&["app", "status"])?;
+        assert_eq!(status.contains("Approved: files\n"), capability, "{status}");
+        assert_eq!(status.contains("Plugins: files\n"), plugin, "{status}");
+        let declined: Vec<_> = preview(&operator)?.declined().collect();
+        assert_eq!(
+            declined.iter().any(|s| s == "capability:files"),
+            !capability
+        );
+        assert_eq!(declined.iter().any(|s| s == "plugin:files"), !plugin);
+        Ok(())
+    };
+    check(false, true)?;
+    scratch.ok(&["app", "approve", "--without", "plugin:files", "--yes"])?;
+    check(true, false)?;
+    scratch.ok(&["app", "approve", "--without", "files", "--yes"])?;
+    check(false, false)?;
+    scratch.refused(
+        &["app", "approve", "--with", "files", "--yes"],
+        "Choose --with capability:files or --with plugin:files separately",
+    )?;
+    check(false, false)?;
+    scratch.ok(&["app", "approve", "--with", "plugin:files", "--yes"])?;
+    check(false, true)
 }
 
 /// Detects rights for a plugin that is not the one the operator was shown.
@@ -316,7 +401,30 @@ fn a_version_without_a_handler_needs_the_same_schema() -> TestResult {
     assert_eq!(applied(&scratch)?, 1);
     // It is still there for a version that uses it.
     scratch.ok(&install("downgrade", &notes(&scratch, "0.1.0", &[])?))?;
-    has_content(&scratch, &mut ann)
+    has_content(&scratch, &mut ann)?;
+
+    // A fresh installation must be compatible with data left by removal,
+    // even if it would never open the database.
+    let operator = Operator::new(&scratch)?;
+    let action = Protected::RemoveApp("notes".parse()?);
+    let Response::Authorized { approval } = operator.ask(Request::Authorize {
+        action,
+        password: "admin".to_owned(),
+    })?
+    else {
+        return Err("no approval".into());
+    };
+    operator.ask(Request::RemoveApp {
+        id: "notes".parse()?,
+        approval,
+    })?;
+    let owner = "data/app-data/notes/owner.toml";
+    let saved = scratch.read(owner)?;
+    scratch.refused(&install("install", &older), "already includes migration")?;
+    assert_eq!(scratch.read(owner)?, saved);
+    assert_eq!(applied(&scratch)?, 1);
+    scratch.ok(&install("install", &notes(&scratch, "0.1.0", &[])?))?;
+    super::lifecycle::signs_in_again(&scratch)
 }
 
 /// The guest requests this asset after startup. A stored path must not

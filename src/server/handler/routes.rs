@@ -170,6 +170,9 @@ async fn route_request(
         let safe = sanitize_header_value(&rule.to);
         return external_redirect_response(&safe, rule.status, &cfg.csp);
     }
+    if cfg.site.handler_only {
+        return dispatch_resolved(Resolved::NotFound, req, cfg, &decoded).await;
+    }
     if let Some(response) = route_favicon(req, cfg, &decoded).await? {
         return Ok(response);
     }
@@ -280,10 +283,10 @@ async fn route_operational_endpoint(
         )),
         OperationalEndpoint::Ready => {
             let readiness = cfg.readiness.clone();
-            let canonical_root = Arc::clone(&cfg.site.canonical_root);
+            let site = Arc::clone(&cfg.site);
             let runtime_ready = cfg.state.read().ready;
             let status = tokio::task::spawn_blocking(move || {
-                readiness_status(runtime_ready, canonical_root.as_ref(), &readiness)
+                readiness_status(runtime_ready, site.readiness_root(), &readiness)
             })
             .await
             .map_err(|e| std::io::Error::other(format!("readiness check task failed: {e}")))?;

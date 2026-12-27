@@ -12,13 +12,13 @@ use std::{
     time::Duration,
 };
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 #[cfg(feature = "streams")]
 use crate::protocol::StreamAccess;
 use crate::{
     framing,
-    protocol::{Hello, HostMessage, PluginMessage, Progress, Reply, Settings},
+    protocol::{CallError, Hello, HostMessage, PluginMessage, Progress, Reply, Settings, code},
 };
 
 /// What the host reports about a nested call.
@@ -39,7 +39,7 @@ pub struct Session {
     state_dir: PathBuf,
     /// Writes whole messages, one at a time.
     output: Mutex<io::Stdout>,
-    values: Mutex<Settings>,
+    values: Mutex<Arc<Settings>>,
     secrets: BTreeMap<String, String>,
     #[cfg(feature = "streams")]
     pub streams: Option<StreamAccess>,
@@ -53,15 +53,24 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+impl Settings {
+    pub(super) fn worker_threads(&self) -> u64 {
+        self.limits
+            .get("worker_threads")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+    }
+}
+
 impl Session {
     pub fn new(hello: Hello) -> Self {
         Self {
             state_dir: PathBuf::from(hello.state_dir),
             output: Mutex::new(io::stdout()),
-            values: Mutex::new(Settings {
+            values: Mutex::new(Arc::new(Settings {
                 settings: hello.settings,
                 limits: hello.limits,
-            }),
+            })),
             secrets: hello.secrets,
             #[cfg(feature = "streams")]
             streams: hello.streams,
@@ -73,7 +82,15 @@ impl Session {
     }
 
     pub fn send(&self, message: &PluginMessage) -> io::Result<()> {
-        let frame = framing::encode(message)?;
+        // Once a write starts we must never send a second reply. If encoding
+        // alone failed, the host is still waiting for the call to finish.
+        let frame = match (framing::encode(message), message) {
+            (Err(_too_large), PluginMessage::Reply(reply)) => {
+                let error = CallError::new(code::LIMIT_EXCEEDED, "the result is larger than 1 MiB");
+                framing::encode(&PluginMessage::Reply(Reply::new(reply.call, Err(error))))?
+            }
+            (encoded, _) => encoded?,
+        };
         let mut output = lock(&self.output);
         output.write_all(&frame)?;
         output.flush()
@@ -89,7 +106,7 @@ impl Session {
                 }
                 self.changed.notify_all();
             }
-            HostMessage::Settings(settings) => *lock(&self.values) = settings,
+            HostMessage::Settings(settings) => *lock(&self.values) = Arc::new(settings),
             HostMessage::Ping(ping) => return self.send(&PluginMessage::Pong(ping)),
             HostMessage::Progress(progress) => {
                 let waiting = lock(&self.nested).get(&progress.call).cloned();
@@ -115,12 +132,8 @@ impl Session {
         &self.state_dir
     }
 
-    pub fn settings(&self) -> Map<String, Value> {
-        lock(&self.values).settings.clone()
-    }
-
-    pub fn limit(&self, name: &str) -> Option<u64> {
-        lock(&self.values).limits.get(name).and_then(Value::as_u64)
+    pub fn values(&self) -> Arc<Settings> {
+        Arc::clone(&lock(&self.values))
     }
 
     pub fn secret(&self, name: &str) -> Option<&str> {

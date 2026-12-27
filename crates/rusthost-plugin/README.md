@@ -86,8 +86,11 @@ fn bops(_call: &Call, params: Params) -> Result<Answer, CallError> {
 }
 
 fn main() -> rusthost_plugin::Result<()> {
-    // In a real plugin: include_str!("../plugin.toml")
-    let manifest = std::fs::read_to_string("plugin.toml")?;
+    // RustHost runs bin/thing with the private state directory as its working directory.
+    let executable = std::env::current_exe()?;
+    let package = executable.parent().and_then(std::path::Path::parent)
+        .ok_or_else(|| std::io::Error::other("missing plugin package directory"))?;
+    let manifest = std::fs::read_to_string(package.join("plugin.toml"))?;
     Plugin::from_manifest(&manifest)?
         .request("thing.bops", bops)
         .run()
@@ -113,12 +116,14 @@ RustHost checks arguments before the handler sees them and results before the ca
 | Settings and secrets of the operator | `call.settings::<T>()`, `call.secret("name")` |
 | Files, for operations of kind `job` | `call.input("slot")`, `call.output("slot", "name.webp", "image/webp")`, `call.work_dir()` |
 | Progress | `call.progress("encoding", Some(0.4))`; leave out the fraction unless it was measured |
-| Cancellation | `call.check_cancelled()?` in every loop. A job that ignores it is killed after five seconds |
+| Cancellation | `call.check_cancelled()?` in every loop. Stop the work and its helpers promptly |
 | Limits | `call.worker_threads()`, `call.remaining()`, `call.max_output_bytes()` |
 | Its own data | `call.state_dir()`; lock what you change, because several processes may run |
 | Another plugin | `call.nested("other.operation").args(&args).input(…).send::<T>()`, declared under `[[plugins]]` |
 
 Return `CallError::new(code, message)` for failures. The message is shown to operators, so keep paths, secrets and file contents out of it. Standard output belongs to the protocol; write diagnostics to standard error, which RustHost keeps as the plugin's log.
+
+After the five-second cancellation grace period RustHost stops an unresponsive on-demand worker and its helpers. A persistent worker that still answers `ping` keeps running. The caller sees the failure. The worker's slot and any nested call slots stay occupied until the reply or exit.
 
 ## Persistent plugins
 
