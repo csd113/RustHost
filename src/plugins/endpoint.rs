@@ -58,9 +58,12 @@ impl Endpoint {
         let mut leftovers = Vec::new();
         let mut path = folder.join(format!("{}.sock", random_name(6)?));
         if path.as_os_str().len() > MAX_SOCKET_PATH {
-            let short = std::env::temp_dir().join(format!("rusthost-{}", random_name(6)?));
-            create_private_dir(&short)?;
+            // TMPDIR can itself be long. Keep all 48 random bits and check
+            // the platform's actual limit before creating a private directory.
+            let short = std::env::temp_dir().join(random_name(6)?);
             path = short.join("s");
+            std::os::unix::net::SocketAddr::from_pathname(&path)?;
+            create_private_dir(&short)?;
             leftovers.push(short);
         }
         let listener = tokio::net::UnixListener::bind(&path)?;
