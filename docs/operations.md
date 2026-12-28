@@ -164,7 +164,7 @@ The first start of an application compiles it, which can take a second and tens 
 
 ## Plugins
 
-Plugins are optional programs that add operations to RustHost. A website needs none, and none is installed or updated without your confirmation. No official plugin has been released yet. To write one, see the [plugin author guide](../crates/rusthost-plugin/README.md).
+Plugins are optional programs that add operations to RustHost. A website needs none, and none is installed or updated without your confirmation. To write one, see the [plugin author guide](../crates/rusthost-plugin/README.md).
 
 **A plugin is not sandboxed.** It can do anything the account that runs RustHost can do. The installation shows how RustHost verified the publisher, what it declares and what it asks for. Install only what you trust.
 
@@ -210,7 +210,7 @@ If the plugin store or `runtime/plugins/sources.toml` cannot be read, the admini
 
 RustHost has no Tor code. The optional Arti plugin, `rusthost-arti`, publishes the same public site at a `.onion` address. It is a separate program with its own version and updates. [Setup](../SETUP.md#publish-the-site-over-tor) describes the installation.
 
-**There is no official release yet.** Until an official release is available, the recommended path cannot install Arti. It never falls back to another source. For a custom source, use `plugin check-updates --source <name>` and then `plugin install rusthost-arti --source <name>`. A local `.rhp` can be installed offline through the same plugin manager.
+If there is no compatible official Arti release for your platform, the recommended installation stops. It never falls back to another source. For a custom source, use `plugin check-updates --source <name>` and then `plugin install rusthost-arti --source <name>`. A local `.rhp` can be installed offline through the same plugin manager.
 
 | Topic | Behavior |
 | --- | --- |

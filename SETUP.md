@@ -2,7 +2,7 @@
 
 [Home](README.md) · [Operations reference](docs/operations.md) · [Development](CONTRIBUTING.md)
 
-This guide is for the engine alpha, which has no release yet. [Build RustHost from source](CONTRIBUTING.md#build-from-source) first. The downloads of v1.2.1 are the legacy version, with [a guide of its own](https://github.com/csd113/RustHost/blob/v1.2.1/SETUP.md). The commands below assume you are in the folder containing the binary. On Windows, replace `./rusthost-engine` with `.\rusthost-engine.exe`.
+For Engine 2.0.0-alpha.1, [get the matching ZIP](README.md#1-get-rusthost) or [build from source](CONTRIBUTING.md#build-from-source). The downloads of v1.2.1 are the legacy version, with [a guide of its own](https://github.com/csd113/RustHost/blob/v1.2.1/SETUP.md). The commands below assume you are in the folder containing the binary. On Windows, replace `./rusthost-engine` with `.\rusthost-engine.exe`.
 
 ## Keep your site and settings together
 
@@ -183,7 +183,7 @@ Doctor checks the configuration, paths, listeners, TLS, favicon, and logging wit
 
 ## Upgrade
 
-**From v1.2.1 or another legacy version:** start with a new data directory. The engine does not read, convert or import legacy settings, certificates, Tor identities or other data. Copy your site files into the new `site/` and enter your settings again. Removed settings are errors, not ignored: startup stops, names them, and leaves the file unchanged. The [changelog](CHANGELOG.md#unreleased) lists them. Keep the old directory until you no longer need it.
+**From v1.2.1 or another legacy version:** start with a new data directory. The engine does not read, convert or import legacy settings, certificates, Tor identities or other data. Copy your site files into the new `site/` and enter your settings again. Removed settings are errors, not ignored: startup stops, names them, and leaves the file unchanged. The [changelog](CHANGELOG.md#engine-alpha-change-details) lists them. Keep the old directory until you no longer need it.
 
 **Between builds of the engine alpha:** stop RustHost, back up the data directory, replace the executable and start it with the same `--data-dir`. Formats may still change without a conversion before the first engine release. A file that no longer fits is reported and left as it is.
 

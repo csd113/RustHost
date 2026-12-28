@@ -9,7 +9,19 @@ RustHost uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-First step from the static-site appliance towards the RustHost engine. Static hosting and HTTPS with your own or a self-signed certificate remain. The engine does not read data or settings of v1.2.1 and earlier: see [upgrading](SETUP.md#upgrade).
+## [v2.0.0-alpha.1]
+
+RustHost Engine runs static sites by default. To try it, check the SHA-256 of your platform’s ZIP against `SHA256SUMS.txt`, then extract it into a fresh folder. Run `./rusthost-engine` from the extracted folder (Windows uses `.\rusthost-engine.exe`). Put your site in `rusthost-data/site/` and open http://127.0.0.1:8080.
+
+- **Manage locally.** Use the terminal dashboard or open http://127.0.0.1:9080 on the host. Sign in with `admin` for both fields and change the account under **Account**.
+- **Install an application.** Review a portable `.rha` package and approve its permissions before running it. Apps can use WebAssembly, private files and SQLite. Removing an app keeps its data.
+- **Choose native plugins.** Use the Tor setup offer for Arti, or run `./rusthost-engine plugin check-updates --source official` and `./rusthost-engine plugin available`. Review the compatible package before installing it with `./rusthost-engine plugin install <id> --source official`. Image and Transcode add media conversion. Native plugins run with your account’s privileges.
+
+**Alpha limits.** Start with a new data folder. There is no import from v1.2.1. Formats may change. Docker and automatic certificate renewal are unavailable. The ZIPs are unsigned and macOS builds are not notarized.
+
+[Setup guide](https://github.com/csd113/RustHost/blob/v2.0.0-alpha.1/SETUP.md) · [Operations](https://github.com/csd113/RustHost/blob/v2.0.0-alpha.1/docs/operations.md)
+
+## Engine alpha change details
 
 ### Added
 
@@ -21,8 +33,8 @@ First step from the static-site appliance towards the RustHost engine. Static ho
 - **[Postboard](demos/rustpost-demo/README.md).** Install a public feed, register and share text with no native plugins. Enable Image for WebP attachments including animated GIF conversions, or Transcode for WebM video. Authors can track conversions, edit posts and remove them.
 - A file in the site folder itself that ends in `.rha` is never served. Deeper ones are ordinary downloads.
 - **Administration page.** A page for your browser at `http://127.0.0.1:9080` shows the state of RustHost with live charts, and manages the application, plugins, sources, settings and Tor hosting. It has its own listener and account, answers only on this computer unless you configure a private address with HTTPS and another sign-in, and is never part of the site or Tor. `[admin]` in `settings.toml`, the commands `admin status`, `set-login` and `reset-login`, and a console page belong to it. See [operations](docs/operations.md#administration-page).
-- **Plugins.** Optional native programs, packaged as `.rhp` files, can be installed, updated, configured and called from the command line and the console's new Plugins page, offline, from immutable GitHub releases or from signed custom catalogues. Failed updates are undone, and static hosting works independently. A required plugin failure closes its application until recovery. No official plugin has been released yet. See [operations](docs/operations.md#plugins).
-- **Tor hosting with the optional Arti plugin.** The first start of the dashboard offers to install it, a new Tor page and `tor status` show how it is doing, and `tor install` selects a compatible stable release from the official source. Use `plugin install` for a custom publisher or offline file. Nothing is downloaded without a yes. There is no official release of the plugin yet. See [operations](docs/operations.md#tor-hosting).
+- **Plugins.** Optional native programs, packaged as `.rhp` files, can be installed, updated, configured and called from the command line and the console's new Plugins page, offline, from immutable GitHub releases or from signed custom catalogues. Failed updates are undone, and static hosting works independently. A required plugin failure closes its application until recovery. See [operations](docs/operations.md#plugins).
+- **Tor hosting with the optional Arti plugin.** The first start of the dashboard offers to install it, a new Tor page and `tor status` show how it is doing, and `tor install` selects a compatible stable release from the official source. Use `plugin install` for a custom publisher or offline file. Nothing is downloaded without a yes. See [operations](docs/operations.md#tor-hosting).
 - **Going back to an older plugin version** with `plugin install <id>@<version> --downgrade`. It shows the risk, needs its own confirmation, and restores version, settings and state if the older version does not start. Updates and dependencies never go back by themselves.
 - **Official plugins** use immutable GitHub releases with release attestations checked during publication and SHA-256 checked on download. Custom sources still require confirmation for each signing key change. Revoked keys stay revoked.
 - Downloads of plugins and catalogues can be cancelled.

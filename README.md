@@ -4,14 +4,14 @@ RustHost turns a folder of files on your computer into a website you can open in
 
 For example, you can preview a portfolio before putting it online and check that its pages, links, and images load.
 
-> **This page describes the engine alpha, which has no release yet.** To run it, [build it from source](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/CONTRIBUTING.md#build-from-source). The [latest release](https://github.com/csd113/RustHost/releases/latest), v1.2.1, is the separate legacy version. Its program is called `rusthost-cli` and works differently in places; [its own guide](https://github.com/csd113/RustHost/blob/v1.2.1/README.md) describes it.
+> **RustHost Engine 2.0.0-alpha.1** uses a fresh data folder. Keep your existing v1.2.1 installation separate. The engine cannot import its settings or identities.
 
 ## Is RustHost right for my site?
 
 RustHost serves **static sites**. These are sites made of files that are ready for the browser, such as hand-written pages, the finished output of a site generator, or a folder of PDFs and images. JavaScript can still run in the browser. For a database, logins or uploads, RustHost can also run applications written for its WebAssembly interface. See [what else it can do](#what-else-can-i-do).
 
 - **Preview on your own computer.** The quick start below uses `127.0.0.1`, an address that points back to the computer where you open it.
-- **Share with other people.** For devices on your network, configure RustHost to listen on that network and allow connections through your firewall. A public website needs a way for internet traffic to reach the machine running RustHost. If you want a domain name, set up DNS records to point that name to the machine. Keep private files outside the folder you serve. [Setup guide](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/SETUP.md)
+- **Share with other people.** For devices on your network, configure RustHost to listen on that network and allow connections through your firewall. A public website needs a way for internet traffic to reach the machine running RustHost. If you want a domain name, set up DNS records to point that name to the machine. Keep private files outside the folder you serve. [Setup guide](https://github.com/csd113/RustHost/blob/main/SETUP.md)
 
 ## Privacy
 
@@ -23,9 +23,11 @@ These guarantees apply to new records. Older installs may still have identifying
 
 ## Try it
 
-### 1. Build RustHost
+### 1. Get RustHost
 
-Follow [Build from source](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/CONTRIBUTING.md#build-from-source). The program is `target/release/rusthost-engine`, or `rusthost-engine.exe` on Windows. Copy it into a folder of its own and open a terminal (PowerShell on Windows) there.
+Look for the `v2.0.0-alpha.1` prerelease under [Releases](https://github.com/csd113/RustHost/releases). Choose the ZIP for your operating system and processor. Compare its SHA-256 with `SHA256SUMS.txt` from the same release, then extract the ZIP into a new folder. The builds are unsigned and macOS builds are not notarized. You can also [build from source](https://github.com/csd113/RustHost/blob/main/CONTRIBUTING.md#build-from-source).
+
+Open a terminal (PowerShell on Windows) in the folder containing `rusthost-engine` or `rusthost-engine.exe`.
 
 If you prefer the legacy v1.2.1, download a ZIP from its [release page](https://github.com/csd113/RustHost/releases/tag/v1.2.1) and follow [its guide](https://github.com/csd113/RustHost/blob/v1.2.1/README.md) instead of the steps below. Unlike the engine, it also publishes your site over Tor unless you add `--no-tor`.
 
@@ -72,13 +74,13 @@ You can point `--serve` at an existing website folder instead of `first-site`. P
 
 ## What else can I do?
 
-- **Keep a site and its settings together.** RustHost can create `rusthost-data/settings.toml` and a starter page at `rusthost-data/site/index.html`. Use this mode to keep the same settings across restarts. [Setup guide](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/SETUP.md#keep-your-site-and-settings-together)
-- **Keep old links working.** Set a redirect to send visitors from an old address to its replacement, or set a custom page for missing files. RustHost can also serve the main page for sites whose JavaScript handles navigation. [Configuration reference](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/docs/operations.md#configuration-reference)
-- **Use HTTPS.** Set up HTTPS for encrypted browser connections, with your own certificate or a generated one for local development. [HTTPS setup](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/SETUP.md#enable-https)
-- **Publish over Tor.** An optional plugin can give the same site a `.onion` address. There is no official release of it yet. [Tor hosting](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/docs/operations.md#tor-hosting)
-- **Run an application.** A site can have code on the server, a database, sign-in and uploads, in a sandbox and without a separate service. An application comes as one file, and nothing in it runs before you have seen what it may do. You can update it, and remove it without losing its data. This is for developers, and the format may still change. [Applications](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/docs/operations.md#applications) · [Notes and media demos](https://github.com/csd113/RustHost/tree/rusthost-engine-alpha-1/demos)
-- **Manage it in the browser.** With a settings file, RustHost has an administration page of its own, separate from your website and open only to your computer. It shows how things are going and manages plugins, an application and Tor hosting. [Administration page](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/SETUP.md#manage-rusthost-in-the-browser)
-- **Check on a site you leave running.** The terminal dashboard shows addresses, activity, and logs. With a settings file, you can run on a server without the dashboard and check whether RustHost is ready to serve requests. [Monitoring](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/docs/operations.md#monitoring-and-reloads)
+- **Keep a site and its settings together.** RustHost can create `rusthost-data/settings.toml` and a starter page at `rusthost-data/site/index.html`. Use this mode to keep the same settings across restarts. [Setup guide](https://github.com/csd113/RustHost/blob/main/SETUP.md#keep-your-site-and-settings-together)
+- **Keep old links working.** Set a redirect to send visitors from an old address to its replacement, or set a custom page for missing files. RustHost can also serve the main page for sites whose JavaScript handles navigation. [Configuration reference](https://github.com/csd113/RustHost/blob/main/docs/operations.md#configuration-reference)
+- **Use HTTPS.** Set up HTTPS for encrypted browser connections, with your own certificate or a generated one for local development. [HTTPS setup](https://github.com/csd113/RustHost/blob/main/SETUP.md#enable-https)
+- **Publish over Tor.** An optional plugin can give the same site a `.onion` address. [Tor hosting](https://github.com/csd113/RustHost/blob/main/docs/operations.md#tor-hosting)
+- **Run an application.** A site can have code on the server, a database, sign-in and uploads, in a sandbox and without a separate service. An application comes as one file, and nothing in it runs before you have seen what it may do. You can update it, and remove it without losing its data. This is for developers, and the format may still change. [Applications](https://github.com/csd113/RustHost/blob/main/docs/operations.md#applications) · [Notes and media demos](https://github.com/csd113/RustHost/tree/main/demos)
+- **Manage it in the browser.** With a settings file, RustHost has an administration page of its own, separate from your website and open only to your computer. It shows how things are going and manages plugins, an application and Tor hosting. [Administration page](https://github.com/csd113/RustHost/blob/main/SETUP.md#manage-rusthost-in-the-browser)
+- **Check on a site you leave running.** The terminal dashboard shows addresses, activity, and logs. With a settings file, you can run on a server without the dashboard and check whether RustHost is ready to serve requests. [Monitoring](https://github.com/csd113/RustHost/blob/main/docs/operations.md#monitoring-and-reloads)
 
 ## If you get stuck
 
@@ -86,6 +88,6 @@ You can point `--serve` at an existing website folder instead of `first-site`. P
 - **The browser shows a list of files.** Check that `index.html` is directly inside `first-site` and that your editor saved it with the `.html` extension. Some editors add `.txt` when saving plain text.
 - **The browser can't connect.** Check that RustHost is still running and that you're using the `http://` address from the dashboard. If RustHost says port `8080` is already in use, add `--port 3000` to the start command and open `http://127.0.0.1:3000`.
 
-For more help, see the [setup and troubleshooting guide](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/SETUP.md#troubleshoot) or the [operations reference](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/docs/operations.md). If you find a bug, use the [issue tracker](https://github.com/csd113/RustHost/issues) and include your OS, the output of `--version`, and what happened.
+For more help, see the [setup and troubleshooting guide](https://github.com/csd113/RustHost/blob/main/SETUP.md#troubleshoot) or the [operations reference](https://github.com/csd113/RustHost/blob/main/docs/operations.md). If you find a bug, use the [issue tracker](https://github.com/csd113/RustHost/issues) and include your OS, the output of `--version`, and what happened.
 
-[Build from source](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/CONTRIBUTING.md#build-from-source) · [Release history](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/CHANGELOG.md) · [MIT License](LICENSE)
+[Build from source](https://github.com/csd113/RustHost/blob/main/CONTRIBUTING.md#build-from-source) · [Release history](https://github.com/csd113/RustHost/blob/main/CHANGELOG.md) · [MIT License](LICENSE)

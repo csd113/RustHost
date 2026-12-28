@@ -4,12 +4,11 @@
 
 ## Build from source
 
-The engine alpha has no binary release, so this is also the way to run it. Install Rust through rustup and native build tools: Visual Studio's C++ workload on Windows, Xcode Command Line Tools on macOS, or a C compiler and build tools on Linux.
+Install Rust through rustup and native build tools: Visual Studio's C++ workload on Windows, Xcode Command Line Tools on macOS, or a C compiler and build tools on Linux.
 
 ```sh
 git clone https://github.com/csd113/RustHost.git
 cd RustHost
-git switch rusthost-engine-alpha-1
 cargo build --locked --release
 ```
 
@@ -178,6 +177,6 @@ To rehearse a release without publishing, run `gh workflow run Release --ref <br
 
 The ZIPs are not code-signed or notarized; the checksums show only that a download is complete. Official plugins use immutable GitHub releases. See [section 10.6](docs/architecture/application-and-plugin-platform.md#106-official-releases-and-custom-signing-keys) for the separate publication and installation checks.
 
-While the engine is unreleased, the links in `README.md` name its branch, because the ZIP contains the README without the other documents. Change them to `main` when the branch is merged.
+The ZIP contains the README and its images. Keep links to other documents in the README pointed at the corresponding files on GitHub.
 
 The macOS Intel ZIP for v1.2.0 was published after the other builds. Its checksum is attached separately to that historical release. [Release v1.2.0](https://github.com/csd113/RustHost/releases/tag/v1.2.0)

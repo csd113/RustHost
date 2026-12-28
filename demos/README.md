@@ -72,7 +72,18 @@ Stay in this directory for management and startup. Use the same `--data-dir data
 
 ## Install a native plugin
 
-Obtain a compatible `.rhp` for the **host's operating system and CPU** from a developer you trust. It runs with the host account's privileges, including during installation. The development packages used here were unsigned. There is no official release yet. Verify the publisher and expected archive SHA-256 through an independent channel. The internal package digest identifies the contents. Neither checksum authenticates a publisher.
+For an official package, set `ID=rusthost-image` or `ID=rusthost-transcode` in your terminal. Check the available versions and review each installation separately.
+
+```sh
+"$engine" --data-dir data plugin check-updates --source official
+"$engine" --data-dir data plugin available
+"$engine" --data-dir data plugin install "$ID" --source official
+"$engine" --data-dir data plugin settings "$ID"
+```
+
+### Offline development packages
+
+Obtain a compatible `.rhp` for the **host's operating system and CPU** from a developer you trust. It runs with the host account's privileges, including during installation. The development packages used here were unsigned. Verify the publisher and expected archive SHA-256 through an independent channel. The internal package digest identifies the contents. Neither checksum authenticates a publisher.
 
 For each plugin the selected demo needs, set `RHP` to the verified absolute file path and `ID` to `rusthost-image` or `rusthost-transcode`. Review its target, version, permissions and origin. These commands are for an unsigned package on a **disposable local instance**.
 
