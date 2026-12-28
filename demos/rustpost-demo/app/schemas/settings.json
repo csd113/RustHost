@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "open_registration": {
+      "type": "boolean",
+      "default": true,
+      "title": "Allow new accounts",
+      "description": "When closed, visitors can still read posts and existing accounts can sign in."
+    }
+  }
+}

@@ -7,6 +7,95 @@ RustHost uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [Unreleased]
+
+## [v2.0.0-alpha.1]
+
+RustHost Engine runs static sites by default. To try it, check the SHA-256 of your platform’s ZIP against `SHA256SUMS.txt`, then extract it into a fresh folder. Run `./rusthost-engine` from the extracted folder (Windows uses `.\rusthost-engine.exe`). Put your site in `rusthost-data/site/` and open http://127.0.0.1:8080.
+
+- **Manage locally.** Use the terminal dashboard or open http://127.0.0.1:9080 on the host. Sign in with `admin` for both fields and change the account under **Account**.
+- **Install an application.** Review a portable `.rha` package and approve its permissions before running it. Apps can use WebAssembly, private files and SQLite. Removing an app keeps its data.
+- **Choose native plugins.** Use the Tor setup offer for Arti, or run `./rusthost-engine plugin check-updates --source official` and `./rusthost-engine plugin available`. Review the compatible package before installing it with `./rusthost-engine plugin install <id> --source official`. Image and Transcode add media conversion. Native plugins run with your account’s privileges.
+
+**Alpha limits.** Start with a new data folder. There is no import from v1.2.1. Formats may change. Docker and automatic certificate renewal are unavailable. The ZIPs are unsigned and macOS builds are not notarized.
+
+[Setup guide](https://github.com/csd113/RustHost/blob/v2.0.0-alpha.1/SETUP.md) · [Operations](https://github.com/csd113/RustHost/blob/v2.0.0-alpha.1/docs/operations.md)
+
+## Engine alpha change details
+
+### Added
+
+- **Applications.** A site can now be a program: a folder with an `app.toml` and a WebAssembly component that answers requests, with its own SQLite database, stored files, sign-in sessions, background tasks, and calls to installed plugins. It runs in a sandbox with limits you set. `app approve`, or the console's new Application page, shows what it may do and starts it. Until then, and for every other folder, the site is static as before. See [Applications](docs/operations.md#applications) and the [notes example](demos/notes/README.md).
+- **Application packages (`.rha`).** `package build` makes one file of an application, always the same one from the same folder. `app install`, `update` and `downgrade` check it, show what it may do and ask, and an interrupted or failed change is undone together with its database. `app remove` keeps the data, `app delete-data` deletes it, and both ask for the administrator password. The console and the administration page can do the same, and a package in an empty site folder is found at the next start. New settings: `[packages] max_app_size` and `build_folders`. See [Packages](docs/operations.md#packages).
+- **Application review.** Select optional grants and edit application settings and secrets in the console. Review the runtime, operations, changed requirements and data impact before approval. The administration page can take a missing dependency to a separate plugin review using a previously checked catalogue. Plugin changes show direct and indirect application impact.
+- **[Portable Notes](demos/notes/README.md).** Keep originals, see progress and download results from a private history of text copies. A developer can package the optional SDK test fixture separately.
+- **[Media demos](demos/README.md).** Convert JPEG or PNG to WebP and video to WebM separately or together with independently installed native plugins. [Media Workshop](demos/media-workshop/README.md) packages both controls with private accounts, progress, cancellation and a persistent gallery.
+- **[Postboard](demos/rustpost-demo/README.md).** Install a public feed, register and share text with no native plugins. Enable Image for WebP attachments including animated GIF conversions, or Transcode for WebM video. Authors can track conversions, edit posts and remove them.
+- A file in the site folder itself that ends in `.rha` is never served. Deeper ones are ordinary downloads.
+- **Administration page.** A page for your browser at `http://127.0.0.1:9080` shows the state of RustHost with live charts, and manages the application, plugins, sources, settings and Tor hosting. It has its own listener and account, answers only on this computer unless you configure a private address with HTTPS and another sign-in, and is never part of the site or Tor. `[admin]` in `settings.toml`, the commands `admin status`, `set-login` and `reset-login`, and a console page belong to it. See [operations](docs/operations.md#administration-page).
+- **Plugins.** Optional native programs, packaged as `.rhp` files, can be installed, updated, configured and called from the command line and the console's new Plugins page, offline, from immutable GitHub releases or from signed custom catalogues. Failed updates are undone, and static hosting works independently. A required plugin failure closes its application until recovery. See [operations](docs/operations.md#plugins).
+- **Tor hosting with the optional Arti plugin.** The first start of the dashboard offers to install it, a new Tor page and `tor status` show how it is doing, and `tor install` selects a compatible stable release from the official source. Use `plugin install` for a custom publisher or offline file. Nothing is downloaded without a yes. See [operations](docs/operations.md#tor-hosting).
+- **Going back to an older plugin version** with `plugin install <id>@<version> --downgrade`. It shows the risk, needs its own confirmation, and restores version, settings and state if the older version does not start. Updates and dependencies never go back by themselves.
+- **Official plugins** use immutable GitHub releases with release attestations checked during publication and SHA-256 checked on download. Custom sources still require confirmation for each signing key change. Revoked keys stay revoked.
+- Downloads of plugins and catalogues can be cancelled.
+- The crates `rusthost-package`, with the packaging tool `rusthost-pack`, and `rusthost-plugin`, the plugin protocol and Rust SDK.
+- `[plugins]` and `[packages]` limits in `settings.toml`.
+- `[server] response_idle_secs`: how long a visitor may take nothing of a response, 60 seconds by default.
+- `plugin show` prints the status a persistent plugin reports and why it stopped, and saving `limits.worker_threads` of a persistent plugin says that it needs a restart.
+- Only one RustHost can use a data directory at a time. A second one stops with an explanation.
+
+### Removed
+
+- **Built-in Tor.** RustHost no longer contains Arti. The `[tor]` settings, `--no-tor` and the files in `runtime/tor/` have no function any more. Tor hosting needs the optional plugin above, which starts with a new address.
+- **Docker.** The image, its settings and the publishing workflow are gone. Images of earlier releases are unchanged.
+- **Automatic certificates.** RustHost no longer requests or renews Let's Encrypt certificates. Use your own certificate or a TLS-terminating proxy.
+- The Diagnostics page, the extended Doctor checks and `doctor.log`. `doctor` and the Doctor page remain.
+- Opening a terminal window when RustHost is started without one.
+- The count of unique visitors. Requests and errors are still counted.
+- The import of the older self-signed `.crt` and `.key` pair.
+- These settings: `[tor]`, `[tls.acme]`, `server.trusted_proxies`, `site.enable_png_favicon` and `logging.filter_dependencies`. **They are not ignored:** RustHost does not start with a settings file that contains one of them, names it and leaves the file unchanged. A PNG favicon needs no setting now, and records of dependencies are always left out of the log.
+
+### Changed
+
+- Reworded browser administration to clarify sign-in, permissions, package reviews, plugin trust and what happens to saved data during updates, downgrades and removal.
+- **The program is now `rusthost-engine`** (`rusthost-engine.exe` on Windows) instead of `rusthost-cli`. Release ZIP names change to match.
+- Release builds of `rusthost-engine` and `rusthost-pack` trim local source paths where Cargo can. Packaging refuses to reuse a staging folder or ZIP that could contain files from a previous build.
+- The console and Doctor report the listener that is running separately from the addresses startup would try. Long console pages scroll.
+- Reload requests that arrive during a static scan or application reload combine into a single follow-up run. Application reloads skip the extra static scan.
+- HTTP to HTTPS redirects accept the names in the active certificate.
+- `--config` and `--data-dir` print a warning when `--serve` makes them irrelevant.
+- Visitor-facing failures now use one policy. An unreadable directory listing or favicon gives the same status and custom error page as an unreadable file. Every request is counted once; 404 counts as a request, and other 4xx and 5xx responses count as errors.
+- First run no longer leaves lock files beside `settings.toml` or in `site/`.
+- Reorganize the source by responsibility and move tests to `tests/unit/`.
+
+### Fixed
+
+- Application reloads track the approved version of an unpacked folder. Reviews expire consistently, kept databases are checked on installation, and optional capabilities and plugins with the same name can be selected independently.
+- Settings and secrets must pass their declared constraints and fit the files RustHost can read back. A failed validation leaves the prior file intact.
+- Applications can use the full form limit. Reading a request body, keeping uploads and counting sign-in attempts now respect the configured limits even at capacity. If saving a job result fails, RustHost retries with a compact failure and its follow-up task. Notes records copies even when they finish before registration.
+- Plugin calls respect queue closure, time spent waiting or starting, and slots still occupied after cancellation. Persistent workers retain startup values for settings that require a restart. Later saves keep the restart reminder until those changes take effect or are reverted. Services waiting on indirect dependencies can start after repairs. The Rust SDK reports oversized replies without leaving callers waiting.
+- Applications with no public directory can pass readiness checks. Static files respect repeated encoding and validator headers and return `406` when none of the available representations is acceptable.
+- Browser administration keeps edits made while saving, reports cancellation and refresh failures, and shows the latest permissions on review. Settings and the theme switch fit narrow screens with larger text. Skipping the Arti offer stays local.
+- Package builds check the compiled handler before publication, verify the checked manifest and component against the archive and reject an output folder inside the input tree before creating it.
+- Application approval checks plugin availability again. A waiting review protects the data it uses. Mistyping an ID consumes the authorization for permanent deletion.
+- Notes returns visitors to sign-in if a restored session has an invalid account ID. The page used to redirect between sign-in and the list of notes.
+- Completed job results survive until their follow-up task finishes. Cancelling a staged first installation also frees its temporary browser upload.
+- On Windows a newly built application package can be signed while the builder still holds its checked copy. The builder closes its writer before returning the package.
+- Managed sites reject paths that overlap private storage. Restored file deletions, package recovery and permanent data deletion check the complete operation before changing data.
+- Installed applications verify the approved package on reload and restart. A handler requires approval even without routes. Retained data requires a matching owner, migrations require database permission and queued tasks honor the current grant.
+- Plugin calls check the approved recipient and operations. Installation checks catalogue provenance, platform and protocol before launch. A local-only review stays offline. Damaged plugin state leaves independent administration and applications available.
+- Native starts use a verified package copy. Package builds and signing use exclusive staging and refuse linked or special source entries.
+- A restored account cannot enable remote factory-password access.
+
+- A terminal that nobody reads, for example a paused one, no longer stops the server and its shutdown.
+- RustHost no longer uses a whole CPU core and ignores SIGTERM after its terminal has disappeared. It closes the dashboard and keeps serving.
+- Downloads are no longer cut off when a visitor pauses for more than five seconds, neither directly nor behind a plugin.
+- A passing shortage of file descriptors no longer ends the private connection between RustHost and a running plugin.
+- An unsigned plugin package no longer gets the settings, secrets and state of another unsigned package with the same ID unless you add `--reuse-data`.
+- A failed startup, or a stop request during startup, now stops every service that had started and releases its ports.
+- A signed local package is recognised by the keys you already trust, and key IDs are shown. Both failed because the ID was never read from a key.
+- Log rotation counts the size of an existing file. A failed reopen no longer pushes out older backups, and lost lines are counted and reported at a limited rate.
+
 ## [v1.2.1] — 2026-12-23
 
 **Legacy RustHost:** This is the final release of the standalone static-site hosting appliance before RustHost is developed into a modular hosting engine.

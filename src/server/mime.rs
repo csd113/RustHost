@@ -1,17 +1,8 @@
-//! # MIME Type Mapping
 //! Maps file extensions to MIME type strings.  Unknown extensions fall
 //! back to `application/octet-stream` so the browser offers a download
 //! rather than attempting to display binary data.
 
-/// Return the MIME type string for a given lowercase file extension.
-///
-/// # Examples
-/// ```
-/// use rusthost::server::mime;
-/// assert_eq!(mime::for_extension("html"), "text/html; charset=utf-8");
-/// assert_eq!(mime::for_extension("xyz"),  "application/octet-stream");
-/// ```
-#[must_use]
+/// Return the MIME type for a file extension in any letter case.
 pub fn for_extension(ext: &str) -> &'static str {
     // Normalise to lowercase in a fixed stack buffer to avoid a heap allocation
     // on every served file request. Extensions longer than 16 bytes are not in

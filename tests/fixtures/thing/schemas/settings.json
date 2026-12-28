@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "greeting": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "default": "hello",
+      "title": "Greeting"
+    }
+  }
+}

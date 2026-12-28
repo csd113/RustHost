@@ -2,25 +2,34 @@
 
 [Home](README.md) · [Operations reference](docs/operations.md) · [Development](CONTRIBUTING.md)
 
-Start with the [download instructions](README.md#download-and-run). The commands below assume you are in the extracted binary folder. On Windows, replace `./rusthost-cli` with `.\rusthost-cli.exe`.
+For Engine 2.0.0-alpha.1, [get the matching ZIP](README.md#1-get-rusthost) or [build from source](CONTRIBUTING.md#build-from-source). The downloads of v1.2.1 are the legacy version, with [a guide of its own](https://github.com/csd113/RustHost/blob/v1.2.1/SETUP.md). The commands below assume you are in the folder containing the binary. On Windows, replace `./rusthost-engine` with `.\rusthost-engine.exe`.
 
 ## Keep your site and settings together
 
 ```sh
-./rusthost-cli --data-dir ./rusthost-data
+./rusthost-engine --data-dir ./rusthost-data
 ```
 
-The first run creates a settings file and a starter page. Runtime subdirectories appear as their services need them:
+The first run creates `settings.toml` and a starter page. You own those two; RustHost manages everything in `app-data/`, `plugins/` and `runtime/`, which are never served. Its subdirectories appear when a service first needs them:
 
 ```text
 rusthost-data/
-  settings.toml
-  site/
+  settings.toml          your configuration
+  site/                  your public files
     index.html
+  app-data/<app-id>/     an application's database, files, settings and secrets
+  plugins/<id>/          an optional plugin: package, settings, secrets, private state
   runtime/
-    logs/
+    instance.lock        lets only one RustHost use this folder
+    admin/               the sign-in of the administration page, received files
+    app/                 which application is active, and compiled code
+    control/             how commands reach a running RustHost
+    plugins/             sources and their keys, downloaded catalogues, unfinished installations
+    jobs/                files of running plugin jobs, emptied at startup
+    logs/                rusthost.log, access.log and rotated copies
     tls/
-    tor/
+      dev/               self-signed certificate and key
+      manual/            suggested place for your own certificate and key
 ```
 
 Put your files in `site/`. Edit `settings.toml` to change how RustHost runs, then restart. Pressing `R` only rescans the site; it does not reload settings. Without `--data-dir`, the data folder defaults to `rusthost-data` next to the executable.
@@ -35,17 +44,10 @@ Edit the existing sections in the generated file. The snippets in this guide are
 | `[server] port` | `8080` | HTTP port |
 | `[site] directory` | `"site"` | Site folder, relative to the data directory |
 | `[site] index_file` | `"index.html"` | Default page |
-| `[tor] enabled` | `true` | Publish the site as an onion service |
 | `[tls] enabled` | `false` | Start HTTPS |
 | `[logging] enabled` | `true` | Write runtime logs |
 | `[console] interactive` | `true` | Show the dashboard |
-
-For local-only hosting, disable Tor as well as keeping the loopback bind:
-
-```toml
-[tor]
-enabled = false
-```
+| `[admin] port` | `9080` | Port of the [administration page](#manage-rusthost-in-the-browser) |
 
 For a single-page app, add `spa_routing = true` under `[site]`. Unknown routes then serve the index page. Optional `error_404` and `error_503` values name custom HTML files relative to the site folder.
 
@@ -53,23 +55,36 @@ To automatically refresh the site snapshot when files change, set `rescan_interv
 
 Directory listings and dotfile access are off in managed mode. Their settings are `enable_directory_listing` and `expose_dotfiles` under `[site]`. Keep private files outside the site folder.
 
-For a PNG favicon, edit `[site]`:
+To use a PNG as the site icon, edit `[site]`:
 
 ```toml
 [site]
 favicon = "assets/site-icon.png"
-enable_png_favicon = true
 ```
 
-The path must stay inside the site folder. PNG support adds `/favicon.png`; `/favicon.ico` uses the configured favicon.
+The path must stay inside the site folder. The file type decides the address: an `.ico`, `.png` or `.svg` favicon is served at `/favicon.ico`, `/favicon.png` or `/favicon.svg`.
+
+## Manage RustHost in the browser
+
+While RustHost runs with a data folder, open `http://127.0.0.1:9080` on the same computer and sign in. The first time, the username and the password are both `admin`. Choose others under **Account** at the end of the page.
+
+![The administration page with addresses, state, and charts of CPU and memory](docs/images/admin-overview.jpg)
+
+One page has everything: how the site is doing, the application, plugins, Tor hosting and the settings in effect. Your website does not change, and visitors cannot open this page.
+
+- **The server is somewhere else?** Leave the settings alone and connect through SSH: `ssh -L 9080:127.0.0.1:9080 you@server`. Then open the address above on your own computer.
+- **Forgot the password?** Run `./rusthost-engine admin set-login <username>` on the server and type a new password. If the page has its usual address `127.0.0.1`, `./rusthost-engine admin reset-login` works too: it returns to `admin` / `admin`, which nobody can use at another address.
+- **The page does not open?** `./rusthost-engine admin status` says why. If another program uses the port, set another `port` under `[admin]` and restart.
+
+These commands need `--data-dir` if you started RustHost with it. More in the [operations reference](docs/operations.md#administration-page).
 
 ## Run without the dashboard
 
 ```sh
-./rusthost-cli --data-dir ./rusthost-data --headless
+./rusthost-engine --data-dir ./rusthost-data --headless
 ```
 
-Use this with a service manager, container, or remote shell. Stop with Ctrl+C or your service manager's normal stop signal. Use a writable data directory and keep one instance per directory.
+Use this with a service manager or remote shell. This way never asks anything and installs no plugin. Stop with Ctrl+C or your service manager's normal stop signal. Use a writable data directory and keep one instance per directory.
 
 ## Enable HTTPS
 
@@ -95,75 +110,81 @@ cert_path = "runtime/tls/manual/fullchain.pem"
 key_path = "runtime/tls/manual/privkey.pem"
 ```
 
-Both paths must stay within the data directory, and each file must be at most 1 MiB. Restart after replacing them. Manual certificates take priority over ACME when both are configured.
+Both paths must stay within the data directory, and each file must be at most 1 MiB. Restart after replacing them.
 
-### Let's Encrypt
+To use the standard ports, set `port = 443` under `[tls]`. To send plain HTTP visitors to HTTPS, also set `redirect_http = true` and `http_port = 80`. The redirect then replaces the normal HTTP listener. It accepts only host names covered by the certificate, plus the bind address and loopback names. Ports below 1024 may need OS privileges or port forwarding.
 
-Point your domain's DNS at this machine and allow inbound TCP port 443. RustHost uses **TLS-ALPN-01** validation, so the ACME connection must reach RustHost's TLS listener. A proxy that terminates TLS may prevent validation. Wildcards are not supported by this challenge method.
+RustHost does not request or renew certificates. Get one with a separate certificate client, or put a TLS-terminating proxy in front, and restart RustHost after each renewal.
 
-Edit the generated sections:
+## Publish the site over Tor
 
-```toml
-[tls]
-enabled = true
-port = 443
-redirect_http = true
-http_port = 80
+This is optional and needs the Arti plugin, a separate program. The first start of the dashboard offers it: **Install Arti plugin to enable Tor hosting (recommended)**. Press `Y` to look for it or `N` to skip. Skipping contacts nobody, and the offer stays in the menu under Tor. The [administration page](#manage-rusthost-in-the-browser) has the same offer.
 
-[tls.acme]
-enabled = true
-domains = ["example.com", "www.example.com"]
-email = "admin@example.com"
-staging = true
-cache_dir = "runtime/tls/acme"
-```
-
-Replace the example domain and email. Remove any `[tls.manual_cert]` section when choosing ACME. Test with `staging = true`, then change it to `false` and restart for trusted certificates. Staging certificates produce browser warnings. Binding ports 80/443 may require OS privileges or port forwarding.
-
-Port 80 is needed for the HTTP redirect in this example, not for certificate validation. In redirect mode, `[tls].http_port` replaces the normal HTTP file-serving listener; it may equal `[server].port`. Redirects require TLS to be enabled. See the [ACME limitations](docs/operations.md#known-limitations) before relying on unattended renewal.
-
-## Use Tor
-
-Tor runs inside RustHost through Arti. No external daemon or `torrc` is needed. The dashboard shows bootstrap progress and the onion address; use Tor Browser to visit that address. The address is not written to logs. For a headless deployment, obtain the address in an interactive run with the same data directory and identity before switching to headless mode; never run both instances against the directory at the same time. First startup may take longer while directory data downloads.
-
-Tor serves the same site through its own internal HTTP ingress. Keep `runtime/tor/arti_state/` to preserve the onion identity, and back up the whole data directory while stopped. Do not copy an active identity between simultaneously running instances. Tor state and cache live under `runtime/tor/`.
-
-## Use Docker
-
-Release images are published to `ghcr.io/csd113/rusthost` for Linux AMD64 and ARM64. Choose an available release tag; main-branch builds use `edge`.
+The recommendation and `tor install` check only the official source. RustHost checks the immutable GitHub release and the package SHA-256. If no compatible official release is available, setup stops even if a custom source offers the same ID. To choose a different publisher yourself, compare its public key, add its source and request its package explicitly.
 
 ```sh
-docker run -d --name rusthost --restart unless-stopped \
-  -p 127.0.0.1:8080:8080 \
-  -v rusthost-data:/data \
-  ghcr.io/csd113/rusthost:1.2.1
+./rusthost-engine source add <owner/repo> --name custom --key <public key>
+./rusthost-engine plugin check-updates --source custom
+./rusthost-engine plugin install rusthost-arti --source custom
 ```
 
-Open `http://127.0.0.1:8080`. The named volume keeps settings, site files, TLS state, and the Tor identity across container replacements. Container defaults are headless, bind internally to `0.0.0.0:8080`, and enable Tor. The host port above accepts local HTTP connections only; onion access is still enabled.
+For an offline installation, supply the local package and any required dependencies together.
 
-Edit `/data/settings.toml`, populate `/data/site`, then restart. The process uses UID/GID `10001`. Bind-mounted directories must be writable by that identity and contain settings with `server.bind = "0.0.0.0"`; an empty bind mount hides the image's settings. Map an additional port if you enable HTTPS. The built-in health check requests HTTP `/ready` on port 8080; override it if you change ports or enable redirects.
+```sh
+./rusthost-engine plugin install ./rusthost-arti-<version>-<target>.rhp
+```
 
-To build the image yourself, run `docker build -t rusthost:local .` from the source checkout.
+Both paths show the publisher and permissions and ask before installation. After enabling the plugin, use the status command to follow its first connection.
+
+```sh
+./rusthost-engine tor status
+```
+
+Your site needs no other change: the plugin publishes the files that RustHost serves over HTTP. If the site must stay anonymous, keep `bind` at `127.0.0.1` and check that your pages do not name you. More in the [operations reference](docs/operations.md#tor-hosting).
+
+## Run an application
+
+A site can also be a program that answers requests, with a database, sign-in and uploads. It comes as one file that ends in `.rha`, compiled by its author. Try [Notes](demos/notes/README.md) without plugins or [Media Workshop](demos/media-workshop/README.md) with separate native conversion plugins. The [unpacked demos](demos/README.md) show how to run a compiled folder locally.
+
+Your site folder must still be empty, apart from the starter page. Drop the file on the [administration page](#manage-rusthost-in-the-browser), or run:
+
+```sh
+./rusthost-engine app install ./notes-0.1.0.rha
+```
+
+RustHost shows whether it could verify the publisher, what the application may do and which plugins it uses. It asks for your approval. Until you agree, your site stays as it is. Later versions go in with `app update`. `app remove` takes the application away and keeps its data. More in the [operations reference](docs/operations.md#packages).
+
+### From a folder
+
+You can also put the application's files into `site/` yourself, without the starter page `index.html`. Nothing there runs until you say so:
+
+```sh
+./rusthost-engine app approve
+```
+
+**Until then the folder is an ordinary static site, and every file in it is public.** Approve it before you start RustHost, or before you put anything secret there. More in the [operations reference](docs/operations.md#applications).
 
 ## Troubleshoot
 
 ```sh
-./rusthost-cli doctor --data-dir ./rusthost-data
+./rusthost-engine doctor --data-dir ./rusthost-data
 ```
 
-Doctor checks the configuration, paths, listeners, TLS, Tor setup, and logging without starting the server. Results use `PASS`, `WARN`, `FAIL`, and `NOT RUN`. The dashboard's Doctor and Diagnostics pages provide more detail. Check `runtime/logs/rusthost.log` for runtime errors.
+Doctor checks the configuration, paths, listeners, TLS, favicon, and logging without starting the server. Results use `PASS`, `WARN`, `FAIL`, and `NOT RUN`. The dashboard's Doctor page runs the same checks against the running server. Check `runtime/logs/rusthost.log` for runtime errors.
 
 | Problem | Next step |
 | --- | --- |
 | Port is in use | Stop the other process or change the configured port; restart RustHost |
 | Changed settings have no effect | Restart; `R` only rescans site files |
 | Site rescan fails | Check permissions, file paths, configured error pages, and the scan limits in the operations reference |
-| Tor is slow or fails | Check outbound internet access and logs; disable Tor if it is not needed |
-| HTTPS browser warning | Self-signed and staging certificates are untrusted; use a trusted manual certificate or production ACME |
-| Favicon missing | Check the path under the site folder and enable PNG support if needed |
+| HTTPS browser warning | Self-signed certificates are untrusted; configure your own trusted certificate |
+| The whole site answers `503` | An application is waiting for approval or cannot run. `app status` names the reason |
+| Favicon missing | Check the path under the site folder and request the address that matches its file type |
 
 ## Upgrade
 
-Stop RustHost, back up the data directory, and replace the executable with the new release binary. Start it with the same `--data-dir`. Keep your existing settings and runtime state, especially TLS keys and Tor identity. Read the [changelog](CHANGELOG.md) before upgrading.
+**From v1.2.1 or another legacy version:** start with a new data directory. The engine does not read, convert or import legacy settings, certificates, Tor identities or other data. Copy your site files into the new `site/` and enter your settings again. Removed settings are errors, not ignored: startup stops, names them, and leaves the file unchanged. The [changelog](CHANGELOG.md#engine-alpha-change-details) lists them. Keep the old directory until you no longer need it.
 
-If the settings file is missing, RustHost generates defaults without replacing an existing site or runtime data. Losing settings can re-enable default behavior, including Tor, so restore your saved configuration before restarting.
+**Between builds of the engine alpha:** stop RustHost, back up the data directory, replace the executable and start it with the same `--data-dir`. Formats may still change without a conversion before the first engine release. A file that no longer fits is reported and left as it is.
+
+If the settings file is missing, RustHost generates defaults without replacing an existing site or runtime data. Losing settings restores default behavior, so restore your saved configuration before restarting.

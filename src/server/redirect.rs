@@ -8,46 +8,24 @@
 //! bare `tokio::net` + manual HTTP/1.1 to keep the binary impact minimal —
 //! it never allocates a hyper connection or reads the full request body.
 
-use std::{
-    fmt::Write as _,
-    net::{IpAddr, SocketAddr},
-    sync::{Arc, atomic::AtomicU32},
-    time::Duration,
-};
+use std::{fmt::Write as _, net::IpAddr, sync::Arc, time::Duration};
 
 use super::{
     admission::{AdmissionRejection, admit_connection},
     listeners::{
-        BindResult, ConnectionBudget, accept_connections, acknowledge_port, bind_failed,
-        finish_listener,
+        BindResult, ListenerContext, accept_connections, bind, bind_failed, finish_listener,
     },
 };
-use dashmap::DashMap;
-use tokio::{
-    io::AsyncWriteExt as _,
-    net::TcpListener,
-    sync::{Semaphore, oneshot, watch},
-    task::JoinSet,
-};
+use tokio::{io::AsyncWriteExt as _, task::JoinSet};
 
 use crate::runtime::{
-    service_status::{ListenerRole, ListenerStatus, RuntimeState},
-    shutdown::{ServiceOutcome, Shutdown, deadline},
-    state::SharedState,
+    shutdown::{ServiceOutcome, deadline},
+    status::{ListenerRole, ListenerStatus},
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const HEADER_READ_LIMIT: u64 = 16 * 1024 + 1;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub struct RedirectServerConfig {
-    pub bind_addr: IpAddr,
-    pub plain_port: u16,
-    pub tls_port: u16,
-    pub allowed_hosts: Vec<String>,
-    pub max_per_ip: u32,
-    pub drain_timeout: Duration,
-}
 
 enum ReadOutcome {
     Ready { path: String, host: HostHeader },
@@ -62,85 +40,76 @@ enum HostHeader {
     Invalid,
 }
 
-/// Bind a plain-HTTP listener on `bind_addr:http_port` and redirect every
-/// request to `https://<host>:<https_port><original-path>`.
+/// Host names a redirect may send a visitor to.
 ///
-/// Accepts a `shutdown` watch so it stops alongside the rest of the server.
-/// A bind failure is sent back through the acknowledgement channel.
-///
-/// # Why manual HTTP/1.1?
-///
-/// A full hyper connection is overkill for a pure-redirect server.  We only
-/// need to:
-/// 1. Read the first line of the request (to extract the path).
-/// 2. Send a `301 Moved Permanently` response with a `Location` header.
-/// 3. Close the socket.
-///
-/// This avoids pulling the request body, keep-alive handling, or any response
-/// body into what is effectively a TCP-level redirect pump.
-pub async fn run_redirect_server(
-    config: RedirectServerConfig,
-    state: SharedState,
-    shutdown: watch::Receiver<bool>,
-    port_tx: oneshot::Sender<std::result::Result<u16, String>>,
-    semaphore: Arc<Semaphore>,
-    per_ip_map: Arc<DashMap<IpAddr, Arc<AtomicU32>>>,
-) {
-    let outcome = serve_redirect(
-        config,
-        RuntimeState::new(state),
-        Shutdown::from_receiver(shutdown),
-        ConnectionBudget {
-            semaphore,
-            per_ip_map,
-        },
-        acknowledge_port(port_tx),
-    )
-    .await;
-    if let ServiceOutcome::Failed(message) = outcome {
-        log::error!("{message}");
+/// A redirect copies the request's `Host` into `Location`, so any name that the
+/// HTTPS certificate does not cover is refused rather than reflected.
+pub struct AllowedHosts(Vec<String>);
+
+impl AllowedHosts {
+    /// Loopback, the bind address, and the names in the certificate.
+    pub fn new(bind: IpAddr, certificate_names: &[String]) -> Self {
+        let mut hosts = vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "[::1]".to_owned(),
+            redirect_host_for(bind),
+        ];
+        hosts.extend(certificate_names.iter().map(|name| {
+            name.parse()
+                .map_or_else(|_name| name.clone(), redirect_host_for)
+        }));
+        Self(hosts)
+    }
+
+    /// `*.example.com` covers exactly one more label, as in the certificate.
+    fn contains(&self, host: &str) -> bool {
+        let parent = host.split_once('.').map(|(_label, parent)| parent);
+        self.0.iter().any(|allowed| {
+            allowed == host
+                || parent.is_some_and(|parent| allowed.strip_prefix("*.") == Some(parent))
+        })
     }
 }
 
-pub(crate) async fn serve_redirect(
-    config: RedirectServerConfig,
-    state: RuntimeState,
-    mut shutdown: Shutdown,
-    budget: ConnectionBudget,
+/// Redirect every plain-HTTP request to the HTTPS listener on `tls_port`.
+///
+/// This reads one request head by hand: it never needs a body or keep-alive, so
+/// a full HTTP connection would add nothing.
+pub async fn serve(
+    context: ListenerContext,
+    tls_port: u16,
+    allowed_hosts: AllowedHosts,
     ready: impl FnOnce(BindResult),
 ) -> ServiceOutcome {
     let role = ListenerRole::Redirect;
-    state.set_listener(role, ListenerStatus::Starting).await;
-    let socket = SocketAddr::new(config.bind_addr, config.plain_port);
-    let bound = match TcpListener::bind(socket).await {
-        Ok(listener) => listener.local_addr().map(|address| (listener, address)),
-        Err(error) => Err(error),
-    };
-    let (listener, address) = match bound {
+    let ListenerContext {
+        config: settings,
+        state,
+        mut shutdown,
+        budget,
+        metrics: _,
+        data_dir: _,
+        site_watch: _,
+        gate: _,
+        visitors: _,
+    } = context;
+    let grace = Duration::from_secs(settings.server.shutdown_grace_secs);
+    let bind_addr = settings.server.bind;
+    let max_per_ip = settings.server.max_connections_per_ip;
+    state.set_listener(role, ListenerStatus::Starting);
+    let (listener, address) = match bind(role, &settings) {
         Ok(bound) => bound,
-        Err(source) => {
-            let message = crate::AppError::ServerBind {
-                listener: "HTTP redirect listener",
-                addr: socket,
-                source,
-            }
-            .to_string();
-            return bind_failed(role, &state, ready, message).await;
-        }
+        Err(error) => return bind_failed(role, &state, ready, &error),
     };
-    state
-        .set_listener(role, ListenerStatus::Listening(address))
-        .await;
+    state.set_listener(role, ListenerStatus::Listening(address));
     ready(Ok(address));
-    log::info!(
-        "HTTP redirect listener listening on {address} → HTTPS port {}",
-        config.tls_port
-    );
+    log::info!("HTTP redirect listener listening on {address} → HTTPS port {tls_port}");
     let mut tasks = JoinSet::new();
-    let allowed_hosts: Arc<[String]> = config.allowed_hosts.into();
+    let allowed_hosts = Arc::new(allowed_hosts);
     let result = accept_connections(
         &listener,
-        role,
+        role.label(),
         &mut tasks,
         &mut shutdown,
         |mut stream, peer, tasks| {
@@ -149,7 +118,7 @@ pub(crate) async fn serve_redirect(
                 &budget.semaphore,
                 &budget.per_ip_map,
                 peer_ip,
-                Some(config.max_per_ip),
+                max_per_ip,
             ) {
                 Ok(admission) => admission,
                 Err(AdmissionRejection::PerIpLimit { limit }) => {
@@ -162,8 +131,6 @@ pub(crate) async fn serve_redirect(
                 }
             };
             let allowed_hosts = Arc::clone(&allowed_hosts);
-            let bind_addr = config.bind_addr;
-            let tls_port = config.tls_port;
             tasks.spawn(async move {
                 let _admission = admission;
                 if let Err(error) =
@@ -178,20 +145,10 @@ pub(crate) async fn serve_redirect(
     .await;
     drop(listener);
     match result {
-        Ok(started) => {
-            finish_listener(
-                role,
-                &state,
-                &mut tasks,
-                deadline(started, config.drain_timeout),
-            )
-            .await
-        }
+        Ok(started) => finish_listener(role, &state, &mut tasks, deadline(started, grace)).await,
         Err(error) => {
             let message = format!("HTTP redirect accept failed: {error}");
-            state
-                .set_listener(role, ListenerStatus::Failed(message.clone()))
-                .await;
+            state.set_listener(role, ListenerStatus::Failed(message.clone()));
             ServiceOutcome::Failed(message)
         }
     }
@@ -204,7 +161,7 @@ async fn handle_redirect_connection(
     stream: &mut tokio::net::TcpStream,
     bind_addr: IpAddr,
     https_port: u16,
-    allowed_hosts: &[String],
+    allowed_hosts: &AllowedHosts,
 ) -> std::io::Result<()> {
     use tokio::io::BufReader;
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
@@ -378,14 +335,14 @@ fn parse_host_port(raw: &str) -> Result<u16, ()> {
 fn validated_redirect_host(
     host: HostHeader,
     bind_addr: IpAddr,
-    allowed_hosts: &[String],
+    allowed_hosts: &AllowedHosts,
 ) -> Result<String, ()> {
     let candidate = match host {
         HostHeader::Missing => redirect_host_for(bind_addr),
         HostHeader::Valid(host) => host,
         HostHeader::Invalid => return Err(()),
     };
-    if allowed_hosts.iter().any(|allowed| allowed == &candidate) {
+    if allowed_hosts.contains(&candidate) {
         Ok(candidate)
     } else {
         Err(())
@@ -417,16 +374,5 @@ async fn write_status_response(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::parse_host_header;
-
-    #[test]
-    fn accepts_only_complete_ipv6_hosts_with_valid_optional_ports() {
-        for raw in ["[::1]", "[::1]:8443"] {
-            assert_eq!(parse_host_header(raw).as_deref(), Ok("[::1]"));
-        }
-        for raw in ["[::1", "[::1]extra", "[]", "[::1]:0", "[::1]:65536", "[é]"] {
-            assert!(parse_host_header(raw).is_err(), "{raw}");
-        }
-    }
-}
+#[path = "../../tests/unit/server/redirect.rs"]
+mod tests;

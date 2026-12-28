@@ -1,95 +1,105 @@
-//! # Dashboard Renderer
-use crate::{
-    config::Config,
-    console::ui,
-    logging,
-    path_display::display_path,
-    runtime::{
-        service_status::{AcmeStatus, ListenerStatus, RuntimeStatus, TorPhase},
-        state::{AppState, CertStatus, MetricsSnapshot, format_bytes, format_uptime},
-    },
-};
-use std::fmt::Write as _;
-use std::path::Path;
+//! The dashboard and the other full-screen views.
 
-// ─── Dashboard ───────────────────────────────────────────────────────────────
-#[must_use]
-pub fn render_dashboard(
-    state: &AppState,
-    metrics: MetricsSnapshot,
-    config: &Config,
-    data_dir: &Path,
-) -> String {
-    let status = RuntimeStatus::from_legacy(state, config);
-    render_dashboard_with_status(state, &status, metrics, config, data_dir)
+use std::{fmt::Write as _, path::Path};
+
+use super::ui;
+use crate::{
+    app::views::MISSING_FOLDER,
+    config::Config,
+    logging,
+    management::{AdminView, AppView, SiteState, TorState, TorView, text},
+    runtime::{
+        address,
+        metrics::{MetricsSnapshot, format_bytes, format_uptime},
+        status::{CertStatus, ListenerStatus, RuntimeStatus},
+    },
+    storage::{display::display_path, layout},
+};
+
+/// What the management service last answered, if it did.
+pub struct Views<'a> {
+    pub tor: Option<&'a TorView>,
+    pub app: Option<&'a AppView>,
+    pub admin: Option<&'a AdminView>,
 }
 
-pub(super) fn render_dashboard_with_status(
-    state: &AppState,
+pub fn render_dashboard(
+    message: Option<&str>,
     status: &RuntimeStatus,
     metrics: MetricsSnapshot,
     config: &Config,
     data_dir: &Path,
+    views: &Views<'_>,
 ) -> String {
+    let Views { tor, app, admin } = *views;
     let mut out = String::with_capacity(1_024);
     ui::push_header(&mut out, &config.identity.instance_name);
     out.push_str("\r\n");
     // ── Status ───────────────────────────────────────────────────────────────
     let _ = writeln!(out, "{}\r", ui::bold("Status"));
-    render_listener_status(&mut out, state, status);
-    let tor_str = match &status.tor {
-        TorPhase::Disabled => ui::dim("DISABLED"),
-        TorPhase::Starting => ui::yellow("STARTING — bootstrapping Tor network…"),
-        TorPhase::Ready => ui::green("READY — forwarding locally"),
-        TorPhase::Reconnecting => ui::yellow("RECONNECTING"),
-        TorPhase::Draining => ui::yellow("DRAINING"),
-        TorPhase::Stopped => ui::dim("STOPPED"),
-        TorPhase::Failed(reason) => ui::red(&format!("FAILED ({reason}) — see log for details")),
-    };
-    let _ = writeln!(out, " Tor : {tor_str}\r");
-    if let Some(message) = state.visible_status_message() {
+    render_listener_status(&mut out, status);
+    if let Some(tor) = tor {
+        let _ = writeln!(out, " Tor : {}\r", tor_status(tor));
+    }
+    if let Some(message) = message {
         let _ = writeln!(out, " Status : {}\r", ui::yellow(message));
     }
     out.push_str("\r\n");
     // ── Endpoints ────────────────────────────────────────────────────────────
     let _ = writeln!(out, "{}\r", ui::bold("Endpoints"));
-    if let Some(address) = status.public_http.bound_addr() {
-        let url = ui::local_http_url(address.ip(), address.port());
-        let _ = writeln!(out, " {} : {url}\r", status.public_http_role.label());
+    if let Some(bound) = status.http.bound_addr() {
+        let url = address::http_url(bound);
+        let _ = writeln!(out, " {} : {url}\r", status.http_role.label());
     }
-    if let Some(address) = status.https.bound_addr() {
-        let url = ui::local_https_url(address.ip(), address.port());
-        let _ = writeln!(out, " HTTPS : {}\r", ui::green(&url));
+    if let Some(bound) = status.https.bound_addr() {
+        let url = ui::green(&address::https_url(bound));
+        let _ = writeln!(out, " HTTPS : {url}\r");
     }
-    let onion_str = state.onion_address.as_deref().map_or_else(
-        || match &status.tor {
-            TorPhase::Disabled => ui::dim("(disabled)"),
-            TorPhase::Starting => ui::dim("(bootstrapping…)"),
-            TorPhase::Ready => ui::dim("(address unavailable)"),
-            TorPhase::Reconnecting => ui::dim("(reconnecting…)"),
-            TorPhase::Draining | TorPhase::Stopped | TorPhase::Failed(_) => {
-                ui::dim("(unavailable)")
+    if let Some((tor, address)) = tor.and_then(|tor| Some((tor, tor.onion_address.as_ref()?)))
+        && tor.state == TorState::Published
+    {
+        let url = ui::green(&format!("http://{address}"));
+        let _ = writeln!(out, " Tor : {url}\r");
+    }
+    if let Some(admin) = admin {
+        let shown = match (&admin.url, &admin.problem) {
+            (Some(url), _) if admin.factory_password => {
+                format!("{url} {}", ui::yellow("(sign-in is still admin / admin)"))
             }
-        },
-        |addr| format!("http://{addr}"),
-    );
-    let _ = writeln!(out, " Onion : {onion_str}\r");
+            (Some(url), _) => url.clone(),
+            (None, Some(_)) => ui::red("not available, see Administration in the menu"),
+            (None, None) => ui::dim("off"),
+        };
+        let _ = writeln!(out, " Admin : {shown}\r");
+    }
     out.push_str("\r\n");
     // ── Site ─────────────────────────────────────────────────────────────────
     let _ = writeln!(out, "{}\r", ui::bold("Site"));
     let _ = writeln!(
         out,
         " Directory : {}\r",
-        display_path(&data_dir.join(&config.site.directory))
+        display_path(&layout::site_root(data_dir, config))
     );
-    let _ = writeln!(out, " Files : {}\r", state.site_file_count);
-    let _ = writeln!(out, " Size : {}\r", format_bytes(state.site_total_bytes));
+    if app.is_some_and(|view| view.problem.as_deref() == Some(MISSING_FOLDER)) {
+        let _ = writeln!(
+            out,
+            " Served : {}\r",
+            ui::red(&format!("503, {MISSING_FOLDER}"))
+        );
+    } else {
+        if let Some(app) = app {
+            let _ = writeln!(out, " Served : {}\r", served(app));
+        }
+        if let Some(site) = &status.site {
+            let _ = writeln!(out, " Files : {}\r", site.file_count);
+            let _ = writeln!(out, " Size : {}\r", format_bytes(site.total_bytes));
+        }
+    }
     out.push_str("\r\n");
     // ── Activity ─────────────────────────────────────────────────────────────
     let _ = writeln!(out, "{}\r", ui::bold("Activity"));
     let _ = writeln!(out, " Uptime : {}\r", format_uptime(metrics.uptime));
     let _ = writeln!(out, " Requests : {}\r", metrics.requests);
-    render_visitors(&mut out, metrics.unique_visitors);
     let err_str = if metrics.errors > 0 {
         ui::red(&metrics.errors.to_string())
     } else {
@@ -105,38 +115,20 @@ pub(super) fn render_dashboard_with_status(
     out
 }
 
-fn render_listener_status(out: &mut String, state: &AppState, status: &RuntimeStatus) {
+fn render_listener_status(out: &mut String, status: &RuntimeStatus) {
     let _ = writeln!(
         out,
         " {} : {}\r",
-        status.public_http_role.label(),
-        listener_status(&status.public_http)
+        status.http_role.label(),
+        listener_status(&status.http)
     );
     let https = listener_status(&status.https);
-    let cert = match &state.tls_cert_status {
+    let cert = match status.certificate {
         CertStatus::Unknown => String::new(),
         CertStatus::SelfSigned => " · self-signed".into(),
-        CertStatus::Acme { domain } if domain.is_empty() => " · Let's Encrypt".into(),
-        CertStatus::Acme { domain } => format!(" · Let's Encrypt ({domain})"),
         CertStatus::Manual => " · manual cert".into(),
     };
     let _ = writeln!(out, " HTTPS : {https}{cert}\r");
-    if status.tor_ingress != ListenerStatus::Inactive {
-        let _ = writeln!(
-            out,
-            " Tor ingress : {}\r",
-            listener_status(&status.tor_ingress)
-        );
-    }
-    let acme = match &status.acme {
-        AcmeStatus::Inactive => return,
-        AcmeStatus::Starting => ui::yellow("STARTING"),
-        AcmeStatus::Available => ui::green("CERTIFICATE AVAILABLE"),
-        AcmeStatus::Retrying(reason) => ui::yellow(&format!("RETRYING ({reason})")),
-        AcmeStatus::Failed(reason) => ui::red(&format!("FAILED ({reason})")),
-        AcmeStatus::Stopped => ui::dim("STOPPED"),
-    };
-    let _ = writeln!(out, " ACME : {acme}\r");
 }
 
 fn listener_status(status: &ListenerStatus) -> String {
@@ -150,8 +142,38 @@ fn listener_status(status: &ListenerStatus) -> String {
     }
 }
 
+/// Whether the folder itself is the site.
+fn served(view: &AppView) -> String {
+    let name = view.app.as_ref().map_or_else(String::new, |app| {
+        format!("{} {}", text::printable(app.id.as_str()), app.version)
+    });
+    match view.state {
+        SiteState::Static if view.manifest_in_site.is_some() => {
+            "static files, including an app.toml (see Application in the menu)".to_owned()
+        }
+        SiteState::Static => "static files".to_owned(),
+        SiteState::Empty => "the placeholder page".to_owned(),
+        SiteState::AwaitingApproval => {
+            ui::yellow("static files; an application waits for your approval")
+        }
+        SiteState::Requested => ui::yellow("503, an application waits for your approval"),
+        SiteState::Active => ui::green(&format!("application {name}")),
+        SiteState::Unavailable => ui::red(&format!("503, application {name} cannot run")),
+    }
+}
+
+/// What the plugin says, so it is never shown as something `RustHost` checked.
+fn tor_status(tor: &TorView) -> String {
+    let label = tor.state.label();
+    match tor.state {
+        TorState::NotInstalled | TorState::Disabled | TorState::Stopped => ui::dim(label),
+        TorState::Published => ui::green(&format!("{label} (says the plugin)")),
+        TorState::Failed => ui::red(label),
+        _ => ui::yellow(label),
+    }
+}
+
 // ─── Log view ────────────────────────────────────────────────────────────────
-#[must_use]
 pub fn render_log_view(show_timestamps: bool) -> String {
     let lines = logging::recent_lines(40);
     let mut out = String::with_capacity(2_048);
@@ -169,7 +191,6 @@ pub fn render_log_view(show_timestamps: bool) -> String {
     out
 }
 // ─── Help ────────────────────────────────────────────────────────────────────
-#[must_use]
 pub fn render_help() -> String {
     let mut out = String::with_capacity(512);
     ui::push_header(&mut out, "RustHost — Help");
@@ -198,7 +219,6 @@ pub fn render_help() -> String {
     out
 }
 // ─── Confirm quit ─────────────────────────────────────────────────────────────
-#[must_use]
 pub fn render_confirm_quit() -> String {
     let mut out = String::with_capacity(256);
     ui::push_header(&mut out, "Quit RustHost?");
@@ -218,18 +238,11 @@ pub fn render_confirm_quit() -> String {
     let _ = writeln!(out, "{}\r", ui::RULE);
     out
 }
-#[must_use]
-pub fn render_shutdown(tor_enabled: bool) -> String {
+pub fn render_shutdown() -> String {
     let mut out = String::with_capacity(512);
     ui::push_header(&mut out, "Shutdown requested");
     out.push_str("\r\n");
     let _ = writeln!(out, " Stopping web server and background services...\r");
-    if tor_enabled {
-        let _ = writeln!(
-            out,
-            " Tor cleanup may take a few seconds while active streams close.\r"
-        );
-    }
     out.push_str("\r\n");
     let _ = writeln!(out, " RustHost will exit when cleanup is complete.\r");
     let _ = writeln!(out, "{}\r", ui::RULE);
@@ -251,17 +264,4 @@ fn clean_log_line(line: &str) -> String {
         .filter(|c| !matches!(c, '╔' | '═' | '╗' | '╠' | '╣' | '╚' | '╝' | '║'))
         .collect();
     filtered.trim().to_owned()
-}
-// ─── Unit tests ───────────────────────────────────────────────────────────────
-fn render_visitors(out: &mut String, count: usize) {
-    let _ = writeln!(out, " Unique visitors : {}\r", visitor_count_label(count));
-}
-
-fn visitor_count_label(count: usize) -> String {
-    let suffix = if count >= crate::runtime::state::MAX_TRACKED_VISITORS {
-        "+"
-    } else {
-        ""
-    };
-    format!("{count}{suffix}")
 }

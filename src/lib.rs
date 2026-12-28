@@ -1,29 +1,34 @@
-//! # rusthost — library crate
-//! Exposes the public API surface used by the binary entry point in
-//! `src/main.rs` and downstream callers.
+//! `RustHost`: a self-hosted static web server.
+//!
+//! This library exists for the `rusthost-engine` binary. Its public surface is
+//! only what that binary calls; it is not a stable API.
 
-// Public modules used by the CLI and library callers.
-pub mod config;
-pub mod console;
+mod admin;
+mod app;
+mod config;
+mod console;
 mod diagnostics;
-pub mod error;
-pub(crate) mod io_timeout;
-pub mod logging;
-pub(crate) mod path_display;
-pub(crate) mod persistence;
+mod error;
+pub mod lifecycle;
+mod logging;
+pub mod management;
 mod platform;
-pub mod runtime;
-pub mod server;
-pub mod tls;
-pub mod tor;
+mod plugins;
+mod runtime;
+mod server;
+mod site;
+mod storage;
+mod tls;
 pub mod version;
 
+pub use console::cleanup as restore_terminal;
+pub use diagnostics::doctor::run_offline as run_doctor;
+pub use diagnostics::report::DoctorReport;
 pub use error::AppError;
-pub use platform::terminal;
 
-/// Common `Result` alias used throughout the codebase.
-///
-/// The error type is [`AppError`] — a typed enum covering every failure mode.
-/// All subsystems return this type so callers can match on specific variants
-/// rather than inspecting an opaque `Box<dyn Error>` string.
+/// Result alias carrying [`AppError`].
 pub type Result<T, E = AppError> = std::result::Result<T, E>;
+
+#[cfg(test)]
+#[path = "../tests/unit/support.rs"]
+mod test_support;

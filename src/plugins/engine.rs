@@ -1,0 +1,770 @@
+//! All installed plugins, and starting and stopping them.
+
+use std::{
+    collections::BTreeMap,
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError, RwLock, atomic::AtomicU32},
+    time::Duration,
+};
+
+use futures::future::{BoxFuture, join_all};
+use rusthost_package::{
+    id::PackageId,
+    manifest::{CallerKind, HostCapability},
+};
+use rusthost_plugin::protocol::StreamAccess;
+use tokio::{
+    task::JoinSet,
+    time::{Instant, sleep},
+};
+
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    calls::{PluginHost, cancelled},
+    endpoint::{Endpoint, LocalStream, admit, is_authorized, is_passing},
+    failure::{CallError, Result, code, failed, refuse},
+    generation::{self, Generation},
+    grant::PluginGrant,
+    install::blocking,
+    jobs::Jobs,
+    monitor::Monitor,
+    plugin::{Activation, Plugin, PluginState, lock},
+    process::{Launch, Process},
+    resolve::check_graph,
+    scheduler::Scheduler,
+    service,
+    sources::Sources,
+    store::{Record, Store, remove_dir},
+};
+use crate::{
+    config::{
+        Config,
+        package::{Effective, SettingsFile},
+    },
+    logging::PluginLog,
+    storage::{files, layout},
+};
+
+/// How long running calls may finish when their plugin is stopped, before they
+/// are cancelled. Provisional.
+const DRAIN: Duration = Duration::from_secs(10);
+/// How long a call may take to react to its cancellation. Provisional.
+pub const CANCEL_GRACE: Duration = Duration::from_secs(5);
+const STOP_GRACE: Duration = Duration::from_secs(5);
+/// Waiting times after a failed accept, doubled each time. Provisional.
+const FIRST_ACCEPT_DELAY: Duration = Duration::from_millis(1);
+const MAX_ACCEPT_DELAY: Duration = Duration::from_secs(1);
+/// A shortage can last, so it is logged at most this often.
+const ACCEPT_LOG_INTERVAL: Duration = Duration::from_mins(1);
+
+/// Serves one admitted private stream until it closes.
+pub type StreamServer = Box<dyn FnOnce(LocalStream) -> BoxFuture<'static, ()> + Send>;
+/// Admits one connection to the public site, or refuses it at its limit.
+pub type SiteIngress = Arc<dyn Fn() -> Option<StreamServer> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct Entry {
+    pub record: Record,
+    /// Or why the installed files cannot be used.
+    pub plugin: Result<Arc<Plugin>>,
+}
+
+/// Where plugins live and what they may use.
+pub struct Environment {
+    pub data_dir: PathBuf,
+    pub config: Arc<Config>,
+    /// Without it, plugins get no `site-ingress` streams.
+    pub ingress: Option<SiteIngress>,
+    /// Whether persistent plugins run all the time, or only while something
+    /// needs them.
+    pub run_services: bool,
+}
+
+pub struct Engine {
+    pub environment: Environment,
+    pub store: Store,
+    /// Trust may still be readable when only the native plugin store failed.
+    pub sources: Result<Arc<Mutex<Sources>>>,
+    available: Result<()>,
+    pub scheduler: Arc<Scheduler>,
+    pub jobs: Jobs,
+    /// Calls between plugins open in the whole instance.
+    pub nested_open: Arc<AtomicU32>,
+    entries: RwLock<BTreeMap<PackageId, Entry>>,
+    pub monitor: Monitor,
+}
+
+impl Engine {
+    /// Read what is installed and undo interrupted updates. Starts nothing.
+    ///
+    /// Blocking: it checks every installed file.
+    pub fn open(mut environment: Environment) -> Result<Arc<Self>> {
+        // Plugins run in a folder of their own, where a relative path leads
+        // somewhere else.
+        environment.data_dir = std::path::absolute(&environment.data_dir).map_err(failed(
+            "The path of the data directory could not be resolved",
+        ))?;
+        let data_dir = &environment.data_dir;
+        let config = &environment.config;
+        let cache = layout::plugin_cache(data_dir);
+        let sources = files::check_dirs(&cache, 2)
+            .map_err(failed("The plugin cache is not a directory"))
+            .and_then(|()| Sources::load(cache.clone()))
+            .map(|sources| Arc::new(Mutex::new(sources)));
+        let store = Store::new(layout::plugins(data_dir), config.packages.plugin_limits());
+        let records = sources.as_ref().map_err(Clone::clone).and_then(|_| {
+            generation::discard(&cache.join("run"))
+                .map_err(failed("The last plugin run could not be cleared"))?;
+            for folder in [layout::jobs(data_dir), cache.join("staging")] {
+                remove_dir(&folder)
+                    .map_err(failed("Temporary plugin files could not be deleted"))?;
+            }
+            store.records()
+        });
+        let engine = Arc::new(Self {
+            available: records.as_ref().map(|_| ()).map_err(Clone::clone),
+            sources,
+            scheduler: Scheduler::new(&config.plugins),
+            jobs: Jobs::default(),
+            nested_open: Arc::new(AtomicU32::new(0)),
+            entries: RwLock::default(),
+            monitor: Monitor::default(),
+            store,
+            environment,
+        });
+        match records {
+            Ok(records) => {
+                for record in records {
+                    engine.load(record);
+                }
+            }
+            Err(error) => log::error!("Plugins are unavailable: {}", error.message),
+        }
+        Ok(engine)
+    }
+
+    /// Load the files of a record into a new, stopped activation. Blocking.
+    pub fn load(&self, record: Record) -> Entry {
+        let saved = self.store.check_record(&record.id, Some(&record));
+        let plugin = if let Err(error) = saved {
+            Err(error)
+        } else if record.installed {
+            self.store
+                .recover(&record)
+                .and_then(|()| self.activate(&record))
+        } else {
+            // An interrupted attempt to install an older version than the one
+            // that was removed.
+            if let Err(error) = self.store.restore_state(&record.id) {
+                log::error!("Plugin {}: {}", record.id, error.message);
+            }
+            Err(not_installed(&record.id))
+        };
+        if let Err(error) = &plugin
+            && record.installed
+        {
+            log::error!("Plugin {} cannot be used: {}", record.id, error.message);
+        }
+        let entry = Entry { record, plugin };
+        self.set_entry(entry.clone());
+        entry
+    }
+
+    /// Open the active package of a record.
+    ///
+    /// Blocking: it checks every file.
+    pub fn activate(&self, record: &Record) -> Result<Arc<Plugin>> {
+        let id = &record.id;
+        let package = self.store.open_package(id)?;
+        super::platform::check(&package.manifest)?;
+        if package.manifest.id != *id
+            || package.manifest.version != record.version
+            || package.digest() != record.digest
+        {
+            return Err(refuse(
+                code::INCOMPATIBLE,
+                "the package is not the one that was installed",
+            ));
+        }
+        match &record.publisher {
+            Some(key) => package
+                .verify_signature(key)
+                .map_err(|problem| refuse(super::failure::NOT_TRUSTED, problem.to_string()))?,
+            None if package.is_signed()
+                || record
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| !source.is_official()) =>
+            {
+                return Err(refuse(
+                    super::failure::NOT_TRUSTED,
+                    "the recorded publisher is missing",
+                ));
+            }
+            None => {}
+        }
+        let settings = self.store.settings(id)?.unwrap_or_default();
+        let secrets = self.store.secrets(id)?;
+        self.store.prepare_folder(id)?;
+        Ok(Plugin::new(Activation {
+            values: settings.effective(&package, &secrets),
+            approved: record.approved.clone(),
+            publisher: record.publisher.clone(),
+            source: record.source.clone(),
+            generation: Generation::new(self.store.package_dir(id), &package)?,
+            state_dir: self.store.state_dir(id),
+            log: Arc::new(PluginLog::open(&layout::plugin_log(
+                &self.environment.data_dir,
+                id.as_str(),
+            ))),
+            package,
+        }))
+    }
+
+    pub fn entries(&self) -> BTreeMap<PackageId, Entry> {
+        self.entries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Take only the selected enabled activations. No registry lock is
+    /// held during process inspection, settings reads or service startup.
+    pub(super) fn enabled(&self, select: impl Fn(&Record, &Plugin) -> bool) -> Vec<Arc<Plugin>> {
+        self.entries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|entry| entry.record.enabled)
+            .filter_map(|entry| {
+                let plugin = entry.plugin.as_ref().ok()?;
+                select(&entry.record, plugin).then(|| Arc::clone(plugin))
+            })
+            .collect()
+    }
+
+    pub fn entry(&self, id: &PackageId) -> Option<Entry> {
+        self.entries
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned()
+    }
+
+    pub fn set_entry(&self, entry: Entry) {
+        self.entries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(entry.record.id.clone(), entry);
+    }
+
+    pub fn forget(&self, id: &PackageId) {
+        self.entries
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+    }
+
+    pub fn available(&self) -> Result<()> {
+        self.available.clone()
+    }
+
+    pub fn sources(&self) -> Result<std::sync::MutexGuard<'_, Sources>> {
+        Ok(lock(self.sources.as_ref().map_err(Clone::clone)?))
+    }
+
+    /// The entry of an installed plugin.
+    pub fn installed(&self, id: &PackageId) -> Result<Entry> {
+        self.available().map_err(|error| {
+            refuse(
+                code::UNAVAILABLE,
+                format!("{id} is unavailable: {}", error.message),
+            )
+        })?;
+        self.entry(id)
+            .filter(|entry| entry.record.installed)
+            .ok_or_else(|| not_installed(id))
+    }
+
+    /// A plugin that may be called now.
+    pub fn usable(&self, id: &PackageId) -> Result<Arc<Plugin>> {
+        let entry = self.installed(id)?;
+        if !entry.record.enabled {
+            return Err(refuse(code::DISABLED, format!("{id} is disabled")));
+        }
+        let plugin = entry.plugin?;
+        self.check_ready(&plugin)?;
+        Ok(plugin)
+    }
+
+    /// A call may have waited for a slot since the operator approved it.
+    /// A replacement with the same ID must not inherit queued work.
+    pub(super) fn check_current(&self, plugin: &Arc<Plugin>) -> Result<()> {
+        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
+        let current = entries.get(&plugin.id).is_some_and(|entry| {
+            entry.record.installed
+                && entry.record.enabled
+                && entry
+                    .plugin
+                    .as_ref()
+                    .is_ok_and(|active| Arc::ptr_eq(active, plugin))
+        });
+        drop(entries);
+        if !current || plugin.retiring.is_cancelled() {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                format!("{} is stopping or has been replaced", plugin.id),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Keep exactly the validated activations, including indirect requirements.
+    /// Requests then need only a health check, without reading settings or
+    /// repeating the graph walk for every visitor.
+    pub(crate) fn app_requirements(
+        &self,
+        roots: &[(&PackageId, &PluginGrant)],
+    ) -> Result<Vec<Arc<Plugin>>> {
+        if roots.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.available()?;
+        let entries = self.entries();
+        let mut dependencies = Vec::new();
+        let installed = |id: &PackageId| {
+            let entry = entries
+                .get(id)
+                .filter(|entry| entry.record.installed)
+                .ok_or_else(|| not_installed(id))?;
+            if !entry.record.enabled {
+                return Err(refuse(code::DISABLED, format!("{id} is disabled")));
+            }
+            entry.plugin.as_ref().map_err(Clone::clone)
+        };
+        for &(id, grant) in roots {
+            self.check_recipient(grant, installed(id)?, CallerKind::App)?;
+        }
+        check_graph(roots.iter().map(|(id, _)| *id), |id| {
+            let plugin = installed(id)?;
+            self.check_settings(plugin)?;
+            dependencies.push(Arc::clone(plugin));
+            self.required_children(plugin, &entries)
+        })?;
+        Ok(dependencies)
+    }
+
+    /// Whether settings and required dependencies let this plugin run.
+    ///
+    /// # Errors
+    /// Names what the operator has to do.
+    pub fn check_ready(&self, plugin: &Plugin) -> Result<()> {
+        self.check_settings(plugin)?;
+        if !plugin
+            .package
+            .manifest
+            .plugins
+            .iter()
+            .any(|need| need.required)
+        {
+            return Ok(());
+        }
+        let entries = self.entries();
+        check_graph([&plugin.id], |id| {
+            let parent = if *id == plugin.id {
+                plugin
+            } else {
+                let entry = entries.get(id).ok_or_else(|| not_installed(id))?;
+                let found = entry.plugin.as_ref().map_err(Clone::clone)?;
+                self.check_settings(found)?;
+                found
+            };
+            self.required_children(parent, &entries)
+        })
+    }
+
+    fn check_settings(&self, plugin: &Plugin) -> Result<()> {
+        let settings = self.settings(plugin)?;
+        let problems = settings.problems(&plugin.package, &self.store.secrets(&plugin.id)?);
+        if !problems.is_empty() {
+            let problems: Vec<String> = problems
+                .iter()
+                .map(|problem| format!("{} {}", problem.key, problem.message))
+                .collect();
+            return Err(refuse(
+                super::failure::SETTINGS_INVALID,
+                format!("settings of {}: {}", plugin.id, problems.join("; ")),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Settings as saved, or none if there is no file.
+    pub fn settings(&self, plugin: &Plugin) -> Result<SettingsFile> {
+        Ok(self.store.settings(&plugin.id)?.unwrap_or_default())
+    }
+
+    fn required_children<'a>(
+        &self,
+        plugin: &'a Plugin,
+        entries: &BTreeMap<PackageId, Entry>,
+    ) -> Result<Vec<&'a PackageId>> {
+        let mut children = Vec::new();
+        for need in plugin
+            .package
+            .manifest
+            .plugins
+            .iter()
+            .filter(|need| need.required)
+        {
+            let found = entries.get(&need.id).filter(|entry| entry.record.installed);
+            let problem = match found {
+                None => "is not installed",
+                Some(entry) if !entry.record.enabled => "is disabled",
+                Some(entry) => match &entry.plugin {
+                    Err(_) => "cannot be used",
+                    Ok(found) if !need.version.matches(&found.package.manifest.version) => {
+                        "has another version"
+                    }
+                    Ok(found) => {
+                        self.check_dependency(plugin, need, found)?;
+                        children.push(&need.id);
+                        continue;
+                    }
+                },
+            };
+            return Err(CallError::retryable(
+                code::UNAVAILABLE,
+                format!(
+                    "{} needs {} {}, which {problem}",
+                    plugin.id, need.id, need.version
+                ),
+            ));
+        }
+        Ok(children)
+    }
+
+    /// State as shown to the operator, and why.
+    pub fn state(&self, entry: &Entry) -> (PluginState, Option<String>) {
+        if !entry.record.installed {
+            return (PluginState::Removed, None);
+        }
+        let plugin = match &entry.plugin {
+            Ok(plugin) => plugin,
+            Err(error) => return (PluginState::Unusable, Some(error.message.clone())),
+        };
+        let ready = self.check_ready(plugin);
+        if !entry.record.enabled {
+            return (
+                PluginState::Disabled,
+                ready.err().map(|error| error.message),
+            );
+        }
+        let health = plugin.health();
+        match ready {
+            Err(error) => (PluginState::Unusable, Some(error.message)),
+            Ok(()) => (health.state, health.message),
+        }
+    }
+
+    /// Start everything that is enabled.
+    pub fn start_enabled(self: &Arc<Self>) {
+        for plugin in self.enabled(|_, _| true) {
+            self.start_one(&plugin);
+        }
+    }
+
+    /// An installation, enablement or settings edit can satisfy an indirect
+    /// dependency too. Retry services that never acquired a supervisor. A
+    /// running supervisor owns its restart budget, even when exhausted.
+    pub fn start(self: &Arc<Self>, plugin: &Arc<Plugin>) {
+        self.start_one(plugin);
+        if self.environment.run_services {
+            let waiting = self.enabled(|record, other| {
+                record.id != plugin.id
+                    && other.is_persistent()
+                    && other
+                        .package
+                        .manifest
+                        .plugins
+                        .iter()
+                        .any(|need| need.required)
+            });
+            for other in waiting {
+                self.start_service(&other);
+            }
+        }
+    }
+
+    fn start_one(self: &Arc<Self>, plugin: &Arc<Plugin>) {
+        self.scheduler.open(&plugin.id, plugin.capacity());
+        if plugin.is_persistent() && self.environment.run_services {
+            self.start_service(plugin);
+        }
+    }
+
+    /// Start the service of a persistent plugin unless it is running already.
+    pub fn start_service(self: &Arc<Self>, plugin: &Arc<Plugin>) {
+        if lock(&plugin.service).is_some() {
+            return;
+        }
+        let ready = self.check_ready(plugin);
+        let mut service = lock(&plugin.service);
+        if plugin.retiring.is_cancelled() {
+            return;
+        }
+        match ready {
+            Err(error) => log::warn!("Plugin {} was not started: {}", plugin.id, error.message),
+            Ok(()) if service.is_none() => *service = Some(service::spawn(self, plugin)),
+            Ok(()) => {}
+        }
+    }
+
+    /// Stop an activation for good: refuse new calls, let running ones finish,
+    /// cancel them, then stop every process.
+    pub async fn stop(&self, plugin: &Plugin) {
+        self.stop_within(plugin, DRAIN).await;
+    }
+
+    async fn stop_within(&self, plugin: &Plugin, drain: Duration) {
+        plugin.retiring.cancel();
+        self.scheduler.close(&plugin.id);
+        if !plugin.is_persistent() || plugin.current.borrow().is_some() {
+            plugin.set_state(PluginState::Stopping, None);
+        }
+        if !plugin.finished(drain).await {
+            plugin.stopping.cancel();
+            plugin
+                .finished(CANCEL_GRACE.saturating_add(Duration::from_secs(1)))
+                .await;
+        }
+        plugin.stopping.cancel();
+        let service = lock(&plugin.service).take();
+        if let Some(service) = service {
+            service.stop.cancel();
+            if service.task.await.is_err() {
+                log::error!("The supervisor of plugin {} failed", plugin.id);
+            }
+        }
+        // A cancelled async start can still have a blocking copy in flight.
+        // Do not let the manager move the installation until it has left.
+        let launches = plugin.launches.write().await;
+        drop(launches);
+        plugin.stop_processes(STOP_GRACE).await;
+        plugin.set_state(PluginState::Idle, None);
+    }
+
+    /// Stop everything within about `patience`.
+    pub async fn shutdown(&self, patience: Duration) {
+        self.jobs.cancel_all();
+        let drain = patience.min(DRAIN);
+        let entries = self.entries();
+        let plugins = entries
+            .values()
+            .filter_map(|entry| entry.plugin.as_ref().ok());
+        join_all(plugins.map(|plugin| self.stop_within(plugin, drain))).await;
+    }
+
+    /// Start one process of a plugin and hand it its streams.
+    pub async fn start_process(
+        self: &Arc<Self>,
+        plugin: &Arc<Plugin>,
+        cancel: &CancellationToken,
+        values: &Effective,
+    ) -> Result<Arc<Process>> {
+        self.check_current(plugin)?;
+        self.check_ready(plugin)?;
+        let record = self.installed(&plugin.id)?.record;
+        let started = self.launch(plugin, cancel, values, Some(record)).await;
+        // A required on-demand dependency has no supervisor to report a
+        // failed launch. Keep the application closed until a successful start.
+        if !plugin.is_persistent() && !plugin.retiring.is_cancelled() {
+            match &started {
+                Ok(_) => plugin.set_state(PluginState::Idle, None),
+                Err(error) if error.code != code::CANCELLED => {
+                    plugin.set_state(PluginState::Unusable, Some(error.message.clone()));
+                }
+                Err(_) => {}
+            }
+        }
+        started
+    }
+
+    /// Before the record is installed, the manager holds its change lock
+    /// through this probe and any rollback. Use the same verified launch.
+    pub(super) async fn probe(self: &Arc<Self>, plugin: &Arc<Plugin>) -> Result<Arc<Process>> {
+        self.launch(plugin, &plugin.retiring, &plugin.values(), None)
+            .await
+    }
+
+    async fn launch(
+        self: &Arc<Self>,
+        plugin: &Arc<Plugin>,
+        cancel: &CancellationToken,
+        values: &Effective,
+        expected: Option<Record>,
+    ) -> Result<Arc<Process>> {
+        let guard = tokio::select! {
+            guard = Arc::clone(&plugin.launches).read_owned() => guard,
+            () = cancel.cancelled() => return Err(cancelled()),
+        };
+        let check = || {
+            if cancel.is_cancelled() {
+                Err(cancelled())
+            } else if plugin.retiring.is_cancelled() {
+                Err(refuse(code::UNAVAILABLE, "the plugin is stopping"))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let run = layout::plugin_cache(&self.environment.data_dir).join("run");
+        let owner = Arc::clone(plugin);
+        let store = self.store.clone();
+        let prepare = blocking(move || {
+            if let Some(record) = &expected {
+                store.check_record(&owner.id, Some(record))?;
+            }
+            let image = owner
+                .generation
+                .image(&run, &owner.package, store.limits())?;
+            Ok((guard, image))
+        });
+        let (guard, image) = tokio::select! {
+            result = prepare => result?,
+            () = cancel.cancelled() => return Err(cancelled()),
+        };
+        check()?;
+        files::check_dirs(&plugin.state_dir, 3)
+            .map_err(failed("Invalid plugin state directory"))?;
+        if !files::check_dir(&plugin.state_dir).map_err(failed("Invalid plugin state directory"))? {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                "the plugin state directory is missing",
+            ));
+        }
+        let mut hello = plugin.hello(values);
+        let wanted = plugin.approved.host.contains(&HostCapability::SiteIngress);
+        let endpoint = match &self.environment.ingress {
+            Some(ingress) if wanted => {
+                let folder = layout::plugin_cache(&self.environment.data_dir).join("run");
+                let endpoint = Endpoint::bind(&folder)
+                    .map_err(failed("The private stream could not be opened"))?;
+                hello.streams = Some(StreamAccess {
+                    address: endpoint.address.clone(),
+                    tokens: BTreeMap::from([(
+                        HostCapability::SiteIngress.label().to_owned(),
+                        endpoint.token.clone(),
+                    )]),
+                });
+                Some((endpoint, Arc::clone(ingress)))
+            }
+            _ => None,
+        };
+        let process = Process::start(
+            Launch {
+                executable: image.program()?,
+                hello,
+                log: Arc::clone(&plugin.log),
+                host: Arc::new(PluginHost::new(self, plugin)),
+            },
+            cancel,
+            || image.check_program(),
+        )
+        .await?;
+        plugin.remember(&process);
+        drop(guard);
+        if let Some((endpoint, ingress)) = endpoint {
+            let process = Arc::clone(&process);
+            tokio::spawn(async move {
+                let accept = || endpoint.accept();
+                forward_streams(accept, &endpoint.token, ingress, &process).await;
+            });
+        }
+        Ok(process)
+    }
+}
+
+fn not_installed(id: &PackageId) -> CallError {
+    refuse(code::NOT_INSTALLED, format!("{id} is not installed"))
+}
+
+/// Serve the private streams of a process until it ends.
+///
+/// Without them the plugin would look healthy and reach nobody. So a broken
+/// endpoint ends the process, which its supervisor notices and replaces.
+async fn forward_streams<F: Future<Output = io::Result<LocalStream>>>(
+    accept: impl Fn() -> F,
+    token: &str,
+    ingress: SiteIngress,
+    process: &Process,
+) {
+    if let Err(error) = serve_streams(accept, token, ingress, process.ended()).await {
+        log::error!("A plugin's private stream endpoint failed: {error}");
+        process
+            .fail(format!("its private stream endpoint failed: {error}"))
+            .await;
+    }
+}
+
+/// Forward private streams to the public site until `ended`, which also closes
+/// all of them.
+///
+/// # Errors
+/// Fails if the endpoint cannot accept anything any more. Errors that may pass
+/// are waited out, and streams that are open already go on meanwhile.
+async fn serve_streams<F: Future<Output = io::Result<LocalStream>>>(
+    accept: impl Fn() -> F,
+    token: &str,
+    ingress: SiteIngress,
+    ended: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let mut ended = std::pin::pin!(ended);
+    let mut open = JoinSet::new();
+    let mut delay = FIRST_ACCEPT_DELAY;
+    let mut logged: Option<Instant> = None;
+    loop {
+        let mut stream = tokio::select! {
+            () = &mut ended => return Ok(()),
+            Some(_) = open.join_next() => continue,
+            accepted = accept() => match accepted {
+                Ok(stream) => stream,
+                Err(error) if is_passing(&error) => {
+                    if logged.is_none_or(|last| last.elapsed() >= ACCEPT_LOG_INTERVAL) {
+                        log::warn!("A plugin's private streams cannot be accepted, retrying: {error}");
+                        logged = Some(Instant::now());
+                    }
+                    tokio::select! {
+                        () = &mut ended => return Ok(()),
+                        () = sleep(delay) => {}
+                    }
+                    delay = delay.saturating_mul(2).min(MAX_ACCEPT_DELAY);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        delay = FIRST_ACCEPT_DELAY;
+        let (ingress, token) = (Arc::clone(&ingress), token.to_owned());
+        open.spawn(async move {
+            let kind = HostCapability::SiteIngress.label();
+            if !is_authorized(&mut stream, kind, &token).await {
+                log::warn!("A private stream was refused: wrong kind or token");
+                return;
+            }
+            let Some(serve) = ingress() else {
+                log::warn!("Connection limit reached; refusing a plugin's stream");
+                return;
+            };
+            if admit(&mut stream).await.is_ok() {
+                serve(stream).await;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugins/engine.rs"]
+mod tests;

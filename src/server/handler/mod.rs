@@ -1,24 +1,24 @@
 //! HTTP/1.1 connection and request handling.
 
+mod application;
 mod connection;
 mod file_response;
 mod routes;
 mod site_paths;
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
+use std::{path::Path, sync::Arc, time::Duration};
+
+use crate::{
+    app::ModeWatch,
+    runtime::status::RuntimeState,
+    site::{CustomErrorPage, SiteSnapshot},
 };
-
-use crate::runtime::state::SharedState;
-
-use super::site_snapshot::CustomErrorPage;
-pub(crate) use connection::handle;
+pub use connection::handle;
 
 /// Independent site and transport settings for a connection.
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "Keep the public flags for independent site, TLS and keep-alive policies."
+    reason = "Keep the public flags for independent site and TLS policies."
 )]
 #[derive(Clone, Copy, Debug)]
 pub struct FeatureFlags {
@@ -26,39 +26,31 @@ pub struct FeatureFlags {
     pub expose_dotfiles: bool,
     pub spa_routing: bool,
     pub is_https: bool,
-    pub keep_alive: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RequestIngress {
-    Http,
-    Https,
-    Tor,
 }
 
 #[derive(Clone)]
-pub(crate) struct HandlerConfig {
-    pub(crate) peer_addr: std::net::SocketAddr,
-    pub(crate) site_watch: tokio::sync::watch::Receiver<Arc<super::SiteSnapshot>>,
-    pub(crate) index_file: Arc<str>,
-    pub(crate) flags: FeatureFlags,
-    pub(crate) state: SharedState,
-    pub(crate) readiness: ReadinessConfig,
-    pub(crate) csp: Arc<str>,
-    pub(crate) redirects: Arc<Vec<crate::config::RedirectRule>>,
-    pub(crate) trusted_proxies: Arc<Vec<std::net::IpAddr>>,
-    pub(crate) ingress: RequestIngress,
+pub struct HandlerConfig {
+    pub site_watch: tokio::sync::watch::Receiver<Arc<SiteSnapshot>>,
+    /// Whether the site folder, nothing or an application is served.
+    pub mode: ModeWatch,
+    pub index_file: Arc<str>,
+    pub flags: FeatureFlags,
+    pub state: RuntimeState,
+    pub readiness: ReadinessConfig,
+    pub csp: Arc<str>,
+    pub redirects: Arc<Vec<crate::config::RedirectRule>>,
+    /// How long a visitor may take nothing of a response.
+    pub response_idle: Duration,
+    /// Stands for the visitor's address on this connection.
+    pub visitor: Arc<str>,
 }
 
 #[derive(Clone)]
-pub(crate) struct ReadinessConfig {
-    pub(crate) data_dir: Arc<Path>,
-    pub(crate) log_dir: Option<Arc<Path>>,
+pub struct ReadinessConfig {
+    pub data_dir: Arc<Path>,
+    pub log_dir: Option<Arc<Path>>,
 }
 
-#[derive(Clone)]
-pub(crate) struct FaviconConfig {
-    pub(crate) path: PathBuf,
-    pub(crate) site_root: Arc<Path>,
-    pub(crate) enable_png: bool,
-}
+#[cfg(test)]
+#[path = "../../../tests/unit/server/handler/responses.rs"]
+mod response_tests;

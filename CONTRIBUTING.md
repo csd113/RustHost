@@ -4,7 +4,7 @@
 
 ## Build from source
 
-Binary users do not need these tools. For development, install Rust through rustup and native build tools: Visual Studio's C++ workload on Windows, Xcode Command Line Tools on macOS, or a C compiler and build tools on Linux.
+Install Rust through rustup and native build tools: Visual Studio's C++ workload on Windows, Xcode Command Line Tools on macOS, or a C compiler and build tools on Linux.
 
 ```sh
 git clone https://github.com/csd113/RustHost.git
@@ -12,12 +12,12 @@ cd RustHost
 cargo build --locked --release
 ```
 
-The binary is `target/release/rusthost-cli` (`rusthost-cli.exe` on Windows). The checkout's `rust-toolchain.toml` selects Rust **1.100.1**, also the minimum compiler in `Cargo.toml`. CI checks both that pin and current stable. No global rustup default change is needed.
+The binary is `target/release/rusthost-engine` (`rusthost-engine.exe` on Windows). The checkout's `rust-toolchain.toml` selects Rust **1.101.0**, also the minimum compiler in `Cargo.toml`. CI uses only that pin. No global rustup default change is needed.
 
 For a local development run with the retained sample site:
 
 ```sh
-cargo run -- --serve ./docs/fixtures/html_stress --no-tor
+cargo run -- --serve ./docs/fixtures/html_stress
 ```
 
 ## Validate changes
@@ -35,82 +35,148 @@ cargo fmt --all --check
 cargo check --locked --workspace --all-targets --all-features
 cargo clippy --locked --workspace --all-targets -- -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
+cargo check --locked -p rusthost-plugin -p rusthost-package
 cargo test --locked --workspace --all-features
 cargo doc --locked --workspace --all-features --no-deps
 cargo doc --locked --workspace --all-features --no-deps --document-private-items
 cargo build --locked --release --workspace --all-features
-cargo deny check advisories bans licenses sources
+cargo deny --locked check advisories bans licenses sources
 cargo audit --deny unsound --file Cargo.lock
+cargo audit --deny unsound --file demos/notes/Cargo.lock
+cargo audit --deny unsound --file demos/media-workshop/Cargo.lock
+cargo audit --deny unsound --file demos/rustpost-demo/Cargo.lock
+cargo audit --deny unsound --file tests/fixtures/test_app/Cargo.lock
 ```
 
-Audit the lockfile, not `.cargo/audit.toml`: the latter is policy configuration. Confirm the audit reports a nonzero dependency count.
+The workspace uses the root lockfile. Each standalone guest has its own. Check for a nonzero dependency count in all five reports. The dependency audit runs cargo-deny on the workspace and cargo-audit on each complete lockfile, including optional dependencies. Pull requests to `main` or `rusthost-engine-alpha-1` that change a root, member or guest manifest or lockfile, the toolchain, deny policy or audit workflow run both checks. The weekly schedule covers the default branch only.
 
-[rustfmt.toml](rustfmt.toml) pins both parsing and formatting to 2024. To verify the style explicitly, run `cargo fmt --all -- --check --config style_edition=2024`. Check standalone Rust files outside the Cargo module trees with `rustfmt --check`. RustHost declares no package features, so CI runs the identical default and all-feature Clippy checks once per target and toolchain. Revisit the matrix when adding features.
+[rustfmt.toml](rustfmt.toml) pins both parsing and formatting to 2024. To verify the style explicitly, run `cargo fmt --all -- --check --config style_edition=2024`. Check standalone Rust files outside the Cargo module trees with `rustfmt --check`. The `rusthost` package declares no features. Those of the two library crates are linted together, in one all-feature Clippy run per operating system, and compiled once with their defaults.
 
-Add focused regression tests beside the behavior they exercise. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, persisted certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
+`tests/plugins/` builds, signs, installs and runs packages of a small fixture program through the real binaries. It needs `rusthost-pack` and the fixture, which `cargo test --locked --workspace --all-features` builds first.
 
-CI checks formatting and Clippy on Linux and Windows x86_64 with both compilers. Platform builds cover Linux ARM64, macOS Apple Silicon, macOS Intel and Windows, with Clippy on the additional targets. The Intel target cross-compiles on the ARM64 `macos-15` runner with Rust 1.100.1 and the macOS SDK. `file`, `lipo` and `otool` inspect the x86_64 Mach-O without executing it. `Quality` aggregates both matrices. `Tests` checks production compilation, regression tests, doctests and documentation on the pinned Linux toolchain. Docker CI separately builds both architectures and checks container readiness and persistent-volume setup. A build or local smoke check does not establish live Tor, ACME renewal, power-loss recovery, or production-load behavior.
+The tests in `tests/plugins/apps.rs` and `tests/plugins/apps/` that run real applications are ignored by default, because they need separately built WebAssembly components. Build these with the extra target of the pinned toolchain and run them whenever you change `src/app/`, `wit/`, the router or the broker:
+
+```sh
+rustup target add wasm32-wasip2
+cargo build --locked --release --target wasm32-wasip2 --manifest-path demos/notes/Cargo.toml --target-dir target/apps
+cargo build --locked --release --target wasm32-wasip2 --manifest-path demos/media-workshop/Cargo.toml --target-dir target/apps
+cargo build --locked --release --target wasm32-wasip2 --manifest-path demos/rustpost-demo/Cargo.toml --target-dir target/apps
+cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/test_app/Cargo.toml --target-dir target/apps
+cargo test --locked --workspace --all-features --test plugins -- --ignored apps::
+```
+
+CI builds and runs them on Linux and Windows. The hosted Mac does not, so run them on a Mac yourself. Notes, Media Workshop, Postboard and the test guest each have a standalone manifest. Check each with `cargo fmt --manifest-path <path>/Cargo.toml --check`. The [Media Workshop test](tests/plugins/apps/media.rs) uses synthetic stored records to check ownership and cleanup after a restart. The [Postboard test](tests/plugins/apps/postboard.rs) checks public reads, owner-only changes and that stale pages and unavailable converters cannot publish drafts. Run [real media conversions](demos/combined/README.md) locally with compatible native packages. Hosted tests need no media plugins.
+
+The guests build for WebAssembly outside the workspace. The code that `wit-bindgen` generates into them contains `unsafe`. The workspace Clippy groups flag `same_length_and_capacity` and `too_many_arguments` in `wit_bindgen::generate!`. The selected restriction lints also flag `mem_forget` in that expansion. The guest code written by hand follows the workspace policy.
+
+Keep unit tests in `tests/unit/<subsystem>/`. A module that needs access to private items declares its test file with `#[cfg(test)]`, `#[path = "..."]` and `mod tests;`; do not make items public for a test. Add a test only for a regression, security boundary or contract that nothing else covers, and say which failure it detects. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
+
+CI runs on pull requests to `main` and `rusthost-engine-alpha-1` and on pushes to `main`. For an alpha tip the two independent requests are `gh workflow run CI --ref rusthost-engine-alpha-1` and `gh workflow run audit.yml --ref rusthost-engine-alpha-1`. Both run names identify the event, ref and SHA. A pull request run checks the merge ref. Compare the SHA and individual jobs before relying on a result. Adding `-f skip_macos=true` to a manual CI request after a Mac validated the same commit leaves the required Mac check missing. The skipped job has its own name.
+
+| Required check | What it verifies |
+| --- | --- |
+| `Quality` | Compiler pins agree, formatting, Clippy and documentation on Linux x86_64 |
+| `Tests` | Regression tests, doctests and the application tests on Linux x86_64 |
+| `Platform smoke (linux-arm64)` | Native build checked with the smoke script, package and plugin tests and the Wasm guest suite |
+| `Platform smoke (windows-x86_64)` | Clippy, then a native build checked with the smoke script (without signals), package and plugin tests and the Wasm guest suite |
+| `Platform smoke (macos-apple-silicon)` | Clippy, then a native Apple Silicon build checked with the smoke script, package and plugin tests, and Intel cross-compilation and inspection. This job omits the Wasm guests |
+
+`.github/scripts/smoke.sh <binary>` runs the same checks locally: exit codes, Doctor, health and readiness, GET and HEAD, a custom error page, a port conflict, successful and failed reloads, shutdown and restart. It uses no public network.
+
+The source has no architecture-specific code, so Clippy runs once per operating system. Lint each architecture separately if that changes. The Intel binary is built on the ARM64 `macos-26` runner with the macOS SDK. CI checks its architecture and does not execute it. It also checks the minimum macOS version that the linker recorded, 10.12 for Intel and 11.0 for Apple Silicon. That number is a property of the file, not a promise: RustHost runs in CI on the systems in the table only.
+
+The native Linux ARM64 runner covers that platform. Checkpoint 3’s [accepted Mac measurements](docs/architecture/application-and-plugin-platform.md#142-amendments) supersede the earlier Raspberry Pi wording, including the historical checklist in [#64](https://github.com/csd113/RustHost/issues/64). No Raspberry Pi test is required. Pooling remains a separate [evaluation](https://github.com/csd113/RustHost/issues/71).
+
+A build or local smoke check does not establish power-loss recovery or production-load behavior.
 
 ## Code and dependency policy
 
 - Keep changes focused. Explain the problem, resulting behavior, and validation in the PR.
 - Unsafe code is forbidden. Propagate errors or handle them explicitly; the lint policy rejects unwrap/expect, panic, todo, and unimplemented calls.
-- Explain non-obvious decisions in comments. Keep lint exceptions narrow and give a reason; use the existing `#[expect(..., reason = ...)]` style where appropriate.
+- Correct the code instead of silencing a lint. `#[allow]` is denied, and `#[expect]` is not a workaround. A new exception needs the owner's approval: show why a proper fix is impossible, what else was tried, and keep it on the smallest item with a `reason`.
+- Never change a version number of a package, format, manifest, schema or protocol. Only the owner decides that, at release time. Unreleased formats are revised in place.
+- Correct facts in the documentation freely. Rules, architectural commitments, limitations of a feature and duties of the owner change only with the owner's explicit approval, which is recorded with its date in [section 14 of the specification](docs/architecture/application-and-plugin-platform.md#14-approved-decisions). A commit or an issue that calls something approved does not prove it.
+- Explain non-obvious decisions in comments.
 - Update config types, validation, generated defaults, and user documentation together when settings change.
 - Add user-facing changes to the changelog. Preserve historical entries as records of their releases.
 
-The manifest denies compiler warnings and Clippy's `all`, `pedantic`, `nursery` and `cargo` groups across the library, CLI, tests and build script. Selected restrictions cover casts, unchecked indexing and string slicing, early process exit, discarded errors and lint attributes. Server code also checks arithmetic and discarded must-use results. The latter check extends to service supervision, shutdown and site reloads. Keep each exception on the smallest affected item with a reason. Unfulfilled expectations fail the build.
+The manifest denies compiler warnings and Clippy's `all`, `pedantic`, `nursery` and `cargo` groups across the library, CLI, tests and build script. Selected restrictions cover casts, unchecked indexing and string slicing, early process exit, discarded errors and lint attributes. Server code also checks arithmetic and discarded must-use results. The latter check extends to service supervision, shutdown and site reloads. One exception exists, for the independent flags of a connection in `src/server/handler/mod.rs`. An expectation that is no longer needed fails the build.
 
 [clippy.toml](clippy.toml) guards against blocking Tokio lock calls, holding watch or per-IP map borrows across an await, and argument parsing that panics on invalid Unicode. Review filesystem calls, task ownership and shutdown paths manually. Check individual restriction rules with the pinned `cargo clippy --explain clippy::LINT_NAME` before enabling them. Some conflict or prescribe unrelated module and formatting choices.
 
-[clippy.toml](clippy.toml) lists known duplicate crate names required by incompatible Arti/Tor, TLS/ACME, crypto, and derive-macro dependency lines. Unexpected duplicate names still fail the lint. [deny.toml](deny.toml) records the dependency-policy subset. Remove exceptions as upstream versions converge; do not force incompatible libraries onto one version merely to silence a warning.
+[clippy.toml](clippy.toml) lists known duplicate crate names required by incompatible dependency lines. Unexpected duplicate names still fail the lint. [deny.toml](deny.toml) records the dependency-policy subset. Remove exceptions as upstream versions converge; do not force incompatible libraries onto one version merely to silence a warning.
 
-The existing advisory exceptions cover RSA used by Arti for signature verification (not RSA decryption) and the upstream unmaintained `paste` dependency. Both advisory tools ignore the RSA entry. Cargo-deny skips the `paste` entry, and cargo-audit reports it as an unmaintained warning. Re-evaluate these when upgrading dependencies. Arti 0.49 and RustHost share bundled rusqlite 0.42; Arti requires `<0.43`. Clippy inventories the lockfile's optional Jiff versions through `serde_with`. Cargo-deny's active graph excludes them.
+These duplicates came with Wasmtime and SQLite and were approved on 2026-12-24. All are older versions beside the one RustHost uses:
 
-### Open upstream advisories
+| Crates | Versions | Needed by |
+| --- | --- | --- |
+| `base64` | 0.22.1, 0.23.1 | `wasmtime-internal-cache` |
+| `toml`, with `toml_datetime` and `winnow` | 0.9.12 (0.7.5, 0.7.15), 1.2.3 (1.1.3, 1.0.5) | `wasmtime-internal-cache` |
+| `thiserror`, `thiserror-impl` | 1.0.69, 2.0.21 | `redox_users`, through `directories-next` of `wasmtime-internal-cache`. Compiled on Redox only |
+| `embedded-io` | 0.4.0, 0.6.1 | Optional features of `postcard` and `cobs`. In the lockfile only, never compiled |
 
-As of 2026-12-19, `cargo deny` passes and `cargo audit` still fails. Neither finding has an exception.
+Wasmtime is used without its default features. Follow its long-term releases, 48.x now, and do not add a feature without approval: each one adds code to every binary.
 
-**[`chrono` 0.4.46](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) — RUSTSEC-2026-0543.** All versions are unmaintained. RustHost now uses `time` for display. [Cargo-deny's default policy](https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html#unmaintained) fails on unmaintained direct dependencies. The full audit still warns because [`rustls-acme` 0.15.4 requires `chrono ^0.4.24`](https://github.com/FlorianUekermann/rustls-acme/blob/b74626e54e16019a3056a7421caf1ebb68553b2f/Cargo.toml#L27) for renewal, even when ACME is disabled at runtime. The lockfile also lists an inactive optional dependency from `serde_with` 3.25.0.
+There are no advisory exceptions. The `Active dependencies (cargo-deny)` job checks what RustHost builds. Five `Full lockfile` jobs identify the lockfile they audit and include optional crates that are never compiled.
 
-Watch for a `rustls-acme` release that removes `chrono`. Switching to `tokio-rustls-acme` 0.11.0 would change the public `tls::Acceptor::Acme` type, handshake I/O and [renewal scheduling](https://github.com/n0-computer/tokio-rustls-acme/blob/4ebb73f52621d2b7d5e434c582e51d6a2fd3cbf6/src/state.rs#L50). Such a migration needs separate cache, issuance and renewal validation.
+`process-wrap` is pinned to 11.0.0 because 11.1.0 uses other Windows bindings than `sysinfo`, which would build both. The `zip` crate only makes archives for tests. `rusthost-package` writes and reads packages with its own strict code, so that the bytes the server checks are the bytes it unpacks.
 
-**[`crypto-bigint` 0.5.5](https://rustsec.org/advisories/RUSTSEC-2026-0387.html) — RUSTSEC-2026-0387.** The lockfile audit fails on this version. RustSec recommends 0.7.9 or newer. Arti 0.49.0 uses [`ssh-key-fork-arti` 0.6.7](https://docs.rs/crate/ssh-key-fork-arti/0.6.7), which selects the 0.13 series of the optional `p256`, `p384` and `p521` crates. These require `elliptic-curve` 0.13. Its locked version 0.13.8 requires `crypto-bigint ^0.5`, excluding the latest 0.7.12. Recheck when Arti's SSH dependency accepts the newer curve crates or drops these optional dependencies.
-
-RustHost enables none of those three curve features. [Cargo tracks weak feature references in the lockfile and metadata](https://github.com/rust-lang/cargo/issues/10801), including the SSH crate's `p256?/std`, `p384?/std` and `p521?/std`. After dependency or feature changes, compare the active trees below with the full audit above. The first tree currently leads to ACME. The second has no active path.
-
-```sh
-cargo tree --locked --workspace --all-features --target all -i chrono
-cargo tree --locked --workspace --all-features --target all -i crypto-bigint
-```
+`rustls` is pinned to 0.23.47 because later releases deprecate the ring provider that `src/tls/` selects.
 
 ## Find the code
 
 | Location | Responsibility |
 | --- | --- |
-| `src/main.rs` | Process entry and exit handling |
-| `src/cli/` | Binary-only argument parsing, help output and cleanup |
-| `src/runtime/` | Startup, shutdown, signals, events, shared status |
-| `src/diagnostics/` | Doctor preflight and runtime diagnostics |
-| `src/platform/` | Terminal relaunch, browser launch, process and Windows identity integration |
-| `src/config/` | Typed settings, validation, generated defaults |
-| `src/server/` | HTTP handling, admission, site snapshots, files and redirects |
-| `src/tls/` | Manual and development certificates, ACME and its cache |
-| `src/tor/` | In-process Arti lifecycle and onion stream relay |
-| `src/console/` | Dashboard, input and menus |
-| `src/logging/` | File logging and console log buffer |
-| `src/persistence.rs` | Atomic publication and cooperating-writer locks |
-| `src/io_timeout.rs` | Connection progress and I/O deadlines |
-| `.github/workflows/` | Quality, audit, container and release automation |
+| `src/main.rs`, `src/cli/` | Process entry, arguments, help and exit handling |
+| `src/lifecycle/` | First run, startup, supervising services, reloads, signals and shutdown |
+| `src/runtime/` | What services share: live status, metrics, shutdown signal, transfer deadlines, single-job queue |
+| `src/config/` | Settings types, validation and the generated file |
+| `src/storage/` | Data directory layout, safe file publication and private directories |
+| `src/site/` | Preparing one complete site generation: scan, favicon and error pages |
+| `src/server/` | Listener plan, admission, HTTP handling, files and redirects |
+| `src/tls/` | Manual and self-signed certificates |
+| `src/logging/` | Application and access logs, rotation and recovery |
+| `src/diagnostics/` | Doctor and the reports the console shows |
+| `src/console/` | Dashboard, pages, keys and scrolling |
+| `src/admin/` | The administration page: listener, account, requests, and the page itself in `web/`, plain files that are built into the program |
+| `src/app/` | Applications: activation, the WebAssembly runtime, database, files, sessions, jobs and tasks |
+| `src/plugins/` | Installed packages, sources, dependencies, processes, and the broker for calls and jobs |
+| `src/management/` | The one service behind every interface, its control socket and client |
+| `crates/rusthost-package/` | Package container, manifests, schemas, signatures and `rusthost-pack` |
+| `crates/rusthost-plugin/` | Plugin protocol and SDK |
+| `wit/` | The host API of applications |
+| `src/platform/` | Browser launch, local time and Windows integration |
+| `tests/unit/` | Tests, in the same folders as the code they cover |
+| `tests/plugins/`, `tests/fixtures/` | Plugins and applications end to end, the program inside the test plugins, and a misbehaving application |
+| [`demos/`](demos/README.md) | Notes, Image, Transcode, combined conversion, Media Workshop and Postboard |
+| `.github/` | Smoke check, quality, audit and release automation |
 
-The 10 files in `docs/fixtures/html_stress/` are a small sample site. `docs/generate-static-stress-site.sh` is an optional Bash generator for a larger manual fixture; its default output is `test-sites/static-stress/`. **It deletes and recreates its output directory.** Use only a disposable output path. Optional Python/ffmpeg support adds media assets.
+Core never knows an operation of a plugin. Everything the broker checks comes from the manifest and schemas of the installed package. The [platform specification](docs/architecture/application-and-plugin-platform.md) is the contract for packages, the protocol and management.
+
+Dependencies point one way. `lifecycle` starts services; services publish to `runtime`; `diagnostics` and `console` read it. `storage::layout` names the paths RustHost manages itself, and `server::plan` is the only place that decides which addresses to try. `console`, `cli` and `admin` change things only through `management`. The library exists for `rusthost-engine` and is not a stable API.
+
+### Data formats and migrations
+
+RustHost has no database of its own. Each application has one, in the private folder `app-data/<app-id>/`, which also holds the reserved `_rusthost_` tables. Their layout is defined once, in `src/app/database/schema.rs`. Version 1.2.1 had no database, so there are no old schemas to migrate.
+
+Before the first release, revise that layout in place. After it, keep every migration of RustHost's own tables in a single `databasemigration.rs`. The SQL files of an application are something else and stay out of it. A format that RustHost does not support must stop with an explicit error and leave the data as it was.
+
+The 10 files in `docs/fixtures/html_stress/` are a small sample site.
 
 ## Submit and release
 
 Open a focused pull request and let the required checks pass before merging. Do not bypass protected-branch requirements. Include reproduction steps for bugs; avoid putting secrets or private site data in issues or logs.
 
-For a compiler upgrade, update the toolchain, manifest minimum, CI, release, audit, and container pins together, then run the gates above. Keep the release compiler pinned even though CI also checks stable.
+For a compiler upgrade, update `rust-toolchain.toml` and `rust-version` in `Cargo.toml` together, then run the gates above. Workflows read `rust-toolchain.toml`, and `Quality` fails if the two disagree.
 
-The release workflow requires the `v` tag to match the package version and a matching `[vX.Y.Z]` changelog entry. It packages binaries, the README with its images, and LICENSE for five targets. It publishes one verified `SHA256SUMS.txt` covering every ZIP, including macOS Intel. Container automation publishes release version/minor tags and main-branch `edge` builds. Tagging and publishing are separate release actions.
+Release tags follow these rules: the `v` tag matches the package version, `CHANGELOG.md` has a `[vX.Y.Z]` entry, and the commit is on `main`. A tag that breaks a rule publishes nothing.
+
+The release workflow builds five targets from that commit. Each binary must contain the expected version, commit and target. Native binaries and the Linux ARM64 package must also serve the sample site; the macOS Intel binary is inspected, not executed. The workflow then publishes the five ZIPs with one verified `SHA256SUMS.txt`. Each ZIP holds the binary, the README with its images, and LICENSE. Versions with a suffix such as `-alpha.1` are marked as pre-releases.
+
+To rehearse a release without publishing, run `gh workflow run Release --ref <branch>`. The packages stay available as workflow artifacts for seven days. Tagging and publishing are separate release actions.
+
+The ZIPs are not code-signed or notarized; the checksums show only that a download is complete. Official plugins use immutable GitHub releases. See [section 10.6](docs/architecture/application-and-plugin-platform.md#106-official-releases-and-custom-signing-keys) for the separate publication and installation checks.
+
+The ZIP contains the README and its images. Keep links to other documents in the README pointed at the corresponding files on GitHub.
 
 The macOS Intel ZIP for v1.2.0 was published after the other builds. Its checksum is attached separately to that historical release. [Release v1.2.0](https://github.com/csd113/RustHost/releases/tag/v1.2.0)

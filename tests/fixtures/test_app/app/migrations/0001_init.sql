@@ -1,0 +1,1 @@
+CREATE TABLE marks (name TEXT NOT NULL) STRICT;

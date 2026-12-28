@@ -5,36 +5,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use httpdate::{fmt_http_date, parse_http_date};
 use hyper::{Request, Response, StatusCode, header};
 
-use super::headers::cache_control_for;
 use super::replies::build_or_500;
-use super::{BoxBody, empty_body};
+use super::{BoxBody, FileResponseContext, empty_body};
 
 // ─── ETag helpers ────────────────────────────────────────────────────────────
 
 /// Compute a weak `ETag` from file metadata without reading file content.
 ///
-/// Format: `W/"<mtime_nanos>-<size>"`.
+/// Sidecars append their encoding token to the modification time and size.
 /// Weak because mtime resolution means two different writes can share a value
 /// on some filesystems.  Sufficient for conditional `GET` — prevents unnecessary
 /// full transfers on subsequent page loads.
-pub(super) fn weak_etag(metadata: &std::fs::Metadata) -> String {
-    use std::time::UNIX_EPOCH;
+pub(super) fn weak_etag(metadata: &std::fs::Metadata, suffix: Option<&str>) -> String {
     let mtime = metadata
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    format!("W/\"{}-{}\"", mtime, metadata.len())
-}
-
-pub(super) fn weak_variant_etag(metadata: &std::fs::Metadata, suffix: &str) -> String {
-    use std::time::UNIX_EPOCH;
-    let mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    format!("W/\"{}-{}-{suffix}\"", mtime, metadata.len())
+    let size = metadata.len();
+    suffix.map_or_else(
+        || format!(r#"W/"{mtime}-{size}""#),
+        |token| format!(r#"W/"{mtime}-{size}-{token}""#),
+    )
 }
 
 pub(super) fn last_modified_header(metadata: &std::fs::Metadata) -> Option<String> {
@@ -51,20 +43,14 @@ fn http_date(modified: SystemTime) -> Option<String> {
 
 /// Return `true` when the client's `If-None-Match` header matches `etag`.
 fn client_etag_matches<B>(req: &Request<B>, etag: &str) -> bool {
+    let expected = etag.strip_prefix("W/").unwrap_or(etag);
     req.headers()
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|client_etags| {
-            // Promote to a plain `fn` so the compiler can express the
-            // `for<'a> fn(&'a str) -> &'a str` bound that a closure cannot.
-            fn strip(s: &str) -> &str {
-                s.trim().trim_start_matches("W/").trim_matches('"')
-            }
-            client_etags
-                .split(',')
-                .map(str::trim)
-                .any(|client_etag| strip(client_etag) == strip(etag) || client_etag == "*")
-        })
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|line| line.to_str().ok())
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.strip_prefix("W/").unwrap_or(tag) == expected)
 }
 
 pub(super) fn selected_representation_not_modified<B>(
@@ -110,57 +96,16 @@ fn client_not_modified_since<B>(req: &Request<B>, metadata: &std::fs::Metadata) 
 }
 
 pub(super) fn not_modified_response(
-    etag: &str,
-    last_modified: Option<&str>,
-    content_type: &str,
-    path_str: &str,
+    ctx: &FileResponseContext<'_>,
+    content_encoding: Option<&str>,
 ) -> Response<BoxBody> {
-    let mut builder = Response::builder()
-        .status(StatusCode::NOT_MODIFIED)
-        .header("ETag", etag)
-        .header("Cache-Control", cache_control_for(content_type, path_str))
-        .header(header::VARY, "Accept-Encoding");
-    if let Some(last_modified) = last_modified {
-        builder = builder.header(header::LAST_MODIFIED, last_modified);
-    }
-    build_or_500(builder, empty_body())
-}
-
-pub(super) fn not_modified_variant_response(
-    etag: &str,
-    last_modified: Option<&str>,
-    content_type: &str,
-    path_str: &str,
-    content_encoding: &str,
-) -> Response<BoxBody> {
-    let mut builder = Response::builder()
-        .status(StatusCode::NOT_MODIFIED)
-        .header("ETag", etag)
-        .header("Cache-Control", cache_control_for(content_type, path_str))
-        .header(header::CONTENT_ENCODING, content_encoding)
-        .header(header::VARY, "Accept-Encoding");
-    if let Some(last_modified) = last_modified {
-        builder = builder.header(header::LAST_MODIFIED, last_modified);
+    let mut builder = ctx.response_builder(StatusCode::NOT_MODIFIED);
+    if let Some(encoding) = content_encoding {
+        builder = builder.header(header::CONTENT_ENCODING, encoding);
     }
     build_or_500(builder, empty_body())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{UNIX_EPOCH, http_date};
-    use std::time::Duration;
-
-    #[test]
-    fn omits_dates_outside_the_http_formatter_range() {
-        assert_eq!(
-            http_date(UNIX_EPOCH).as_deref(),
-            Some("Thu, 01 Jan 1970 00:00:00 GMT")
-        );
-        if let Some(earlier) = UNIX_EPOCH.checked_sub(Duration::from_secs(1)) {
-            assert_eq!(http_date(earlier), None);
-        }
-        if let Some(later) = UNIX_EPOCH.checked_add(Duration::from_hours(70_389_528)) {
-            assert_eq!(http_date(later), None);
-        }
-    }
-}
+#[path = "../../../../tests/unit/server/handler/file_response/validators.rs"]
+mod tests;

@@ -2,103 +2,140 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
+use hyper::{Method, Request, Response, StatusCode, header};
 use std::{
     fs::OpenOptions,
     io::Write as _,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use super::super::{SiteSnapshot, fallback};
+use super::super::fallback;
 use super::file_response::{
-    BoxBody, FileRequest, external_redirect_response, html_response, inject_security_headers,
-    method_not_allowed, method_not_allowed_with_allow, operational_text_response, options_response,
-    redirect_response, sanitize_header_value, serve_favicon, serve_file, text_response,
+    BoxBody, FileRequest, external_redirect_response, failure_response, html_response,
+    inject_security_headers, method_not_allowed, method_not_allowed_with_allow,
+    operational_text_response, options_response, redirect_response, sanitize_header_value,
+    serve_favicon, serve_file, text_response,
 };
 use super::site_paths::{
     ResolveOptions, Resolved, build_directory_listing, percent_decode, resolve_path,
 };
-use super::{FaviconConfig, FeatureFlags, HandlerConfig, ReadinessConfig, RequestIngress};
-use crate::runtime::state::{SharedMetrics, SharedState, VisitorIdentity};
+use super::{
+    FeatureFlags, HandlerConfig, ReadinessConfig,
+    application::{route_app, unavailable},
+};
+use crate::app::{Mode, forms::Body};
+use crate::runtime::{metrics::SharedMetrics, status::RuntimeState};
+use crate::site::{
+    SiteSnapshot,
+    favicon::{FaviconKind, FaviconResolution},
+};
 
 static READINESS_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-enum FaviconResolution {
-    File(PathBuf),
-    NotFound,
-    Forbidden,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FaviconKind {
-    Ico,
-    Png,
-    Svg,
-}
 
 /// Immutable routing policy with one site snapshot selected for this request.
 pub(super) struct RouteConfig {
     site: Arc<SiteSnapshot>,
+    mode: Mode,
     index_file: Arc<str>,
-    csp: Arc<str>,
-    flags: FeatureFlags,
-    state: SharedState,
+    pub(super) csp: Arc<str>,
+    pub(super) flags: FeatureFlags,
+    state: RuntimeState,
     readiness: ReadinessConfig,
     /// Operator redirect or rewrite rules checked before filesystem resolution.
     redirects: Arc<Vec<crate::config::RedirectRule>>,
-    /// Real socket address of the accepted TCP connection.
-    /// Used only by in-memory visitor metrics.
-    peer_addr: std::net::SocketAddr,
-    /// Set of IPs allowed to supply X-Forwarded-For headers.
-    /// An empty Vec means XFF is ignored on every connection (default).
-    trusted_proxies: Arc<Vec<std::net::IpAddr>>,
-    /// Listener path that accepted this request.
-    ingress: RequestIngress,
+    pub(super) visitor: Arc<str>,
+    /// What the idle timeout of the connection watches.
+    progress: Arc<AtomicU64>,
 }
 
 impl RouteConfig {
-    pub(super) fn for_request(config: &HandlerConfig) -> Self {
+    pub(super) fn for_request(config: &HandlerConfig, progress: &Arc<AtomicU64>) -> Self {
+        let mode = config.mode.borrow().clone();
+        let (site, index_file, flags) = match &mode {
+            Mode::Static | Mode::Closed => (
+                Arc::clone(&config.site_watch.borrow()),
+                Arc::clone(&config.index_file),
+                config.flags,
+            ),
+            // Settings for a site of plain files must not show more of an
+            // application than its manifest does.
+            Mode::Active(app) => (
+                app.site(),
+                Arc::from(app.manifest.public.index.as_str()),
+                FeatureFlags {
+                    dir_listing: false,
+                    expose_dotfiles: false,
+                    spa_routing: app.manifest.public.spa,
+                    is_https: config.flags.is_https,
+                },
+            ),
+        };
         Self {
-            site: Arc::clone(&config.site_watch.borrow()),
-            index_file: Arc::clone(&config.index_file),
+            site,
+            mode,
+            index_file,
             csp: Arc::clone(&config.csp),
-            flags: config.flags,
-            state: Arc::clone(&config.state),
+            flags,
+            state: config.state.clone(),
             readiness: config.readiness.clone(),
             redirects: Arc::clone(&config.redirects),
-            peer_addr: config.peer_addr,
-            trusted_proxies: Arc::clone(&config.trusted_proxies),
-            ingress: config.ingress,
+            visitor: Arc::clone(&config.visitor),
+            progress: Arc::clone(progress),
         }
     }
-}
 
-pub(super) async fn route(
-    req: Request<Incoming>,
-    cfg: &RouteConfig,
-    metrics: &SharedMetrics,
-) -> std::io::Result<Response<BoxBody>> {
-    let response = route_request(&req, cfg, metrics).await?;
-    if cfg.ingress != RequestIngress::Tor {
-        crate::logging::log_access(&crate::logging::AccessRecord {
-            status: response.status().as_u16(),
-            bytes_sent: response_size(&response),
-        });
+    /// Work goes on for this connection, although nothing is sent.
+    pub(super) fn keep_connection(&self) {
+        self.progress.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(inject_security_headers(response, &req, cfg.flags.is_https, &cfg.csp, &cfg.state).await)
 }
 
-async fn route_request(
-    req: &Request<Incoming>,
+/// Answer one request. This is the only place that turns a failure into a
+/// response, counts the outcome and writes the access record, so each request
+/// gets exactly one of each.
+pub(super) async fn route(
+    req: &Request<()>,
+    body: Body,
     cfg: &RouteConfig,
     metrics: &SharedMetrics,
+) -> Response<BoxBody> {
+    let response = route_request(req, body, cfg).await.unwrap_or_else(|error| {
+        failure_response(
+            &error,
+            req.method() == Method::HEAD,
+            &cfg.csp,
+            cfg.site.error_503_page.as_deref(),
+        )
+    });
+    let status = response.status();
+    if is_error(status) {
+        metrics.add_error();
+    } else {
+        metrics.add_request();
+    }
+    crate::logging::log_access(&crate::logging::AccessRecord {
+        status: status.as_u16(),
+        bytes_sent: response_size(&response),
+    });
+    inject_security_headers(response, cfg.flags.is_https, &cfg.csp)
+}
+
+/// A missing page is ordinary traffic. Every other 4xx or 5xx is an error.
+fn is_error(status: StatusCode) -> bool {
+    status != StatusCode::NOT_FOUND && (status.is_client_error() || status.is_server_error())
+}
+
+/// Errors returned here are answered by [`failure_response`].
+async fn route_request(
+    req: &Request<()>,
+    body: Body,
+    cfg: &RouteConfig,
 ) -> std::io::Result<Response<BoxBody>> {
     if !has_valid_host_header(req) {
-        metrics.add_error();
         return Ok(text_response(
             StatusCode::BAD_REQUEST,
             "Bad Request",
@@ -107,68 +144,74 @@ async fn route_request(
         ));
     }
     if let Some(endpoint) = OperationalEndpoint::from_path(req.uri().path()) {
-        return route_operational_endpoint(req, cfg, metrics, endpoint).await;
-    }
-
-    // Operational probes are infrastructure traffic and do not count as visitors.
-    record_unique_visitor(
-        req,
-        cfg.peer_addr,
-        &cfg.trusted_proxies,
-        cfg.ingress,
-        metrics,
-    );
-    match *req.method() {
-        Method::OPTIONS => {
-            metrics.add_request();
-            return Ok(options_response());
-        }
-        Method::GET | Method::HEAD => {}
-        _ => {
-            metrics.add_error();
-            return Ok(method_not_allowed());
-        }
+        return route_operational_endpoint(req, cfg, endpoint).await;
     }
 
     let decoded = percent_decode(req.uri().path());
-    if let Some(rule) = cfg.redirects.iter().find(|rule| decoded == rule.from) {
+    let is_read = matches!(*req.method(), Method::GET | Method::HEAD);
+    let redirect = cfg.redirects.iter().find(|rule| decoded == rule.from);
+    match &cfg.mode {
+        Mode::Closed => return Ok(unavailable(cfg)),
+        Mode::Active(app) if app.check_required().is_err() => return Ok(unavailable(cfg)),
+        Mode::Active(app) if redirect.is_none() || !is_read => {
+            if let Some(response) = route_app(app, req, body, cfg).await? {
+                return Ok(response);
+            }
+        }
+        Mode::Active(_) | Mode::Static => {}
+    }
+    if *req.method() == Method::OPTIONS {
+        return Ok(options_response());
+    }
+    if !is_read {
+        return Ok(method_not_allowed());
+    }
+    if let Some(rule) = redirect {
         let safe = sanitize_header_value(&rule.to);
-        metrics.add_request();
         return external_redirect_response(&safe, rule.status, &cfg.csp);
     }
-    if let Some(response) = route_favicon(req, cfg, metrics, &decoded).await? {
+    if cfg.site.handler_only {
+        return dispatch_resolved(Resolved::NotFound, req, cfg, &decoded).await;
+    }
+    if let Some(response) = route_favicon(req, cfg, &decoded).await? {
         return Ok(response);
     }
-    route_static(req, cfg, metrics, decoded).await
+    route_static(req, cfg, decoded).await
+}
+
+fn file_request<'a>(req: &'a Request<()>, cfg: &'a RouteConfig) -> FileRequest<'a> {
+    FileRequest {
+        req,
+        is_head: req.method() == Method::HEAD,
+        managed: cfg.site.managed,
+        canonical_root: &cfg.site.canonical_root,
+        csp: &cfg.csp,
+    }
 }
 
 async fn route_favicon(
-    req: &Request<Incoming>,
+    req: &Request<()>,
     cfg: &RouteConfig,
-    metrics: &SharedMetrics,
     decoded: &str,
 ) -> std::io::Result<Option<Response<BoxBody>>> {
-    let Some(kind) = requested_favicon_kind(decoded) else {
+    let Some(kind) = FaviconKind::from_route(decoded) else {
         return Ok(None);
     };
     // Filesystem resolution only needs the blocking pool for favicon requests.
     let favicon = Arc::clone(&cfg.site.favicon);
-    let resolution = tokio::task::spawn_blocking(move || resolve_favicon_request(kind, &favicon))
+    let resolution = tokio::task::spawn_blocking(move || favicon.resolve(kind))
         .await
         .map_err(|error| {
             std::io::Error::other(format!("favicon resolution task failed: {error}"))
         })?;
     let response = match resolution {
         FaviconResolution::File(path) => {
-            metrics.add_request();
-            serve_favicon(&path, req, req.method() == Method::HEAD, &cfg.csp, decoded).await?
+            serve_favicon(&path, &file_request(req, cfg), decoded).await?
         }
         FaviconResolution::NotFound => {
-            metrics.add_request();
             text_response(StatusCode::NOT_FOUND, "Not Found", &cfg.csp, decoded)
         }
         FaviconResolution::Forbidden => {
-            metrics.add_error();
             text_response(StatusCode::FORBIDDEN, "Forbidden", &cfg.csp, decoded)
         }
     };
@@ -176,9 +219,8 @@ async fn route_favicon(
 }
 
 async fn route_static(
-    req: &Request<Incoming>,
+    req: &Request<()>,
     cfg: &RouteConfig,
-    metrics: &SharedMetrics,
     decoded: String,
 ) -> std::io::Result<Response<BoxBody>> {
     let canonical_root = Arc::clone(&cfg.site.canonical_root);
@@ -203,7 +245,7 @@ async fn route_static(
     .await
     .map_err(|e| std::io::Error::other(format!("path resolution task failed: {e}")))?;
 
-    dispatch_resolved(resolved, req, cfg, metrics, &decoded).await
+    dispatch_resolved(resolved, req, cfg, &decoded).await
 }
 
 #[derive(Clone, Copy)]
@@ -223,49 +265,40 @@ impl OperationalEndpoint {
 }
 
 async fn route_operational_endpoint(
-    req: &Request<Incoming>,
+    req: &Request<()>,
     cfg: &RouteConfig,
-    metrics: &SharedMetrics,
     endpoint: OperationalEndpoint,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
     if req.method() != Method::GET && req.method() != Method::HEAD {
-        metrics.add_error();
         return Ok(method_not_allowed_with_allow("GET, HEAD"));
     }
 
     let is_head = req.method() == Method::HEAD;
     match endpoint {
-        OperationalEndpoint::Health => {
-            metrics.add_request();
-            Ok(operational_text_response(
-                StatusCode::OK,
-                "OK\n",
-                is_head,
-                &cfg.csp,
-            ))
-        }
+        OperationalEndpoint::Health => Ok(operational_text_response(
+            StatusCode::OK,
+            "OK\n",
+            is_head,
+            &cfg.csp,
+        )),
         OperationalEndpoint::Ready => {
             let readiness = cfg.readiness.clone();
-            let canonical_root = Arc::clone(&cfg.site.canonical_root);
-            let runtime_ready = cfg.state.read().await.runtime_ready;
+            let site = Arc::clone(&cfg.site);
+            let runtime_ready = cfg.state.read().ready;
             let status = tokio::task::spawn_blocking(move || {
-                readiness_status(runtime_ready, canonical_root.as_ref(), &readiness)
+                readiness_status(runtime_ready, site.readiness_root(), &readiness)
             })
             .await
             .map_err(|e| std::io::Error::other(format!("readiness check task failed: {e}")))?;
 
             match status {
-                Ok(()) => {
-                    metrics.add_request();
-                    Ok(operational_text_response(
-                        StatusCode::OK,
-                        "READY\n",
-                        is_head,
-                        &cfg.csp,
-                    ))
-                }
+                Ok(()) => Ok(operational_text_response(
+                    StatusCode::OK,
+                    "READY\n",
+                    is_head,
+                    &cfg.csp,
+                )),
                 Err(reason) => {
-                    metrics.add_error();
                     let body = format!("NOT READY: {}\n", reason.as_str());
                     Ok(operational_text_response(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -354,93 +387,40 @@ fn write_readiness_probe(probe: &Path) -> bool {
     result.is_ok() && cleanup_ok
 }
 
-fn record_unique_visitor<B>(
-    req: &Request<B>,
-    peer_addr: std::net::SocketAddr,
-    trusted_proxies: &[std::net::IpAddr],
-    ingress: RequestIngress,
-    metrics: &SharedMetrics,
-) {
-    metrics.add_unique_visitor(visitor_identity(req, peer_addr, trusted_proxies, ingress));
-}
-
-fn visitor_identity<B>(
-    req: &Request<B>,
-    peer_addr: std::net::SocketAddr,
-    trusted_proxies: &[std::net::IpAddr],
-    ingress: RequestIngress,
-) -> VisitorIdentity {
-    match ingress {
-        RequestIngress::Http | RequestIngress::Https => {
-            VisitorIdentity::Clearnet(resolved_remote_addr(req, peer_addr, trusted_proxies))
-        }
-        // The in-process Tor proxy intentionally avoids adding cookies,
-        // fingerprints, or circuit-level identifiers. Once Arti proxies a
-        // stream into the local ingress listener, the stable identity available
-        // to HTTP is just the local proxy socket, so Tor is counted as one
-        // anonymous runtime bucket.
-        RequestIngress::Tor => VisitorIdentity::TorAnonymous,
-    }
-}
-
 /// Map a [`Resolved`] value to an HTTP response.
 ///
 /// Extracted from [`route`] to keep that function within the 100-line limit.
 async fn dispatch_resolved(
     resolved: Resolved,
-    req: &Request<Incoming>,
+    req: &Request<()>,
     cfg: &RouteConfig,
-    metrics: &SharedMetrics,
     decoded: &str,
 ) -> std::io::Result<Response<BoxBody>> {
     let is_head = req.method() == Method::HEAD;
     Ok(match resolved {
-        Resolved::File(abs_path) => {
-            serve_file(
-                &abs_path,
-                &FileRequest {
-                    req,
-                    is_head,
-                    metrics,
-                    canonical_root: &cfg.site.canonical_root,
-                    csp: &cfg.csp,
-                    error_503_page: cfg.site.error_503_page.as_deref(),
-                },
-            )
-            .await?
-        }
-        Resolved::NotFound => {
-            metrics.add_request();
-            text_response(StatusCode::NOT_FOUND, "Not Found", &cfg.csp, "")
-        }
+        Resolved::File(abs_path) => serve_file(&abs_path, &file_request(req, cfg)).await?,
+        Resolved::NotFound => text_response(StatusCode::NOT_FOUND, "Not Found", &cfg.csp, ""),
         Resolved::Redirect(mut location) => {
             if let Some(query) = req.uri().query() {
                 location.push('?');
                 location.push_str(query);
             }
             let safe = sanitize_header_value(&location);
-            metrics.add_request();
             redirect_response(&safe, &cfg.csp)
         }
-        Resolved::Fallback => {
-            metrics.add_request();
-            cfg.site.error_503_page.as_deref().map_or_else(
-                || {
-                    html_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        fallback::NO_SITE_HTML,
-                        is_head,
-                        &cfg.csp,
-                        "",
-                    )
-                },
-                |page| page.response(is_head, &cfg.csp, ""),
-            )
-        }
-        Resolved::Forbidden => {
-            metrics.add_error();
-            text_response(StatusCode::FORBIDDEN, "Forbidden", &cfg.csp, "")
-        }
+        Resolved::Fallback => cfg.site.error_503_page.as_deref().map_or_else(
+            || {
+                html_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    fallback::NO_SITE_HTML,
+                    is_head,
+                    &cfg.csp,
+                    "",
+                )
+            },
+            |page| page.response(is_head, &cfg.csp, ""),
+        ),
+        Resolved::Forbidden => text_response(StatusCode::FORBIDDEN, "Forbidden", &cfg.csp, ""),
         Resolved::DirectoryListing(dir_path) => {
             let decoded_owned = decoded.to_owned();
             let expose_dotfiles = cfg.flags.expose_dotfiles;
@@ -448,109 +428,11 @@ async fn dispatch_resolved(
                 build_directory_listing(&dir_path, &decoded_owned, expose_dotfiles)
             })
             .await
-            .map_err(|e| std::io::Error::other(format!("directory listing task failed: {e}")))?;
-            match listing {
-                Ok(html) => {
-                    metrics.add_request();
-                    html_response(StatusCode::OK, &html, is_head, &cfg.csp, decoded)
-                }
-                Err(error) => {
-                    metrics.add_error();
-                    log::warn!("Directory listing failed ({:?})", error.kind());
-                    cfg.site.error_503_page.as_deref().map_or_else(
-                        || {
-                            operational_text_response(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "Service Unavailable",
-                                is_head,
-                                &cfg.csp,
-                            )
-                        },
-                        |page| page.response(is_head, &cfg.csp, ""),
-                    )
-                }
-            }
+            .map_err(|e| std::io::Error::other(format!("directory listing task failed: {e}")))??;
+            html_response(StatusCode::OK, &listing, is_head, &cfg.csp, decoded)
         }
-        Resolved::CustomError(page) => {
-            metrics.add_request();
-            page.response(is_head, &cfg.csp, "")
-        }
+        Resolved::CustomError(page) => page.response(is_head, &cfg.csp, ""),
     })
-}
-
-fn resolved_remote_addr<B>(
-    req: &Request<B>,
-    peer_addr: std::net::SocketAddr,
-    trusted_proxies: &[std::net::IpAddr],
-) -> std::net::IpAddr {
-    let remote = peer_addr.ip();
-    if trusted_proxies.contains(&remote) {
-        req.headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
-            .unwrap_or(remote)
-    } else {
-        remote
-    }
-}
-
-fn resolve_favicon_request(requested_kind: FaviconKind, cfg: &FaviconConfig) -> FaviconResolution {
-    if requested_kind == FaviconKind::Png && !cfg.enable_png {
-        return FaviconResolution::NotFound;
-    }
-
-    resolve_favicon_candidate(&cfg.path, requested_kind, cfg)
-}
-
-fn requested_favicon_kind(path: &str) -> Option<FaviconKind> {
-    match path {
-        "/favicon.ico" => Some(FaviconKind::Ico),
-        "/favicon.png" => Some(FaviconKind::Png),
-        "/favicon.svg" => Some(FaviconKind::Svg),
-        _ => None,
-    }
-}
-
-fn resolve_favicon_candidate(
-    candidate: &Path,
-    requested_kind: FaviconKind,
-    cfg: &FaviconConfig,
-) -> FaviconResolution {
-    let resolved = match candidate.canonicalize() {
-        Ok(path) => path,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return FaviconResolution::NotFound;
-        }
-        Err(_) => return FaviconResolution::Forbidden,
-    };
-
-    let extension_kind =
-        resolved
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .and_then(|ext| match ext.to_ascii_lowercase().as_str() {
-                "ico" => Some(FaviconKind::Ico),
-                "png" => Some(FaviconKind::Png),
-                "svg" => Some(FaviconKind::Svg),
-                _ => None,
-            });
-    let Some(extension_kind) = extension_kind else {
-        return FaviconResolution::Forbidden;
-    };
-
-    if requested_kind != extension_kind {
-        return FaviconResolution::NotFound;
-    }
-    if !resolved.starts_with(cfg.site_root.as_ref()) {
-        return FaviconResolution::Forbidden;
-    }
-
-    match std::fs::metadata(&resolved) {
-        Ok(metadata) if metadata.is_file() => FaviconResolution::File(resolved),
-        Ok(_) | Err(_) => FaviconResolution::Forbidden,
-    }
 }
 
 fn has_valid_host_header<B>(req: &Request<B>) -> bool {
@@ -603,46 +485,5 @@ fn response_size(resp: &Response<BoxBody>) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        OpenOptions, ReadinessConfig, ReadinessFailure, readiness_status, write_readiness_probe,
-    };
-    use std::{fs, io, io::Write as _, path::Path, sync::Arc};
-
-    #[test]
-    fn readiness_requires_only_active_directories() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut readiness = ReadinessConfig {
-            data_dir: Arc::from(root),
-            log_dir: None,
-        };
-        assert!(readiness_status(true, root, &readiness).is_ok());
-        assert!(matches!(
-            readiness_status(false, root, &readiness),
-            Err(ReadinessFailure::StartupIncomplete)
-        ));
-        readiness.log_dir = Some(root.join("Cargo.toml").into());
-        assert!(matches!(
-            readiness_status(true, root, &readiness),
-            Err(ReadinessFailure::LogDirUnavailable)
-        ));
-    }
-
-    #[test]
-    fn readiness_probe_never_removes_a_preexisting_file() -> io::Result<()> {
-        let probe =
-            std::env::temp_dir().join(format!("rusthost-ready-test-{}", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)?;
-        file.write_all(b"existing")?;
-        drop(file);
-        assert!(!write_readiness_probe(&probe));
-        assert_eq!(fs::read(&probe)?, b"existing");
-        fs::remove_file(&probe)?;
-        assert!(write_readiness_probe(&probe));
-        assert!(!probe.try_exists()?);
-        Ok(())
-    }
-}
+#[path = "../../../tests/unit/server/handler/routes.rs"]
+mod tests;

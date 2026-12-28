@@ -2,8 +2,9 @@
 
 use std::{io::Write as _, path::PathBuf};
 
-use rusthost::runtime::lifecycle::CliArgs;
-use rusthost::terminal::RelaunchIntent;
+use rusthost::lifecycle::CliArgs;
+
+use super::commands;
 
 // ─── Argument-parsing errors ──────────────────────────────────────────────────
 
@@ -130,31 +131,17 @@ fn parse_port(raw: &str) -> Result<u16, ArgError> {
     Ok(port)
 }
 
-/// Return an error if `--port` or `--no-tor` were given without `--serve`.
+/// Return an error if `--port` was given without `--serve`.
 ///
 /// # Errors
 ///
-/// Returns [`ArgError::Inapplicable`] when either flag is set but
-/// `has_serve` is `false`.
-fn validate_serve_flags(
-    has_serve: bool,
-    explicit_port: bool,
-    no_tor: bool,
-) -> Result<(), ArgError> {
-    if has_serve {
-        return Ok(());
-    }
-    if explicit_port {
+/// Returns [`ArgError::Inapplicable`] when the flag is set but `has_serve` is
+/// `false`.
+fn validate_serve_flags(has_serve: bool, explicit_port: bool) -> Result<(), ArgError> {
+    if explicit_port && !has_serve {
         return Err(ArgError::Inapplicable(
             "--port has no effect without --serve\n       \
-             Example: rusthost-cli --serve ./docs --port 3000"
-                .to_owned(),
-        ));
-    }
-    if no_tor {
-        return Err(ArgError::Inapplicable(
-            "--no-tor has no effect without --serve\n       \
-             Example: rusthost-cli --serve ./docs --no-tor"
+             Example: rusthost-engine --serve ./docs --port 3000"
                 .to_owned(),
         ));
     }
@@ -173,6 +160,27 @@ fn finish_parse(doctor: bool, args: CliArgs) -> Result<ParseOutcome, ArgError> {
     } else {
         Ok(ParseOutcome::Args(args))
     }
+}
+
+fn management_command(
+    group: &str,
+    args: impl Iterator<Item = String>,
+    config_path: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    alone: bool,
+) -> Result<ParseOutcome, ArgError> {
+    if !alone {
+        return Err(ArgError::Inapplicable(format!(
+            "'{group}' can only be combined with --config and --data-dir"
+        )));
+    }
+    let mut paths = CliArgs {
+        config_path,
+        data_dir,
+        ..CliArgs::default()
+    };
+    let parsed = commands::parse(group, args, &mut paths)?;
+    Ok(ParseOutcome::Command(paths, parsed))
 }
 
 fn warn_ignored_positionals(extras: &[String]) {
@@ -194,11 +202,12 @@ fn warn_ignored_positionals(extras: &[String]) {
 /// Separating the early-exit cases from the happy path means
 /// [`parse_args_from`] never calls [`std::process::exit`] directly, making it
 /// fully testable without killing the test-runner process.
-#[derive(Debug)]
 pub enum ParseOutcome {
     /// Fully parsed arguments; the caller should proceed with startup.
     Args(CliArgs),
     Doctor(CliArgs),
+    /// Manage plugins, with or without a running instance.
+    Command(CliArgs, commands::Parsed),
     Help,
     Version,
 }
@@ -216,7 +225,7 @@ pub enum ParseOutcome {
 pub fn parse_args_from(
     args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Result<ParseOutcome, ArgError> {
-    // Validate before relaunch or filesystem access. Lossy conversion could
+    // Validate before filesystem access. Lossy conversion could
     // silently select a different site or settings file.
     let args = args
         .map(|arg| {
@@ -233,7 +242,6 @@ fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutco
     let mut data_dir: Option<PathBuf> = None;
     let mut serve_dir: Option<PathBuf> = None;
     let mut serve_port: u16 = 8080;
-    let mut no_tor = false;
     let mut headless = false;
     let mut explicit_port = false;
     let mut doctor = false;
@@ -254,6 +262,11 @@ fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutco
             Some((f, v)) => (f.to_owned(), Some(v.to_owned())),
             None => (raw_flag, None),
         };
+
+        if commands::is_command(&flag) && inline_value.is_none() {
+            let alone = serve_dir.is_none() && !explicit_port && !headless && !doctor;
+            return management_command(&flag, args, config_path, data_dir, alone);
+        }
 
         match flag.as_str() {
             "doctor" => {
@@ -305,11 +318,6 @@ fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutco
                 explicit_port = true;
                 serve_port = parse_port(&resolve_value(inline_value, &mut args, "--port")?)?;
             }
-            "--no-tor" => {
-                reject_inline_value(inline_value.as_deref(), "--no-tor")?;
-                check_duplicate(no_tor, "--no-tor")?;
-                no_tor = true;
-            }
             "--headless" => {
                 reject_inline_value(inline_value.as_deref(), "--headless")?;
                 check_duplicate(headless, "--headless")?;
@@ -324,7 +332,7 @@ fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutco
         }
     }
 
-    validate_serve_flags(serve_dir.is_some(), explicit_port, no_tor)?;
+    validate_serve_flags(serve_dir.is_some(), explicit_port)?;
     finish_parse(
         doctor,
         CliArgs {
@@ -332,36 +340,11 @@ fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutco
             data_dir,
             serve_dir,
             serve_port,
-            no_tor,
             headless,
         },
     )
 }
 
-pub const fn relaunch_intent_for_parse_result(
-    parsed: &std::result::Result<ParseOutcome, ArgError>,
-) -> RelaunchIntent {
-    match parsed {
-        Ok(ParseOutcome::Args(args)) if args.headless => RelaunchIntent::Headless,
-        Ok(ParseOutcome::Doctor(_)) => RelaunchIntent::Headless,
-        Ok(ParseOutcome::Args(_)) => RelaunchIntent::Interactive,
-        Ok(ParseOutcome::Help) => RelaunchIntent::Help,
-        Ok(ParseOutcome::Version) => RelaunchIntent::Version,
-        Err(_) => RelaunchIntent::InvalidArguments,
-    }
-}
-
 #[cfg(all(test, unix))]
-mod tests {
-    use super::{ArgError, parse_args_from};
-    use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
-
-    #[test]
-    fn rejects_non_utf8_paths_before_startup() {
-        let args = [OsString::from("--data-dir"), OsString::from_vec(vec![0xff])];
-        assert!(matches!(
-            parse_args_from(args.into_iter()),
-            Err(ArgError::InvalidValue(_))
-        ));
-    }
-}
+#[path = "../../tests/unit/cli/args.rs"]
+mod tests;

@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "open_registration": {
+      "type": "boolean",
+      "default": true,
+      "title": "Open registration",
+      "description": "Whether visitors may create accounts"
+    }
+  }
+}

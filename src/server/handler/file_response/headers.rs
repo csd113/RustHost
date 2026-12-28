@@ -2,9 +2,7 @@
 
 use std::{borrow::Cow, path::Path};
 
-use hyper::{Request, Response, body::Incoming, header};
-
-use crate::runtime::state::SharedState;
+use hyper::{Response, header};
 
 use super::BoxBody;
 
@@ -22,12 +20,10 @@ use super::BoxBody;
 ///
 /// This is the single place the transport-independent headers are inserted;
 /// [`security_headers`] only handles the content-type-dependent CSP header.
-pub(in crate::server::handler) async fn inject_security_headers(
+pub(in crate::server::handler) fn inject_security_headers(
     mut resp: Response<BoxBody>,
-    req: &Request<Incoming>,
     is_https: bool,
     csp: &str,
-    state: &SharedState,
 ) -> Response<BoxBody> {
     let is_html = is_html_response(&resp);
     let h = resp.headers_mut();
@@ -36,9 +32,6 @@ pub(in crate::server::handler) async fn inject_security_headers(
             header::STRICT_TRANSPORT_SECURITY,
             header::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         );
-        if let Some(value) = onion_location_header_value(req, state).await {
-            h.insert(header::HeaderName::from_static("onion-location"), value);
-        }
     }
     h.insert(
         header::HeaderName::from_static("x-content-type-options"),
@@ -63,39 +56,6 @@ pub(in crate::server::handler) async fn inject_security_headers(
         }
     }
     resp
-}
-
-async fn onion_location_header_value(
-    req: &Request<Incoming>,
-    state: &SharedState,
-) -> Option<header::HeaderValue> {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .map_or("", str::trim);
-    if host.is_empty() {
-        return None;
-    }
-    if host
-        .split(':')
-        .next()
-        .and_then(|name| name.rsplit_once('.'))
-        .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("onion"))
-    {
-        return None;
-    }
-
-    // Clone the (short) onion address rather than holding the read guard across
-    // header formatting.
-    let onion_address = state.read().await.onion_address.clone()?;
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map_or("/", hyper::http::uri::PathAndQuery::as_str);
-    let location = format!("http://{onion_address}{path_and_query}");
-    let safe_location = sanitize_header_value(&location);
-    header::HeaderValue::from_str(safe_location.as_ref()).ok()
 }
 
 fn is_html_response(resp: &Response<BoxBody>) -> bool {

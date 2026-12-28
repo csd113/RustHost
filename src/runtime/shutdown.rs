@@ -6,26 +6,6 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
-use crate::config::Config;
-
-/// Services in one class share a grace period measured from the same signal.
-#[derive(Clone, Copy)]
-pub enum ShutdownClass {
-    Clearnet,
-    Tor,
-    Acme,
-}
-
-impl ShutdownClass {
-    pub const fn grace(self, config: &Config) -> Duration {
-        Duration::from_secs(match self {
-            Self::Clearnet => config.server.shutdown_grace_secs,
-            Self::Tor => config.tor.shutdown_grace_secs,
-            Self::Acme => 5,
-        })
-    }
-}
-
 #[derive(Clone)]
 pub struct Shutdown {
     signal: watch::Receiver<bool>,
@@ -44,10 +24,6 @@ impl Shutdown {
         let started = *self.started.get_or_init(Instant::now);
         signal.send_replace(true);
         started
-    }
-
-    pub fn receiver(&self) -> watch::Receiver<bool> {
-        self.signal.clone()
     }
 
     pub fn is_requested(&self) -> bool {
@@ -102,23 +78,5 @@ pub async fn drain_tasks(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Duration, Shutdown, watch};
-
-    #[tokio::test]
-    async fn losing_the_sender_stops_all_receivers_on_one_clock()
-    -> Result<(), tokio::time::error::Elapsed> {
-        let (tx, rx) = watch::channel(false);
-        let mut first = Shutdown::from_receiver(rx);
-        let mut other = first.clone();
-        assert!(!first.is_requested());
-        drop(tx);
-        assert!(first.is_requested());
-        let started = tokio::time::timeout(Duration::from_secs(1), first.wait()).await?;
-        assert_eq!(
-            started,
-            tokio::time::timeout(Duration::from_secs(1), other.wait()).await?
-        );
-        Ok(())
-    }
-}
+#[path = "../../tests/unit/runtime/shutdown.rs"]
+mod tests;

@@ -12,62 +12,24 @@ disallowed-methods = [
     { path = "tokio::sync::RwLock::blocking_write", reason = "Use write().await on runtime workers." },
 ]
 
-# Arti/Tor, ACME/TLS and their derive macros require incompatible semver lines.
-# This per-crate inventory keeps multiple_crate_versions enabled for unexpected
+# TLS and derive-macro dependencies require incompatible semver lines. This
+# per-crate inventory keeps multiple_crate_versions enabled for unexpected
 # duplicates. Remove entries when upstream dependencies converge; see
 # CONTRIBUTING.md for the current dependency policy and rationale.
 allowed-duplicate-crates = [
-    "atomic",
-    "base64",
-    "block-buffer",
-    "cipher",
-    "const-oid",
-    "cpufeatures",
-    "crypto-common",
-    "darling",
-    "darling_core",
-    "darling_macro",
-    "der",
-    "digest",
-    # Arti uses dirs 7 through fs-mistrust and dirs 6 through shellexpand.
-    "dirs",
-    "foldhash",
-    "getrandom",
+    # dashmap and indexmap use different lines. cargo-deny does not see both on
+    # the supported targets, so deny.toml does not skip this name.
     "hashbrown",
-    "hmac",
-    "indexmap",
-    "inout",
-    # serde_with 3.25.0 locks both optional Jiff lines; neither is active
-    # on the supported platforms, so cargo-deny does not skip these names.
-    "jiff",
-    "jiff-core",
-    "jiff-static",
-    "jiff-tzdb",
-    "jiff-tzdb-platform",
-    "pem",
-    "pem-rfc7468",
-    "pkcs8",
-    "r-efi",
-    "rand",
-    "rand_chacha",
-    "rand_core",
-    "rcgen",
-    "schemars",
-    "serde_spanned",
-    "sha2",
-    "signature",
-    "spki",
-    "strsim",
     "syn",
-    "synstructure",
+    "windows-sys",
+    # Wasmtime 48.0.12 brings an older line of each of these. The other line is
+    # used by RustHost or by a dependency it had before. CONTRIBUTING.md lists the
+    # versions and paths.
+    "base64",
+    "embedded-io",
     "thiserror",
     "thiserror-impl",
     "toml",
     "toml_datetime",
-    "toml_edit",
-    # dirs-sys selects current Windows bindings; other crates still use 0.61.
-    "windows-link",
-    "windows-sys",
     "winnow",
-    "yasna",
 ]

@@ -3,11 +3,9 @@
 use hyper::{Method, Request, Response, StatusCode, header};
 
 use super::FileResponseContext;
-use super::compression::stream_body;
-use super::encoding::Encoding;
-use super::headers::{cache_control_for, security_headers};
+use super::headers::security_headers;
 use super::replies::finalize_response;
-use super::{BoxBody, empty_body};
+use super::{BoxBody, empty_body, file_slice};
 
 // ─── Range request parsing ───────────────────────────────────────────────────
 
@@ -16,6 +14,21 @@ use super::{BoxBody, empty_body};
 pub(super) struct ByteRange {
     start: u64,
     end: u64, // inclusive
+}
+
+impl ByteRange {
+    pub(super) const fn start(self) -> u64 {
+        self.start
+    }
+
+    pub(super) const fn len(self) -> u64 {
+        self.end.saturating_sub(self.start).saturating_add(1)
+    }
+
+    /// The `Content-Range` header.
+    pub(super) fn describe(self, file_len: u64) -> String {
+        format!("bytes {}-{}/{file_len}", self.start, self.end)
+    }
 }
 
 /// Parse `Range: bytes=N-M` from the request.
@@ -65,38 +78,23 @@ pub(super) fn parse_range<B>(
 }
 
 pub(super) async fn build_range_response(
-    mut file: tokio::fs::File,
+    file: tokio::fs::File,
     range: ByteRange,
     file_len: u64,
     ctx: &FileResponseContext<'_>,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
-    use tokio::io::AsyncSeekExt as _;
-
-    file.seek(std::io::SeekFrom::Start(range.start)).await?;
-    let send_len = range.end.saturating_sub(range.start).saturating_add(1);
+    let send_len = range.len();
     let body = if ctx.is_head {
         empty_body()
     } else {
-        stream_body(file, send_len, Encoding::Identity)
+        file_slice(file, range.start, send_len).await?
     };
 
-    let mut builder = Response::builder()
-        .status(StatusCode::PARTIAL_CONTENT)
-        .header(
-            "Content-Range",
-            format!("bytes {}-{}/{}", range.start, range.end, file_len),
-        )
+    let mut builder = ctx
+        .response_builder(StatusCode::PARTIAL_CONTENT)
+        .header("Content-Range", range.describe(file_len))
         .header("Accept-Ranges", "bytes")
-        .header("ETag", ctx.etag)
-        .header(header::VARY, "Accept-Encoding")
-        .header(
-            "Cache-Control",
-            cache_control_for(ctx.content_type, ctx.path_str),
-        )
         .header(header::CONTENT_TYPE, ctx.content_type);
-    if let Some(last_modified) = ctx.last_modified {
-        builder = builder.header(header::LAST_MODIFIED, last_modified);
-    }
     builder = security_headers(builder, ctx.csp, ctx.content_type);
     builder = builder.header(header::CONTENT_LENGTH, send_len);
 

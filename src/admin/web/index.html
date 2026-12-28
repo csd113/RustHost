@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>RustHost administration</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<script src="/theme.js"></script>
+<script type="module" src="/js/main.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="column bar">
+    <p class="brand">RustHost <span>Administration</span></p>
+    <p id="health" class="state" role="status" hidden></p>
+    <button type="button" id="sign-out" hidden>Sign out</button>
+  </div>
+</header>
+
+<main class="column">
+  <noscript><p class="notice error">Enable JavaScript to use this page. For command-line options, run <code>rusthost-engine --help</code>.</p></noscript>
+  <p id="loading" class="quiet">Loading…</p>
+
+  <form id="sign-in" class="sign-in" hidden>
+    <h1>Sign in to RustHost</h1>
+    <div id="sign-in-problem" class="notice error" role="alert" hidden></div>
+    <label for="name">Username</label>
+    <input id="name" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="64">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit" class="primary">Sign in</button>
+    <p class="quiet">First sign-in? Use <strong>admin</strong> for both fields. The default password works only on the computer running RustHost.</p>
+    <p class="quiet">Locked out? On that computer, run <code>rusthost-engine admin set-login &lt;username&gt;</code> and enter a new password.</p>
+  </form>
+
+  <div id="page" hidden>
+    <h1 class="visually-hidden">RustHost administration</h1>
+    <div id="offline" hidden></div>
+    <ul id="warnings" class="warnings" aria-label="Needs attention" hidden></ul>
+    <div id="operations" class="warnings"></div>
+
+    <section aria-labelledby="overview-title" id="overview">
+      <h2 id="overview-title" tabindex="-1">Overview</h2>
+      <div class="panel" id="overview-facts"></div>
+      <div class="charts">
+        <figure class="panel" id="cpu-chart"></figure>
+        <figure class="panel" id="memory-chart"></figure>
+      </div>
+      <p class="quiet">These charts show RustHost’s own CPU and memory use. You can monitor plugins separately.</p>
+      <h3>Storage</h3>
+      <div class="panel" id="storage"></div>
+      <h3>Jobs</h3>
+      <div class="panel"><div id="jobs-summary"></div><div id="jobs"></div></div>
+    </section>
+
+    <section aria-labelledby="application-title" id="application">
+      <h2 id="application-title" tabindex="-1">Website and application</h2>
+      <div class="activity" id="application-activity"></div>
+      <div class="panel" id="application-body"></div>
+      <div id="application-settings"></div>
+      <h3>Application packages</h3>
+      <div class="activity" id="packages-activity"></div>
+      <div id="packages-body"></div>
+      <input type="file" id="package-file" accept=".rha" hidden>
+      <div id="kept-data"></div>
+      <details class="panel" id="build">
+        <summary>Check or build a package <span class="quiet">For developers</span></summary>
+        <div class="inner">
+          <p class="quiet">Each <code>.rha</code> file contains the application and its requirements. It excludes stored data, secrets and plugins.</p>
+          <div class="activity" id="build-activity"></div>
+          <div id="build-result"></div>
+          <div class="buttons"><button type="button" id="inspect-file">Check package file</button></div>
+          <h4>Build from a folder</h4>
+          <div id="build-folders"><p class="quiet">Loading…</p></div>
+        </div>
+      </details>
+    </section>
+
+    <section aria-labelledby="plugins-title" id="plugins">
+      <h2 id="plugins-title" tabindex="-1">Plugins</h2>
+      <div class="toolbar">
+        <button type="button" id="check-updates">Check for plugin updates</button>
+        <p id="last-check" class="quiet"></p>
+      </div>
+      <div class="activity" id="plugins-activity"></div>
+      <h3>Installed</h3>
+      <div class="panel" id="installed"></div>
+      <div id="extras"></div>
+      <h3>Available</h3>
+      <p class="quiet">Each review downloads the plugin and any missing dependencies it requires. You approve installation separately.</p>
+      <div class="panel" id="available"></div>
+      <h3>Install from a file</h3>
+      <div class="drop" id="plugin-drop">
+        <p>Drop up to four <code>.rhp</code> files here</p>
+        <button type="button" id="plugin-choose">Choose files</button>
+        <input type="file" id="plugin-file" accept=".rhp" multiple hidden>
+        <p class="quiet">Include required dependencies in any order. RustHost checks the files on this server without going online. Review permissions before installing.</p>
+      </div>
+      <details class="panel" id="sources">
+        <summary>Plugin sources <span class="quiet">Advanced</span></summary>
+        <div class="inner">
+          <p class="quiet">Each source publishes a plugin catalogue. RustHost checks official packages against immutable GitHub releases and SHA-256 digests. Custom sources use your trusted signing keys. It won’t switch publishers during an update.</p>
+          <div class="activity" id="sources-activity"></div>
+          <div id="sources-list"><p class="quiet">Loading…</p></div>
+          <div id="add-source"></div>
+        </div>
+      </details>
+    </section>
+
+    <section aria-labelledby="tor-title" id="tor">
+      <h2 id="tor-title" tabindex="-1">Tor hosting</h2>
+      <div class="activity" id="tor-activity"></div>
+      <div class="panel" id="tor-body"></div>
+    </section>
+
+    <section aria-labelledby="configuration-title" id="configuration">
+      <h2 id="configuration-title" tabindex="-1">Configuration</h2>
+      <div class="panel" id="access"><p class="quiet">Loading…</p></div>
+      <details class="panel" id="settings">
+        <summary>Current settings</summary>
+        <div class="inner" id="settings-body"><p class="quiet">Loading…</p></div>
+      </details>
+    </section>
+
+    <section aria-labelledby="account-title" id="account">
+      <h2 id="account-title" tabindex="-1">Account</h2>
+      <div class="panel">
+        <form id="account-form" class="fields">
+          <p id="account-note"></p>
+          <div class="field">
+            <label for="new-name">Username</label>
+            <input id="new-name" autocomplete="username" autocapitalize="none" spellcheck="false" required maxlength="64">
+          </div>
+          <div class="field">
+            <label for="current-password">Current password</label>
+            <input id="current-password" type="password" autocomplete="current-password" required>
+          </div>
+          <div class="field">
+            <label for="new-password">New password</label>
+            <input id="new-password" type="password" autocomplete="new-password" aria-describedby="new-password-help">
+            <p class="quiet" id="new-password-help">Leave blank to keep your current password.</p>
+          </div>
+          <div class="field">
+            <label for="repeat-password">Confirm new password</label>
+            <input id="repeat-password" type="password" autocomplete="new-password" aria-describedby="account-result">
+          </div>
+          <div class="buttons"><button type="submit" class="primary">Save changes</button></div>
+          <div id="account-result" role="status"></div>
+          <p class="quiet">Saving ends all other RustHost administrator sessions.</p>
+        </form>
+      </div>
+    </section>
+  </div>
+</main>
+
+<footer class="column">
+  <p class="quiet" id="version"></p>
+  <fieldset class="theme" id="theme">
+    <legend class="visually-hidden">Color theme</legend>
+    <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+    <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+  </fieldset>
+</footer>
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+</body>
+</html>

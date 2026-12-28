@@ -1,5 +1,7 @@
 //! # Handler Encoding Helpers
 
+use std::cmp::Reverse;
+
 use hyper::{Request, header};
 
 /// Encoding negotiated from `Accept-Encoding`.
@@ -10,41 +12,45 @@ pub(super) enum Encoding {
     Identity,
 }
 
-const MIN_COMPRESS_BYTES: u64 = 1_024;
+pub(super) const MIN_COMPRESS_BYTES: u64 = 1_024;
 
-/// Choose the best encoding the client accepts.
-///
-/// Prefers Brotli (superior compression ratio) over Gzip.
-/// Returns `Identity` when neither is offered or the header is absent.
-pub(super) fn best_encoding<B>(req: &Request<B>) -> Encoding {
-    let Some(accept) = req.headers().get(header::ACCEPT_ENCODING) else {
-        return Encoding::Identity;
-    };
-    let Ok(s) = accept.to_str() else {
-        return Encoding::Identity;
-    };
-    let wildcard_q = encoding_quality(s, "*");
-    let br_q = encoding_quality(s, "br").or(wildcard_q);
-    let gzip_q = encoding_quality(s, "gzip").or(wildcard_q);
-    let identity_q = encoding_quality(s, "identity").or(Some(1_000));
-    let br_q = br_q.unwrap_or(0);
-    let gzip_q = gzip_q.unwrap_or(0);
-    let identity_q = identity_q.unwrap_or(0);
-
-    if br_q > 0 && br_q >= gzip_q && br_q >= identity_q {
-        Encoding::Brotli
-    } else if gzip_q > 0 && gzip_q >= identity_q {
-        Encoding::Gzip
-    } else {
-        Encoding::Identity
-    }
-}
-
-fn encoding_quality(header_value: &str, name: &str) -> Option<u16> {
-    header_value
-        .split(',')
+/// Parse the entire list once. A named coding overrides the wildcard, and
+/// identity is allowed by default unless explicitly excluded or covered by
+/// a zero wildcard. Equal weights retain the server's preference order.
+pub(super) fn accepted_encodings<B>(req: &Request<B>) -> impl Iterator<Item = Encoding> {
+    let (mut br, mut gzip, mut identity, mut wildcard) = (None, None, None, None);
+    for (name, quality) in req
+        .headers()
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
         .filter_map(parse_accept_encoding_part)
-        .find_map(|(encoding, quality)| encoding.eq_ignore_ascii_case(name).then_some(quality))
+    {
+        let slot = if name.eq_ignore_ascii_case("br") {
+            &mut br
+        } else if name.eq_ignore_ascii_case("gzip") {
+            &mut gzip
+        } else if name.eq_ignore_ascii_case("identity") {
+            &mut identity
+        } else if name == "*" {
+            &mut wildcard
+        } else {
+            continue;
+        };
+        slot.get_or_insert(quality);
+    }
+
+    let identity = identity.unwrap_or_else(|| if wildcard == Some(0) { 0 } else { 1_000 });
+    let mut choices = [
+        (Encoding::Brotli, br.or(wildcard).unwrap_or(0)),
+        (Encoding::Gzip, gzip.or(wildcard).unwrap_or(0)),
+        (Encoding::Identity, identity),
+    ];
+    choices.sort_by_key(|(_, quality)| Reverse(*quality));
+    choices
+        .into_iter()
+        .filter_map(|(encoding, quality)| (quality != 0).then_some(encoding))
 }
 
 fn parse_accept_encoding_part(part: &str) -> Option<(&str, u16)> {
@@ -67,36 +73,19 @@ fn parse_accept_encoding_part(part: &str) -> Option<(&str, u16)> {
 
 fn parse_quality_value(raw: &str) -> Option<u16> {
     let (whole, fractional) = raw.split_once('.').unwrap_or((raw, ""));
+    if fractional.len() > 3 {
+        return None;
+    }
+    let mut part = 0_u16;
+    for (digit, weight) in fractional.chars().zip([100, 10, 1]) {
+        let digit = u16::try_from(digit.to_digit(10)?).ok()?;
+        part = part.checked_add(digit.checked_mul(weight)?)?;
+    }
     match whole {
-        "0" => {
-            let mut thousandths = 0u16;
-            let mut seen = 0usize;
-            for ch in fractional.chars().take(3) {
-                let digit = ch.to_digit(10)?;
-                thousandths = thousandths.saturating_mul(10);
-                thousandths = thousandths.saturating_add(u16::try_from(digit).ok()?);
-                seen = seen.saturating_add(1);
-            }
-            let scale = 3usize.saturating_sub(seen);
-            Some(thousandths.saturating_mul(10u16.saturating_pow(u32::try_from(scale).ok()?)))
-        }
-        "1" => {
-            if fractional.chars().all(|c| c == '0') {
-                Some(1_000)
-            } else {
-                None
-            }
-        }
+        "0" => Some(part),
+        "1" if part == 0 => Some(1_000),
         _ => None,
     }
-}
-
-pub(super) fn should_compress(content_type: &str, file_len: u64) -> bool {
-    if file_len < MIN_COMPRESS_BYTES {
-        return false;
-    }
-
-    is_compressible_content_type(content_type)
 }
 
 pub(super) fn is_compressible_content_type(content_type: &str) -> bool {

@@ -1,25 +1,32 @@
 //! Initial request headers and the Hyper HTTP/1.1 connection driver.
 
 use std::{
+    error::Error as _,
     io::Cursor,
     sync::{Arc, atomic::AtomicU64},
     time::Duration,
 };
 
-use hyper::StatusCode;
+use http_body_util::BodyExt as _;
+use hyper::{Request, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
 
 use super::{
-    HandlerConfig, RequestIngress,
+    HandlerConfig,
     routes::{RouteConfig, route},
 };
 use crate::{
     Result,
-    runtime::{shutdown::Shutdown, state::SharedMetrics},
+    runtime::{
+        metrics::SharedMetrics,
+        shutdown::Shutdown,
+        transfer::{MAX_CONNECTION_AGE, ProgressStream, with_idle_timeout},
+    },
 };
 
 const MAX_REQUEST_BUFFER_BYTES: usize = 16 * 1024;
+/// For the headers of a request, and for the wait until the next one.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const REJECTED_HEADER_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_REJECTED_HEADER_DRAIN_BYTES: u64 = 64 * 1024;
@@ -40,42 +47,38 @@ pub async fn handle<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let idle_timeout = if config.ingress == RequestIngress::Tor {
-        crate::io_timeout::TRANSFER_IDLE
-    } else {
-        Duration::from_secs(5)
-    };
-    let log_request_error = config.ingress != RequestIngress::Tor;
+    let response_idle = config.response_idle;
     let progress = Arc::new(AtomicU64::new(0));
-    let mut stream = crate::io_timeout::ProgressStream::new(
-        stream,
-        Arc::clone(&progress),
-        crate::io_timeout::TRANSFER_IDLE,
-    );
+    let mut stream = ProgressStream::new(stream, Arc::clone(&progress), response_idle);
     let prefetched = tokio::select! {
         biased;
         _ = shutdown.wait() => return Ok(()),
-        result = preflight_initial_headers(&mut stream, log_request_error) => result?,
+        result = preflight_initial_headers(&mut stream) => result?,
     };
     let Some(prefetched) = prefetched else {
         return Ok(());
     };
     let cfg = Arc::new(config);
+    let working = Arc::clone(&progress);
 
     let io = TokioIo::new(PrefixedStream::new(prefetched, stream));
 
     let mut builder = hyper::server::conn::http1::Builder::new();
     let connection = builder
-        .keep_alive(cfg.flags.keep_alive)
+        .keep_alive(true)
         .header_read_timeout(HEADER_READ_TIMEOUT)
         .timer(TokioTimer::new())
         .max_buf_size(MAX_REQUEST_BUFFER_BYTES)
         .serve_connection(
             io,
-            hyper::service::service_fn(move |req| {
-                let cfg = RouteConfig::for_request(&cfg);
+            hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                let cfg = RouteConfig::for_request(&cfg, &working);
                 let met = Arc::clone(&metrics);
-                async move { route(req, &cfg, &met).await }
+                let (parts, body) = req.into_parts();
+                let req = Request::from_parts(parts, ());
+                // Only a route of an application reads the body.
+                let body = body.boxed_unsync();
+                async move { Ok::<_, std::convert::Infallible>(route(&req, body, &cfg, &met).await) }
             }),
         );
     let connection = async {
@@ -89,27 +92,40 @@ where
             result = connection.as_mut() => result,
         }
     };
-    let result = tokio::time::timeout(
-        crate::io_timeout::MAX_CONNECTION_AGE,
-        crate::io_timeout::with_idle_timeout(connection, progress, idle_timeout),
+    let served = tokio::time::timeout(
+        MAX_CONNECTION_AGE,
+        with_idle_timeout(connection, progress, response_idle),
     )
     .await
-    .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))??;
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))?;
 
-    match result {
+    let stalled = served
+        .as_ref()
+        .map_or(true, |result| result.as_ref().is_err_and(is_stalled));
+    if stalled {
+        log::debug!("Closed a connection: the visitor stopped taking the response");
+        return Ok(());
+    }
+    match served? {
         Ok(()) => Ok(()),
         Err(error) if error.is_parse_too_large() => {
-            if log_request_error {
-                log::warn!(
-                    "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
-                );
-            }
+            log::warn!(
+                "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
+            );
             Ok(())
         }
         Err(error) => Err(crate::AppError::Io(std::io::Error::other(
             error.to_string(),
         ))),
     }
+}
+
+/// Whether a write waited too long for the visitor, who sent nothing wrong.
+fn is_stalled(error: &hyper::Error) -> bool {
+    error
+        .source()
+        .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+        .is_some_and(|cause| cause.kind() == std::io::ErrorKind::TimedOut)
 }
 
 struct PrefixedStream<S> {
@@ -180,33 +196,22 @@ where
     }
 }
 
-async fn preflight_initial_headers<S>(
-    stream: &mut S,
-    log_request_error: bool,
-) -> std::io::Result<Option<Vec<u8>>>
+async fn preflight_initial_headers<S>(stream: &mut S) -> std::io::Result<Option<Vec<u8>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Ok(result) = tokio::time::timeout(
-        HEADER_READ_TIMEOUT,
-        preflight_initial_headers_inner(stream, log_request_error),
-    )
-    .await
+    if let Ok(result) =
+        tokio::time::timeout(HEADER_READ_TIMEOUT, preflight_initial_headers_inner(stream)).await
     {
         result
     } else {
-        if log_request_error {
-            log::warn!("Timed out reading initial request headers");
-        }
+        log::warn!("Timed out reading initial request headers");
         write_simple_response(stream, StatusCode::REQUEST_TIMEOUT, "Request Timeout").await?;
         Ok(None)
     }
 }
 
-async fn preflight_initial_headers_inner<S>(
-    stream: &mut S,
-    log_request_error: bool,
-) -> std::io::Result<Option<Vec<u8>>>
+async fn preflight_initial_headers_inner<S>(stream: &mut S) -> std::io::Result<Option<Vec<u8>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -221,11 +226,9 @@ where
 
         if let Some(end) = buffered.get(start..).and_then(find_header_end) {
             if start.saturating_add(end) > MAX_REQUEST_BUFFER_BYTES {
-                if log_request_error {
-                    log::warn!(
-                        "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
-                    );
-                }
+                log::warn!(
+                    "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
+                );
                 write_simple_response(
                     stream,
                     StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
@@ -238,18 +241,16 @@ where
         }
 
         if buffered.len() > MAX_REQUEST_BUFFER_BYTES {
-            if log_request_error {
-                log::warn!(
-                    "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
-                );
-            }
+            log::warn!(
+                "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
+            );
             write_simple_response(
                 stream,
                 StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                 "Request Header Fields Too Large",
             )
             .await?;
-            drain_rejected_headers(stream, buffered, log_request_error).await;
+            drain_rejected_headers(stream, buffered).await;
             return Ok(None);
         }
     }
@@ -261,7 +262,7 @@ where
 /// which can discard the response before the client observes it. The strict
 /// time and byte bounds keep this best-effort drain from becoming a slow-client
 /// resource sink.
-async fn drain_rejected_headers<S>(stream: &mut S, mut scan: Vec<u8>, log_request_error: bool)
+async fn drain_rejected_headers<S>(stream: &mut S, mut scan: Vec<u8>)
 where
     S: AsyncRead + Unpin,
 {
@@ -275,9 +276,9 @@ where
         }
     };
     match tokio::time::timeout(REJECTED_HEADER_DRAIN_TIMEOUT, drain).await {
-        Ok(Err(_)) if log_request_error => log::debug!("Rejected header drain ended early"),
-        Err(_) if log_request_error => log::debug!("Rejected header drain reached its deadline"),
-        _ => {}
+        Ok(Err(_)) => log::debug!("Rejected header drain ended early"),
+        Err(_) => log::debug!("Rejected header drain reached its deadline"),
+        Ok(Ok(())) => {}
     }
 }
 
@@ -305,48 +306,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{MAX_REQUEST_BUFFER_BYTES, PrefixedStream, preflight_initial_headers_inner};
-    use std::io;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
-
-    #[tokio::test]
-    async fn replays_a_split_terminator_and_pipelined_bytes_once() -> io::Result<()> {
-        let mut request = vec![b'a'; 4094];
-        request.extend_from_slice(b"\r\n\r\nnext request");
-        let (mut client, mut server) = duplex(request.len());
-        client.write_all(&request).await?;
-        client.shutdown().await?;
-        let prefix = preflight_initial_headers_inner(&mut server, true)
-            .await?
-            .ok_or_else(|| io::Error::other("split header was rejected"))?;
-        let mut stream = PrefixedStream::new(prefix, server);
-        let mut replayed = vec![0; 3];
-        stream.read_exact(&mut replayed).await?;
-        stream.read_to_end(&mut replayed).await?;
-        assert_eq!(replayed, request);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn header_limit_includes_the_terminator() -> io::Result<()> {
-        for size in [MAX_REQUEST_BUFFER_BYTES, MAX_REQUEST_BUFFER_BYTES + 1] {
-            let (mut client, mut server) = duplex(size);
-            let mut request = vec![b'a'; size.saturating_sub(4)];
-            request.extend_from_slice(b"\r\n\r\n");
-            client.write_all(&request).await?;
-            client.shutdown().await?;
-            let prefix = preflight_initial_headers_inner(&mut server, true).await?;
-            drop(server);
-            if size == MAX_REQUEST_BUFFER_BYTES {
-                assert_eq!(prefix, Some(request));
-            } else {
-                assert!(prefix.is_none());
-                let mut response = String::new();
-                client.read_to_string(&mut response).await?;
-                assert!(response.starts_with("HTTP/1.1 431 "));
-            }
-        }
-        Ok(())
-    }
-}
+#[path = "../../../tests/unit/server/handler/connection.rs"]
+mod tests;

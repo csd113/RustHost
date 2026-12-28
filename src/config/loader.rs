@@ -1,16 +1,53 @@
 //! # Config Loader
 
-use super::Config;
-use crate::{AppError, Result};
-use std::path::Path;
+use super::{Config, RESPONSE_IDLE_SECS};
+use crate::{AppError, Result, storage::layout::relative_path_problem};
+use hyper::http::uri::Authority;
+use serde::Serialize;
+use std::{collections::BTreeMap, path::Path};
 
-fn is_rooted_path(path: &Path) -> bool {
-    path.components().any(|component| {
-        matches!(
-            component,
-            std::path::Component::Prefix(_) | std::path::Component::RootDir
-        )
-    })
+/// Where the value of a setting comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Origin {
+    Default,
+    File,
+    CommandLine,
+}
+
+/// The settings, such as `server.port`, that do not have their defaults because
+/// somebody named them. The same value as the default counts as well.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Origins(BTreeMap<String, Origin>);
+
+impl Origins {
+    fn read(raw: &str) -> Self {
+        let mut origins = Self::default();
+        // The same text was parsed before, so it is a table.
+        if let Ok(table) = raw.parse() {
+            origins.add("", &table);
+        }
+        origins
+    }
+
+    fn add(&mut self, prefix: &str, table: &toml::Table) {
+        for (key, value) in table {
+            let name = format!("{prefix}{key}");
+            if let toml::Value::Table(inner) = value {
+                self.add(&format!("{name}."), inner);
+            } else {
+                self.0.insert(name, Origin::File);
+            }
+        }
+    }
+
+    pub fn set_by_command_line(&mut self, setting: &str) {
+        self.0.insert(setting.to_owned(), Origin::CommandLine);
+    }
+
+    pub fn of(&self, setting: &str) -> Origin {
+        self.0.get(setting).copied().unwrap_or(Origin::Default)
+    }
 }
 
 /// Load and validate the configuration from `path`.
@@ -22,27 +59,28 @@ fn is_rooted_path(path: &Path) -> bool {
 /// semantic validation.
 #[must_use = "the loaded Config must be used to start the server"]
 pub fn load(path: &Path) -> Result<Config> {
-    let raw = std::fs::read_to_string(path)
+    load_with_origins(path).map(|(config, _)| config)
+}
+
+/// Like [`load`], and also say where the values come from.
+///
+/// # Errors
+/// Fails as [`load`] does.
+pub fn load_with_origins(path: &Path) -> Result<(Config, Origins)> {
+    let raw = crate::storage::files::open_regular(path, true)
+        .and_then(|(file, _)| std::io::read_to_string(file))
         .map_err(|e| AppError::ConfigLoad(format!("Cannot read {}: {e}", path.display())))?;
 
     let config: Config = toml::from_str(&raw)
         .map_err(|e| AppError::ConfigLoad(format!("{} is malformed: {e}", path.display())))?;
 
     validate(&config)?;
-    Ok(config)
+    Ok((config, Origins::read(&raw)))
 }
 
-fn reject_parent_dir(value: &str, label: &str, errors: &mut Vec<String>) {
-    let path = std::path::Path::new(value);
-    if is_rooted_path(path) {
-        errors.push(format!("[site] {label} must not be an absolute path"));
-        return;
-    }
-    if path
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
-        errors.push(format!("[site] {label} must not contain '..' components"));
+fn check_relative(setting: &str, path: &str, errors: &mut Vec<String>) {
+    if let Some(problem) = relative_path_problem(path) {
+        errors.push(format!("{setting} {problem}"));
     }
 }
 
@@ -108,11 +146,18 @@ fn validate_server(cfg: &Config, errors: &mut Vec<String>) {
     if cfg.server.shutdown_grace_secs == 0 {
         errors.push("[server] shutdown_grace_secs must be at least 1".into());
     }
+    if !RESPONSE_IDLE_SECS.contains(&cfg.server.response_idle_secs) {
+        errors.push(format!(
+            "[server] response_idle_secs must be from {} to {}",
+            RESPONSE_IDLE_SECS.start(),
+            RESPONSE_IDLE_SECS.end()
+        ));
+    }
 }
 
 fn validate_site(cfg: &Config, errors: &mut Vec<String>) {
-    if cfg.site.directory.is_empty() {
-        errors.push("[site] directory must not be empty".into());
+    if !crate::storage::managed::site_name(&cfg.site.directory) {
+        errors.push("[site] directory must be one non-reserved directory name".into());
     }
     if cfg.site.index_file.is_empty() {
         errors.push("[site] index_file must not be empty".into());
@@ -122,38 +167,16 @@ fn validate_site(cfg: &Config, errors: &mut Vec<String>) {
         errors.push("[site] index_file must be a filename only, not a path".into());
     }
 
-    {
-        let dir_path = std::path::Path::new(&cfg.site.directory);
-        if is_rooted_path(dir_path) {
-            errors.push("[site] directory must not be an absolute path".into());
-        }
-        if dir_path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-        {
-            errors.push("[site] directory must not contain '..' components".into());
-        }
-        // Allow at most one Normal component (simple directory name only).
-        if dir_path
-            .components()
-            .filter(|c| matches!(c, std::path::Component::Normal(_)))
-            .count()
-            > 1
-        {
-            errors.push("[site] directory must be a directory name only, not a path".into());
-        }
-    }
-
     if let Some(error_404) = &cfg.site.error_404 {
-        reject_parent_dir(error_404, "error_404", errors);
+        check_relative("[site] error_404", error_404, errors);
     }
     if let Some(error_503) = &cfg.site.error_503 {
-        reject_parent_dir(error_503, "error_503", errors);
+        check_relative("[site] error_503", error_503, errors);
     }
     if cfg.site.favicon.is_empty() {
         errors.push("[site] favicon must not be empty".into());
     } else {
-        reject_parent_dir(&cfg.site.favicon, "favicon", errors);
+        check_relative("[site] favicon", &cfg.site.favicon, errors);
         let ext = std::path::Path::new(&cfg.site.favicon)
             .extension()
             .and_then(|ext| ext.to_str())
@@ -161,8 +184,30 @@ fn validate_site(cfg: &Config, errors: &mut Vec<String>) {
         if !matches!(ext.as_deref(), Some("ico" | "png" | "svg")) {
             errors.push("[site] favicon must end in .ico, .png, or .svg".into());
         }
-        if matches!(ext.as_deref(), Some("png")) && !cfg.site.enable_png_favicon {
-            errors.push("[site] enable_png_favicon must be true when favicon ends in .png".into());
+    }
+}
+
+fn validate_plugins(cfg: &Config, errors: &mut Vec<String>) {
+    let (plugins, packages) = (&cfg.plugins, &cfg.packages);
+    for (name, value) in [
+        ("[plugins] max_active_jobs", u64::from(plugins.active_jobs)),
+        ("[plugins] max_queued_jobs", u64::from(plugins.queued_jobs)),
+        ("[packages] max_plugin_size", packages.plugin_size),
+        ("[packages] max_app_size", packages.app_size),
+        ("[packages] max_unpacked_size", packages.unpacked_size),
+        ("[packages] max_files", u64::from(packages.files)),
+        ("[packages] max_expansion", u64::from(packages.expansion)),
+    ] {
+        if value == 0 {
+            errors.push(format!("{name} must be at least 1"));
+        }
+    }
+    for folder in &packages.build_folders {
+        if !folder.is_absolute() {
+            errors.push(format!(
+                "[packages] build_folders: '{}' must be a complete path",
+                folder.display()
+            ));
         }
     }
 }
@@ -177,18 +222,7 @@ fn validate(cfg: &Config) -> Result<()> {
         errors.push("[logging] file must not be empty".into());
     }
 
-    {
-        let log_path = std::path::Path::new(&cfg.logging.file);
-        if is_rooted_path(log_path) {
-            errors.push("[logging] file must not be an absolute path".into());
-        }
-        if log_path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir)
-        {
-            errors.push("[logging] file must not contain '..' components".into());
-        }
-    }
+    check_relative("[logging] file", &cfg.logging.file, &mut errors);
 
     // [console]
     if cfg.console.refresh_rate_ms < 100 {
@@ -215,51 +249,27 @@ fn validate(cfg: &Config) -> Result<()> {
 
     validate_redirects(cfg, &mut errors);
 
-    if cfg.tor.shutdown_grace_secs == 0 {
-        errors.push("[tor] shutdown_grace_secs must be at least 1".into());
-    }
-
     if cfg.tls.redirect_http && !cfg.tls.enabled {
         errors.push("[tls] redirect_http requires [tls] enabled = true".into());
     }
-
+    validate_plugins(cfg, &mut errors);
+    for host in &cfg.admin.hosts {
+        let is_host = host
+            .parse::<Authority>()
+            .is_ok_and(|host| !host.host().is_empty() && !host.as_str().contains(['@', '*']));
+        if !is_host {
+            errors.push(format!(
+                "[admin] hosts: '{host}' is not a host name, with or without a port"
+            ));
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(AppError::config_validation(errors))
+        Err(AppError::ConfigValidation(errors))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{AppError, Config, validate};
-
-    #[test]
-    fn index_must_be_a_single_filename() {
-        let mut config = Config::default();
-        assert!(validate(&config).is_ok());
-        for name in [".", "..", "/", "index.html/", "sub/index.html", "bad\0name"] {
-            name.clone_into(&mut config.site.index_file);
-            assert!(
-                matches!(validate(&config), Err(AppError::ConfigValidation(_))),
-                "{name:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn reports_invalid_sections_in_configuration_order() {
-        let mut config = Config::default();
-        config.server.shutdown_grace_secs = 0;
-        config.site.index_file.clear();
-        config.tls.redirect_http = true;
-        config.tls.enabled = false;
-        assert!(
-            matches!(validate(&config), Err(AppError::ConfigValidation(errors)) if errors == [
-                "[server] shutdown_grace_secs must be at least 1",
-                "[site] index_file must not be empty",
-                "[tls] redirect_http requires [tls] enabled = true",
-            ])
-        );
-    }
-}
+#[path = "../../tests/unit/config/loader.rs"]
+mod tests;

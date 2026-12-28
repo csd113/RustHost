@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Postboard · Public feed</title>
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#timeline">Skip to posts</a>
+  <header class="masthead">
+    <nav aria-label="Account">
+      <a class="brand" href="/"><img src="/mark.svg" width="36" height="36" alt="">Postboard</a>
+      <div id="guest" class="actions" hidden>
+        <button class="plain" id="sign-in">Sign in</button>
+        <button id="register">Join</button>
+      </div>
+      <div id="user" class="actions" hidden>
+        <span class="handle"></span>
+        <button class="secondary" id="sign-out">Sign out</button>
+      </div>
+    </nav>
+  </header>
+  <main>
+    <noscript>Enable JavaScript to read the feed and share posts.</noscript>
+    <p id="notice" role="alert" tabindex="-1"></p>
+    <form id="composer" class="surface" method="post" action="/posts" aria-label="New public post" hidden>
+      <div class="row">
+        <span class="avatar" aria-hidden="true"></span>
+        <label class="sr-only" for="body">Write a public post</label>
+        <textarea id="body" rows="2" name="text" placeholder="What’s on your mind?" required
+          aria-describedby="count audience" dir="auto"></textarea>
+      </div>
+      <input type="file" name="source" accept="image/jpeg,image/png,image/gif,video/mp4,video/webm" hidden>
+      <div id="attachment" hidden>
+        <div class="actions">
+          <bdi id="filename"></bdi>
+          <button id="detach" class="plain" type="button">Remove</button>
+        </div>
+        <label for="alt">Describe the attachment <span class="hint">(optional)</span></label>
+        <input id="alt" name="alt" placeholder="What’s in the picture or video?" dir="auto">
+      </div>
+      <div class="toolbar">
+        <button type="button" id="attach" class="plain" aria-describedby="formats">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.5"/><path d="m4 18 4-4 3 3 5-6 5 6"/></svg>
+          <span>Attach</span>
+        </button>
+        <span id="audience">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>
+          Public
+        </span>
+        <span id="count">0 / 1,000</span>
+        <button type="submit">Publish</button>
+      </div>
+      <p class="hint" id="formats">
+        <span>Image plugin · JPEG, PNG, GIF up to 64 MiB</span>
+        <span>Transcode plugin · MP4, WebM up to 128 MiB</span>
+      </p>
+      <p class="error" role="alert" tabindex="-1"></p>
+    </form>
+    <div id="submissions"></div>
+    <p id="status" role="status"></p>
+    <section aria-labelledby="timeline">
+      <div class="section-title">
+        <h1 id="timeline" tabindex="-1">Latest posts</h1>
+        <button class="plain" id="refresh">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/></svg>
+          Refresh
+        </button>
+      </div>
+      <div id="feed" class="surface">
+        <div id="posts"></div>
+        <p id="loading" role="status">Loading posts…</p>
+        <div id="empty" hidden>
+          <img src="/mark.svg" alt="" width="54" height="54">
+          <h2>Start the conversation</h2>
+          <p></p>
+        </div>
+      </div>
+      <button id="more" class="secondary" hidden>Load older posts</button>
+    </section>
+  </main>
+
+  <dialog id="auth" aria-labelledby="welcome">
+    <form method="post" action="/session">
+      <h2 id="welcome">Sign in</h2>
+      <label>Account name
+        <input name="name" autocomplete="username" maxlength="24" required autofocus
+          aria-describedby="name-help" autocapitalize="none" spellcheck="false">
+      </label>
+      <p class="hint" id="name-help">Use letters A–Z, digits or underscores.</p>
+      <label>Password
+        <input name="password" type="password" autocomplete="current-password" minlength="10" required
+          aria-describedby="password-help">
+      </label>
+      <p class="hint" id="password-help">At least 10 characters.</p>
+      <p class="error" role="alert" tabindex="-1"></p>
+      <div class="actions">
+        <button type="button" class="secondary close">Cancel</button>
+        <button type="submit">Sign in</button>
+      </div>
+      <button type="button" id="switch" class="plain">Create an account</button>
+    </form>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="question" aria-describedby="consequence">
+    <h2 id="question">Delete this post?</h2>
+    <p id="consequence">The post and its attachment will be permanently removed.</p>
+    <p class="error" role="alert" tabindex="-1"></p>
+    <div class="actions">
+      <button class="secondary close" autofocus>Keep post</button>
+      <button class="danger" id="remove">Delete post</button>
+    </div>
+  </dialog>
+
+  <template id="submission">
+    <section class="surface submission" aria-label="Your submission">
+      <p class="summary" dir="auto"></p>
+      <div class="actions">
+        <p class="stage" role="status"></p>
+        <button class="plain cancel">Cancel</button>
+        <button class="secondary resume" hidden>Check status</button>
+        <button class="plain reuse" hidden>Reuse text</button>
+        <button class="secondary dismiss" hidden>Dismiss</button>
+      </div>
+      <progress max="1" aria-label="Attachment conversion"></progress>
+    </section>
+  </template>
+  <template id="post">
+    <article tabindex="-1">
+      <span class="avatar" aria-hidden="true"></span>
+      <div class="entry">
+        <header>
+          <div class="byline">
+            <h2></h2>
+            <time></time>
+            <span class="edited" hidden>Edited</span>
+          </div>
+          <div class="actions" hidden>
+            <button class="icon edit" aria-label="Edit post" title="Edit post">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 16-1 5 5-1L21 7l-4-4ZM14 6l4 4"/></svg>
+            </button>
+            <button class="icon delete" aria-label="Delete post" title="Delete post">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></svg>
+            </button>
+          </div>
+        </header>
+        <p class="copy" dir="auto"></p>
+      </div>
+    </article>
+  </template>
+  <template id="editor">
+    <form method="post" class="editor">
+      <label>Edit post<textarea name="text" rows="3" required dir="auto"></textarea></label>
+      <p class="error" role="alert" tabindex="-1"></p>
+      <div class="actions">
+        <button type="button" class="secondary close">Cancel</button>
+        <button type="submit">Save changes</button>
+      </div>
+    </form>
+  </template>
+</body>
+</html>

@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Media Workshop</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/workshop.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <span class="brand">
+        <svg aria-hidden="true" viewBox="0 0 36 36" width="36" height="36">
+          <rect width="36" height="36" rx="9" fill="currentColor"/>
+          <path d="M6 26 14 13 22 26Z" fill="#b1f2d7"/>
+          <path d="M20 10 31 18 20 26Z" fill="#fff"/>
+          <circle cx="10" cy="10" r="3" fill="#ffd28a"/>
+        </svg>
+        Media Workshop
+      </span>
+      <div id="user" hidden>
+        <span id="name"></span>
+        <button class="secondary" id="sign-out" type="button">Sign out</button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript>Enable JavaScript to upload files, follow conversions and open your history.</noscript>
+    <p id="message" role="alert"></p>
+    <section id="welcome" hidden>
+      <div>
+        <h1>Convert your media</h1>
+        <p id="intro"></p>
+        <p>Sign in to keep your results private and come back to them later.</p>
+      </div>
+      <form id="account" method="post" action="/session">
+        <h2>Sign in</h2>
+        <label>Account name<input type="text" name="name" autocomplete="username" maxlength="40" required></label>
+        <label>Password<input type="password" name="password" autocomplete="current-password" minlength="10" required></label>
+        <p class="hint">Use at least 10 characters.</p>
+        <p class="error" role="alert"></p>
+        <button type="submit">Sign in</button>
+        <button type="button" id="switch" class="link">Create an account</button>
+      </form>
+    </section>
+
+    <div id="workspace" hidden>
+      <h1>Convert media</h1>
+      <p class="hint">Drop one file to start immediately, or choose a file and select Convert.</p>
+      <div id="converters">
+        <section id="image" hidden>
+          <form class="converter" method="post" action="/images" enctype="multipart/form-data">
+            <h2>Image to WebP</h2>
+            <div class="drop">
+              <svg aria-hidden="true" viewBox="0 0 48 48">
+                <rect x="4" y="6" width="40" height="36" rx="6"/>
+                <circle cx="16" cy="18" r="4"/>
+                <path d="m5 36 11-9 7 5 9-12 12 13"/>
+              </svg>
+              <strong>Drag image here</strong>
+              <span>JPEG or PNG · up to 64 MiB</span>
+              <label class="picker">Choose image<input name="source" type="file" accept="image/jpeg,image/png" required></label>
+            </div>
+            <label class="option"><input name="lossy" type="checkbox" value="yes"> Lossy WebP (quality 85)</label>
+            <button type="submit" hidden>Convert to WebP</button>
+            <p role="alert" class="error"></p>
+          </form>
+          <div class="jobs" aria-label="Image conversions"></div>
+        </section>
+        <section id="video" hidden>
+          <form class="converter" method="post" action="/videos" enctype="multipart/form-data">
+            <h2>Video to WebM</h2>
+            <div class="drop">
+              <svg aria-hidden="true" viewBox="0 0 48 48">
+                <rect x="4" y="6" width="40" height="36" rx="6"/>
+                <path d="m19 16 13 8-13 8Z"/>
+              </svg>
+              <strong>Drag video here</strong>
+              <span>MP4 or WebM · up to 128 MiB</span>
+              <label class="picker">Choose video<input name="source" type="file" accept="video/mp4,video/webm" required></label>
+            </div>
+            <p class="option">VP9 video · Opus if there is audio</p>
+            <button type="submit" hidden>Convert to WebM</button>
+            <p role="alert" class="error"></p>
+          </form>
+          <div class="jobs" aria-label="Video conversions"></div>
+        </section>
+      </div>
+      <section id="history">
+        <h2>Previous conversions</h2>
+        <p id="empty">Your results will appear here the next time you visit.</p>
+        <div class="jobs"></div>
+        <button type="button" class="secondary" id="more" hidden>Show older conversions</button>
+      </section>
+    </div>
+  </main>
+
+  <template id="job">
+    <article>
+      <div class="summary">
+        <h3></h3>
+        <span class="format"></span>
+      </div>
+      <p class="info"></p>
+      <p role="status"></p>
+      <progress aria-label="Conversion progress" max="1"></progress>
+      <button type="button" class="cancel secondary" hidden>Cancel</button>
+      <button type="button" class="refresh secondary" hidden>Refresh status</button>
+      <div class="result" hidden>
+        <div class="preview"></div>
+        <p class="metadata"></p>
+        <a class="download" download>Download</a>
+      </div>
+    </article>
+  </template>
+</body>
+</html>

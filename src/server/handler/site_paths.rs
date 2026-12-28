@@ -8,6 +8,7 @@ use std::{
 };
 
 use super::CustomErrorPage;
+use crate::app::site_folder::is_package;
 
 const MAX_DIRECTORY_LISTING_ENTRIES: usize = 512;
 
@@ -129,7 +130,7 @@ pub(super) fn resolve_path(opts: &ResolveOptions<'_>) -> Resolved {
         };
     };
 
-    if !canonical.starts_with(canonical_root) {
+    if !crate::site::is_public_path(&canonical, canonical_root) {
         return Resolved::Forbidden;
     }
 
@@ -152,17 +153,14 @@ fn resolve_not_found(
         if spa_index.exists() {
             match spa_index.canonicalize() {
                 Ok(resolved)
-                    if resolved.starts_with(canonical_root)
+                    if crate::site::is_public_path(&resolved, canonical_root)
                         && (expose_dotfiles
                             || !resolved_path_has_dotfile(&resolved, canonical_root)) =>
                 {
                     return Resolved::File(resolved);
                 }
-                Ok(resolved) => {
-                    log::warn!(
-                        "Refusing SPA fallback outside the site root or into a hidden path: {}",
-                        resolved.display()
-                    );
+                Ok(_) => {
+                    log::warn!("Refusing a private or out-of-site SPA fallback");
                     return Resolved::Forbidden;
                 }
                 Err(_) => {
@@ -192,7 +190,8 @@ pub(super) fn build_directory_listing(
             let Ok(name) = entry?.file_name().into_string() else {
                 continue;
             };
-            if !expose_dotfiles && name.starts_with('.') {
+            if (!expose_dotfiles && name.starts_with('.')) || (url_path == "/" && is_package(&name))
+            {
                 continue;
             }
 
@@ -300,12 +299,5 @@ pub(super) fn percent_decode(input: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Path, build_directory_listing};
-
-    #[test]
-    fn failed_read_does_not_render_an_empty_directory() {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        assert!(build_directory_listing(&file, "/", false).is_err());
-    }
-}
+#[path = "../../../tests/unit/server/handler/site_paths.rs"]
+mod tests;

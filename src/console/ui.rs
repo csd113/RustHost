@@ -1,31 +1,45 @@
+//! Shared terminal formatting.
+
 use std::fmt::Write as _;
-use std::net::IpAddr;
+
+use crate::diagnostics::report::CheckStatus;
 
 pub const RULE: &str = "──────────────────────────────────────────────────────────";
 
-#[must_use]
 pub fn green(s: &str) -> String {
     format!("\x1b[32m{s}\x1b[0m")
 }
 
-#[must_use]
 pub fn yellow(s: &str) -> String {
     format!("\x1b[33m{s}\x1b[0m")
 }
 
-#[must_use]
 pub fn red(s: &str) -> String {
     format!("\x1b[31m{s}\x1b[0m")
 }
 
-#[must_use]
 pub fn dim(s: &str) -> String {
     format!("\x1b[2m{s}\x1b[0m")
 }
 
-#[must_use]
 pub fn bold(s: &str) -> String {
     format!("\x1b[1m{s}\x1b[0m")
+}
+
+/// A colored check result padded to one column width. Padding is applied
+/// before the color so escape codes do not count as visible characters.
+pub fn check_status(status: CheckStatus) -> String {
+    let label = format!("{:<7}", status.label());
+    match status {
+        CheckStatus::Pass => green(&label),
+        CheckStatus::Warn => yellow(&label),
+        CheckStatus::Fail => red(&label),
+        CheckStatus::NotRun => dim(&label),
+    }
+}
+
+pub const fn enabled_label(enabled: bool) -> &'static str {
+    if enabled { "enabled" } else { "disabled" }
 }
 
 pub fn push_header(out: &mut String, title: &str) {
@@ -39,36 +53,4 @@ pub fn push_controls_footer(out: &mut String, controls: &str) {
     out.push_str(controls);
     out.push_str("\r\n");
     let _ = writeln!(out, "{RULE}\r");
-}
-
-#[must_use]
-pub fn local_http_url(bind_addr: IpAddr, port: u16) -> String {
-    match bind_addr {
-        IpAddr::V4(addr) if addr.is_unspecified() => {
-            format!("http://127.0.0.1:{port}")
-        }
-        IpAddr::V6(addr) if addr.is_unspecified() => {
-            format!("http://[::1]:{port}")
-        }
-        IpAddr::V6(addr) => format!("http://[{addr}]:{port}"),
-        IpAddr::V4(addr) => format!("http://{addr}:{port}"),
-    }
-}
-
-#[must_use]
-pub fn local_https_url(bind_addr: IpAddr, port: u16) -> String {
-    match bind_addr {
-        IpAddr::V4(addr) if addr.is_unspecified() => omit_default_https_port("127.0.0.1", port),
-        IpAddr::V6(addr) if addr.is_unspecified() => omit_default_https_port("[::1]", port),
-        IpAddr::V6(addr) => omit_default_https_port(&format!("[{addr}]"), port),
-        IpAddr::V4(addr) => omit_default_https_port(&addr.to_string(), port),
-    }
-}
-
-fn omit_default_https_port(host: &str, port: u16) -> String {
-    if port == 443 {
-        format!("https://{host}")
-    } else {
-        format!("https://{host}:{port}")
-    }
 }
