@@ -88,7 +88,7 @@ fn answer(request: &Request) -> Answer {
         ));
     }
     match request.route.as_str() {
-        "image-session" | "video-session" | "workshop-session" => accounts::session(&request.route),
+        "workshop-session" => accounts::session(),
         "register" | "sign-in" => {
             accounts::enter(&request.body.form()?, request.route == "register")
         }

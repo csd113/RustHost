@@ -41,7 +41,7 @@ Try a progressive H.264 MP4 with AAC-LC or no audio, or a VP9 WebM. See [sample 
 
 ## Build from source
 
-From the RustHost checkout with the [pinned toolchain](../../rust-toolchain.toml), choose a new absolute `DEMO` directory outside the checkout. These commands create only the staging folder and package tools data there. Add the target with `rustup target add wasm32-wasip2` if needed.
+From the RustHost checkout with the [pinned toolchain](../../../rust-toolchain.toml), choose a new absolute `DEMO` directory outside the checkout. These commands create only the staging folder and package tools data there. Add the target with `rustup target add wasm32-wasip2` if needed.
 
 ```sh
 set -e
@@ -49,9 +49,9 @@ umask 077
 mkdir "${DEMO:?Set DEMO to a new absolute directory}"
 cargo build --locked --release --workspace --all-features
 cargo build --locked --release --target wasm32-wasip2 \
-  --manifest-path demos/rustpost-demo/Cargo.toml --target-dir target/apps
+  --manifest-path tests/fixtures/rustpost-demo/Cargo.toml --target-dir target/apps
 engine="$PWD/target/release/rusthost-engine"
-cp -R demos/rustpost-demo/app "$DEMO/app"
+cp -R tests/fixtures/rustpost-demo/app "$DEMO/app"
 mkdir "$DEMO/app/handlers"
 cp target/apps/wasm32-wasip2/release/rustpost_demo.wasm "$DEMO/app/handlers/app.wasm"
 "$engine" --data-dir "$DEMO/tools" package validate "$DEMO/app"
@@ -59,11 +59,11 @@ cp target/apps/wasm32-wasip2/release/rustpost_demo.wasm "$DEMO/app/handlers/app.
 "$engine" --data-dir "$DEMO/tools" package validate "$DEMO/rustpost-demo-0.1.0.rha"
 ```
 
-Use [the installation steps](#install-the-package) with the resulting archive. See [Contributing](../../CONTRIBUTING.md#validate-changes) for the standalone guest checks and the portable integration suite.
+Use [the installation steps](#install-the-package) with the resulting archive. See [Contributing](../../../CONTRIBUTING.md#validate-changes) for the standalone guest checks and the portable integration suite.
 
 ## How publication works
 
-The guest generates bindings from [the shared WIT](../../wit/app.wit). The [initial schema](app/migrations/0001_init.sql) links each post to the numeric account ID in the host session. The public feed selects published rows in pages of 12 by publication time and ID. Private status, cancellation, editing and deletion check the owner in SQL.
+The guest generates bindings from [the shared WIT](../../../wit/app.wit). The [initial schema](app/migrations/0001_init.sql) links each post to the numeric account ID in the host session. The public feed selects published rows in pages of 12 by publication time and ID. Private status, cancellation, editing and deletion check the owner in SQL.
 
 [Submission](src/application/conversions.rs) reserves a row, commits, then starts a job with the temporary upload. The [completion task, polls and scheduled maintenance](src/application/results.rs) reconcile into the same row. The transaction retains a verified result and makes the post visible together. Only the published media route returns a host file, with byte ranges for seeking. The database queues originals and deleted outputs for retirement, retried every ten minutes.
 

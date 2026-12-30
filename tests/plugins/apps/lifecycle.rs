@@ -97,7 +97,7 @@ pub fn pages(scratch: &Scratch, id: &str, version: &str) -> TestResult<String> {
 pub fn notes(scratch: &Scratch, version: &str, more: &[(&str, &str)]) -> TestResult<String> {
     let folder = format!("source-notes-{version}");
     copy_folder(
-        Path::new("demos/notes/app"),
+        Path::new("tests/fixtures/notes/app"),
         Path::new(&scratch.path(&folder)),
     )?;
     let manifest = scratch.read(&format!("{folder}/app.toml"))?;

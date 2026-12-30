@@ -40,7 +40,7 @@ fn interrupted(scratch: &Scratch) -> TestResult {
 #[test]
 #[ignore = "needs Media Workshop built for wasm32-wasip2"]
 fn only_the_owner_can_reopen_a_retired_result_after_cleanup() -> TestResult {
-    let scratch = with_app("media_workshop", "demos/media-workshop/app", "")?;
+    let scratch = with_app("media_workshop", "tests/fixtures/media-workshop/app", "")?;
     // Exercise the compiled gallery in isolation. No native operations or
     // installation privileges are needed to read the saved files.
     let path = "data/site/app.toml";

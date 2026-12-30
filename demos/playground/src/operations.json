@@ -1,0 +1,114 @@
+[
+  {
+    "name": "Image",
+    "operations": [
+      {
+        "name": "Inspect", "id": "rusthost-image.inspect",
+        "input": "image", "sample": "grid.png",
+        "options": { "Image details": {} }
+      },
+      {
+        "name": "Convert", "id": "rusthost-image.convert",
+        "input": "image", "sample": "grid.png", "slot": "image",
+        "options": {
+          "WebP · lossless": {"format":"webp","lossless":true},
+          "WebP · quality 85": {"format":"webp","lossless":false,"quality":85},
+          "JPEG": {"format":"jpeg"}, "PNG": {"format":"png"}
+        }
+      },
+      {
+        "name": "Thumbnail", "id": "rusthost-image.thumbnail",
+        "input": "image", "sample": "grid.png", "slot": "image",
+        "options": {
+          "Fit 96 × 96": {"width":96,"height":96},
+          "Fit 256 × 256": {"width":256,"height":256}
+        }
+      },
+      {
+        "name": "Animation", "id": "rusthost-image.convert",
+        "input": "animation", "sample": "motion.gif", "slot": "image",
+        "options": {
+          "Animated WebP": {"format":"webp"},
+          "Animated WebP · quality 80": {"format":"webp","lossless":false,"quality":80}
+        }
+      },
+      {
+        "name": "Copy EXIF", "id": "rusthost-image.convert-with-exif",
+        "input": "still", "slot": "image",
+        "confirm": "Copy EXIF including possible GPS, device details and embedded thumbnails? Requires a still image with EXIF and operator approval.",
+        "options": { "WebP with EXIF": {"format":"webp"}, "JPEG with EXIF": {"format":"jpeg"} }
+      }
+    ]
+  },
+  {
+    "name": "Transcode",
+    "operations": [
+      {
+        "name": "Probe", "id": "rusthost-transcode.probe",
+        "input": "media", "sample": "clip.mp4",
+        "options": { "Tracks and timing": {} }
+      },
+      {
+        "name": "Video", "id": "rusthost-transcode.video",
+        "input": "video", "sample": "clip.mp4", "slot": "media",
+        "options": { "WebM · VP9": {"profile":"webm-vp9"}, "MP4 · H.264": {"profile":"mp4-h264"}, "MP4 · H.265": {"profile":"mp4-h265"} }
+      },
+      {
+        "name": "Audio", "id": "rusthost-transcode.audio",
+        "input": "audio", "sample": "tone.wav", "slot": "media",
+        "options": { "Ogg · Opus": {"format":"opus"}, "MP3": {"format":"mp3"}, "AAC": {"format":"aac"}, "FLAC": {"format":"flac"}, "WAV": {"format":"wav"} }
+      },
+      {
+        "name": "Waveform", "id": "rusthost-transcode.waveform",
+        "input": "media", "sample": "tone.wav",
+        "options": { "64 bins": {"bins":64}, "256 bins": {"bins":256} }
+      }
+    ]
+  },
+  {
+    "name": "Documents", "development": true,
+    "operations": [
+      {
+        "name": "Markdown", "id": "rusthost-documents.markdown",
+        "input": "markdown", "sample": "sample.md", "slot": "html",
+        "options": { "HTML source": {} }
+      },
+      {
+        "name": "Preview", "id": "rusthost-documents.preview",
+        "input": "pdf", "sample": "page.pdf", "slot": "images",
+        "options": { "First page · 320 px": {"page_count":1,"max_width":320,"max_height":320}, "First page · 1024 px": {"page_count":1} }
+      },
+      {
+        "name": "Extract text", "id": "rusthost-documents.extract-text",
+        "input": "pdf", "sample": "page.pdf", "slot": "text",
+        "options": { "First page": {"page_count":1}, "First 3 pages": {"page_count":3} }
+      },
+      {
+        "name": "Create PDF", "id": "rusthost-documents.create-pdf", "slot": "pdf",
+        "options": {
+          "Short report": {"title":"Playground","blocks":[{"kind":"heading","level":1,"text":"Playground"},{"kind":"paragraph","text":"A local sample report."}]},
+          "Checklist": {"blocks":[{"kind":"list","ordered":true,"items":["Inspect","Convert","Preview"]}]}
+        }
+      }
+    ]
+  },
+  {
+    "name": "Search", "development": true,
+    "note": "Update seeds one shared synthetic index. Run it before searching. Only the sample records below can be written.",
+    "operations": [
+      {
+        "name": "Update", "id": "rusthost-search.update",
+        "options": { "Seed two records": {"index":"playground","documents":[{"id":"one","body":"Green tea with mint","access":["public"]},{"id":"two","body":"Black tea","access":["public"]}]} }
+      },
+      {
+        "name": "Search", "id": "rusthost-search.search", "immediate": true,
+        "options": { "Find tea": {"index":"playground","query":"tea","access":["public"]}, "Find mint": {"index":"playground","query":"mint","access":["public"]} }
+      },
+      {
+        "name": "Drop index", "id": "rusthost-search.drop",
+        "confirm": "Delete the shared Playground sample index and all its synthetic records?",
+        "options": { "Drop sample index": {"index":"playground"} }
+      }
+    ]
+  }
+]

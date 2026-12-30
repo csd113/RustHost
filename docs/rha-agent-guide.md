@@ -18,9 +18,10 @@
 | Exact functions, records, resources and world names | [wit/app.wit](../wit/app.wit) |
 | Manifest fields, package layout and lifecycle | [Platform specification](architecture/application-and-plugin-platform.md#5-applications), [manifest parser](../crates/rusthost-package/src/manifest/app.rs) |
 | Built-in limits and CLI commands | [Operations](operations.md#applications), `rusthost-engine --help` (global help) |
-| Login, transactional uploads, private records, optional plugin and tasks | [Notes source](../demos/notes/src/lib.rs), [manifest](../demos/notes/app/app.toml), [migration](../demos/notes/app/migrations/0001_init.sql) |
-| Image/video jobs, progress, cancel and durable results | [Media Workshop](../demos/media-workshop/README.md) |
-| A public feed with private drafts and optional media | [Postboard](../demos/rustpost-demo/README.md) |
+| Interactive plugin debugger, optional operations, local samples and bounded stress runs | [Playground](../demos/playground/README.md), [registry](../demos/playground/src/operations.json), [manifest](../demos/playground/app/app.toml) |
+| Login, transactional uploads, private records, optional plugin and tasks | [Notes source](../tests/fixtures/notes/src/lib.rs), [manifest](../tests/fixtures/notes/app/app.toml), [migration](../tests/fixtures/notes/app/migrations/0001_init.sql) |
+| Image/video jobs, progress, cancel and durable results | [Media Workshop](../tests/fixtures/media-workshop/README.md) |
+| A public feed with private drafts and optional media | [Postboard](../tests/fixtures/rustpost-demo/README.md) |
 | Native operations and their argument/result schemas | [RustHost-Plugins](https://github.com/csd113/RustHost-Plugins), each plugin's `plugin.toml` and `schemas/` |
 | Existing real-host integration evidence | [Contributing](../CONTRIBUTING.md#validate-changes), [application integration tests](../tests/plugins/apps/) |
 
@@ -125,11 +126,11 @@ reason = "Offer optional image conversion"
 - `[database]` and `[[tasks]]` imply their own capabilities. Migrations start at 1, run in order without gaps, and the schema number is the last migration. Never edit a migration already applied; make a later one for an approved app schema change.
 - Routes have unique names; literal segments beat parameters. `{id}` matches one segment; a final `{name...}` can match the remaining path. Equally specific overlapping routes for the same method are invalid. `/health` and `/ready` belong to the engine. Default request body limit is 1 MiB, capped by the operator's limit. Keep normal same-origin forgery protection.
 - Declare an explicit compatible plugin version range, operation IDs and whether each dependency is required. Only approved operations are callable. A missing required dependency can close the entire app; make genuinely optional features optional.
-- Optional `settings = "schemas/settings.json"` belongs at the top level of the manifest; see [the actual schema](../demos/notes/app/schemas/settings.json). Use operator settings for configuration and secret settings for credentials. No secrets in package files, fixture data or output logs.
+- Optional `settings = "schemas/settings.json"` belongs at the top level of the manifest; see [the actual schema](../tests/fixtures/notes/app/schemas/settings.json). Use operator settings for configuration and secret settings for credentials. No secrets in package files, fixture data or output logs.
 
 ## 4. Compile the server component (Rust)
 
-For a standalone Rust guest, use a Cargo library with `crate-type = ["cdylib"]`, Rust edition 2024, the repository's current Rust version, and the proven `wit-bindgen` dependency from [Notes' Cargo.toml](../demos/notes/Cargo.toml). A new guest should have its own lockfile and a local copy of the matching `wit/app.wit`. Keep it separate from the native engine workspace.
+For a standalone Rust guest, use a Cargo library with `crate-type = ["cdylib"]`, Rust edition 2024, the repository's current Rust version, and the proven `wit-bindgen` dependency from [Notes' Cargo.toml](../tests/fixtures/notes/Cargo.toml). A new guest should have its own lockfile and a local copy of the matching `wit/app.wit`. Keep it separate from the native engine workspace.
 
 The following shows the minimal component entrypoint using the `app` world (no tasks). Use world `app-with-tasks` and implement `run_task(name, payload)` if the manifest declares tasks.
 
@@ -169,7 +170,7 @@ Build the actual guest and copy its component to the manifest path. Example from
 ```sh
 rustup target add wasm32-wasip2   # only if absent
 cargo build --locked --release --target wasm32-wasip2 \
-  --manifest-path demos/notes/Cargo.toml --target-dir target/apps
+  --manifest-path tests/fixtures/notes/Cargo.toml --target-dir target/apps
 ```
 
 Use the target WASM artifact, not the native artifact. For a new application, replace the manifest path and resulting crate artifact name. The engine does not invoke Cargo during packaging. A native engine build is necessary only when a compatible engine binary is not already available; see [building RustHost](../CONTRIBUTING.md#build-and-run).
@@ -245,6 +246,8 @@ A completion callback receives `{"job":"<job-id>"}` whether work succeeded, fail
 
 A guest cannot enumerate installed plugins or control the operator's plugin manager. It can call declared optional operations and handle `not-approved`, `not-installed`, `disabled`, `incompatible`, `unavailable` and `unknown-operation` as unavailable features. Separate these from `unsupported-input`, resource-limit, job and data errors. Do not use optional errors to grant more permissions or install anything implicitly. Verify installation, version, state and grants through the operator CLI or console. Arti is an operator hosting service, not a guest-callable conversion. Backup is operator-owned; don't invent a guest backup endpoint.
 
+Use the [Playground extension steps](../demos/playground/README.md#add-an-operation) to try new app-callable operations. Confirm the provider manifest, parameter and result schemas, caller kind, version range and file slots first. A missing plugin at initial approval can surface as `not-approved` because the grant check runs first. Keep development contracts labelled and stress runs manual. Never expose arbitrary operation names, arguments or raw diagnostics to a visitor.
+
 ### Assets, settings and logs
 
 | Function | Use |
@@ -266,7 +269,7 @@ umask 077
 mkdir "${TRIAL:?Set TRIAL to a new absolute directory}"
 engine="$PWD/target/release/rusthost-engine"
 "$engine" --version
-cp -R demos/notes/app "$TRIAL/app"
+cp -R tests/fixtures/notes/app "$TRIAL/app"
 mkdir "$TRIAL/app/handlers"
 cp target/apps/wasm32-wasip2/release/notes.wasm "$TRIAL/app/handlers/app.wasm"
 
@@ -319,7 +322,7 @@ For unpacked development, copy the compiled app folder into a fresh, stopped sit
 | Exercise a real operator-only/plugin operation | `plugin call <operation> --args <json> --input <slot>=<file> --out <folder>` |
 | Operator jobs | `job list`, `job cancel <number>`, `job retry <number>` |
 
-Inspect packages and verify trusted origin/checksums before installation. Install plugins only when explicitly authorized; for offline development use a verified target-specific local package and the [offline workflow](../demos/README.md#offline-development-packages). Operator job numbers are not guest job IDs. Destructive management and settings/secret actions require their normal authorization. Never automate around an approval or use actual service credentials.
+Inspect packages and verify trusted origin/checksums before installation. Install plugins only when explicitly authorized; for offline development use a verified target-specific local package and the [offline workflow](../tests/fixtures/README.md#offline-development-packages). Operator job numbers are not guest job IDs. Destructive management and settings/secret actions require their normal authorization. Never automate around an approval or use actual service credentials.
 
 ## 7. Acceptance checklist for agents
 

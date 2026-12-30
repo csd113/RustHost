@@ -8,9 +8,9 @@ Run these shell commands from the repository root on macOS or Linux. Set `DEMO` 
 
 ```sh
 mkdir -p "$DEMO"
-cargo build --locked --release --target wasm32-wasip2 --manifest-path demos/notes/Cargo.toml --target-dir target/apps
+cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/notes/Cargo.toml --target-dir target/apps
 cargo build --locked --release --workspace --all-features
-cp -R demos/notes/app "$DEMO/notes"
+cp -R tests/fixtures/notes/app "$DEMO/notes"
 mkdir -p "$DEMO/notes/handlers"
 cp target/apps/wasm32-wasip2/release/notes.wasm "$DEMO/notes/handlers/app.wasm"
 
@@ -31,7 +31,7 @@ The same input bytes give the same archive. A different toolchain can produce di
 | --- | --- |
 | [`app.toml`](app/app.toml) | The stable ID `notes`, routes, tasks, runtime and grants |
 | [`public/`](app/public/) | The stylesheet and a small progress script, accessible to visitors |
-| [`assets/page.html`](app/assets/page.html), `handlers/app.wasm` | Private template and the component built from [`src/`](src/) for [`app-with-tasks`](../../wit/app.wit) |
+| [`assets/page.html`](app/assets/page.html), `handlers/app.wasm` | Private template and the component built from [`src/`](src/) for [`app-with-tasks`](../../../wit/app.wit) |
 | [`migrations/`](app/migrations/), [`schemas/settings.json`](app/schemas/settings.json) | Application SQL and the operator settings schema |
 | `package.sums` | Hashes of the files supplied by the developer |
 
@@ -41,7 +41,7 @@ Keep source, account data, credentials and the instance directory out of the inp
 
 For your own application, attach the finished `.rha` to a release in the application's repository. Include the archive SHA-256, required host API, requested permissions and any required or optional plugin versions in the release notes. One archive works across supported hosts. Native plugins are separate downloads for each platform.
 
-Download the `.rha` from the release assets. Check its origin and SHA-256, then [inspect and validate it](../../docs/operations.md#packages) before approving installation or an update. GitHub's automatic source archives are not installable application packages.
+Download the `.rha` from the release assets. Check its origin and SHA-256, then [inspect and validate it](../../../docs/operations.md#packages) before approving installation or an update. GitHub's automatic source archives are not installable application packages.
 
 ## 2. Install on a clean host
 
@@ -81,11 +81,11 @@ Use a second terminal in the same host directory for management. These commands 
 
 Sign out to see registration close. Existing accounts can still sign in. Stop the server with Ctrl+C and repeat the last server start command. The database, private files and settings live in `notes-data/app-data/notes/`, separate from the code in `site/`. Check the saved note and attachment after the restart. The [local administration page](http://127.0.0.1:31154/) has the same application settings and a separate operator login.
 
-For unpacked development, place the contents of the assembled directory in an otherwise empty `site/` on a separate, stopped instance. Run `app approve` with its data directory before starting the listener. **An unactivated folder is public**, including `app.toml`, handlers, migrations and templates. The manifest alone never switches modes. [Operations](../../docs/operations.md#activation-and-operation) explains cancellation and reload.
+For unpacked development, place the contents of the assembled directory in an otherwise empty `site/` on a separate, stopped instance. Run `app approve` with its data directory before starting the listener. **An unactivated folder is public**, including `app.toml`, handlers, migrations and templates. The manifest alone never switches modes. [Operations](../../../docs/operations.md#activation-and-operation) explains cancellation and reload.
 
 ## 3. Try a native plugin on a disposable host
 
-This optional step uses the repository's [SDK test program](../../tests/fixtures/test_plugin.rs) and [fixture manifest](../../tests/fixtures/thing/plugin.toml). It exercises generic calls with benign text. It performs no media conversion. A native plugin runs with the host account's privileges. Use only a fixture you built and trust.
+This optional step uses the repository's [SDK test program](../test_plugin.rs) and [fixture manifest](../thing/plugin.toml). It exercises generic calls with benign text. It performs no media conversion. A native plugin runs with the host account's privileges. Use only a fixture you built and trust.
 
 On the developer machine, build for the same operating system and architecture as the test host. The example uses the developer machine's native target.
 
@@ -136,6 +136,6 @@ Transfer the new archive to the host directory. Review the update and check [the
 
 An optional grant declined for an earlier version stays off on update unless explicitly requested with `--with thing`. Update refuses older versions. A separate `app downgrade ./notes-0.1.0.rha` asks for confirmation and requires the same database schema. A new application schema needs a new numbered migration. Never edit SQL that an installed copy has already applied.
 
-If activation fails before commit, RustHost restores the old deployment and database. After interruption, restart with the same data directory and keep all recovery files together. A committed change stays committed even if cleanup needs attention. Check `app status` and [recovery guidance](../../docs/operations.md#activation-and-operation) before retrying.
+If activation fails before commit, RustHost restores the old deployment and database. After interruption, restart with the same data directory and keep all recovery files together. A committed change stays committed even if cleanup needs attention. Check `app status` and [recovery guidance](../../../docs/operations.md#activation-and-operation) before retrying.
 
 `app remove notes` restores the starter site and retains private data. Check `app kept-data` and reinstall the matching package to use it again. Only after removal, `app delete-data notes` permanently erases those records and files. Both actions require a fresh administrator password in a terminal or the administration page. Deletion also requires typing `notes`. Use the same `--data-dir notes-data` throughout.

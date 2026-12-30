@@ -1,6 +1,6 @@
 # Media Workshop
 
-Convert images and video, compare input and output sizes and return to a private gallery. Each account sees its own conversions. The [combined demo](../combined/README.md) runs the same application from a folder. These instructions install a compiled, portable `.rha`.
+Convert images and video, compare input and output sizes and return to a private gallery. Each account sees its own conversions. These instructions install a compiled, portable `.rha`.
 
 | Dependency | Operation | Effect if missing |
 | --- | --- | --- |
@@ -9,7 +9,7 @@ Convert images and video, compare input and output sizes and return to a private
 
 ## Build the package
 
-Developers start with [Build a media folder](../README.md#build-a-media-folder), using `MODE=combined`. The component implements the [standard app-with-tasks interface](../../wit/app.wit). Check that the [manifest](app/app.toml) names `media-workshop` and requests only the two operations above.
+Developers start with [Build a media folder](../README.md#build-a-media-folder). The component implements the [standard app-with-tasks interface](../../../wit/app.wit). Check that the [manifest](app/app.toml) names `media-workshop` and requests only the two operations above.
 
 ```sh
 "$engine" --data-dir "$DEMO/tools" package build "$DEMO/app" --out "$DEMO/dist"
@@ -50,7 +50,7 @@ For a command-line installation, [install the native plugins](../README.md#insta
 - Under **Application settings and limits**, turn off **Allow new accounts** once your accounts exist. This [setting](app/schemas/settings.json) survives restart and package updates.
 - Under **Plugins**, expand either plugin and open **Settings and limits**. Image's width setting can reject a small file even when its byte count fits. Transcode's **Limits → Job timeout** applies to the next job. Restore settings after testing. Use [Cancel or Refresh status](../README.md#progress-and-privacy) without resubmitting.
 - Disabling a plugin shows the affected application and operation. Cancel to leave things as they are. To recover, enable the compatible plugin and check the site status. Review permissions if the grant was missing, and reload the application if requested. Administration remains on its separate port.
-- For an update, choose **Update** and a newer package with the same application ID. Review changed requirements and the private data summary before approving. The filename cannot change the ID. Confirm your account, gallery, downloads and settings afterward. See [package operation and recovery](../../docs/operations.md#packages).
+- For an update, choose **Update** and a newer package with the same application ID. Review changed requirements and the private data summary before approving. The filename cannot change the ID. Confirm your account, gallery, downloads and settings afterward. See [package operation and recovery](../../../docs/operations.md#packages).
 
 ## What stays private
 

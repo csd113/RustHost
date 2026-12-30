@@ -11,7 +11,7 @@ pub(super) fn owner() -> Result<i64, Problem> {
     current()?.ok_or(Problem::Request(401, "Sign in to see your conversions."))
 }
 
-pub(super) fn session(route: &str) -> Answer {
+pub(super) fn session() -> Answer {
     let account = if let Some(id) = current()? {
         let found = database::query(
             "SELECT name FROM accounts WHERE id = ?1",
@@ -30,8 +30,8 @@ pub(super) fn session(route: &str) -> Answer {
             "account": account,
             "token": sessions::form_token()?,
             "registration": settings::get("open_registration")? == "true",
-            "image": route != "video-session",
-            "video": route != "image-session",
+            "image": true,
+            "video": true,
         }),
     ))
 }

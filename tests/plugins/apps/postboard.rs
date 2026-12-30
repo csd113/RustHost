@@ -31,7 +31,7 @@ fn register(visitor: &mut Visitor, name: &str) -> TestResult<String> {
 #[test]
 #[ignore = "needs Postboard built for wasm32-wasip2"]
 fn only_intended_posts_become_public_without_converters() -> TestResult {
-    let scratch = with_app("rustpost_demo", "demos/rustpost-demo/app", "")?;
+    let scratch = with_app("rustpost_demo", "tests/fixtures/rustpost-demo/app", "")?;
     let _instance = Instance::start(&scratch)?;
     approve(&scratch)?;
     let mut author = Visitor::new(&scratch);

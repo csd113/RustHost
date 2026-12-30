@@ -12,12 +12,14 @@ on:
       - Cargo.lock
       - "crates/*/Cargo.toml"
       - "crates/*/Cargo.lock"
-      - demos/notes/Cargo.toml
-      - demos/notes/Cargo.lock
-      - demos/media-workshop/Cargo.toml
-      - demos/media-workshop/Cargo.lock
-      - demos/rustpost-demo/Cargo.toml
-      - demos/rustpost-demo/Cargo.lock
+      - demos/playground/Cargo.toml
+      - demos/playground/Cargo.lock
+      - tests/fixtures/notes/Cargo.toml
+      - tests/fixtures/notes/Cargo.lock
+      - tests/fixtures/media-workshop/Cargo.toml
+      - tests/fixtures/media-workshop/Cargo.lock
+      - tests/fixtures/rustpost-demo/Cargo.toml
+      - tests/fixtures/rustpost-demo/Cargo.lock
       - tests/fixtures/test_app/Cargo.toml
       - tests/fixtures/test_app/Cargo.lock
       - rust-toolchain.toml
@@ -59,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lockfile: [Cargo.lock, demos/notes/Cargo.lock, demos/media-workshop/Cargo.lock, demos/rustpost-demo/Cargo.lock, tests/fixtures/test_app/Cargo.lock]
+        lockfile: [Cargo.lock, demos/playground/Cargo.lock, tests/fixtures/notes/Cargo.lock, tests/fixtures/media-workshop/Cargo.lock, tests/fixtures/rustpost-demo/Cargo.lock, tests/fixtures/test_app/Cargo.lock]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

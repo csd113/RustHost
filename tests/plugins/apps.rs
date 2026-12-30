@@ -152,7 +152,7 @@ fn with_app(name: &str, folder: &str, settings: &str) -> TestResult<Scratch> {
 }
 
 fn with_notes() -> TestResult<Scratch> {
-    with_app("notes", "demos/notes/app", "")
+    with_app("notes", "tests/fixtures/notes/app", "")
 }
 
 fn with_probe() -> TestResult<Scratch> {

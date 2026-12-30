@@ -92,10 +92,10 @@ jobs:
       - name: Run regression tests and doctests
         run: cargo test --locked --workspace --all-features
       # Not in the workspace: they only build for WebAssembly.
-      - name: Build the applications for the tests
+      - name: Build Playground and the application fixtures
         run: &guests |
           rustup target add wasm32-wasip2
-          for app in demos/notes demos/media-workshop demos/rustpost-demo tests/fixtures/test_app; do
+          for app in demos/playground tests/fixtures/notes tests/fixtures/media-workshop tests/fixtures/rustpost-demo tests/fixtures/test_app; do
             cargo fmt --manifest-path "$app/Cargo.toml" --check
             cargo build --locked --release --target wasm32-wasip2 \
               --manifest-path "$app/Cargo.toml" --target-dir target/apps

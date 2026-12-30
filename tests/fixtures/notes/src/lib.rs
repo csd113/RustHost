@@ -16,7 +16,7 @@ use rusthost::app::{
 mod bindings {
     wit_bindgen::generate!({
         world: "app-with-tasks",
-        path: "../../wit",
+        path: "../../../wit",
         pub_export_macro: true,
     });
 }

@@ -1,0 +1,80 @@
+:root {
+  color-scheme: light;
+  font: 15px/1.5 system-ui, sans-serif;
+  color: #1f2631;
+  background: #f7f8fa;
+  --muted: #586374;
+  --line: #dce0e7;
+  --accent: #4542b4;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body, h1, h2, h3, fieldset, dl, dd { margin: 0 }
+.wrap { width: min(1120px, 94%); margin: auto }
+header { background: white; border-bottom: 1px solid var(--line) }
+header div, .buttons, .heading, .limits { display: flex; gap: 12px; align-items: center }
+header div { min-height: 64px; font-size: 17px; letter-spacing: -.03em }
+header span { color: #abb2bf }
+main { display: grid; grid-template-columns: 205px 1fr; gap: 5%; padding: 42px 0 }
+aside { padding-top: 8px; min-width: 0 }
+nav { display: grid; gap: 4px }
+h1 { font-size: 2rem; letter-spacing: -.045em }
+h2 { font-size: .78rem; color: var(--muted); text-transform: uppercase; letter-spacing: .1em; margin-bottom: 14px }
+h3 { font-size: 1rem; margin: 18px 0 8px }
+p, small, .identifier, dt, .version { font-size: .87rem; color: var(--muted); overflow-wrap: anywhere }
+p { margin: 8px 0 0 }
+aside > p { margin: 16px 4px 34px }
+p:empty { display: none }
+code, pre, dd { font: .86rem/1.5 ui-monospace, monospace; overflow-wrap: anywhere }
+pre { white-space: pre-wrap; overflow: auto; max-height: 320px; margin-bottom: 0 }
+button, input, select { font: inherit; color: inherit; border: 1px solid #bec5d0; border-radius: 7px; padding: 9px 12px; background: white; max-width: 100% }
+button, summary { cursor: pointer; font-weight: 560 }
+button:hover:enabled, summary:hover, a { color: var(--accent) }
+button:hover:enabled { background: #eff0fc }
+:focus-visible { outline: 3px solid #716eed; outline-offset: 2px }
+button:disabled, fieldset:disabled { opacity: .6; cursor: default }
+nav button { text-align: left; background: transparent; border-color: transparent; padding: 10px 14px; overflow-wrap: anywhere }
+nav [aria-current=true] { background: #eaeafb; color: #353298 }
+nav small { display: block; font-weight: 400; font-size: .8rem; margin-top: 2px }
+aside details { padding: 10px 0; border-bottom: 1px solid var(--line) }
+.bench, .stress { background: white; border: 1px solid var(--line); border-radius: 12px; margin-top: 18px; overflow: hidden }
+.bench { display: grid; grid-template-columns: 43% 1fr }
+.request, .response, .stress { padding: 25px; min-width: 0 }
+.response { background: #fcfcfe; border-left: 1px solid var(--line) }
+#panels, fieldset { min-width: 0 }
+fieldset { padding: 0; border: 0 }
+label, .arguments { display: block; font-size: .89rem; font-weight: 550; margin-top: 17px }
+fieldset > label:first-child { margin-top: 0 }
+input, select { display: block; width: 100%; margin-top: 5px; font-weight: 400; font-size: .96rem }
+.identifier { display: block; margin-top: 5px; font-size: .8rem }
+.arguments { color: var(--muted); margin-top: 9px }
+.buttons { margin-top: 22px }
+.primary { background: var(--accent); border-color: var(--accent); color: white; flex: 1 }
+.primary:hover:enabled { color: white; background: #363393 }
+.state { font-weight: 580; font-size: .96rem; overflow-wrap: anywhere }
+.result, .queue, .failures { overflow-wrap: anywhere }
+.result img, video, audio, canvas { display: block; max-width: 100%; max-height: 245px; margin: 16px auto }
+canvas { width: 100% }
+.result a { display: inline-block; margin-top: 12px; font-size: .9rem }
+[data-state=failed], .warning, .failures, .recent { color: #a23420 }
+[data-state=succeeded] { color: #137051 }
+.limits { flex-wrap: wrap; align-items: end; margin-top: 16px }
+.limits label { width: 115px; margin: 0 }
+.cancel, .recent { margin-top: 14px }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 12px; margin-top: 10px }
+dd { font-size: 1rem }
+progress { width: 100%; accent-color: var(--accent) }
+@media (max-width: 900px) {
+  main { display: block; padding: 18px 0 }
+  nav { grid-template-columns: repeat(4, minmax(0,1fr)) }
+  nav button { padding: 7px }
+  aside > p { margin: 10px 0 }
+  aside h2 { display: none }
+  aside details { display: inline-block; vertical-align: top; margin-right: 16px; margin-bottom: 14px }
+}
+@media (max-width: 620px) {
+  .bench { display: block }
+  .response { border: 0; border-top: 1px solid var(--line) }
+  .request, .response, .stress { padding: 18px }
+  nav { grid-template-columns: 1fr 1fr }
+}
