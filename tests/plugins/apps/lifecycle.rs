@@ -14,6 +14,69 @@ use std::{path::Path, time::Duration};
 
 const PLACEHOLDER: &str = "RustHost";
 
+/// The native fixture exercises the engine's pause and journal boundaries.
+/// It does not implement an archive format.
+#[test]
+#[ignore = "needs the example application, built for wasm32-wasip2"]
+fn backup_coordinates_the_active_instance_and_startup_recovery() -> TestResult {
+    let scratch = empty_site()?;
+    let package = scratch.build(&super::Package::new(
+        "rusthost-backup",
+        "0.1.0",
+        &["create", "restore", "recover"],
+    ))?;
+    scratch.ok(&super::install_all(&[&package]))?;
+    let custom = scratch
+        .read("data/settings.toml")?
+        .replace("[site]", "[site]\ndirectory = \"pages\"");
+    scratch.write("custom.toml", &custom)?;
+    fs::rename(scratch.path("data/site"), scratch.path("data/pages"))?;
+    let start = || {
+        Instance::start_by(
+            scratch.command(&["--headless", "--config", "custom.toml"]),
+            &scratch,
+        )
+    };
+    let mut instance = start()?;
+    scratch.ok(&install("install", &notes(&scratch, "0.1.0", &[])?))?;
+    let mut ann = with_content(&scratch)?;
+    let restore = [
+        "plugin",
+        "call",
+        "rusthost-backup.restore",
+        "--config",
+        "custom.toml",
+    ];
+    scratch.refused(&restore, "Stop RustHost first")?;
+    let job = scratch.spawn(&["plugin", "call", "rusthost-backup.create"])?;
+    let paused = scratch.path("data/plugins/rusthost-backup/state/paused");
+    wait("snapshot", || Ok(Path::new(&paused).exists().then_some(())))?;
+    assert_eq!(ann.get("/notes/1")?.status, 503);
+    assert!(!Path::new(&scratch.path("data/app-data/notes/database.sqlite-wal")).exists());
+    fs::remove_file(paused)?;
+    let output = job.wait_with_output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        crate::support::printed(&output)
+    );
+    has_content(&scratch, &mut ann)?;
+    instance.stop()?;
+    // The CLI can disappear before its worker finishes.
+    let worker = fs::File::options()
+        .write(true)
+        .open(scratch.path("data/runtime/backup.lock"))?;
+    worker.try_lock()?;
+    scratch.refused(&["--headless"], "already running")?;
+    drop(worker);
+    scratch.refused(&restore, "Restore incomplete")?;
+    scratch.refused(&["--headless"], "same Backup package and --config path")?;
+    let _again = start()?;
+    has_content(&scratch, &mut ann)?;
+    assert!(!Path::new(&scratch.path("data/runtime/app/restore.toml")).exists());
+    Ok(())
+}
+
 fn page_manifest(id: &str, version: &str) -> String {
     format!("format = 1\nid = \"{id}\"\nname = \"Pages\"\nversion = \"{version}\"\n")
 }

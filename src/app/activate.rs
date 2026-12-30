@@ -187,6 +187,71 @@ impl Host {
         }
     }
 
+    pub fn stopped_for_restore(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self
+            .changes
+            .try_lock()
+            .map_err(|_busy| refuse(CONFLICT, "An application change is in progress"))?;
+        if self.engine.environment.run_services || self.active().is_some() {
+            return Err(refuse(CONFLICT, "Stop RustHost first"));
+        }
+        Ok(guard)
+    }
+
+    /// Serialize with approvals, changes of settings, removals and reloads.
+    /// Stop the selected application's writers for the entire archive job.
+    pub async fn snapshot<T>(
+        self: &Arc<Self>,
+        target: &str,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let _changes = self
+            .changes
+            .try_lock()
+            .map_err(|_busy| refuse(CONFLICT, "An application change is in progress"))?;
+        let record = self.current_record()?;
+        if self.is_stopping.load(Ordering::SeqCst)
+            || (self.engine.environment.run_services && record.is_some() && self.active().is_none())
+            || self.records.journal()?.is_some()
+            || self.records.deletion()?.is_some()
+        {
+            return Err(refuse(
+                CONFLICT,
+                "The application is not ready for a snapshot",
+            ));
+        }
+        let Some(app) = self
+            .active()
+            .filter(|app| target == "site" || app.approved.id.as_str() == target)
+        else {
+            return work.await;
+        };
+        self.gate.send_replace(Mode::Closed);
+        if !app.stop(DRAIN).await {
+            let error = refuse(
+                code::UNAVAILABLE,
+                "Application work did not stop cleanly. Restart before backing up",
+            );
+            self.fail(&error, None);
+            return Err(error);
+        }
+        drop(app);
+        let answer = work.await;
+        if !self.is_stopping.load(Ordering::SeqCst)
+            && let Err(error) = self.start_approved().await
+        {
+            self.fail(&error, None);
+            let outcome = answer
+                .err()
+                .map_or_else(|| "Backup created".to_owned(), |error| error.message);
+            return Err(refuse(
+                code::UNAVAILABLE,
+                format!("{outcome}. Application restart failed: {}", error.message),
+            ));
+        }
+        answer
+    }
+
     /// Read and check the application in `site/`. Blocking.
     pub(super) fn inspect(&self, before: Option<&Approved>) -> Result<AppFolder> {
         let root = self.site_root();

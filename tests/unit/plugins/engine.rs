@@ -188,6 +188,7 @@ async fn a_broken_endpoint_ends_the_process_with_a_reason() -> TestResult {
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
     let process = Process::start(
         Launch {
+            backup: None,
             executable,
             hello: Hello {
                 protocols: vec![PROTOCOL],

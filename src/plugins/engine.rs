@@ -74,6 +74,7 @@ pub struct Entry {
 /// Where plugins live and what they may use.
 pub struct Environment {
     pub data_dir: PathBuf,
+    pub settings_path: PathBuf,
     pub config: Arc<Config>,
     /// Without it, plugins get no `site-ingress` streams.
     pub ingress: Option<SiteIngress>,
@@ -178,6 +179,17 @@ impl Engine {
     pub fn activate(&self, record: &Record) -> Result<Arc<Plugin>> {
         let id = &record.id;
         let package = self.store.open_package(id)?;
+        if id.as_str() == super::backup::ID
+            && matches!(
+                package.manifest.process.lifecycle,
+                rusthost_package::manifest::Lifecycle::Persistent
+            )
+        {
+            return Err(refuse(
+                code::INCOMPATIBLE,
+                "Backup requires an on-demand worker",
+            ));
+        }
         super::platform::check(&package.manifest)?;
         if package.manifest.id != *id
             || package.manifest.version != record.version
@@ -621,6 +633,11 @@ impl Engine {
         };
         check()?;
         let run = layout::plugin_cache(&self.environment.data_dir).join("run");
+        let backup = if expected.is_some() && plugin.id.as_str() == super::backup::ID {
+            Some(super::backup::context(&self.environment)?)
+        } else {
+            None
+        };
         let owner = Arc::clone(plugin);
         let store = self.store.clone();
         let prepare = blocking(move || {
@@ -665,6 +682,7 @@ impl Engine {
         };
         let process = Process::start(
             Launch {
+                backup,
                 executable: image.program()?,
                 hello,
                 log: Arc::clone(&plugin.log),

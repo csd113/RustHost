@@ -262,35 +262,38 @@ impl App {
 
     /// Finish or cancel everything within about `patience`, and close the
     /// database. Requests have to be refused already.
-    pub async fn stop(self: &Arc<Self>, patience: Duration) {
+    pub async fn stop(self: &Arc<Self>, patience: Duration) -> bool {
         let was_stopped = std::mem::replace(&mut *lock(&self.stopped), true);
         if was_stopped {
-            return;
+            return false;
         }
         // Visitors that are being served get their answer.
         let all = u32::try_from(self.values.limit(AppLimit::MaxConcurrentRequests));
         let drained = self.requests.acquire_many(all.unwrap_or(u32::MAX));
         let _ = tokio::time::timeout(patience, drained).await;
+        self.requests.close();
         // First, so that a waiting job learns of the stop, and not that it was
         // refused: it starts again next time.
         self.stopping.cancel();
         self.plugins.scheduler.close_app();
         self.tracker.close();
-        if tokio::time::timeout(CANCEL_GRACE, self.tracker.wait())
+        let drained = tokio::time::timeout(CANCEL_GRACE, self.tracker.wait())
             .await
-            .is_err()
-        {
+            .is_ok();
+        if !drained {
             log::error!("Some work of the application did not stop in time");
         }
         let app = Arc::clone(self);
         let closed = tokio::task::spawn_blocking(move || {
-            if let Some(dynamic) = &app.dynamic {
-                dynamic.database.close();
-            }
+            app.dynamic
+                .as_ref()
+                .is_none_or(|dynamic| dynamic.database.close())
         });
-        if closed.await.is_err() {
+        if !matches!(closed.await, Ok(true)) {
             log::error!("The database of the application was not closed cleanly");
+            return false;
         }
+        drained
     }
 }
 

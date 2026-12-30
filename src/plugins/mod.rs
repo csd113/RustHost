@@ -10,10 +10,11 @@
 //! | [`calls`], [`scheduler`], [`tree`], [`job_files`] | Checking and running calls |
 //! | [`engine`] | All of the above for one data directory |
 //! | [`manage`], [`views`] | What an operator can do and see |
-//! | [`tor`] | Tor hosting, by the one plugin that core knows by name |
+//! | [`tor`], [`backup`] | Operator hosting and backup coordination |
 
 pub mod app_calls;
 mod app_dependencies;
+pub mod backup;
 pub mod calls;
 pub mod endpoint;
 pub mod engine;

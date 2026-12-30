@@ -62,10 +62,14 @@ impl Services {
     pub(super) fn start_plugins(
         &mut self,
         context: &ListenerContext,
+        settings_path: std::path::PathBuf,
+        restored: bool,
         access: std::sync::Arc<Access>,
     ) -> Management {
         let running = management::Running::start(
             context.data_dir.clone(),
+            settings_path,
+            restored,
             std::sync::Arc::clone(&context.config),
             listeners::site_ingress(context),
             std::sync::Arc::clone(&context.gate),

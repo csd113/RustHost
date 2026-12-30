@@ -246,6 +246,8 @@ struct Phase {
 /// The application host and scheduler remain available when plugin trust or
 /// storage cannot be opened. Only the plugin manager requires both.
 struct Services {
+    // A direct operation can outlive the client waiting for its answer.
+    _lock: Option<crate::storage::instance_lock::InstanceLock>,
     engine: Arc<Engine>,
     app: Arc<Host>,
     plugins: Result<Arc<Manager>>,
@@ -478,7 +480,11 @@ async fn call(
     progress: ProgressSink,
     cancel: CancellationToken,
 ) -> Result<Response> {
-    let answer = manager.engine.call(request, progress, cancel).await;
+    let answer = if request.operation.plugin().as_str() == crate::plugins::backup::ID {
+        crate::plugins::backup::call(manager, request, progress, cancel).await
+    } else {
+        manager.engine.call(request, progress, cancel).await
+    };
     answer.map(Response::Answer)
 }
 
@@ -579,6 +585,8 @@ impl Running {
     /// never waits for them. A failure disables plugins and nothing else.
     pub fn start(
         data_dir: PathBuf,
+        settings_path: PathBuf,
+        restored: bool,
         config: Arc<Config>,
         ingress: SiteIngress,
         gate: Gate,
@@ -587,12 +595,13 @@ impl Running {
         let (opened, manager) = watch::channel(None);
         let environment = Environment {
             data_dir: data_dir.clone(),
+            settings_path,
             config,
             ingress: Some(ingress),
             run_services: true,
         };
         let opening = tokio::spawn(async move {
-            let result = open(environment, gate).await;
+            let result = open(environment, Arc::clone(&gate), None).await;
             match &result {
                 Ok(manager) => {
                     manager.engine.start_enabled();
@@ -604,6 +613,22 @@ impl Running {
             opened.send_replace(Some(result));
             if let Some(app) = app {
                 app.resume().await;
+            }
+            if restored {
+                let outcome = match &*gate.borrow() {
+                    crate::app::Mode::Static => "serving static files",
+                    crate::app::Mode::Active(app) if app.check_required().is_ok() => {
+                        "application active"
+                    }
+                    crate::app::Mode::Active(_) | crate::app::Mode::Closed => {
+                        "unavailable. Check app status"
+                    }
+                };
+                log::info!("Site after restore recovery: {outcome}");
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!("Site after restore recovery: {outcome}\n"),
+                );
             }
             // Kept until the instance stops, so that waiting requests see it.
             opened.closed().await;
@@ -642,13 +667,18 @@ impl Running {
     }
 }
 
-async fn open(environment: Environment, gate: Gate) -> Result<Arc<Services>> {
+async fn open(
+    environment: Environment,
+    gate: Gate,
+    lock: Option<crate::storage::instance_lock::InstanceLock>,
+) -> Result<Arc<Services>> {
     let engine = spawn_blocking(move || Engine::open(environment))
         .await
         .map_err(failed("Loading the plugins failed"))??;
     let app = Arc::new(Host::new(Arc::clone(&engine), gate));
     let plugins = Manager::new(Arc::clone(&engine), Arc::clone(&app));
     Ok(Arc::new(Services {
+        _lock: lock,
         engine,
         app,
         plugins,

@@ -45,6 +45,7 @@ fn managed_sites_require_a_distinct_public_name() {
         "runtime",
         "Runtime",
         "app-data",
+        "Backups",
         "plugins",
         "settings.toml",
         "plugins.",

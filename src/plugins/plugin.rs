@@ -268,7 +268,7 @@ impl Plugin {
                 )]),
             });
         }
-        super::process::greeting_frame(hello)?;
+        super::process::greeting_frame(hello, None)?;
         if self.is_persistent() {
             let pool = lock(&self.pool);
             let start = Arc::clone(pool.service_start.as_ref().unwrap_or(&pool.values));

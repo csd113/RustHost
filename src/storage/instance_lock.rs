@@ -27,8 +27,25 @@ pub fn acquire(data_dir: &Path) -> io::Result<Option<InstanceLock>> {
         .write(true)
         .open(layout::instance_lock(data_dir))?;
     match file.try_lock() {
+        Ok(()) if backup_running(data_dir)? => Ok(None),
         Ok(()) => Ok(Some(InstanceLock { _file: file })),
         Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// A Backup worker may outlive a killed CLI. It must hold this second
+/// lock before we dispatch the call. Until then it cannot have any work.
+pub fn backup_running(data_dir: &Path) -> io::Result<bool> {
+    let path = layout::runtime_root(data_dir).join("backup.lock");
+    files::check_private_file(&path)?;
+    let file = match OpenOptions::new().write(true).open(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(error)) => Err(error),
     }
 }

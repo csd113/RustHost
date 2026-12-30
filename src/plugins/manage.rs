@@ -227,6 +227,7 @@ impl Manager {
     /// Remove the package. Settings, secrets and state stay.
     pub async fn remove(self: &Arc<Self>, id: &PackageId, confirmed: bool) -> Result<()> {
         let _changes = self.changes.lock().await;
+        super::backup::check_change(&self.engine.environment.data_dir, id)?;
         let mut entry = self.checked_entry(id)?;
         self.check_dependents(id, confirmed).await?;
         if let Ok(plugin) = &entry.plugin {
@@ -253,6 +254,7 @@ impl Manager {
     /// Delete the settings, secrets and state of a removed plugin.
     pub async fn delete_data(&self, id: &PackageId) -> Result<()> {
         let _changes = self.changes.lock().await;
+        super::backup::check_change(&self.engine.environment.data_dir, id)?;
         let entry = self.engine.entry(id);
         self.engine
             .store

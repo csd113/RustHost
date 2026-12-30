@@ -1,7 +1,7 @@
 //! Tor hosting, which the project's Arti plugin provides.
 //!
-//! This is the only place where core knows a plugin by name. It is found in a
-//! catalogue, installed and run like any other. What it reports is read here
+//! Arti is found in a catalogue, installed and run like any other plugin.
+//! What it reports is read here
 //! into one description for every interface, and is never checked by `RustHost`.
 
 use std::path::Path;

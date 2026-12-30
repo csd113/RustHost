@@ -603,6 +603,12 @@ impl Host {
     /// Complete or undo what a crash interrupted. Returns why the cleanup of a
     /// completed change failed again, which an application can live with.
     pub(super) fn settle(&self) -> Result<Option<CallError>> {
+        if self.records.restore()?.is_some() {
+            return Err(refuse(
+                CONFLICT,
+                "Restore pending. Start RustHost to check activation",
+            ));
+        }
         let Some(journal) = self.records.journal()? else {
             return Ok(None);
         };

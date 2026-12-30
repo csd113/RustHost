@@ -119,6 +119,9 @@ fn remaining(plugin: &Plugin, deadline: Instant, cancel: &CancellationToken) -> 
 }
 
 pub(super) fn check_caller(operation: &Operation, caller: CallerKind) -> Result<()> {
+    if operation.id.plugin().as_str() == super::backup::ID && caller != CallerKind::Operator {
+        return Err(refuse(code::NOT_APPROVED, "Backup is operator-only"));
+    }
     if operation.callers.contains(&caller) {
         return Ok(());
     }
@@ -494,6 +497,16 @@ impl Engine {
                 return Err(timed_out(plugin));
             }
         };
+        if plugin.id.as_str() == super::backup::ID {
+            // Never dispatch before the child holds its own lock. Do not
+            // leave a worker with an instance lease in the idle pool.
+            let outcome = match super::backup::check_worker(&self.environment) {
+                Ok(()) => drive(&process, plugin, context, progress, message).await.0,
+                Err(error) => Err(error),
+            };
+            process.stop(PING_PATIENCE).await;
+            return outcome;
+        }
         let (outcome, missing) = drive(&process, plugin, context, progress, message).await;
         if missing.is_some() {
             process.kill().await;

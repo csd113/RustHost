@@ -42,7 +42,7 @@ Start with the generated `settings.toml`. The required top-level sections are `[
 
 The [types and defaults](../src/config/mod.rs), [validation](../src/config/loader.rs), and [generated settings](../src/config/defaults.rs) define exact accepted values. Unknown fields are rejected. Restart for all settings changes.
 
-Under `[site]`, use one folder name such as `site` or `pages` for `directory`. Keep it separate from `app-data`, `plugins`, `runtime`, settings, log files and the TLS private key. RustHost checks the resolved paths before startup and rescan. If two missing paths have names that the filesystem might treat as identical, create the intended site directory first and keep private files elsewhere. Run `doctor` to diagnose a rejected location. A failed static rescan keeps the last valid snapshot.
+Under `[site]`, use one folder name such as `site` or `pages` for `directory`. Keep it separate from `app-data`, `backups`, `plugins`, `runtime`, settings, log files and the TLS private key. RustHost checks the resolved paths before startup and rescan. If two missing paths have names that the filesystem might treat as identical, create the intended site directory first and keep private files elsewhere. Run `doctor` to diagnose a rejected location. A failed static rescan keeps the last valid snapshot.
 
 Add exact-path redirects with array entries:
 
@@ -311,6 +311,18 @@ To switch the page off, set `enabled = false` under `[admin]` and restart.
 | Plugin messages | 1 MiB; larger data travels as files |
 
 ## Persistence and backup
+
+The managed site cannot use `backups` as its directory. Keep external destinations private and outside every served folder. The standalone `--serve` command has no plugin manager and cannot discover another server's external destinations.
+
+Coordinated calls require a separate [Backup build using the operator SDK](../crates/rusthost-plugin/README.md#operator-backup). The plugin at `eb286c72` predates this handshake. The engine refuses an uncoordinated worker before dispatch. No plugin is installed automatically.
+
+When creating a backup of a running application, plan for downtime during the job. Requests receive 503 while RustHost drains work, closes SQLite and waits for Backup. RustHost then starts the approved application again, including after cancellation or an archive error. Avoid manual edits during the job.
+
+Preview the archive and confirm any overwrite with Backup. Stop the server before restoring, recovering or including onion identity. Use the same `--data-dir` and `--config` for the command and restart. An exchange can finish while the application is still unavailable. Check the startup message and `rusthost-engine app status` after restart.
+
+If interrupted, keep `runtime/app/restore.toml`, the Backup state and all staged and replaced files together. Before serving, RustHost asks the same approved, enabled Backup package to settle an outstanding exchange. If that fails, correct the reported problem with the server stopped and run `rusthost-engine plugin call rusthost-backup.recover`. Never delete the journal to reopen the site.
+
+### Manual copies
 
 Stop the instance and back up the whole data directory. Treat everything in `runtime/tls/` as secret. `plugins/<id>/secrets.toml` and `plugins/<id>/state/` are secret as well. So are `runtime/admin/` and all of `app-data/`. An application's database consists of up to three files that belong together, which is one more reason to stop RustHost first.
 

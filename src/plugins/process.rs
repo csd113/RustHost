@@ -20,8 +20,8 @@ use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use rusthost_plugin::{
     framing,
     protocol::{
-        Cancel, FileRef, Hello, HostCall, HostMessage, Identity, Ping, PluginCall, PluginMessage,
-        Progress, Reply, Settings, Shutdown, Status,
+        BackupContext, BackupHello, Cancel, FileRef, Hello, HostCall, HostMessage, Identity, Ping,
+        PluginCall, PluginMessage, Progress, Reply, Settings, Shutdown, Status,
     },
 };
 use serde_json::Value;
@@ -71,6 +71,7 @@ pub trait HostSide: Send + Sync {
 }
 
 pub struct Launch {
+    pub backup: Option<BackupContext>,
     pub executable: PathBuf,
     pub hello: Hello,
     pub log: Arc<PluginLog>,
@@ -119,6 +120,7 @@ impl Process {
         before_greeting: impl FnOnce() -> Result<()>,
     ) -> Result<Arc<Self>> {
         let Launch {
+            backup,
             executable,
             hello,
             log,
@@ -126,7 +128,8 @@ impl Process {
         } = launch;
         let state_dir = hello.state_dir.clone();
         let (protocols, plugin) = (hello.protocols.clone(), hello.plugin.clone());
-        let frame = greeting_frame(hello)?;
+        let coordinated = backup.is_some();
+        let frame = greeting_frame(hello, backup)?;
         let mut tree = ChildTree {
             child: spawn(&executable, &state_dir)?,
             signalled: false,
@@ -148,7 +151,14 @@ impl Process {
         tokio::spawn(async move { log.copy_from(stderr).await });
         let greeting = timeout(
             START_TIMEOUT,
-            greet(&mut stdin, &mut stdout, &frame, &protocols, &plugin),
+            greet(
+                &mut stdin,
+                &mut stdout,
+                &frame,
+                &protocols,
+                &plugin,
+                coordinated,
+            ),
         );
         let accepted = tokio::select! {
             biased;
@@ -324,8 +334,14 @@ impl Process {
     }
 }
 
-pub(super) fn greeting_frame(hello: Hello) -> Result<Vec<u8>> {
-    framing::encode(&HostMessage::Hello(hello)).map_err(|_error| {
+pub(super) fn greeting_frame(hello: Hello, backup: Option<BackupContext>) -> Result<Vec<u8>> {
+    let message = HostMessage::Hello(hello);
+    let frame = if backup.is_some() {
+        framing::encode(&BackupHello { message, backup })
+    } else {
+        framing::encode(&message)
+    };
+    frame.map_err(|_error| {
         refuse(
             super::failure::SETTINGS_INVALID,
             "the combined plugin configuration exceeds the 1 MiB greeting limit",
@@ -363,8 +379,21 @@ async fn greet(
     frame: &[u8],
     protocols: &[u32],
     plugin: &Identity,
+    coordinated: bool,
 ) -> Result<()> {
     let answer = match stdin.write_all(frame).await {
+        Ok(()) if coordinated => {
+            let ready: Option<rusthost_plugin::protocol::BackupReady> = framing::read_async(stdout)
+                .await
+                .map_err(failed("Invalid Backup greeting"))?;
+            let Some(ready) = ready.filter(|ready| ready.backup_locked) else {
+                return Err(refuse(
+                    code::INCOMPATIBLE,
+                    "Install a Backup build that supports coordinated calls",
+                ));
+            };
+            Ok(Some(ready.message))
+        }
         Ok(()) => framing::read_async(stdout).await,
         // It may have exited without reading.
         Err(_closed) => Ok(None),

@@ -27,6 +27,7 @@ use crate::{
 
 const RECORD: &str = "deployment.toml";
 const JOURNAL: &str = "journal.toml";
+const RESTORE: &str = "restore.toml";
 const DELETION: &str = "deletion.toml";
 pub(super) const RECEIPT: &str = "journal.sha256";
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -34,6 +35,8 @@ const MAX_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum State {
+    /// Backup has durably recorded the exchange and closed the site.
+    Restoring,
     /// The operator asked for an application, and approved nothing yet.
     Requested,
     Active,
@@ -421,6 +424,25 @@ pub struct Records {
     folder: PathBuf,
 }
 
+/// Only the engine's intent. Backup owns the validated exchange plan and
+/// decides commit versus rollback using the deployment publication point.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Restore {
+    pub plugin_digest: String,
+    pub settings_path: PathBuf,
+    /// Absence of a deployment must be deliberate. Losing the file of an
+    /// application between exchange and restart must never publish its code.
+    deployment: RestoredSite,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum RestoredSite {
+    Static,
+    Application(String),
+}
+
 fn encode_record(name: &str, record: &impl Serialize) -> Result<String> {
     let text = toml::to_string(record).map_err(failed("The record could not be written"))?;
     if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_BYTES {
@@ -444,7 +466,7 @@ impl Records {
         if self.check_parents().is_err() {
             return false;
         }
-        [RECORD, JOURNAL].iter().all(|name| {
+        [RECORD, JOURNAL, RESTORE].iter().all(|name| {
             matches!(
                 std::fs::symlink_metadata(self.folder.join(name)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound
@@ -491,7 +513,26 @@ impl Records {
     }
 
     pub fn load(&self) -> Result<Option<Deployment>> {
+        if self.restore()?.is_some() {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                "Restore pending. Start RustHost to recover and check activation",
+            ));
+        }
+        self.restored_deployment()
+    }
+
+    fn restored_deployment(&self) -> Result<Option<Deployment>> {
         let deployment = self.read::<Deployment>(RECORD)?;
+        if deployment
+            .as_ref()
+            .is_some_and(|record| record.state == State::Restoring)
+        {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                "Restore interrupted. Run rusthost-backup.recover with RustHost stopped",
+            ));
+        }
         if deployment.as_ref().is_some_and(|record| !record.valid()) {
             return Err(refuse(
                 code::UNAVAILABLE,
@@ -499,6 +540,54 @@ impl Records {
             ));
         }
         Ok(deployment)
+    }
+
+    pub fn restore(&self) -> Result<Option<Restore>> {
+        self.read(RESTORE)
+    }
+
+    fn restored_site(&self) -> Result<RestoredSite> {
+        match self.restored_deployment()? {
+            Some(record) => Ok(RestoredSite::Application(sha256(
+                encode_record(RECORD, &record)?.as_bytes(),
+            ))),
+            None => Ok(RestoredSite::Static),
+        }
+    }
+
+    pub fn begin_restore(&self, plugin_digest: String, settings_path: PathBuf) -> Result<()> {
+        if self.restore()?.is_some() || self.journal()?.is_some() || self.deletion()?.is_some() {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                "Finish the previous change before restoring",
+            ));
+        }
+        self.write(
+            RESTORE,
+            &Restore {
+                plugin_digest,
+                settings_path,
+                deployment: self.restored_site()?,
+            },
+        )
+    }
+
+    pub fn published(&self, mut restore: Restore) -> Result<()> {
+        restore.deployment = self.restored_site()?;
+        self.write(RESTORE, &restore)
+    }
+
+    pub fn finish_restore(&self, restore: &Restore) -> Result<()> {
+        if self.restored_site()? != restore.deployment
+            || self.journal()?.is_some()
+            || self.deletion()?.is_some()
+        {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                "Unexpected application change during restore",
+            ));
+        }
+        self.remove(RESTORE)
     }
 
     /// Write a record outside of a journaled change.

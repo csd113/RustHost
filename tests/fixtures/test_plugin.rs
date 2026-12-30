@@ -90,6 +90,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     let last = others.last().cloned().unwrap_or_default();
 
     let mut plugin = Plugin::from_manifest(&text)?;
+    if manifest.id.as_str() == "rusthost-backup" {
+        plugin
+            .job("rusthost-backup.create", snapshot)
+            .job("rusthost-backup.restore", |call, _: Value| {
+                if !call.backup()?.stopped {
+                    return Err(failed("reached a running server"));
+                }
+                // Simulate interruption after publication and before cleanup.
+                fs::write("journal.json", "{}").map_err(failed)?;
+                Err::<Value, _>(failed("interrupted"))
+            })
+            .job("rusthost-backup.recover", |call, _: Value| {
+                if !call.backup()?.stopped {
+                    return Err(failed("reached a running server"));
+                }
+                fs::remove_file("journal.json").map_err(failed)?;
+                Ok(json!({"outcome": "completed"}))
+            })
+            .run_backup()?;
+        return Ok(());
+    }
     for operation in &manifest.operations {
         let id = operation.id.as_str();
         let (version, first, last) = (version.clone(), first.clone(), last.clone());
@@ -117,6 +138,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     plugin.run()?;
     Ok(())
+}
+
+fn snapshot(call: &Call, _: Value) -> Result<Value, CallError> {
+    let context = call.backup()?;
+    if context.stopped
+        || context.site_root != context.data_dir.join("pages")
+        || !context.site_root.join("app.toml").is_file()
+        || !context.settings_path.ends_with("custom.toml")
+    {
+        return Err(failed("wrong instance"));
+    }
+    fs::write("paused", "").map_err(failed)?;
+    let start = Instant::now();
+    while Path::new("paused").try_exists().map_err(failed)? {
+        call.check_cancelled()?;
+        if start.elapsed() >= LONG_PAUSE {
+            return Err(failed("snapshot not released"));
+        }
+        std::thread::sleep(TICK);
+    }
+    Ok(json!({}))
 }
 
 fn failed(error: impl std::fmt::Display) -> CallError {

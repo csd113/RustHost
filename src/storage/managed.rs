@@ -9,7 +9,7 @@ use std::{
 use super::{files, layout};
 use crate::{AppError, Result, config::Config};
 
-const PRIVATE: [&str; 4] = ["runtime", "plugins", "app-data", "settings.toml"];
+const PRIVATE: [&str; 5] = ["runtime", "plugins", "app-data", "settings.toml", "backups"];
 
 pub fn site_name(name: &str) -> bool {
     !name.is_empty()
@@ -25,7 +25,7 @@ pub fn site_name(name: &str) -> bool {
 
 /// Resolve the longest existing prefix. A dangling link is an error, never
 /// mistaken for a directory the host can safely create.
-fn resolve(path: &Path) -> io::Result<PathBuf> {
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     for ancestor in absolute.ancestors() {
         match ancestor.symlink_metadata() {
@@ -155,6 +155,7 @@ pub fn site(data: &Path, config: &Config, settings: &Path) -> Result<PathBuf> {
         &log,
         &layout::access_log(&data),
         &layout::instance_lock(&data),
+        &layout::runtime_root(&data).join("backup.lock"),
         &layout::app_log(&data),
     ] {
         reject_overlap(&site, path)?;

@@ -96,6 +96,20 @@ pub(super) async fn serve_until(
     outcome.and(stopped)
 }
 
+/// Resolve the deployment before any listener can publish private files.
+fn initial_gate(data: &std::path::Path, managed: bool) -> Result<(activate::Gate, bool)> {
+    if !managed {
+        return Ok((Arc::new(watch::Sender::new(Mode::Static)), false));
+    }
+    let records = crate::app::record::Records::new(data);
+    let problem = |error: crate::management::CallError| AppError::ConfigLoad(error.message);
+    let restore = records.restore().map_err(problem)?;
+    if let Some(intent) = &restore {
+        records.finish_restore(intent).map_err(problem)?;
+    }
+    Ok((activate::gate(data), restore.is_some()))
+}
+
 async fn operate(
     launch: Launch,
     runtime: &RuntimeState,
@@ -111,14 +125,7 @@ async fn operate(
         origins,
         offer_tor,
     } = launch;
-    let has_plugins = settings_path.is_some();
-    // Decided before anything listens, so that private files are never public
-    // for a moment.
-    let gate = if has_plugins {
-        activate::gate(&data_dir)
-    } else {
-        Arc::new(watch::Sender::new(Mode::Static))
-    };
+    let (gate, restored) = initial_gate(&data_dir, settings_path.is_some())?;
     // Subscribe before starting services so even a fast activation is seen.
     let mode = gate.subscribe();
     let is_static = matches!(*mode.borrow(), Mode::Static);
@@ -150,9 +157,10 @@ async fn operate(
         config,
     };
     services.start(&context).await?;
-    let management = if has_plugins {
+    let management = if let Some(path) = &settings_path {
         let access = open_access(context.data_dir.clone()).await?;
-        let management = services.start_plugins(&context, Arc::clone(&access));
+        let management =
+            services.start_plugins(&context, path.clone(), restored, Arc::clone(&access));
         services.start_admin(&context, origins, management.clone(), access);
         Some(management)
     } else {

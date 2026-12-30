@@ -19,7 +19,7 @@ use crate::{
         engine::Environment,
         failure::{Result, code, failed, refuse},
     },
-    storage::instance_lock::{self, InstanceLock},
+    storage::instance_lock,
 };
 
 /// How often to look for the control socket of an instance that just started.
@@ -34,8 +34,6 @@ enum Mode {
 
 pub struct Client {
     mode: Mode,
-    /// Held in direct mode: nothing else uses the data directory meanwhile.
-    _lock: Option<InstanceLock>,
 }
 
 /// The settings, or the defaults if there is no file.
@@ -65,8 +63,13 @@ impl Client {
             let lock = instance_lock::acquire(data_dir)
                 .map_err(failed("The data directory cannot be used"))?;
             if let Some(lock) = lock {
+                // A restore can have finished while we waited for the lock.
+                let config = load_config(settings_path)?;
+                crate::storage::managed::site(data_dir, &config, settings_path)
+                    .map_err(failed("The managed site is unsafe"))?;
                 let environment = Environment {
                     data_dir: data_dir.to_owned(),
+                    settings_path: settings_path.to_owned(),
                     config: Arc::new(config),
                     ingress: None,
                     run_services: false,
@@ -74,14 +77,13 @@ impl Client {
                 let gate = crate::app::activate::gate(data_dir);
                 let access = Arc::new(Access::open(data_dir)?);
                 // An error is the answer to every action that needs plugins.
-                let opened = open(environment, gate).await;
+                let opened = open(environment, gate, Some(lock)).await;
                 if let Ok(manager) = &opened {
                     manager.engine.start_enabled();
                 }
                 let (_, manager) = watch::channel(Some(opened));
                 return Ok(Self {
                     mode: Mode::Direct(Management { access, manager }),
-                    _lock: Some(lock),
                 });
             }
             if let Ok(access) = control::read_access(data_dir) {
@@ -89,7 +91,6 @@ impl Client {
                 if grant.open().await.is_ok() {
                     return Ok(Self {
                         mode: Mode::Remote(grant),
-                        _lock: None,
                     });
                 }
             }

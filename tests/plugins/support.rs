@@ -80,6 +80,10 @@ impl Package {
         let mut manifest = String::new();
         for name in operations {
             let (kind, result) = match *name {
+                "create" | "restore" | "recover" if id == "rusthost-backup" => (
+                    "job",
+                    "params = \"schemas/amount.json\"\nresult = \"schemas/recovery.json\"",
+                ),
                 "watch" | "linger" | "quit" => ("service", "status = \"schemas/status.json\""),
                 "work" => (
                     "job",
@@ -321,6 +325,9 @@ impl Scratch {
 
     pub fn build_for(&self, package: &Package, target: &str) -> TestResult<String> {
         let manifest = self.write("source/plugin.toml", &package.manifest())?;
+        if package.id == "rusthost-backup" {
+            self.write("source/schemas/recovery.json", r#"{"type":"object","additionalProperties":false,"properties":{"outcome":{"type":"string"}}}"#)?;
+        }
         let settings = SETTINGS.replace("LIMIT", &package.longest_greeting.to_string());
         for (name, content) in [
             ("amount.json", AMOUNT),

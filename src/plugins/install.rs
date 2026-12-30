@@ -1116,6 +1116,9 @@ impl Manager {
     ) -> Result<Vec<InstallResult>> {
         let _changes = self.changes.lock().await;
         let prepared = self.take(&request)?;
+        for staged in &prepared.staged {
+            super::backup::check_change(&self.engine.environment.data_dir, &staged.candidate.id)?;
+        }
         if prepared.basis != basis(&self.engine.entries()) {
             return Err(refuse(
                 CONFLICT,

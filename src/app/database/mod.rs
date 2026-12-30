@@ -465,7 +465,8 @@ impl Database {
     }
 
     /// Finish what was asked for and close the file. Blocking.
-    pub fn close(&self) {
+    pub fn close(&self) -> bool {
+        let mut clean = true;
         let workers = std::mem::take(&mut *lock(&self.workers));
         self.read.close();
         for (left, worker) in (0..workers.len()).rev().zip(workers) {
@@ -473,9 +474,11 @@ impl Database {
                 self.write.close();
             }
             if worker.0.join().is_err() {
+                clean = false;
                 log::error!("A database thread of the application failed");
             }
         }
+        clean
     }
 
     pub async fn read<T: Send + 'static>(

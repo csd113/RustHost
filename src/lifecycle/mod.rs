@@ -58,7 +58,7 @@ pub async fn run(args: CliArgs) -> Result<()> {
     let (launch, _lock) = if let Some(dir) = &args.serve_dir {
         (one_shot_launch(dir, &args)?, None)
     } else {
-        let (launch, lock) = managed_launch(&args)?;
+        let (launch, lock) = managed_launch(&args).await?;
         (launch, Some(lock))
     };
     logging::init(&launch.config.logging, &launch.data_dir)?;
@@ -66,7 +66,7 @@ pub async fn run(args: CliArgs) -> Result<()> {
     instance::serve_until(launch, stop, reload).await
 }
 
-fn managed_launch(args: &CliArgs) -> Result<(Launch, InstanceLock)> {
+async fn managed_launch(args: &CliArgs) -> Result<(Launch, InstanceLock)> {
     let (data_dir, settings_path) = resolve_config_paths(args);
     let exists = settings_path.try_exists().map_err(|error| {
         AppError::ConfigLoad(format!(
@@ -90,8 +90,21 @@ fn managed_launch(args: &CliArgs) -> Result<(Launch, InstanceLock)> {
             data_dir.display()
         ))
     })?;
+    let recovered = crate::plugins::backup::recover(&data_dir, &settings_path, initial)
+        .await
+        .map_err(|error| {
+            AppError::ConfigLoad(format!("Restore recovery failed: {}", error.message))
+        })?;
+    if recovered {
+        let _ = writeln!(
+            std::io::stderr(),
+            "Restore exchange settled. Checking site activation."
+        );
+    }
     let has_tor = crate::plugins::tor::is_known(&data_dir);
-    if let Some(kind) = setup {
+    if let Some(kind) = setup
+        && !settings_path.try_exists()?
+    {
         first_run::set_up(&data_dir, &settings_path, args.headless, kind)?;
     }
     let (mut config, mut origins) = config::loader::load_with_origins(&settings_path)?;
@@ -162,6 +175,15 @@ fn one_shot_paths(dir: &Path) -> Result<(PathBuf, String)> {
             "Site path {} is not a directory",
             dir.display()
         )));
+    }
+    // Standalone serving has no plugin manager. Never point it at a
+    // recognized instance's private archives, including through a link.
+    for data in canonical_dir.ancestors() {
+        if (data == canonical_dir || canonical_dir.starts_with(data.join("backups")))
+            && crate::storage::layout::instance_lock(data).try_exists()?
+        {
+            return Err(AppError::ConfigLoad("Backup folders are private".into()));
+        }
     }
     let site_dir = match canonical_dir.file_name() {
         Some(name) => name

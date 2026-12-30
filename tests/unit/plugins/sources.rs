@@ -104,6 +104,7 @@ fn dependency_package(
 fn start(site: &TestSite) -> TestResult<Arc<Manager>> {
     let engine = Engine::open(Environment {
         data_dir: site.data_dir().to_owned(),
+        settings_path: site.data_dir().join("settings.toml"),
         config: Arc::new(Config::default()),
         ingress: None,
         run_services: false,
