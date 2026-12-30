@@ -125,6 +125,16 @@ Return `CallError::new(code, message)` for failures. The message is shown to ope
 
 After the five-second cancellation grace period RustHost stops an unresponsive on-demand worker and its helpers. A persistent worker that still answers `ping` keeps running. The caller sees the failure. The worker's slot and any nested call slots stay occupied until the reply or exit.
 
+## Operator Backup
+
+This SDK extension requires a matching engine and Backup build. On engines supporting coordinated Backup calls, only the installed, enabled, on-demand `rusthost-backup` receives this protocol 1 extension. Its operations require operator approval. Use `Plugin::run_backup()` and obtain `call.backup()?` in each handler. Ordinary plugins keep using `run()`. A package probe carries no Backup context. If the engine supplies none, `call.backup()?` refuses the operation.
+
+The `hello.backup` object contains `engine_version`, absolute `data_dir`, `settings_path` and `site_root`, and `stopped`. Use these paths throughout creation, destination checks, preview and recovery. The managed site root includes private application code. Check the whole root for overlaps. Do not infer a configuration file from the worker directory or probe the control socket. Reject exchanges outside the data directory, including replacement of an external settings file. Keep archive verification, ownership checks, explicit scope and overwrite confirmation in the plugin.
+
+The SDK takes the exclusive `runtime/backup.lock` before setting `ready.backup_locked` to true and retains it for the session. The host checks the acknowledgement and lock before dispatch and reaps this worker after one call. Keep the plugin's own staging lock. Never replace either engine lock, `runtime/app/restore.toml` or other engine journals in an exchange.
+
+For `create`, core quiesces the selected running application through the reply. Finish reading the snapshot before returning. Require `stopped` for onion identity, `restore` and `recover`. Preserve the [Backup exchange contract](https://github.com/csd113/RustHost-Plugins/tree/eb286c7269687dba57315846556b27308fc01ae0/rusthost-backup). Write `state/journal.json` before closing the deployment with `state = "restoring"`. Publication of the final deployment decides the exchange. Recovery revalidates the plan and removes the journal only after settling it. For a pending exchange return `outcome` of `completed` or `rolled-back`. Only the engine can report application activation after restart.
+
 ## Persistent plugins
 
 With `lifecycle = "persistent"` and an operation of kind `service`, one process runs while the plugin is enabled:

@@ -88,6 +88,42 @@ pub struct Hello {
     pub streams: Option<StreamAccess>,
 }
 
+/// Additional fields on the greeting of a dedicated operator Backup worker.
+/// Keep the ordinary protocol and its Rust constructors unchanged.
+#[derive(Serialize, Deserialize)]
+pub struct BackupHello {
+    #[serde(flatten)]
+    pub message: HostMessage,
+    pub backup: Option<BackupContext>,
+}
+
+/// A worker must acknowledge coordination on its own connection. A busy
+/// lock alone might belong to another process.
+#[derive(Serialize, Deserialize)]
+pub struct BackupReady {
+    #[serde(flatten)]
+    pub message: PluginMessage,
+    #[serde(default)]
+    pub backup_locked: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct BackupContext {
+    pub engine_version: String,
+    pub data_dir: std::path::PathBuf,
+    pub settings_path: std::path::PathBuf,
+    pub site_root: std::path::PathBuf,
+    pub stopped: bool,
+}
+
+impl BackupContext {
+    /// Held by the worker from before Ready until its last handler exits.
+    #[must_use]
+    pub fn worker_lock(&self) -> std::path::PathBuf {
+        self.data_dir.join("runtime/backup.lock")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Ready {
     pub protocol: u32,

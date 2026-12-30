@@ -37,6 +37,19 @@ pub struct Call {
 }
 
 impl Call {
+    /// The engine's resolved paths and instance mode, only for Backup.
+    ///
+    /// # Errors
+    /// Refuses calls without a coordinated operator session.
+    pub fn backup(&self) -> Result<&crate::protocol::BackupContext, CallError> {
+        self.session
+            .backup
+            .as_ref()
+            .filter(|_| self.caller().kind == "operator" && self.caller().id.is_none())
+            .map(|(context, _lock)| context)
+            .ok_or_else(|| CallError::new(code::NOT_APPROVED, "no operator Backup session"))
+    }
+
     pub(super) fn new(
         session: Arc<Session>,
         request: HostCall,

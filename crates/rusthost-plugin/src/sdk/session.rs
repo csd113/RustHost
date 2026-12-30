@@ -43,7 +43,10 @@ struct Active {
     stopping: bool,
 }
 
+pub(super) type Backup = (crate::protocol::BackupContext, std::fs::File);
+
 pub struct Session {
+    pub(super) backup: Option<Backup>,
     state_dir: PathBuf,
     /// Writes whole messages, one at a time.
     output: Mutex<io::Stdout>,
@@ -73,6 +76,7 @@ impl Settings {
 impl Session {
     pub fn new(hello: Hello) -> Self {
         Self {
+            backup: None,
             state_dir: PathBuf::from(hello.state_dir),
             output: Mutex::new(io::stdout()),
             values: Mutex::new(Arc::new(Settings {

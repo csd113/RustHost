@@ -22,8 +22,8 @@ use serde_json::Value;
 use crate::{
     framing,
     protocol::{
-        CallError, Hello, HostCall, HostMessage, Identity, PROTOCOL, PluginMessage, Ready, Reply,
-        code,
+        BackupHello, CallError, Hello, HostCall, HostMessage, Identity, PROTOCOL, PluginMessage,
+        Ready, Reply, code,
     },
 };
 use call::Call;
@@ -167,18 +167,62 @@ impl Plugin {
     /// connection breaks.
     pub fn run(self) -> Result<()> {
         self.check_handlers()?;
-        let Some(HostMessage::Hello(hello)) = framing::read(&mut io::stdin().lock())? else {
+        let message = framing::read(&mut io::stdin().lock())?;
+        self.serve(message, None)
+    }
+
+    /// Opt in to the operator-only Backup contract. A package probe has no
+    /// context. A handler must obtain it with [`Call::backup`] before use.
+    ///
+    /// # Errors
+    /// As for [`Self::run`], or if another Backup worker owns the instance.
+    pub fn run_backup(self) -> Result<()> {
+        self.check_handlers()?;
+        let greeting = framing::read::<BackupHello>(&mut io::stdin().lock())?
+            .ok_or_else(|| Error::Setup("missing greeting".to_owned()))?;
+        self.serve(Some(greeting.message), greeting.backup)
+    }
+
+    fn serve(
+        self,
+        message: Option<HostMessage>,
+        backup: Option<crate::protocol::BackupContext>,
+    ) -> Result<()> {
+        let Some(HostMessage::Hello(hello)) = message else {
             return Err(Error::Setup(
                 "this program is a RustHost plugin and is started by RustHost".to_owned(),
             ));
         };
         self.check_host(&hello)?;
+        let backup = backup
+            .map(|context| {
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(context.worker_lock())?;
+                file.try_lock().map_err(io::Error::other)?;
+                Ok::<_, io::Error>((context, file))
+            })
+            .transpose()?;
         let identity = hello.plugin.clone();
-        let session = Arc::new(Session::new(hello));
-        session.send(&PluginMessage::Ready(Ready {
+        let mut session = Session::new(hello);
+        session.backup = backup;
+        let session = Arc::new(session);
+        let message = PluginMessage::Ready(Ready {
             protocol: PROTOCOL,
             plugin: identity,
-        }))?;
+        });
+        if session.backup.is_some() {
+            use std::io::Write as _;
+            let frame = framing::encode(&crate::protocol::BackupReady {
+                message,
+                backup_locked: true,
+            })?;
+            let mut out = io::stdout().lock();
+            out.write_all(&frame)?;
+            out.flush()?;
+        } else {
+            session.send(&message)?;
+        }
         // Both threads report here, and returning ends the process. A thread that
         // waits for the host cannot be woken in any other way.
         let (ended, ends) = mpsc::channel();
