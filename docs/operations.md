@@ -1,6 +1,6 @@
 # Operations reference
 
-[Home](../README.md) · [Setup](../SETUP.md) · [Development](../CONTRIBUTING.md)
+[Home](../README.md) · [Setup](../SETUP.md) · [Development](../CONTRIBUTING.md) · [RHA agent development guide](rha-agent-guide.md)
 
 This page describes the engine alpha. The legacy v1.2.1 has [a reference of its own](https://github.com/csd113/RustHost/blob/v1.2.1/docs/operations.md).
 
