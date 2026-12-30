@@ -82,6 +82,10 @@ You can point `--serve` at an existing website folder instead of `first-site`. P
 - **Manage it in the browser.** With a settings file, RustHost has an administration page of its own, separate from your website and open only to your computer. It shows how things are going and manages plugins, an application and Tor hosting. [Administration page](https://github.com/csd113/RustHost/blob/main/SETUP.md#manage-rusthost-in-the-browser)
 - **Check on a site you leave running.** The terminal dashboard shows addresses, activity, and logs. With a settings file, you can run on a server without the dashboard and check whether RustHost is ready to serve requests. [Monitoring](https://github.com/csd113/RustHost/blob/main/docs/operations.md#monitoring-and-reloads)
 
+## Future plugin compatibility
+
+Native plugins currently ship separate executables for each supported OS and CPU architecture. A future goal is to also support portable WebAssembly component plugins: one `.rhp` package for compatible RustHost engines on different platforms, using a dedicated, versioned plugin interface and the existing capability model. Reuse the embedded Wasmtime runtime where practical. Native plugins remain supported for specialized system integration and workloads that benefit from native execution. This is a planned compatibility goal, not an implemented package format or runtime feature.
+
 ## If you get stuck
 
 - **The command can't find RustHost or `first-site`.** Check that your terminal is in the folder with the program, and that the program and `first-site` are both there.
