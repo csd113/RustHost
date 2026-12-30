@@ -9,6 +9,7 @@
 - **Native plugins:** separate `.rhp` packages for the host OS/CPU, installed and approved by the operator. Applications request specific operations; they do not bundle or launch plugin executables.
 - Choose a stable application ID, the smallest necessary grants, a database schema if needed, and clear behavior when an optional plugin is missing. Keep business rules, role checks, data ownership and presentation in the application.
 - Rust with `wasm32-wasip2` and `wit-bindgen` is the demonstrated server-side toolchain. Other languages may generate browser Wasm, or a compatible server component if their tooling supports the exact WIT and allowed imports. A raw .wasm module or renamed native executable is not automatically a server component. Do not claim another language works until package validation and actual execution succeed.
+- Approved RHA language priorities: Rust (demonstrated), C/C++ (WASI SDK and WIT bindings), TinyGo (WASI Preview 2), and TypeScript (JavaScript componentization with WIT bindings). Go, JavaScript, Python, C# and Blood are additional candidates. These are priorities for SDK examples and verification, not claims that every toolchain currently works with RustHost. Keep the engine language-agnostic; do not add a host-side interpreter or relax component imports just to accommodate a language.
 
 ## 2. Source of truth and examples
 
