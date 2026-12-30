@@ -8,7 +8,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use rusthost_package::app::{EXTENSION, edits, is_clutter};
+use rusthost_package::app::{EXTENSION, edits_to_keep, is_clutter};
 
 use super::{
     record::{Dropped, OldCode, SiteStep},
@@ -345,15 +345,14 @@ fn changes(code: &Path, origin: &OldCode) -> io::Result<Option<Vec<PathBuf>>> {
             let mut found = Vec::new();
             for entry in fs::read_dir(code)? {
                 let entry = entry?;
-                let is_package = entry.file_name().to_str().is_some_and(is_package);
-                if is_package || is_content(&entry)? {
+                if entry.file_name() != INDEX || is_content(&entry)? {
                     found.push(entry.file_name().into());
                 }
             }
             Ok(Some(found))
         }
         OldCode::Package(digest) => {
-            let found = edits(code, digest)?;
+            let found = edits_to_keep(code, digest)?;
             Ok((!found.is_unknown).then_some(found.changed))
         }
     }

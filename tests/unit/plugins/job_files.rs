@@ -61,7 +61,7 @@ fn only_stored_inputs_are_shared_between_jobs() -> Result<(), Box<dyn Error>> {
     let inputs = other.add_inputs(&caller.sources(&passed.map(given))?)?;
     let sizes: Vec<u64> = inputs.iter().map(|input| input.size).collect();
     assert_eq!(sizes, [8, 5, 5, 5, 5]);
-    assert_eq!(other.written(), 0, "inputs are not output");
+    assert_eq!(other.written()?, 0, "inputs are not output");
 
     #[cfg(unix)]
     for ((path, input), (file, mode, names)) in passed.iter().zip(&inputs).zip(before) {
@@ -87,6 +87,24 @@ fn only_stored_inputs_are_shared_between_jobs() -> Result<(), Box<dyn Error>> {
         assert_eq!(fs::read(other.path.join(&input.path))?, b"draft");
     }
 
+    // Distinct output paths with a shared basename must not alias on delivery.
+    let mut files = Vec::new();
+    for slot in ["first", "second"] {
+        let folder = other.path.join("out").join(slot);
+        fs::create_dir(&folder)?;
+        let path = folder.join("result");
+        fs::write(&path, slot)?;
+        files.push(Output {
+            path,
+            slot: slot.to_owned(),
+            media: "text/plain".to_owned(),
+        });
+    }
+    let delivered = caller.receive(&other, files)?;
+    assert_eq!(delivered.len(), 2);
+    for file in delivered {
+        assert_eq!(fs::read_to_string(caller.path.join(file.path))?, file.slot);
+    }
     drop(other);
     assert_eq!(fs::read(caller.path.join("in/1"))?, b"original");
     assert_eq!(fs::read(caller.path.join("work/draft"))?, b"draft, changed");

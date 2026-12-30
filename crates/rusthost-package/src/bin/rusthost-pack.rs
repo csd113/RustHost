@@ -139,10 +139,20 @@ fn inspect(arguments: &[String]) -> Result<(), Failure> {
         &ContainerLimits::PLUGIN,
         &mut Work::unwatched(),
     )?;
+    let (signed, claimed) = match &package {
+        Package::App(package) => (package.is_signed(), package.claimed_key_id()),
+        Package::Plugin(package) => (package.is_signed(), package.claimed_key_id()),
+    };
+    let damaged = signed && claimed.is_none();
+    let signature = show_signature(signed, claimed);
     match package {
-        Package::App(package) => inspect_app(&package),
-        Package::Plugin(package) => inspect_plugin(&package),
+        Package::App(package) => inspect_app(&package, &signature)?,
+        Package::Plugin(package) => inspect_plugin(&package, &signature)?,
     }
+    if damaged {
+        return Err("the package signature cannot be read".into());
+    }
+    Ok(())
 }
 
 fn show_signature(is_signed: bool, claimed: Option<String>) -> String {
@@ -153,7 +163,7 @@ fn show_signature(is_signed: bool, claimed: Option<String>) -> String {
     }
 }
 
-fn inspect_app(package: &AppPackage) -> Result<(), Failure> {
+fn inspect_app(package: &AppPackage, signature: &str) -> Result<(), Failure> {
     let manifest = &package.manifest;
     print(&format!(
         "{} {} ({})\n{}\nUnpacked size: {}\nPackage digest: {}\nSignature: {}",
@@ -163,11 +173,11 @@ fn inspect_app(package: &AppPackage) -> Result<(), Failure> {
         manifest.description.as_deref().unwrap_or("An application"),
         format_size(package.size()),
         package.digest(),
-        show_signature(package.is_signed(), package.claimed_key_id()),
+        signature,
     ))
 }
 
-fn inspect_plugin(package: &PluginPackage) -> Result<(), Failure> {
+fn inspect_plugin(package: &PluginPackage, signature: &str) -> Result<(), Failure> {
     let manifest = &package.manifest;
     print(&format!(
         "{} {} ({})\n{}\nTarget: {}\nUnpacked size: {}\nPackage digest: {}\nSignature: {}\nOperations:",
@@ -178,7 +188,7 @@ fn inspect_plugin(package: &PluginPackage) -> Result<(), Failure> {
         manifest.target,
         format_size(package.size()),
         package.digest(),
-        show_signature(package.is_signed(), package.claimed_key_id()),
+        signature,
     ))?;
     for operation in &manifest.operations {
         print(&format!(

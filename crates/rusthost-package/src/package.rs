@@ -56,10 +56,11 @@ impl Package {
             if !contents.is_archive() {
                 return Err(Problems::one("archive-structure", "archive", "is a folder").into());
             }
-            work.expect(contents.size());
+            work.expect(contents.payload_size());
             AppPackage::check(contents, work).map(|package| Self::App(Box::new(package)))
         } else {
-            PluginPackage::check(selected(plugin)?).map(|package| Self::Plugin(Box::new(package)))
+            PluginPackage::check(selected(plugin)?, work)
+                .map(|package| Self::Plugin(Box::new(package)))
         }
     }
 

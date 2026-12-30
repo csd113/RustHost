@@ -162,6 +162,15 @@ impl Contents {
             .fold(0, |sum, size| sum.saturating_add(*size))
     }
 
+    /// Only payload files pass through the progress writer.
+    pub(crate) fn payload_size(&self) -> u64 {
+        self.sums
+            .paths()
+            .filter_map(|name| self.files.get(name))
+            .copied()
+            .fold(0, u64::saturating_add)
+    }
+
     /// Identifies the content, however it was compressed or signed.
     #[must_use]
     pub fn digest(&self) -> String {

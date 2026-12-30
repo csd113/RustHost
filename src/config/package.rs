@@ -18,6 +18,22 @@ const LIMITS: &str = "limits";
 const SETTINGS: &str = "settings";
 /// How interfaces name a limit, next to the plugin's own settings.
 const LIMIT_PREFIX: &str = "limits.";
+// Keep the stored name intact. Escape only interface keys that would be
+// interpreted as a host limit or as an escape themselves.
+fn setting_key(name: &str) -> String {
+    if name.starts_with(LIMIT_PREFIX) || name.starts_with("settings.") {
+        format!("settings.{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn setting_name(key: &str) -> &str {
+    key.strip_prefix("settings.")
+        .filter(|name| name.starts_with(LIMIT_PREFIX) || name.starts_with("settings."))
+        .unwrap_or(key)
+}
+
 const MISSING: &str = "needs a value";
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub const SETTINGS_FILE: &str = "settings.toml";
@@ -357,15 +373,15 @@ impl<L: LimitName> SettingsFile<L> {
             if schema.hints.secret {
                 if set.is_some() {
                     report(
-                        name.to_owned(),
+                        setting_key(name),
                         "is a secret and belongs in secrets.toml".to_owned(),
                     );
                 } else if let Some(secret) = secrets.get(name) {
                     if let Err(message) = check_secret(schema, secret) {
-                        report(name.to_owned(), message.to_owned());
+                        report(setting_key(name), message.to_owned());
                     }
                 } else if required.contains(name) {
-                    report(name.to_owned(), MISSING.to_owned());
+                    report(setting_key(name), MISSING.to_owned());
                 }
             } else if let Some(value) = set {
                 if let Err(messages) = schema.check(&to_json(value)) {
@@ -374,10 +390,29 @@ impl<L: LimitName> SettingsFile<L> {
                         .iter()
                         .map(|message| message.strip_prefix("the value ").unwrap_or(message))
                         .collect();
-                    report(name.to_owned(), messages.join("; "));
+                    report(setting_key(name), messages.join("; "));
                 }
             } else if required.contains(name) && schema.default.is_none() {
-                report(name.to_owned(), MISSING.to_owned());
+                report(setting_key(name), MISSING.to_owned());
+            }
+        }
+        if problems.is_empty()
+            && let Some(schema) = package.schema().filter(|schema| !schema.choices.is_empty())
+        {
+            let values = self.effective(package, secrets);
+            let mut fields = values.settings;
+            fields.extend(
+                values
+                    .secrets
+                    .into_iter()
+                    .map(|(key, text)| (key, Json::String(text))),
+            );
+            if schema.check(&Json::Object(fields)).is_err() {
+                problems.push(SettingProblem {
+                    key: SETTINGS.to_owned(),
+                    missing: false,
+                    message: "the combination of settings is not allowed".to_owned(),
+                });
             }
         }
         problems
@@ -476,6 +511,7 @@ impl<L: LimitName> SettingsFile<L> {
             }
             return Ok(());
         }
+        let key = setting_name(key);
         let Some(value) = value else {
             self.settings.remove(key);
             return Ok(());
@@ -488,7 +524,7 @@ impl<L: LimitName> SettingsFile<L> {
             return Err(format!("{key} is a secret; set it as one"));
         }
         let value = read_text(schema.kind, value).map_err(|error| format!("{key} {error}"))?;
-        self.settings.insert(key.clone(), value);
+        self.settings.insert(key.to_owned(), value);
         Ok(())
     }
 
@@ -533,7 +569,7 @@ impl<L: LimitName> SettingsFile<L> {
                 name,
                 schema,
                 secrets,
-                problems.remove(name),
+                problems.remove(&setting_key(name)),
                 package.setting_at_start(schema),
             ));
         }
@@ -580,7 +616,7 @@ impl<L: LimitName> SettingsFile<L> {
             (choices.join(", "), Input::Choice(choices))
         };
         SettingView {
-            key: name.to_owned(),
+            key: setting_key(name),
             title: schema.title.clone().unwrap_or_else(|| name.to_owned()),
             description: schema.description.clone().unwrap_or_default(),
             unit: schema.hints.unit.clone(),
@@ -634,12 +670,14 @@ pub fn parse_secrets(text: &str) -> Result<Secrets, String> {
 
 /// Change one secret on a private copy. Other saved secrets may belong to
 /// a different version, or still need correcting.
-pub fn edit_secret(
-    package: &impl Configurable,
+pub fn edit_secret<L: LimitName>(
+    package: &impl Configurable<Limit = L>,
+    settings: &SettingsFile<L>,
     secrets: &mut Secrets,
     name: &str,
     value: Option<String>,
 ) -> Result<SettingsText, String> {
+    let name = setting_name(name);
     let schema = secret_schema(package, name)
         .ok_or_else(|| format!("'{name}' is not a secret of this {}", kind(package)))?;
     if let Some(value) = value {
@@ -647,6 +685,18 @@ pub fn edit_secret(
         secrets.insert(name.to_owned(), value);
     } else {
         secrets.remove(name);
+    }
+    // Other missing values may still be supplied in a later edit. When
+    // complete, apply the same object constraint as for ordinary settings.
+    if package
+        .schema()
+        .is_some_and(|schema| !schema.choices.is_empty())
+        && let Some(problem) = settings
+            .problems(package, secrets)
+            .into_iter()
+            .find(|problem| !problem.missing)
+    {
+        return Err(format!("{} {}", problem.key, problem.message));
     }
     let mut text = "# Secrets. Keep this file private.\n".to_owned();
     for (name, value) in &*secrets {
@@ -735,10 +785,11 @@ fn read_text(kind: Kind, text: &str) -> Result<Value, &'static str> {
             .parse()
             .map(Value::Integer)
             .map_err(|_not_a_number| "must be a whole number"),
-        Kind::Number => text
-            .parse()
-            .map(Value::Float)
-            .map_err(|_not_a_number| "must be a number"),
+        Kind::Number => text.parse().map(Value::Integer).or_else(|_not_integer| {
+            text.parse()
+                .map(Value::Float)
+                .map_err(|_not_a_number| "must be a number")
+        }),
         Kind::Boolean => text
             .parse()
             .map(Value::Boolean)

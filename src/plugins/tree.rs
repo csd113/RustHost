@@ -137,13 +137,7 @@ impl CallContext {
     ///
     /// # Errors
     /// Names the limit.
-    pub fn enter_nested(&self, target: &PackageId, kind: OperationKind) -> Result<NestedGuard> {
-        let exceeded = |name: &str, value: u32| {
-            Err(refuse(
-                code::LIMIT_EXCEEDED,
-                format!("[plugins] {name} = {value} is reached"),
-            ))
-        };
+    pub fn check_child(&self, target: &PackageId, kind: OperationKind) -> Result<()> {
         if self.chain.contains(target) {
             return Err(refuse(
                 code::LIMIT_EXCEEDED,
@@ -156,6 +150,17 @@ impl CallContext {
                 "a request may only call other requests",
             ));
         }
+        Ok(())
+    }
+
+    /// Reserve the child's place before creating its task.
+    pub fn enter_nested(&self) -> Result<NestedGuard> {
+        let exceeded = |name: &str, value: u32| {
+            Err(refuse(
+                code::LIMIT_EXCEEDED,
+                format!("[plugins] {name} = {value} is reached"),
+            ))
+        };
         let tree = &self.tree;
         let limits = &tree.limits;
         if self.depth >= limits.call_depth {

@@ -181,7 +181,20 @@ fn unsafe_and_inconsistent_archives_are_refused() -> TestResult {
     let bytes = archive(&valid, None)?;
     open(&scratch.write("valid.rhp", &bytes)?)?;
 
+    let mut comment = bytes.clone();
+    *comment.last_mut().ok_or("no end record")? = 1;
+    refused(&comment, "archive-structure")?;
+    let mut mismatch = bytes.clone();
+    *mismatch.get_mut(4).ok_or("no local version")? ^= 1;
+    refused(&mismatch, "archive-entry")?;
+    let duplicate = format!(
+        "{MANIFEST}\n[[plugins]]\nid = 'other'\nversion = '^1'\noperations = ['other.call','other.call']\nrequired = true\nreason = 'use other'\n"
+    );
     let cases = [
+        (
+            with("plugin.toml", duplicate.into_bytes()),
+            "manifest-duplicate",
+        ),
         (with("share/../../evil", vec![]), "path-unsafe"),
         (with("share/nul.txt", vec![]), "path-unsafe"),
         (with("bin/Thing", vec![]), "path-duplicate"),
@@ -270,6 +283,10 @@ fn a_catalogue_needs_its_publishers_signature() -> TestResult {
     fs::remove_dir(&sidecar)?;
     fs::rename(&previous, &sidecar)?;
 
+    let extra = scratch.0.join("dist/spare.rhp");
+    fs::copy(&path, &extra)?;
+    assert!(publish().is_err());
+    fs::remove_file(extra)?;
     // A release shares one protocol set across all of its artifacts.
     let manifest = scratch.write("source/plugin.toml", MANIFEST.replace("[1]", "[1, 2]"))?;
     let (second, _) = build_plugin(&PluginBuild {
@@ -333,6 +350,24 @@ fn schemas_accept_only_the_subset_and_only_valid_values() -> TestResult {
     ] {
         assert!(schema.check(&wrong).is_err(), "accepted {wrong}");
     }
+    let numeric = parse(json!({"type": "object", "additionalProperties": false,
+        "properties": {
+            "rate": {"type":"number", "enum":[1,2]},
+            "count": {"type":"number", "maximum":9_007_199_254_740_992.0},
+            "zero": {"type":"number", "minimum":0}
+        }
+    }))?;
+    assert!(numeric.check(&json!({"rate":1.0, "zero":-0.0})).is_ok());
+    assert!(
+        numeric
+            .check(&json!({"count":9_007_199_254_740_993_u64}))
+            .is_err()
+    );
+    let batch = json!({"count": 1, "tags": vec!["invalid"; 1000]});
+    let Err(problems) = schema.check(&batch) else {
+        return Err("unexpectedly accepted a bad batch".into());
+    };
+    assert!(problems.join(" ").len() < 1024);
     for unsupported in [
         json!({"type": "object"}),
         json!({"type": "string"}),
@@ -367,6 +402,22 @@ fn building_and_signing_only_clean_their_own_staging() -> TestResult {
     open(&path)?.verify_signature(&key.public()?)?;
     let manifest = scratch.0.join("source/plugin.toml");
     let binary = scratch.0.join("thing");
+    for (target, folder) in [
+        (TARGET, "source/share/dist"),
+        ("x86_64-unknown-linux-gnu/extra", "bad-target"),
+    ] {
+        let out = scratch.0.join(folder);
+        assert!(
+            build_plugin(&PluginBuild {
+                manifest: &manifest,
+                binary: &binary,
+                target,
+                out: &out
+            })
+            .is_err()
+        );
+        assert!(!out.try_exists()?);
+    }
     let build = || scratch.rebuild(&manifest, &binary);
     let results = std::thread::scope(|scope| {
         let a = scope.spawn(build);

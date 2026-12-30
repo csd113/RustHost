@@ -285,18 +285,13 @@ pub fn inspect(
             ))
         });
     }
-    let as_plugin = || {
-        manage::inspect(path, &plugin_limits)
-            .map(|found| found.map(|view| Inspected::Plugin(Box::new(view))))
-    };
-    if is_folder {
-        return as_plugin();
-    }
     let mut work = watch(phase, cancel, "Checking the package");
     let package = Package::open(path, &app_limits, &plugin_limits, &mut work);
     drop(work);
     let package = match package {
-        Ok(Package::Plugin(_)) => return as_plugin(),
+        Ok(Package::Plugin(package)) => {
+            return Ok(Ok(Inspected::Plugin(Box::new(manage::inspect(&package)))));
+        }
         Ok(Package::App(package)) => Ok(package),
         Err(error) => Err(error),
     };

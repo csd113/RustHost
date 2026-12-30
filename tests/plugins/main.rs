@@ -165,6 +165,52 @@ fn an_unknown_operation_works_and_only_as_declared() -> TestResult {
     Ok(())
 }
 
+/// A package setting can have the same name as a host control. Editing it
+/// must preserve the independent limit and validate the effective combination.
+#[test]
+fn editing_a_package_setting_preserves_the_host_limit() -> TestResult {
+    let scratch = Scratch::new("")?;
+    scratch.build(&Package::new("thing", "0.1.0", &["bops"]))?;
+    scratch.write(
+        "source/schemas/settings.json",
+        r#"{
+        "type":"object", "additionalProperties":false,
+        "properties":{"limits.worker_threads":{"type":"number","enum":[2,3]}},
+        "enum":[{},{"limits.worker_threads":2}]
+    }"#,
+    )?;
+    let file = scratch.build_manifest(&scratch.path("source/plugin.toml"), &support::target())?;
+    scratch.ok(&install_all(&[&file]))?;
+    let args = [
+        "plugin",
+        "settings",
+        "thing",
+        "--set",
+        "limits.worker_threads=1",
+        "--set",
+        "settings.limits.worker_threads=2",
+    ];
+    scratch.ok(&args)?;
+    let path = "data/plugins/thing/settings.toml";
+    let saved = scratch.read(path)?;
+    let table: toml::Table = saved.parse()?;
+    let number = |section: &str, key: &str| table.get(section)?.get(key)?.as_integer();
+    assert_eq!(number("limits", "worker_threads"), Some(1));
+    assert_eq!(number("settings", "limits.worker_threads"), Some(2));
+    scratch.refused(
+        &[
+            "plugin",
+            "settings",
+            "thing",
+            "--set",
+            "settings.limits.worker_threads=3",
+        ],
+        "combination of settings",
+    )?;
+    assert_eq!(scratch.read(path)?, saved);
+    Ok(())
+}
+
 /// Detects calls between plugins that wait for a slot their own caller holds,
 /// go around a limit or an approval, a file that its owner cannot change after
 /// passing it on, and dependencies that are ignored.
@@ -183,6 +229,12 @@ fn plugins_use_each_other_within_shared_limits() -> TestResult {
     )?;
     // The order of the files does not matter.
     scratch.ok(&install_all(&[&first, &middle, &last]))?;
+
+    let incomplete = scratch.build(&Package::new("last", "0.1.1", &["bops"]))?;
+    scratch.refused(
+        &install_over(&incomplete),
+        "middle 0.1.0 needs last ^0.1 with last.copy",
+    )?;
 
     // The only job slot belongs to the caller.
     let input = format!("source={}", scratch.write("note.txt", "small text")?);
@@ -412,6 +464,20 @@ fn an_update_keeps_one_working_version() -> TestResult {
     };
     let install = |file: &str| scratch.ok(&install_over(file));
 
+    let broken = scratch.build(&Package::new("fresh", "0.1.0", &["nonsense"]))?;
+    let refused = || {
+        scratch.refused(
+            &install_over(&broken),
+            "the plugin ended before it was ready",
+        )
+    };
+    refused()?;
+    assert!(!Path::new(&scratch.path("data/plugins/fresh")).exists());
+    let note = "data/plugins/fresh/notes";
+    scratch.write(note, "only copy")?;
+    refused()?;
+    assert_eq!(scratch.read(note)?, "only copy");
+
     install(&package("0.1.0", &["bops"])?)?;
     scratch.ok(&["plugin", "settings", "thing", "--set", "greeting=good day"])?;
     scratch.write("data/plugins/thing/state/identity", "mine")?;
@@ -440,7 +506,12 @@ fn an_update_keeps_one_working_version() -> TestResult {
     scratch.write("data/plugins/thing/package/README.md", "changed")?;
     scratch.refused(&["plugin", "call", "thing.bops"], "[package-invalid]")?;
     install(&newest)?;
-    keeps("0.4.0", Some("0.2.0"))
+    keeps("0.4.0", Some("0.2.0"))?;
+
+    // Changing build metadata alone never requires downgrade consent.
+    install(&package("0.4.0+local", &["bops"])?)?;
+    install(&newest)?;
+    runs(&scratch, "0.4.0")
 }
 
 /// Detects updates that come from the wrong publisher or with the wrong
@@ -499,11 +570,15 @@ fn a_signed_catalogue_installs_and_updates() -> TestResult {
     let mut bytes = std::fs::read(&broken)?;
     let end = bytes.last_mut().ok_or("the package is empty")?;
     *end = end.wrapping_add(1);
-    std::fs::write(&broken, bytes)?;
+    std::fs::write(&broken, &bytes)?;
     scratch.refused(
         &update,
         "the download of thing does not match its catalogue",
     )?;
+    // Later catalogue checks need the original, structurally valid archive.
+    let end = bytes.last_mut().ok_or("the package is empty")?;
+    *end = end.wrapping_sub(1);
+    std::fs::write(&broken, bytes)?;
 
     // Another publisher cannot take the plugin over, signed or not.
     let foreign = scratch.build(&Package::new("thing", "0.4.0", &["bops"]))?;

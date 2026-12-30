@@ -157,7 +157,8 @@ const RECORD: &str = "data/runtime/app/deployment.toml";
 const ROLLBACK: &str = "data/runtime/app/rollback";
 const REMOVED: &str = "data/runtime/app/removed";
 /// Files of the operator in the new code: one is added, the other one edited.
-const OWN: [(&str, &str); 2] = [
+const OWN: [(&str, &str); 3] = [
+    ("public/._notes", "keep this note"),
     ("public/own.txt", "the only copy"),
     ("public/index.html", "edited"),
 ];

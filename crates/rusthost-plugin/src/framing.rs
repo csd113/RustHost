@@ -16,15 +16,25 @@ fn invalid(message: impl Into<String>) -> io::Error {
 /// # Errors
 /// Fails if the message is larger than [`MAX_FRAME_BYTES`].
 pub fn encode(message: &impl Serialize) -> io::Result<Vec<u8>> {
-    let body = serde_json::to_vec(message)?;
-    let length = u32::try_from(body.len())
-        .ok()
-        .filter(|_| body.len() <= MAX_FRAME_BYTES)
-        .ok_or_else(|| invalid("the message is larger than 1 MiB"))?;
-    let mut frame = Vec::with_capacity(body.len().saturating_add(4));
-    frame.extend(length.to_be_bytes());
-    frame.extend(body);
-    Ok(frame)
+    struct Frame(Vec<u8>);
+    impl io::Write for Frame {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.len().saturating_add(bytes.len()) > MAX_FRAME_BYTES + 4 {
+                return Err(invalid("the message is larger than 1 MiB"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut frame = Frame(vec![0; 4]);
+    serde_json::to_writer(&mut frame, message)?;
+    let (prefix, body) = frame.0.split_at_mut(4);
+    let length = u32::try_from(body.len()).map_err(io::Error::other)?;
+    prefix.copy_from_slice(&length.to_be_bytes());
+    Ok(frame.0)
 }
 
 /// Check a received length and return a buffer for the message.

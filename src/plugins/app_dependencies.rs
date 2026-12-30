@@ -85,7 +85,10 @@ impl Engine {
                 })
                 && entries.get(&need.id).is_none_or(|entry| {
                     entry.record.installed
-                        || (candidate.version >= entry.record.version
+                        || (!candidate
+                            .version
+                            .cmp_precedence(&entry.record.version)
+                            .is_lt()
                             && continues(&entry.record, candidate, &sources))
                 })
         });

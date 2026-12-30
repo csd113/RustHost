@@ -13,7 +13,7 @@ use std::{
 
 use rusthost_package::{
     Error as PackageError,
-    app::{AppFolder, AppPackage, Edits, edits},
+    app::{AppFolder, AppPackage, Edits, edits, edits_to_keep},
     container::Work,
     signature::PublisherKey,
 };
@@ -604,7 +604,7 @@ impl Host {
         planned.edited = match &before.package {
             None => vec!["The entire unpacked application folder".to_owned()],
             Some(package) => {
-                let found = edits(&self.site_root(), &package.digest)
+                let found = edits_to_keep(&self.site_root(), &package.digest)
                     .map_err(failed("The installed application could not be read"))?;
                 if found.is_unknown {
                     vec![

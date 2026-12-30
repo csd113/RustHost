@@ -95,11 +95,8 @@ impl JobFolder {
     }
 
     /// Bytes the plugin has written so far.
-    pub fn written(&self) -> u64 {
-        [OUT, WORK]
-            .iter()
-            .map(|name| folder_size(&self.path.join(name)))
-            .fold(0, u64::saturating_add)
+    pub fn written(&self) -> io::Result<u64> {
+        Ok(folder_size(&self.path.join(OUT))?.saturating_add(folder_size(&self.path.join(WORK))?))
     }
 
     /// Resolve a path that a plugin named. It must be a regular file in one of
@@ -179,20 +176,35 @@ impl JobFolder {
     }
 
     /// Take over the outputs of a call that this job made.
-    pub fn receive(&self, call: &str, outputs: Vec<Output>) -> Result<Vec<FileRef>> {
-        outputs
-            .into_iter()
-            .map(|output| {
-                let relative = format!("{WORK}/{call}-{}", output.name());
-                fs::rename(&output.path, self.path.join(&relative))
-                    .map_err(failed("An output could not be delivered"))?;
-                Ok(FileRef {
+    pub fn receive(&self, child: &Self, outputs: Vec<Output>) -> Result<Vec<FileRef>> {
+        if outputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Stage in the child job, which is discarded on failure. Publish the
+        // entire batch with one rename. Slot paths need not have unique leaves.
+        let batch = child.path.join("delivery");
+        let relative = format!("{WORK}/{}", child.id);
+        let destination = self.path.join(&relative);
+        let deliver = || -> io::Result<Vec<FileRef>> {
+            if destination.try_exists()? {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            fs::create_dir(&batch)?;
+            let mut files = Vec::with_capacity(outputs.len());
+            for (index, output) in outputs.into_iter().enumerate() {
+                let leaf = format!("{index}/{}", output.name());
+                fs::create_dir(batch.join(index.to_string()))?;
+                fs::rename(&output.path, batch.join(&leaf))?;
+                files.push(FileRef {
                     slot: output.slot,
-                    path: relative,
+                    path: format!("{relative}/{leaf}"),
                     media: output.media,
-                })
-            })
-            .collect()
+                });
+            }
+            fs::rename(batch, destination)?;
+            Ok(files)
+        };
+        deliver().map_err(failed("An output could not be delivered"))
     }
 }
 
@@ -317,15 +329,14 @@ fn make_read_only(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(READ_ONLY))
 }
 
-/// Files that vanish while counting are simply not counted.
-fn folder_size(folder: &Path) -> u64 {
+/// Only a complete measurement can establish compliance.
+fn folder_size(folder: &Path) -> io::Result<u64> {
     let mut total = 0_u64;
     let mut waiting = vec![folder.to_owned()];
     while let Some(folder) = waiting.pop() {
-        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
             if metadata.is_dir() {
                 waiting.push(entry.path());
             } else {
@@ -333,7 +344,7 @@ fn folder_size(folder: &Path) -> u64 {
             }
         }
     }
-    total
+    Ok(total)
 }
 
 #[cfg(test)]

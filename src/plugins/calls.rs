@@ -279,7 +279,7 @@ impl Engine {
     async fn nested(
         self: Arc<Self>,
         from: Arc<Plugin>,
-        parent: Option<Arc<CallContext>>,
+        parent: Option<(Arc<CallContext>, NestedGuard)>,
         call: PluginCall,
         cancel: CancellationToken,
         progress: ProgressSink,
@@ -318,7 +318,12 @@ impl Engine {
                 .iter()
                 .map(|input| (input.slot.as_str(), input.media.as_str())),
         )?;
-        let folder = parent.as_ref().and_then(|parent| parent.folder.clone());
+        if let Some((parent, _)) = &parent {
+            parent.check_child(&plugin.id, operation.kind)?;
+        }
+        let folder = parent
+            .as_ref()
+            .and_then(|(parent, _)| parent.folder.clone());
         let has_files = !operation.inputs.is_empty() || !operation.outputs.is_empty();
         if folder.is_none() && has_files {
             return Err(refuse(
@@ -331,17 +336,10 @@ impl Engine {
         let own = started.checked_add(allowed).unwrap_or(started);
         let deadline = parent
             .as_ref()
-            .map_or(own, |parent| own.min(parent.deadline));
+            .map_or(own, |(parent, _)| own.min(parent.deadline));
         remaining(&plugin, deadline, &cancel)?;
-        let sources = match (&folder, call.inputs) {
-            (Some(folder), inputs) if !inputs.is_empty() => {
-                let folder = Arc::clone(folder);
-                on_disk(move || folder.sources(&inputs)).await?
-            }
-            _ => Vec::new(),
-        };
-        let (permit, place) = if let Some(parent) = parent {
-            let guard = parent.enter_nested(&plugin.id, operation.kind)?;
+        let sources = nested_sources(folder.as_ref(), call.inputs).await?;
+        let (permit, place) = if let Some((parent, guard)) = parent {
             let waiting = self.scheduler.nested(&plugin.id, slot(operation.kind));
             let permit = wait_nested(waiting, &plugin, deadline, &cancel).await?;
             let place = Place {
@@ -616,10 +614,13 @@ async fn watch_output(context: &CallContext) -> CallError {
         sleep(MEASURE_INTERVAL).await;
         let measured = Arc::clone(folder);
         let written = spawn_blocking(move || measured.written()).await;
-        if let Ok(written) = written
-            && !context.tree.record_output(&folder.id, written)
-        {
-            return context.tree.output_exceeded();
+        match written {
+            Ok(Ok(bytes)) if context.tree.record_output(&folder.id, bytes) => {}
+            Ok(Ok(_)) => return context.tree.output_exceeded(),
+            // A plugin may still be moving files during a sample.
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(Err(error)) => return failed("Cannot measure job output")(error),
+            Err(error) => return failed("Cannot measure job output")(error),
         }
     }
 }
@@ -669,12 +670,32 @@ async fn check_answer(
     };
     let slots = operation.outputs.clone();
     let checked = Arc::clone(folder);
-    let (outputs, written) =
-        on_disk(move || Ok((checked.outputs(&files, &slots)?, checked.written()))).await?;
+    let (outputs, written) = on_disk(move || {
+        Ok((
+            checked.outputs(&files, &slots)?,
+            checked
+                .written()
+                .map_err(failed("Cannot measure job output"))?,
+        ))
+    })
+    .await?;
     if !context.tree.record_output(&folder.id, written) {
         return Err(context.tree.output_exceeded());
     }
     Ok(outputs)
+}
+
+async fn nested_sources(
+    folder: Option<&Arc<JobFolder>>,
+    inputs: Vec<FileRef>,
+) -> Result<Vec<Source>> {
+    if let Some(folder) = folder
+        && !inputs.is_empty()
+    {
+        let folder = Arc::clone(folder);
+        return on_disk(move || folder.sources(&inputs)).await;
+    }
+    Ok(Vec::new())
 }
 
 /// Move the outputs of a finished call into the folder of the calling job.
@@ -686,7 +707,7 @@ async fn deliver(
     let (Some(from), Some(to)) = (from, to) else {
         return Ok(Vec::new());
     };
-    on_disk(move || to.receive(&from.id, outputs)).await
+    on_disk(move || to.receive(&from, outputs)).await
 }
 
 fn operator_files(request: &CallRequest) -> Result<Vec<Source>> {
@@ -733,7 +754,7 @@ impl PluginHost {
 impl HostSide for PluginHost {
     fn nested(
         &self,
-        parent: Option<Arc<CallContext>>,
+        parent: Option<(Arc<CallContext>, NestedGuard)>,
         call: PluginCall,
         cancel: CancellationToken,
         progress: ProgressSink,

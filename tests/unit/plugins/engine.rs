@@ -151,14 +151,14 @@ async fn a_broken_endpoint_ends_the_process_with_a_reason() -> TestResult {
 
     use crate::plugins::{
         process::{HostSide, Outcome, ProgressSink},
-        tree::CallContext,
+        tree::{CallContext, NestedGuard},
     };
 
     struct NoHost;
     impl HostSide for NoHost {
         fn nested(
             &self,
-            _: Option<Arc<CallContext>>,
+            _: Option<(Arc<CallContext>, NestedGuard)>,
             _: rusthost_plugin::protocol::PluginCall,
             _: CancellationToken,
             _: ProgressSink,

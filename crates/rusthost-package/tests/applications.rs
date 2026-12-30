@@ -250,7 +250,16 @@ fn a_package_is_built_from_the_application_alone() -> TestResult {
     assert_eq!(fs::read(&first.path)?, fs::read(&second.path)?);
 
     let unpacked = folder.0.join("unpacked");
-    first.package.unpack(&unpacked, &mut Work::unwatched())?;
+    let mut progress = (0, 0);
+    first.package.unpack(
+        &unpacked,
+        &mut Work::new(|done, total| {
+            progress = (done, total);
+            true
+        }),
+    )?;
+    assert!(progress.0 > 0);
+    assert_eq!(progress.0, progress.1);
     let app = AppFolder::open(&unpacked, &ContainerLimits::APP)?;
     assert_eq!(app.module.as_deref(), Some(b"module".as_slice()));
     let digest = first.package.digest();
@@ -359,6 +368,7 @@ fn a_damaged_signature_is_not_shown_as_none() -> TestResult {
             .arg(&path)
             .output()?;
         let text = String::from_utf8(output.stdout)?;
+        assert_eq!(output.status.success(), name == "a.rha");
         let line = text.lines().find(|line| line.starts_with("Signature: "));
         assert!(line.is_some_and(|line| line.contains(shown)), "{text}");
         assert_eq!(open(&path)?.is_signed(), name == "b.rha");

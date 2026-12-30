@@ -44,7 +44,7 @@ impl Entry {
     /// Write the content to `output`, and require exactly what the headers
     /// announce. Damaged data is reported as [`io::ErrorKind::InvalidData`].
     pub(super) fn copy(&self, archive: &File, output: &mut dyn Write) -> io::Result<()> {
-        let mut input = self.data(archive)?;
+        let mut input = self.data(archive);
         let (copied, crc, used) = if self.deflated {
             let mut reader = CrcReader::new(DeflateDecoder::new(input));
             let copied = copy_at_most(&mut reader, self.size, output)?;
@@ -62,7 +62,7 @@ impl Entry {
 
     /// At most `max` bytes from the start, without checking them.
     pub(super) fn head(&self, archive: &File, max: u64) -> io::Result<Vec<u8>> {
-        let mut input = self.data(archive)?;
+        let mut input = self.data(archive);
         let mut head = Vec::new();
         if self.deflated {
             DeflateDecoder::new(input).take(max).read_to_end(&mut head)
@@ -73,10 +73,28 @@ impl Entry {
         Ok(head)
     }
 
-    fn data<'a>(&self, mut archive: &'a File) -> io::Result<BufReader<io::Take<&'a File>>> {
-        let start = self.end.saturating_sub(self.compressed);
-        archive.seek(SeekFrom::Start(start))?;
-        Ok(BufReader::new(archive.take(self.compressed)))
+    fn data<'a>(&self, archive: &'a File) -> BufReader<io::Take<Cursor<'a>>> {
+        let offset = self.end.saturating_sub(self.compressed);
+        BufReader::new(Cursor { archive, offset }.take(self.compressed))
+    }
+}
+
+/// Each entry keeps its own position, including across progress callbacks.
+struct Cursor<'a> {
+    archive: &'a File,
+    offset: u64,
+}
+
+impl Read for Cursor<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(self.archive, buffer, self.offset)?;
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(self.archive, buffer, self.offset)?;
+        self.offset = self
+            .offset
+            .saturating_add(u64::try_from(read).map_err(io::Error::other)?);
+        Ok(read)
     }
 }
 
@@ -109,6 +127,7 @@ fn damaged(error: io::Error) -> io::Error {
 /// Fields that the local and central headers must agree on.
 #[derive(PartialEq, Eq)]
 struct Shared {
+    needed: u16,
     flags: u16,
     method: u16,
     time: u16,
@@ -142,6 +161,7 @@ impl<'a> Bytes<'a> {
 
     fn shared(&mut self) -> io::Result<Shared> {
         Ok(Shared {
+            needed: self.u16()?,
             flags: self.u16()?,
             method: self.u16()?,
             time: self.u16()?,
@@ -180,6 +200,9 @@ pub(super) fn scan(file: &mut File, max_files: u64) -> Result<Vec<Entry>, Error>
     let disks = (end.u16()?, end.u16()?);
     let (here, count) = (end.u16()?, end.u16()?);
     let (directory_size, directory_offset) = (end.u32()?, end.u32()?);
+    if end.u16()? != 0 {
+        return Err(refuse("archive comments are not allowed"));
+    }
     if disks != (0, 0) || here != count || count == u16::MAX || directory_offset == u32::MAX {
         return Err(refuse("split and ZIP64 archives are not allowed"));
     }
@@ -233,12 +256,13 @@ fn central_entry(
     if header.u32()? != CENTRAL_SIGNATURE {
         return Err(refuse("the file list is damaged"));
     }
-    let (_made_by, _needed) = (header.u16()?, header.u16()?);
+    let _made_by = header.u16()?;
     let shared = header.shared()?;
     let name_length = usize::from(header.u16()?);
     let (extra, comment, disk) = (header.u16()?, header.u16()?, header.u16()?);
     let _internal = header.u16()?;
-    let mode = header.u32()? >> 16;
+    let attributes = header.u32()?;
+    let mode = attributes >> 16;
     let offset = header.u32()?;
     let name = String::from_utf8_lossy(directory.take(name_length)?).into_owned();
     let mut report = |message: &str| problems.push("archive-entry", name.as_str(), message);
@@ -258,7 +282,7 @@ fn central_entry(
         report("only stored and deflate entries are allowed");
     }
     let file_type = mode & UNIX_TYPE_MASK;
-    if name.ends_with('/') || !matches!(file_type, 0 | UNIX_REGULAR) {
+    if attributes & 0x10 != 0 || name.ends_with('/') || !matches!(file_type, 0 | UNIX_REGULAR) {
         report("only regular files are allowed; no folders, links or devices");
     } else if let Some(problem) = path::problem(&name) {
         problems.push("path-unsafe", name.as_str(), problem);
@@ -291,7 +315,6 @@ fn check_local(
     let header: [u8; LOCAL_BYTES] = read_at(file, offset)?;
     let mut header = Bytes(&header);
     let signature = header.u32()?;
-    let _needed = header.u16()?;
     let shared = header.shared()?;
     let (name_length, extra) = (header.u16()?, header.u16()?);
     if signature != LOCAL_SIGNATURE || shared != *central || extra != 0 {

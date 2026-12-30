@@ -15,7 +15,7 @@ use crate::{
 /// File extension of a plugin package.
 pub const EXTENSION: &str = "rhp";
 
-const ROOT_FOLDERS: [&str; 4] = ["bin", "schemas", "licenses", "share"];
+pub(crate) const ROOT_FOLDERS: [&str; 4] = ["bin", "schemas", "licenses", "share"];
 
 /// Whether `name` may be in a plugin package.
 pub(crate) fn is_known_place(name: &str) -> bool {
@@ -37,10 +37,22 @@ impl PluginPackage {
     /// # Errors
     /// Lists every problem that could be found, or returns an I/O error.
     pub fn open(path: &Path, limits: &ContainerLimits) -> Result<Self, Error> {
-        Self::check(Contents::open(path, limits)?)
+        Self::open_with_work(path, limits, &mut Work::unwatched())
     }
 
-    pub(crate) fn check(contents: Contents) -> Result<Self, Error> {
+    /// Open and verify while reporting progress and accepting cancellation.
+    ///
+    /// # Errors
+    /// Returns validation, cancellation or I/O failures.
+    pub fn open_with_work(
+        path: &Path,
+        limits: &ContainerLimits,
+        work: &mut Work<'_>,
+    ) -> Result<Self, Error> {
+        Self::check(Contents::open(path, limits)?, work)
+    }
+
+    pub(crate) fn check(contents: Contents, work: &mut Work<'_>) -> Result<Self, Error> {
         let mut problems = Problems::new();
         for name in contents.names().filter(|name| !is_known_place(name)) {
             problems.push_with_fix(
@@ -67,7 +79,8 @@ impl PluginPackage {
         };
         let schemas = read_schemas(&contents, &manifest, &mut problems)?;
         check_programs(&contents, &manifest, &mut problems)?;
-        match contents.verify(&mut Work::unwatched()) {
+        work.expect(contents.payload_size());
+        match contents.verify(work) {
             Err(Error::Invalid(found)) => problems.append(found),
             verified => verified?,
         }
@@ -149,7 +162,16 @@ impl PluginPackage {
     /// # Errors
     /// Fails on any difference from `package.sums` or any I/O error.
     pub fn unpack(&self, folder: &Path) -> Result<(), Error> {
-        self.contents.unpack(folder, &mut Work::unwatched())?;
+        self.unpack_with_work(folder, &mut Work::unwatched())
+    }
+
+    /// Extract while reporting progress and accepting cancellation.
+    ///
+    /// # Errors
+    /// The staging directory is incomplete on error and must be discarded.
+    pub fn unpack_with_work(&self, folder: &Path, work: &mut Work<'_>) -> Result<(), Error> {
+        work.expect(self.contents.payload_size());
+        self.contents.unpack(folder, work)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -171,7 +193,11 @@ fn read_schemas(
     problems: &mut Problems,
 ) -> Result<BTreeMap<String, Schema>, Error> {
     let mut schemas = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
     for (file, is_settings) in manifest.schema_files() {
+        if !seen.insert((file, is_settings)) {
+            continue;
+        }
         let bytes = match contents.read(file, MAX_MANIFEST_BYTES) {
             Ok(bytes) => bytes,
             Err(Error::Invalid(found)) => {

@@ -1,7 +1,10 @@
 //! Which file names a package may contain.
 
+use std::{fs, path::Path};
+
 use super::sums::{SIGNATURE, SUMS};
 use crate::id::is_windows_device;
+use crate::problem::{Error, Problems};
 
 const MAX_PATH_BYTES: usize = 240;
 const MAX_LEVELS: usize = 32;
@@ -49,4 +52,46 @@ fn segment_problem(segment: &str, below_public: bool) -> Option<&'static str> {
         return Some("this name is reserved by Windows");
     }
     None
+}
+
+/// Check the nearest existing directory before creating anything. A
+/// rejected destination must not leave new folders inside the source.
+pub fn prepare_output(
+    source: &Path,
+    out: &Path,
+    collected: impl Fn(&Path) -> bool,
+) -> Result<(), Error> {
+    let source = source.canonicalize()?;
+    let absolute = std::path::absolute(out)?;
+    let mut existing = absolute.as_path();
+    while !existing.try_exists()? {
+        // Do not resolve ".." through an as yet nonexistent directory.
+        if existing.file_name().is_none() {
+            return Err(std::io::Error::other("ambiguous package output folder").into());
+        }
+        existing = existing
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing output root"))?;
+    }
+    let check = |path: &Path| -> Result<(), Error> {
+        let suffix = absolute.strip_prefix(path).map_err(std::io::Error::other)?;
+        let resolved = path.canonicalize()?.join(suffix);
+        if let Ok(relative) = resolved.strip_prefix(&source)
+            && collected(relative)
+        {
+            return Err(Problems::one(
+                "build-output",
+                out.display().to_string(),
+                "is inside the package inputs; choose another folder for the package",
+            )
+            .into());
+        }
+        Ok(())
+    };
+    check(existing)?;
+    if existing != absolute {
+        fs::create_dir_all(out)?;
+        check(&absolute)?;
+    }
+    Ok(())
 }

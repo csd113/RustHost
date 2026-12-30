@@ -157,15 +157,19 @@ fn read_entry(raw: RawEntry, skipped: &mut Problems) -> Entry {
             }
         };
         let place = format!("{} {}", raw.id, release.version);
-        let usable = release
-            .artifacts
-            .iter()
-            .all(|artifact| artifact.url.starts_with("https://") && is_sha256(&artifact.sha256));
+        let mut targets = BTreeSet::new();
+        let usable = !release.artifacts.is_empty()
+            && release.artifacts.iter().all(|artifact| {
+                !artifact.target.is_empty()
+                    && targets.insert(&artifact.target)
+                    && artifact.url.starts_with("https://")
+                    && is_sha256(&artifact.sha256)
+            });
         if !usable {
             skipped.push(
                 "catalogue-entry",
                 place,
-                "every file needs an https:// address and a SHA-256",
+                "expected files with unique targets, an https:// address and a SHA-256",
             );
         } else if releases
             .iter()

@@ -108,6 +108,30 @@ enum Use {
     Settings,
 }
 
+/// Keep failed batches from generating an error per element or echoing
+/// arbitrarily long property paths into a reply.
+#[derive(Default)]
+struct Diagnostics(Vec<String>);
+
+impl Diagnostics {
+    const fn full(&self) -> bool {
+        self.0.len() >= 16
+    }
+
+    fn push(&mut self, mut message: String) {
+        if !self.full() {
+            if message.len() > 512 {
+                message.truncate(message.floor_char_boundary(512));
+                message.push('…');
+            }
+            self.0.push(message);
+            if self.full() {
+                self.0.push("Stopped after 16 errors".to_owned());
+            }
+        }
+    }
+}
+
 impl Schema {
     /// Read a schema for arguments, results or status.
     ///
@@ -151,10 +175,11 @@ impl Schema {
     /// never repeats the value itself: it could be a secret or file content.
     ///
     /// # Errors
-    /// Lists every violated rule.
+    /// Reports a bounded list of violated rules.
     pub fn check(&self, value: &Value) -> Result<(), Vec<String>> {
-        let mut errors = Vec::new();
-        self.check_at("", value, &mut errors);
+        let mut diagnostics = Diagnostics::default();
+        self.check_at("", value, &mut diagnostics);
+        let errors = diagnostics.0;
         if errors.is_empty() {
             Ok(())
         } else {
@@ -162,15 +187,15 @@ impl Schema {
         }
     }
 
-    fn check_at(&self, at: &str, value: &Value, errors: &mut Vec<String>) {
+    fn check_at(&self, at: &str, value: &Value, errors: &mut Diagnostics) {
         let place = if at.is_empty() { "the value" } else { at };
         if !self.kind.matches(value) {
             errors.push(format!("{place} must be of type {}", self.kind.label()));
             return;
         }
-        if !self.choices.is_empty() && !self.choices.contains(value) {
-            let choices: Vec<String> = self.choices.iter().map(ToString::to_string).collect();
-            errors.push(format!("{place} must be one of {}", choices.join(", ")));
+        if !self.choices.is_empty() && !self.choices.iter().any(|choice| equivalent(choice, value))
+        {
+            errors.push(format!("{place} must be one of the declared choices"));
         }
         match value {
             Value::Number(number) => {
@@ -192,6 +217,9 @@ impl Schema {
                 self.check_length(place, items.len(), "items", errors);
                 if let Some(schema) = &self.items {
                     for (index, item) in items.iter().enumerate() {
+                        if errors.full() {
+                            break;
+                        }
                         schema.check_at(&format!("{at}[{index}]"), item, errors);
                     }
                 }
@@ -201,7 +229,7 @@ impl Schema {
         }
     }
 
-    fn check_length(&self, place: &str, length: usize, unit: &str, errors: &mut Vec<String>) {
+    fn check_length(&self, place: &str, length: usize, unit: &str, errors: &mut Diagnostics) {
         let length = u64::try_from(length).unwrap_or(u64::MAX);
         if let Some(minimum) = self.min_length
             && length < minimum
@@ -215,7 +243,7 @@ impl Schema {
         }
     }
 
-    fn check_fields(&self, at: &str, fields: &Map<String, Value>, errors: &mut Vec<String>) {
+    fn check_fields(&self, at: &str, fields: &Map<String, Value>, errors: &mut Diagnostics) {
         let child = |name: &str| {
             if at.is_empty() {
                 name.to_owned()
@@ -224,11 +252,17 @@ impl Schema {
             }
         };
         for name in &self.required {
+            if errors.full() {
+                return;
+            }
             if !fields.contains_key(name) {
                 errors.push(format!("{} is required", child(name)));
             }
         }
         for (name, value) in fields {
+            if errors.full() {
+                return;
+            }
             match self.properties.get(name) {
                 Some(schema) => schema.check_at(&child(name), value, errors),
                 None => errors.push(format!("{} is not known", child(name))),
@@ -237,15 +271,44 @@ impl Schema {
     }
 }
 
-/// Exact for whole numbers; anything else is compared as floating point.
+/// JSON numbers have numeric equality even inside an object or array enum.
+fn equivalent(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => compare(a, b).is_eq(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| equivalent(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, x)| b.get(key).is_some_and(|y| equivalent(x, y)))
+        }
+        _ => left == right,
+    }
+}
+
 fn compare(left: &Number, right: &Number) -> Ordering {
-    if let (Some(left), Some(right)) = (whole(left), whole(right)) {
-        return left.cmp(&right);
+    let integers = (whole(left), whole(right));
+    if let (Some(a), Some(b)) = integers {
+        return a.cmp(&b);
     }
-    match (left.as_f64(), right.as_f64()) {
-        (Some(left), Some(right)) => left.total_cmp(&right),
-        _ => Ordering::Equal,
+    // Conversion is monotone. Only a tie beyond the exact integer range
+    // can hide a difference. Recover the exact integral float in that case.
+    let floats = (left.as_f64(), right.as_f64());
+    let order = floats.0.partial_cmp(&floats.1).unwrap_or(Ordering::Equal);
+    if order.is_eq()
+        && let Some(value) = floats.0
+        && value.abs() >= 9_007_199_254_740_992.0
+        && let (Some(integer), reverse) = match integers {
+            (Some(a), _) => (Some(a), false),
+            (_, b) => (b, true),
+        }
+        && let Ok(exact) = format!("{value:.0}").parse::<i128>()
+    {
+        let order = integer.cmp(&exact);
+        return if reverse { order.reverse() } else { order };
     }
+    order
 }
 
 fn whole(number: &Number) -> Option<i128> {
@@ -340,6 +403,15 @@ impl Reader {
         }
         if is_setting {
             schema.hints = self.hints(at, node, &schema);
+            if matches!(kind, Kind::Integer | Kind::Number)
+                && schema
+                    .default
+                    .iter()
+                    .chain(&schema.choices)
+                    .any(|value| value.is_u64() && !value.is_i64())
+            {
+                self.wrong(at, "integer settings must fit a signed 64-bit TOML integer");
+            }
         }
         if let Some(default) = &schema.default
             && let Err(errors) = schema.check(default)

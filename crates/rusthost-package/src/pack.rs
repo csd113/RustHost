@@ -123,6 +123,14 @@ pub fn build_plugin(build: &PluginBuild<'_>) -> Result<(PathBuf, String), Error>
             Problems::one("file-too-large", PLUGIN_MANIFEST, "manifest is too large").into(),
         );
     }
+    if !crate::target::supported(build.target) {
+        return Err(Problems::one(
+            "manifest-value",
+            "compatibility.target",
+            "unsupported plugin target triple",
+        )
+        .into());
+    }
     let text = manifest_for_target(&text, build.target)?;
     let manifest = PluginManifest::parse(&text)?;
     let mut files = all_files(&tree)?;
@@ -135,12 +143,18 @@ pub fn build_plugin(build: &PluginBuild<'_>) -> Result<(PathBuf, String), Error>
         "{}-{}-{}.{EXTENSION}",
         manifest.id, manifest.version, manifest.target
     );
-    fs::create_dir_all(build.out)?;
+    crate::container::path::prepare_output(source, build.out, |relative| {
+        relative.iter().next().is_some_and(|first| {
+            crate::plugin::ROOT_FOLDERS
+                .iter()
+                .any(|name| first.eq_ignore_ascii_case(name))
+        })
+    })?;
     let path = build.out.join(name);
     let staged = Stage::new(&path)?;
     write_archive(staged.file()?, files, None, &mut Work::unwatched())?;
     let contents = Contents::archive(staged.file()?, &ContainerLimits::PLUGIN)?;
-    let digest = PluginPackage::check(contents)?.digest();
+    let digest = PluginPackage::check(contents, &mut Work::unwatched())?.digest();
     staged.publish(&path)?;
     Ok((path, digest))
 }
@@ -361,7 +375,7 @@ pub fn build_catalogue(
     for entry in &mut catalogue.plugins {
         entry
             .releases
-            .sort_by(|left, right| right.version.cmp(&left.version));
+            .sort_by(|left, right| right.version.cmp_precedence(&left.version));
     }
     let mut text = serde_json::to_string_pretty(&catalogue).map_err(io::Error::other)?;
     text.push('\n');
@@ -403,7 +417,7 @@ fn add_release(
     let mut handle = tree.file(path)?;
     let before = Revision::read(&handle)?;
     let contents = Contents::archive(handle.try_clone()?, &ContainerLimits::PLUGIN)?;
-    let package = PluginPackage::check(contents)?;
+    let package = PluginPackage::check(contents, &mut Work::unwatched())?;
     package.verify_signature(key)?;
     let manifest = &package.manifest;
     handle.rewind()?;
@@ -445,6 +459,18 @@ fn add_release(
                 "catalogue-source",
                 file,
                 "differs from the package of the same version for another platform",
+            )
+            .into());
+        }
+        if release
+            .artifacts
+            .iter()
+            .any(|other| other.target == artifact.target)
+        {
+            return Err(Problems::one(
+                "catalogue-source",
+                file,
+                "duplicate build for this version and target",
             )
             .into());
         }

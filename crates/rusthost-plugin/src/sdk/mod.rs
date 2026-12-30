@@ -60,6 +60,7 @@ pub struct Plugin {
     manifest: PluginManifest,
     handlers: BTreeMap<String, Handler>,
     service: Option<(String, ServiceMain)>,
+    setup_error: Option<String>,
 }
 
 impl Plugin {
@@ -73,6 +74,7 @@ impl Plugin {
             manifest: PluginManifest::parse_source(text)?,
             handlers: BTreeMap::new(),
             service: None,
+            setup_error: None,
         })
     }
 
@@ -87,7 +89,7 @@ impl Plugin {
         A: DeserializeOwned,
         R: Serialize,
     {
-        self.handle(operation, handler)
+        self.handle(operation, OperationKind::Request, handler)
     }
 
     /// Run an operation of kind `job`.
@@ -101,18 +103,22 @@ impl Plugin {
         A: DeserializeOwned,
         R: Serialize,
     {
-        self.handle(operation, handler)
+        self.handle(operation, OperationKind::Job, handler)
     }
 
     fn handle<A, R>(
         mut self,
         operation: &str,
+        kind: OperationKind,
         handler: impl Fn(&Call, A) -> std::result::Result<R, CallError> + Send + Sync + 'static,
     ) -> Self
     where
         A: DeserializeOwned,
         R: Serialize,
     {
+        if !self.register(operation, kind) {
+            return self;
+        }
         let handler = move |call: &Call, args: Value| {
             let args = serde_json::from_value(args)
                 .map_err(|error| CallError::new(code::INVALID_ARGUMENTS, error.to_string()))?;
@@ -132,8 +138,26 @@ impl Plugin {
         operation: &str,
         main: impl FnOnce(&Service) -> std::result::Result<(), CallError> + Send + 'static,
     ) -> Self {
-        self.service = Some((operation.to_owned(), Box::new(main)));
+        if self.register(operation, OperationKind::Service) {
+            self.service = Some((operation.to_owned(), Box::new(main)));
+        }
         self
+    }
+
+    fn register(&mut self, id: &str, kind: OperationKind) -> bool {
+        if self.setup_error.is_some() {
+            return false;
+        }
+        if self.manifest.operation(id).is_none_or(|op| op.kind != kind) {
+            self.setup_error = Some(format!("{id} is not declared as a {kind:?}"));
+        } else if self.handlers.contains_key(id)
+            || (kind == OperationKind::Service && self.service.is_some())
+        {
+            self.setup_error = Some(format!(
+                "duplicate handler or service registration for {id}"
+            ));
+        }
+        self.setup_error.is_none()
     }
 
     /// Serve the host until it says stop or closes the connection.
@@ -172,15 +196,18 @@ impl Plugin {
         std::thread::spawn(move || {
             let _ = ended.send(read_messages(&reader, &handlers).map_err(Error::from));
         });
-        let grace = ends
+        let result = ends
             .recv()
-            .unwrap_or_else(|_closed| Err(io::Error::from(io::ErrorKind::BrokenPipe).into()))?;
-        session.stop(grace);
-        Ok(())
+            .unwrap_or_else(|_closed| Err(io::Error::from(io::ErrorKind::BrokenPipe).into()));
+        session.stop(result.as_ref().copied().unwrap_or(ORPHAN_GRACE));
+        result.map(|_| ())
     }
 
     /// Every operation in the manifest needs a handler, and the other way round.
     fn check_handlers(&self) -> Result<()> {
+        if let Some(error) = &self.setup_error {
+            return Err(Error::Setup(error.clone()));
+        }
         for operation in &self.manifest.operations {
             let id = operation.id.as_str();
             let handled = match operation.kind {
@@ -190,14 +217,6 @@ impl Plugin {
             if !handled {
                 return Err(Error::Setup(format!(
                     "{id} is in the manifest but has no handler"
-                )));
-            }
-        }
-        let service = self.service.as_ref().map(|(name, _)| name);
-        for id in self.handlers.keys().chain(service) {
-            if self.manifest.operation(id).is_none() {
-                return Err(Error::Setup(format!(
-                    "{id} has a handler but is not in the manifest"
                 )));
             }
         }
@@ -239,7 +258,7 @@ fn read_messages(
     let mut input = io::stdin().lock();
     while let Some(message) = framing::read(&mut input)? {
         match message {
-            HostMessage::Call(call) => start_call(session, handlers, call),
+            HostMessage::Call(call) => start_call(session, handlers, call)?,
             HostMessage::Shutdown(shutdown) => {
                 return Ok(Duration::from_millis(shutdown.timeout_ms));
             }
@@ -253,14 +272,14 @@ fn start_call(
     session: &Arc<Session>,
     handlers: &Arc<BTreeMap<String, Handler>>,
     mut request: HostCall,
-) {
+) -> io::Result<()> {
     let id = request.id;
     let operation = std::mem::take(&mut request.operation);
     let args = request.args.take();
     let (session, handlers) = (Arc::clone(session), Arc::clone(handlers));
     // Register and snapshot before the reader can apply another settings
     // message or cancellation, even if the worker thread starts later.
-    let guard = session.begin_call(id);
+    let guard = session.begin_call(id)?;
     let call = Call::new(Arc::clone(&session), request, guard.cancelled());
     std::thread::spawn(move || {
         let outcome = handlers.get(&operation).map_or_else(
@@ -281,6 +300,7 @@ fn start_call(
         }
         drop(guard);
     });
+    Ok(())
 }
 
 fn run_handler(

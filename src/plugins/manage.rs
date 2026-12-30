@@ -5,14 +5,13 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
-use rusthost_package::{Error as PackageError, Problems, id::PackageId, plugin::PluginPackage};
+use rusthost_package::{id::PackageId, plugin::PluginPackage};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     engine::{Engine, Entry},
     failure::{
-        CONFLICT, CallError, NOT_FOUND, Result, SETTINGS_INVALID, code, failed, invalid_package,
-        refuse,
+        CONFLICT, CallError, NOT_FOUND, Result, SETTINGS_INVALID, code, invalid_package, refuse,
     },
     fetch::Fetcher,
     found::Found,
@@ -303,10 +302,11 @@ impl Manager {
         let file = settings
             .edit(&plugin.package, changes, &secrets)
             .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
+        let values = settings.effective(&plugin.package, &secrets);
+        plugin.check_frames(&values)?;
         if check_only {
             return Ok(false);
         }
-        let values = settings.effective(&plugin.package, &secrets);
         self.save_values(&entry, &plugin, &file, values)
     }
 
@@ -321,9 +321,10 @@ impl Manager {
         let (entry, plugin) = self.plugin(id)?;
         let settings = self.engine.settings(&plugin)?;
         let mut secrets = self.engine.store.secrets(id)?;
-        let file = edit_secret(&plugin.package, &mut secrets, name, value)
+        let file = edit_secret(&plugin.package, &settings, &mut secrets, name, value)
             .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
         let values = settings.effective(&plugin.package, &secrets);
+        plugin.check_frames(&values)?;
         self.save_values(&entry, &plugin, &file, values)
     }
 
@@ -487,7 +488,8 @@ impl Manager {
                 let mut releases: Vec<_> = compatible(entry)
                     .filter(|(release, _)| release.version.pre.is_empty())
                     .collect();
-                releases.sort_by(|(left, _), (right, _)| right.version.cmp(&left.version));
+                releases
+                    .sort_by(|(left, _), (right, _)| right.version.cmp_precedence(&left.version));
                 let newest = releases.first();
                 available.push(AvailablePlugin {
                     id: entry.id.clone(),
@@ -636,22 +638,8 @@ impl Manager {
     }
 }
 
-/// Check a package file completely and describe it. Needs no instance.
-///
-/// # Errors
-/// Fails if the file cannot be read. A package that breaks the rules is not an
-/// error here: the inner result lists its problems.
-pub fn inspect(
-    path: &std::path::Path,
-    limits: &rusthost_package::container::ContainerLimits,
-) -> Result<Result<PackageView, Problems>> {
-    let package = match PluginPackage::open(path, limits) {
-        Ok(package) => package,
-        Err(PackageError::Invalid(problems)) => return Ok(Err(problems)),
-        Err(PackageError::Io(error)) => {
-            return Err(failed("The package could not be read")(error));
-        }
-    };
+/// Describe the already validated package without reopening its path.
+pub fn inspect(package: &PluginPackage) -> PackageView {
     let manifest = &package.manifest;
     let limits = rusthost_package::manifest::LimitKey::ALL
         .into_iter()
@@ -660,7 +648,7 @@ pub fn inspect(
             (key.name().to_owned(), serde_json::Value::from(shown))
         })
         .collect();
-    Ok(Ok(PackageView {
+    PackageView {
         id: manifest.id.clone(),
         name: manifest.name.clone(),
         version: manifest.version.clone(),
@@ -691,5 +679,5 @@ pub fn inspect(
             .collect(),
         limits: serde_json::Value::Object(limits),
         incompatible: platform::problem(&manifest.target, &manifest.protocol),
-    }))
+    }
 }

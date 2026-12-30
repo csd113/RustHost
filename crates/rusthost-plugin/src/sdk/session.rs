@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
     time::Duration,
@@ -18,18 +18,26 @@ use serde_json::Value;
 use crate::protocol::StreamAccess;
 use crate::{
     framing,
-    protocol::{CallError, Hello, HostMessage, PluginMessage, Progress, Reply, Settings, code},
+    protocol::{
+        CallError, Hello, HostMessage, PluginCall, PluginMessage, Progress, Reply, Settings, code,
+    },
 };
 
 /// What the host reports about a nested call.
 pub enum NestedEvent {
-    Progress(Progress),
+    Progress,
     Reply(Reply),
+}
+
+struct Waiting {
+    events: mpsc::SyncSender<NestedEvent>,
+    progress: Option<Progress>,
 }
 
 #[derive(Default)]
 struct Active {
     calls: HashMap<u64, Arc<AtomicBool>>,
+    last_call: Option<u64>,
     /// The service counts as one more piece of work.
     service: bool,
     stopping: bool,
@@ -45,8 +53,8 @@ pub struct Session {
     pub streams: Option<StreamAccess>,
     active: Mutex<Active>,
     changed: Condvar,
-    next_call: AtomicU64,
-    nested: Mutex<HashMap<u64, mpsc::Sender<NestedEvent>>>,
+    next_call: Mutex<u64>,
+    nested: Mutex<HashMap<u64, Waiting>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -76,7 +84,7 @@ impl Session {
             streams: hello.streams,
             active: Mutex::default(),
             changed: Condvar::new(),
-            next_call: AtomicU64::new(1),
+            next_call: Mutex::new(1),
             nested: Mutex::default(),
         }
     }
@@ -109,17 +117,22 @@ impl Session {
             HostMessage::Settings(settings) => *lock(&self.values) = Arc::new(settings),
             HostMessage::Ping(ping) => return self.send(&PluginMessage::Pong(ping)),
             HostMessage::Progress(progress) => {
-                let waiting = lock(&self.nested).get(&progress.call).cloned();
-                if let Some(waiting) = waiting {
-                    // The caller may have stopped listening.
-                    let _ = waiting.send(NestedEvent::Progress(progress));
+                let mut calls = lock(&self.nested);
+                let waiting = calls
+                    .get_mut(&progress.call)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                if waiting.progress.replace(progress).is_none() {
+                    let _ = waiting.events.try_send(NestedEvent::Progress);
                 }
+                drop(calls);
             }
             HostMessage::Reply(reply) => {
-                let waiting = lock(&self.nested).remove(&reply.call);
-                if let Some(waiting) = waiting {
-                    let _ = waiting.send(NestedEvent::Reply(reply));
-                }
+                let waiting = lock(&self.nested)
+                    .remove(&reply.call)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                // One slot is reserved for the reply. Cancellation can close
+                // the receiver before the terminal message arrives.
+                let _ = waiting.events.try_send(NestedEvent::Reply(reply));
             }
             HostMessage::Hello(_) | HostMessage::Call(_) | HostMessage::Shutdown(_) => {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -140,26 +153,63 @@ impl Session {
         self.secrets.get(name).map(String::as_str)
     }
 
-    pub fn begin_call(self: &Arc<Self>, id: u64) -> ActiveCall {
+    pub fn begin_call(self: &Arc<Self>, id: u64) -> io::Result<ActiveCall> {
         let cancelled = Arc::new(AtomicBool::new(false));
-        lock(&self.active).calls.insert(id, Arc::clone(&cancelled));
-        ActiveCall {
+        let mut active = lock(&self.active);
+        if active.stopping {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if active.last_call.is_some_and(|last| id <= last) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        active.last_call = Some(id);
+        active.calls.insert(id, Arc::clone(&cancelled));
+        drop(active);
+        Ok(ActiveCall {
             session: Arc::clone(self),
             id,
             cancelled,
+        })
+    }
+
+    /// Allocate and send under one lock so concurrent calls stay in wire order.
+    pub fn begin_nested(
+        &self,
+        mut call: PluginCall,
+    ) -> io::Result<(u64, mpsc::Receiver<NestedEvent>)> {
+        let mut next = lock(&self.next_call);
+        let id = *next;
+        *next = id.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
+        call.id = id;
+        let received = self.register_nested(id)?;
+        let result = self.send(&PluginMessage::Call(call));
+        drop(next);
+        if let Err(error) = result {
+            lock(&self.nested).remove(&id);
+            return Err(error);
         }
+        Ok((id, received))
     }
 
-    /// Register a nested call and return its number and its events.
-    pub fn begin_nested(&self) -> (u64, mpsc::Receiver<NestedEvent>) {
-        let id = self.next_call.fetch_add(1, Ordering::Relaxed);
-        let (events, received) = mpsc::channel();
-        lock(&self.nested).insert(id, events);
-        (id, received)
+    fn register_nested(&self, id: u64) -> io::Result<mpsc::Receiver<NestedEvent>> {
+        let (events, received) = mpsc::sync_channel(2);
+        let active = lock(&self.active);
+        if active.stopping {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        lock(&self.nested).insert(
+            id,
+            Waiting {
+                events,
+                progress: None,
+            },
+        );
+        drop(active);
+        Ok(received)
     }
 
-    pub fn end_nested(&self, id: u64) {
-        lock(&self.nested).remove(&id);
+    pub fn take_progress(&self, id: u64) -> Option<Progress> {
+        lock(&self.nested).get_mut(&id)?.progress.take()
     }
 
     pub fn begin_service(&self) {
@@ -188,6 +238,7 @@ impl Session {
     pub fn stop(&self, timeout: Duration) {
         let mut active = lock(&self.active);
         active.stopping = true;
+        lock(&self.nested).clear();
         for cancelled in active.calls.values() {
             cancelled.store(true, Ordering::SeqCst);
         }
@@ -217,3 +268,7 @@ impl Drop for ActiveCall {
         self.session.changed.notify_all();
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/sdk.rs"]
+mod tests;

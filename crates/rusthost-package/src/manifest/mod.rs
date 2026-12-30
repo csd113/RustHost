@@ -605,6 +605,12 @@ fn read_plugins(
         });
         if operations.is_empty() {
             fields.missing("operations", "the operation IDs it calls", problems);
+        } else if operations.iter().collect::<BTreeSet<_>>().len() != operations.len() {
+            problems.push(
+                "manifest-duplicate",
+                fields.place("operations"),
+                "an operation is listed twice",
+            );
         }
         if let Some(id) = &id {
             if Some(id) == own {

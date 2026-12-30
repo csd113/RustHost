@@ -184,12 +184,12 @@ impl Reply {
         }
     }
 
-    /// `None` if the message has neither or both of `result` and `error`.
+    /// `None` unless exactly one outcome is present and only success has outputs.
     #[must_use]
     pub fn into_outcome(self) -> Option<Result<(Value, Vec<FileRef>), CallError>> {
         match (self.result, self.error) {
             (Some(result), None) => Some(Ok((result, self.outputs))),
-            (None, Some(error)) => Some(Err(error)),
+            (None, Some(error)) if self.outputs.is_empty() => Some(Err(error)),
             _ => None,
         }
     }

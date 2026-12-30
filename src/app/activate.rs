@@ -1151,8 +1151,14 @@ impl Host {
         blocking(move || {
             let target = host.configured()?;
             let (folder, data) = (&target.folder, &target.data);
-            let file = edit_secret(folder, &mut data.secrets()?, &name, value)
-                .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
+            let file = edit_secret(
+                folder,
+                &data.settings()?,
+                &mut data.secrets()?,
+                &name,
+                value,
+            )
+            .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
             host.claim_settings(&target)?;
             data.save_settings(&file)
         })

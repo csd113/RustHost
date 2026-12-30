@@ -109,20 +109,45 @@ impl Store {
         self.folder(id).join(STATE)
     }
 
-    /// Create what every plugin folder has, without touching what exists.
-    pub fn prepare_folder(&self, id: &PackageId) -> Result<()> {
+    /// Return true only when this call created the plugin directory.
+    pub fn prepare_folder(&self, id: &PackageId) -> Result<bool> {
         let folder = self.folder(id);
-        let create = || {
+        let create = || -> io::Result<bool> {
             files::check_dir(&self.root)?;
-            files::check_dir(&folder)?;
-            files::create_dir_all(&folder)?;
+            let created = !files::check_dir(&folder)?;
+            if created {
+                files::create_dir_all(&self.root)?;
+                fs::create_dir(&folder)?;
+                #[cfg(unix)]
+                files::sync_parent(&folder)?;
+            }
             restrict_to_owner(&folder)?;
             let state = folder.join(STATE);
             files::check_dir(&state)?;
             files::create_dir_all(&state)?;
-            restrict_to_owner(&state)
+            restrict_to_owner(&state)?;
+            Ok(created)
         };
         create().map_err(failed("The plugin's folder could not be created"))
+    }
+
+    /// Never recursively remove a directory on first-install rollback. A
+    /// process may already have left data that we cannot safely discard.
+    pub fn discard_empty_install(&self, id: &PackageId) -> Result<()> {
+        self.check_record(id, None)?;
+        let folder = self.folder(id);
+        files::check_dir(&folder).map_err(failed("Cannot inspect the plugin folder"))?;
+        for path in [folder.join(STATE), folder] {
+            if let Err(error) = fs::remove_dir(path)
+                && !matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                )
+            {
+                return Err(failed("Cannot clean up the empty plugin folder")(error));
+            }
+        }
+        Ok(())
     }
 
     /// Every plugin that has a record, removed ones included.
@@ -297,9 +322,14 @@ impl Store {
     /// Whether settings, secrets or state of an earlier installation exist.
     pub fn has_kept_data(&self, id: &PackageId) -> bool {
         let folder = self.folder(id);
-        folder.join(SETTINGS).exists()
-            || folder.join(SECRETS).exists()
-            || fs::read_dir(folder.join(STATE)).is_ok_and(|mut entries| entries.next().is_some())
+        // Treat inaccessible data as present for reuse and downgrade consent.
+        let present = |name| folder.join(name).try_exists().unwrap_or(true);
+        present(SETTINGS)
+            || present(SECRETS)
+            || match fs::read_dir(folder.join(STATE)) {
+                Ok(mut entries) => entries.next().is_some(),
+                Err(error) => error.kind() != io::ErrorKind::NotFound,
+            }
     }
 
     /// Open the active package and check every file in it.
@@ -313,7 +343,8 @@ impl Store {
     pub fn swap_in(&self, id: &PackageId, staged: &Path) -> Result<()> {
         let folder = self.folder(id);
         let (package, previous) = (folder.join(PACKAGE), folder.join(PREVIOUS));
-        let replaces = package.exists();
+        let replaces =
+            files::check_dir(&package).map_err(failed("Cannot inspect the current package"))?;
         let swap = || {
             if replaces {
                 if previous.exists() {

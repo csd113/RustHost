@@ -1,10 +1,7 @@
 //! Packing an unpacked application. The result is not signed: a server never
 //! handles a private key.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use super::{AppFolder, AppPackage, EXTENSION};
 use crate::{
@@ -58,7 +55,7 @@ pub fn build_app_checked(
     let folder = AppFolder::open(source, limits)?;
     folder.check_programs()?;
     check(&folder)?;
-    prepare_output(source, out)?;
+    crate::container::path::prepare_output(source, out, |_| true)?;
     let files = folder
         .files
         .iter()
@@ -92,38 +89,4 @@ pub fn build_app_checked(
         bytes,
         package,
     })
-}
-
-/// Check the nearest existing directory before creating anything. A
-/// rejected destination must not leave new folders inside the source.
-fn prepare_output(source: &Path, out: &Path) -> Result<(), Error> {
-    let source = source.canonicalize()?;
-    let absolute = std::path::absolute(out)?;
-    let mut existing = absolute.as_path();
-    while !existing.try_exists()? {
-        // Do not resolve ".." through an as yet nonexistent directory.
-        if existing.file_name().is_none() {
-            return Err(std::io::Error::other("ambiguous package output folder").into());
-        }
-        existing = existing
-            .parent()
-            .ok_or_else(|| std::io::Error::other("missing output root"))?;
-    }
-    let check = |path: &Path| -> Result<(), Error> {
-        if path.canonicalize()?.starts_with(&source) {
-            return Err(Problems::one(
-                "build-output",
-                out.display().to_string(),
-                "is inside the application; choose another folder for the package",
-            )
-            .into());
-        }
-        Ok(())
-    };
-    check(existing)?;
-    if existing != absolute {
-        fs::create_dir_all(out)?;
-        check(out)?;
-    }
-    Ok(())
 }

@@ -15,9 +15,9 @@ use std::{
 use rusthost_package::{
     Version,
     catalogue::{Artifact, Entry as CatalogueEntry, Release},
-    container::sums::Hashing,
+    container::{Work, sums::Hashing},
     id::{OperationId, PackageId},
-    manifest::{HostCapability, PluginDependency},
+    manifest::{CallerKind, HostCapability, PluginDependency},
     plugin::{EXTENSION, PluginPackage},
     signature::PublisherKey,
     units::format_size,
@@ -296,7 +296,8 @@ pub fn newest<'a>(
             let is_wanted = version.is_none_or(|version| candidate.version == *version);
             is_wanted
                 && present.is_none_or(|present| {
-                    (version.is_some() || candidate.version > present.version)
+                    (version.is_some()
+                        || candidate.version.cmp_precedence(&present.version).is_gt())
                         && same_publisher(
                             (present.publisher.as_ref(), present.source.as_ref()),
                             candidate,
@@ -317,7 +318,7 @@ pub fn newest<'a>(
     }
     Ok(matching
         .into_iter()
-        .max_by(|left, right| left.version.cmp(&right.version)))
+        .max_by(|left, right| left.version.cmp_precedence(&right.version)))
 }
 
 /// Whether `new` may continue what `old` installed from a source.
@@ -416,6 +417,14 @@ pub async fn unless_cancelled<T>(
         biased;
         () = cancel.cancelled() => Err(cancelled()),
         outcome = download => outcome,
+    }
+}
+
+fn preparation_error(cancel: &CancellationToken, error: rusthost_package::Error) -> CallError {
+    if cancel.is_cancelled() {
+        cancelled()
+    } else {
+        invalid_package(error)
     }
 }
 
@@ -565,7 +574,7 @@ pub fn dependency_views<'a>(
                 .filter(|offer| {
                     offer.id == need.id && need.version.matches(&offer.version) && matches(offer)
                 })
-                .max_by(|left, right| left.version.cmp(&right.version));
+                .max_by(|left, right| left.version.cmp_precedence(&right.version));
             if let Some(planned) = planned
                 .iter()
                 .map(|item| &item.candidate)
@@ -617,12 +626,13 @@ impl Manager {
         phase("Checking packages".to_owned(), None);
         let trust_key = request.trust_key.clone();
         let manager = Arc::clone(self);
+        let choosing = cancel.clone();
         let Choice {
             application,
             entries,
             candidates,
             mut files,
-        } = blocking(move || manager.choose(&request)).await?;
+        } = blocking(move || manager.choose(&request, &choosing)).await?;
         let plan_id = random_name(6).map_err(failed("The installation could not be prepared"))?;
         let folder = layout::plugin_cache(&self.engine.environment.data_dir)
             .join("staging")
@@ -644,13 +654,18 @@ impl Manager {
             let folder = staging.0.join(candidate.id.as_str());
             let limits = *self.engine.store.limits();
             let grants = reviewed_calls(&candidate, &staged, &entries, &self.sources());
+            let checking = cancel.clone();
             let checked = blocking(move || {
+                let mut work = Work::new(|_, _| !checking.is_cancelled());
                 let package = match opened {
                     Some(package) => package,
-                    None => PluginPackage::open(&download, &limits).map_err(invalid_package)?,
+                    None => PluginPackage::open_with_work(&download, &limits, &mut work)
+                        .map_err(|error| preparation_error(&checking, error))?,
                 };
                 check_download(&package, &candidate)?;
-                package.unpack(&folder).map_err(invalid_package)?;
+                package
+                    .unpack_with_work(&folder, &mut work)
+                    .map_err(|error| preparation_error(&checking, error))?;
                 Ok(Staged {
                     grants,
                     candidate,
@@ -675,6 +690,7 @@ impl Manager {
         });
         let sources = self.sources().clone();
         let offers = verified_offers(&staged, &sources)?;
+        self.check_installed_providers(&staged, &entries)?;
         let dependencies = dependency_views(needs, &entries, &staged, &offers, &sources);
         let plan = Plan {
             id: plan_id,
@@ -700,8 +716,37 @@ impl Manager {
         Ok(plan)
     }
 
+    /// Required calls to providers outside the plan use their actual grants.
+    /// Replacements are checked in `affected_by`, including old callers.
+    fn check_installed_providers(
+        &self,
+        staged: &[Staged],
+        entries: &BTreeMap<PackageId, Entry>,
+    ) -> Result<()> {
+        for caller in staged {
+            for need in &caller.package.manifest.plugins {
+                if !need.required || staged.iter().any(|other| other.candidate.id == need.id) {
+                    continue;
+                }
+                let provider = entries
+                    .get(&need.id)
+                    .and_then(|entry| entry.plugin.as_ref().ok());
+                let grant = caller.grants.get(&need.id);
+                let (Some(provider), Some(grant)) = (provider, grant) else {
+                    return Err(refuse(
+                        super::failure::DEPENDENCY,
+                        format!("{} needs an approved {}", caller.candidate.id, need.id),
+                    ));
+                };
+                self.engine
+                    .check_recipient(grant, provider, CallerKind::Plugin)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Open the local files and find out what else is needed.
-    fn choose(&self, request: &PrepareRequest) -> Result<Choice> {
+    fn choose(&self, request: &PrepareRequest, cancel: &CancellationToken) -> Result<Choice> {
         let entries = self.engine.entries();
         let present = installed(&entries);
         let sources = self.sources().clone();
@@ -722,8 +767,10 @@ impl Manager {
         for wanted in &request.wanted {
             let candidate = match wanted {
                 Wanted::File(path) => {
-                    let package = PluginPackage::open(path, self.engine.store.limits())
-                        .map_err(invalid_package)?;
+                    let mut work = Work::new(|_, _| !cancel.is_cancelled());
+                    let package =
+                        PluginPackage::open_with_work(path, self.engine.store.limits(), &mut work)
+                            .map_err(|error| preparation_error(cancel, error))?;
                     let manifest = &package.manifest;
                     platform::check(manifest)?;
                     let candidate = Candidate {
@@ -865,7 +912,8 @@ impl Manager {
     /// is a separate question, and no reason to be silent about this one.
     fn newer_version(&self, record: &Record, candidate: &Candidate) -> Option<Version> {
         let is_concerned = record.installed || self.engine.store.has_kept_data(&record.id);
-        (is_concerned && candidate.version < record.version).then(|| record.version.clone())
+        (is_concerned && candidate.version.cmp_precedence(&record.version).is_lt())
+            .then(|| record.version.clone())
     }
 
     fn describe(
@@ -883,7 +931,9 @@ impl Manager {
         let change = match active {
             _ if let Some(from) = newer => Change::Downgrade { from },
             None => Change::Install,
-            Some(record) if record.version == candidate.version => Change::Reinstall,
+            Some(record) if record.version.cmp_precedence(&candidate.version).is_eq() => {
+                Change::Reinstall
+            }
             Some(record) => Change::Update {
                 from: record.version.clone(),
             },
@@ -915,9 +965,10 @@ impl Manager {
             candidate,
             &self.sources(),
         ));
+        let users = affected_by(staged, plan, entries, &self.sources())?;
         let mut affected = Vec::new();
         if let Change::Downgrade { from } = &change {
-            affected = affected_by(staged, plan, entries)?;
+            affected = users;
             warnings.extend(self.downgrade_warnings(&staged.package, from)?);
         }
         let approved = active.map_or_else(Default::default, |record| {
@@ -1161,11 +1212,11 @@ impl Manager {
             format!("Installing {id} {}", staged.candidate.version),
             None,
         );
+        let had_package = files::check_dir(&self.engine.store.package_dir(id))
+            .map_err(failed("Cannot inspect the current package"))?;
         if let Some(plugin) = active.and_then(|entry| entry.plugin.as_ref().ok()) {
             self.engine.stop(plugin).await;
         }
-        let had_package = self.engine.store.package_dir(id).exists();
-        let is_new = !had_package && old.is_none() && !self.engine.store.has_kept_data(id);
         let mut record = Record {
             id: id.clone(),
             version: staged.candidate.version.clone(),
@@ -1180,10 +1231,13 @@ impl Manager {
             monitor: active.is_some_and(|entry| entry.record.monitor),
             approved: approvals(staged, request),
         };
-        if let Err(error) = self.put_in_place(staged, old.as_ref()).await {
-            self.restore(id, old, is_new).await;
-            return Err(error);
-        }
+        let is_new = match self.put_in_place(staged, old.as_ref()).await {
+            Ok(created) => created && old.is_none(),
+            Err(error) => {
+                self.restore(id, old, false).await;
+                return Err(error);
+            }
+        };
         let started = self.try_new_version(&record, is_downgrade, phase).await;
         let plugin = match started {
             Ok(plugin) => plugin,
@@ -1238,7 +1292,7 @@ impl Manager {
     }
 
     /// Exchange the files. On failure, the old ones are in place again.
-    async fn put_in_place(&self, staged: &Staged, old: Option<&Entry>) -> Result<()> {
+    async fn put_in_place(&self, staged: &Staged, old: Option<&Entry>) -> Result<bool> {
         let (engine, id) = (Arc::clone(&self.engine), staged.candidate.id.clone());
         let old = old.map(|entry| entry.record.clone());
         let folder = staged.folder.clone();
@@ -1247,8 +1301,14 @@ impl Manager {
             if let Some(old) = &old {
                 engine.store.settle_state(old)?;
             }
-            engine.store.prepare_folder(&id)?;
-            engine.store.swap_in(&id, &folder)
+            let created = engine.store.prepare_folder(&id)?;
+            if let Err(error) = engine.store.swap_in(&id, &folder) {
+                if created && old.is_none() {
+                    engine.store.discard_empty_install(&id)?;
+                }
+                return Err(error);
+            }
+            Ok(created)
         })
         .await
     }
@@ -1265,21 +1325,22 @@ impl Manager {
             if is_downgrade {
                 engine.store.set_state_aside(&record.id)?;
             }
-            let plugin = engine.activate(&record)?;
-            if engine.store.settings(&record.id)?.is_none() {
-                let file = crate::config::package::SettingsFile::default()
-                    .render(&plugin.package)
-                    .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
-                engine.store.save_settings(&record.id, &file)?;
-            }
-            Ok(plugin)
+            engine.activate(&record)
         })
         .await?;
         phase(format!("Testing {} at startup", plugin.id), None);
         let process = self.engine.probe(&plugin).await?;
         process.stop(PROBE_STOP).await;
+        let engine = Arc::clone(&self.engine);
         blocking(move || {
             plugin.generation.check_installed()?;
+            // A failed probe must not leave generated settings behind.
+            if engine.store.settings(&plugin.id)?.is_none() {
+                let file = crate::config::package::SettingsFile::default()
+                    .render(&plugin.package)
+                    .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
+                engine.store.save_settings(&plugin.id, &file)?;
+            }
             Ok(plugin)
         })
         .await
@@ -1293,13 +1354,12 @@ impl Manager {
         }
     }
 
-    /// Use the old files again, or leave nothing of a plugin that is new.
+    /// Use the old files again or clean up a new, empty installation.
     async fn restore(self: &Arc<Self>, id: &PackageId, old: Option<Entry>, is_new: bool) {
         let (engine, id) = (Arc::clone(&self.engine), id.clone());
         let restored = blocking(move || {
             if is_new {
-                engine.store.check_record(&id, None)?;
-                engine.store.delete_data(&id)?;
+                engine.store.discard_empty_install(&id)?;
             }
             Ok(old.map(|old| engine.load(old.record)))
         })
@@ -1317,21 +1377,23 @@ impl Manager {
     }
 }
 
-/// Plugins that use one that is downgraded, as they will be after `plan`.
+/// Check required calls against the actual replacement, including callers
+/// that would remain active if a later step of the plan fails.
 ///
 /// Installed versions count even if `plan` replaces them: they stay if that fails.
 ///
 /// # Errors
-/// Fails if one of them needs something that the older version does not have.
+/// Fails if a required operation would become unavailable.
 fn affected_by(
     staged: &Staged,
     plan: &[Staged],
     entries: &BTreeMap<PackageId, Entry>,
+    sources: &Sources,
 ) -> Result<Vec<AffectedPlugin>> {
     let (id, manifest) = (&staged.candidate.id, &staged.package.manifest);
     let planned = plan
         .iter()
-        .map(|other| (true, true, &other.package.manifest));
+        .map(|other| (true, true, &other.package.manifest, &other.grants));
     let installed = entries
         .values()
         .filter(|entry| entry.record.installed)
@@ -1339,15 +1401,32 @@ fn affected_by(
             let plugin = entry.plugin.as_ref().ok()?;
             let is_planned = |other: &Staged| other.candidate.id == entry.record.id;
             let stays = !plan.iter().any(is_planned);
-            Some((stays, entry.record.enabled, &plugin.package.manifest))
+            Some((
+                stays,
+                entry.record.enabled,
+                &plugin.package.manifest,
+                &plugin.approved.calls,
+            ))
         });
     let mut affected = Vec::new();
-    for (stays, enabled, user) in planned.chain(installed) {
+    for (stays, enabled, user, grants) in planned.chain(installed) {
         let Some(need) = user.plugins.iter().find(|need| need.id == *id) else {
             continue;
         };
-        let offers = |wanted: &OperationId| manifest.operations.iter().any(|op| op.id == *wanted);
-        let fits = need.version.matches(&manifest.version) && need.operations.iter().all(offers);
+        let fits = grants.get(id).is_some_and(|grant| {
+            grant
+                .check_target(
+                    manifest,
+                    (
+                        staged.candidate.publisher.as_ref(),
+                        staged.candidate.source(),
+                    ),
+                    sources,
+                    CallerKind::Plugin,
+                    |_| true,
+                )
+                .is_ok()
+        });
         if need.required && !fits {
             return Err(refuse(
                 super::failure::DEPENDENCY,

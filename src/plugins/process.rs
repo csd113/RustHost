@@ -20,15 +20,15 @@ use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use rusthost_plugin::{
     framing,
     protocol::{
-        Cancel, FileRef, Hello, HostCall, HostMessage, Ping, PluginCall, PluginMessage, Progress,
-        Reply, Settings, Shutdown, Status,
+        Cancel, FileRef, Hello, HostCall, HostMessage, Identity, Ping, PluginCall, PluginMessage,
+        Progress, Reply, Settings, Shutdown, Status,
     },
 };
 use serde_json::Value;
 use tokio::{
     io::AsyncWriteExt as _,
     process::{ChildStdin, ChildStdout},
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -59,7 +59,7 @@ pub trait HostSide: Send + Sync {
     /// Run a call to another plugin.
     fn nested(
         &self,
-        parent: Option<Arc<CallContext>>,
+        parent: Option<(Arc<CallContext>, NestedGuard)>,
         call: PluginCall,
         cancel: CancellationToken,
         progress: ProgressSink,
@@ -100,7 +100,7 @@ pub struct Process {
     outgoing: mpsc::Sender<Vec<u8>>,
     next_id: AtomicU64,
     open: Mutex<HashMap<u64, Open>>,
-    last_pong: watch::Sender<u64>,
+    pings: Mutex<HashMap<u64, oneshot::Sender<()>>>,
     kill: CancellationToken,
     ended: CancellationToken,
     /// Why the host ended it, for the operator.
@@ -124,8 +124,11 @@ impl Process {
             log,
             host,
         } = launch;
+        let state_dir = hello.state_dir.clone();
+        let (protocols, plugin) = (hello.protocols.clone(), hello.plugin.clone());
+        let frame = greeting_frame(hello)?;
         let mut tree = ChildTree {
-            child: spawn(&executable, &hello)?,
+            child: spawn(&executable, &state_dir)?,
             signalled: false,
         };
         if let Err(error) = before_greeting() {
@@ -143,7 +146,10 @@ impl Process {
             return Err(refuse(code::INTERNAL, "the plugin has no pipes"));
         };
         tokio::spawn(async move { log.copy_from(stderr).await });
-        let greeting = timeout(START_TIMEOUT, greet(&mut stdin, &mut stdout, hello));
+        let greeting = timeout(
+            START_TIMEOUT,
+            greet(&mut stdin, &mut stdout, &frame, &protocols, &plugin),
+        );
         let accepted = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(cancelled()),
@@ -161,7 +167,7 @@ impl Process {
             outgoing,
             next_id: AtomicU64::new(1),
             open: Mutex::default(),
-            last_pong: watch::Sender::new(0),
+            pings: Mutex::default(),
             kill: CancellationToken::new(),
             ended: CancellationToken::new(),
             failure: OnceLock::new(),
@@ -172,6 +178,7 @@ impl Process {
             host,
             nested: JoinSet::new(),
             nested_cancels: HashMap::new(),
+            last_call: None,
         };
         tokio::spawn(write_messages(stdin, messages, process.ended.clone()));
         tokio::spawn(read_messages(stdout, sender));
@@ -222,6 +229,8 @@ impl Process {
         progress: ProgressSink,
         mut call: HostCall,
     ) -> Result<(u64, oneshot::Receiver<Outcome>)> {
+        // Serialize ID allocation through enqueueing, even with concurrent callers.
+        let mut open = self.open();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         call.id = id;
         let frame = framing::encode(&HostMessage::Call(call)).map_err(|_too_large| {
@@ -231,7 +240,7 @@ impl Process {
             )
         })?;
         let (reply, answer) = oneshot::channel();
-        self.open().insert(
+        open.insert(
             id,
             Open::Active(Active {
                 context,
@@ -242,8 +251,9 @@ impl Process {
         self.send_frame(frame);
         if self.ended.is_cancelled() {
             // It ended just before the call was registered.
-            self.open().remove(&id);
+            open.remove(&id);
         }
+        drop(open);
         Ok((id, answer))
     }
 
@@ -268,11 +278,14 @@ impl Process {
     /// Whether the plugin still answers.
     pub async fn ping(&self, patience: Duration) -> bool {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let mut pongs = self.last_pong.subscribe();
+        let (pong, answer) = oneshot::channel();
+        {
+            let mut pings = self.pings.lock().unwrap_or_else(PoisonError::into_inner);
+            pings.retain(|_, sender| !sender.is_closed());
+            pings.insert(id, pong);
+        }
         self.send(&HostMessage::Ping(Ping { id }));
-        timeout(patience, pongs.wait_for(|answered| *answered >= id))
-            .await
-            .is_ok_and(|answer| answer.is_ok())
+        matches!(timeout(patience, answer).await, Ok(Ok(())))
     }
 
     pub fn has_ended(&self) -> bool {
@@ -311,11 +324,20 @@ impl Process {
     }
 }
 
-fn spawn(executable: &std::path::Path, hello: &Hello) -> Result<Box<dyn ChildWrapper>> {
+pub(super) fn greeting_frame(hello: Hello) -> Result<Vec<u8>> {
+    framing::encode(&HostMessage::Hello(hello)).map_err(|_error| {
+        refuse(
+            super::failure::SETTINGS_INVALID,
+            "the combined plugin configuration exceeds the 1 MiB greeting limit",
+        )
+    })
+}
+
+fn spawn(executable: &std::path::Path, state_dir: &str) -> Result<Box<dyn ChildWrapper>> {
     let mut command = CommandWrap::with_new(executable, |command| {
         command
             .env_clear()
-            .current_dir(&hello.state_dir)
+            .current_dir(state_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -335,17 +357,21 @@ fn spawn(executable: &std::path::Path, hello: &Hello) -> Result<Box<dyn ChildWra
         .map_err(failed("The plugin's program could not be started"))
 }
 
-async fn greet(stdin: &mut ChildStdin, stdout: &mut ChildStdout, hello: Hello) -> Result<()> {
-    let (protocols, plugin) = (hello.protocols.clone(), hello.plugin.clone());
-    let sent = framing::write_async(stdin, &HostMessage::Hello(hello)).await;
-    let answer = match sent {
+async fn greet(
+    stdin: &mut ChildStdin,
+    stdout: &mut ChildStdout,
+    frame: &[u8],
+    protocols: &[u32],
+    plugin: &Identity,
+) -> Result<()> {
+    let answer = match stdin.write_all(frame).await {
         Ok(()) => framing::read_async(stdout).await,
         // It may have exited without reading.
         Err(_closed) => Ok(None),
     };
     match answer {
         Ok(Some(PluginMessage::Ready(ready)))
-            if ready.plugin == plugin && protocols.contains(&ready.protocol) =>
+            if &ready.plugin == plugin && protocols.contains(&ready.protocol) =>
         {
             Ok(())
         }
@@ -443,6 +469,7 @@ struct Connection {
     nested: JoinSet<u64>,
     /// Calls the plugin made, by its own numbers.
     nested_cancels: HashMap<u64, CancellationToken>,
+    last_call: Option<u64>,
 }
 
 impl Connection {
@@ -523,8 +550,13 @@ impl Connection {
                     .ok_or("a reply to no call")?;
                 let outcome = reply
                     .into_outcome()
-                    .ok_or("a reply with neither or both of result and error")?;
+                    .ok_or("a reply with an invalid outcome or outputs")?;
                 if let Open::Active(call) = open {
+                    if call.context.folder.is_none()
+                        && outcome.as_ref().is_ok_and(|(_, files)| !files.is_empty())
+                    {
+                        return Err("a request cannot return output files".to_owned());
+                    }
                     // The caller may have left in this moment.
                     drop(call.reply.send(outcome.map_err(|error| printable(&error))));
                     // End the children second so the caller sees the answer.
@@ -536,13 +568,14 @@ impl Connection {
                     .process
                     .open()
                     .get(&progress.call)
-                    .and_then(|open| match open {
+                    .ok_or("progress for no call")
+                    .map(|open| match open {
                         Open::Active(call) => Some(Arc::clone(&call.progress)),
                         Open::Abandoned {
                             _permit: _,
                             _nested: _,
                         } => None,
-                    });
+                    })?;
                 if let Some(sink) = sink {
                     let measured = |fraction: &f64| (0.0..=1.0).contains(fraction);
                     sink(clean(&progress.stage), progress.fraction.filter(measured));
@@ -557,7 +590,15 @@ impl Connection {
             }
             PluginMessage::Status(status) => self.host.status(status)?,
             PluginMessage::Pong(pong) => {
-                self.process.last_pong.send_replace(pong.id);
+                let waiter = self
+                    .process
+                    .pings
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&pong.id);
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(());
+                }
             }
         }
         Ok(())
@@ -565,9 +606,10 @@ impl Connection {
 
     fn start_nested(&mut self, call: PluginCall) -> Result<(), String> {
         let id = call.id;
-        if self.nested_cancels.contains_key(&id) {
-            return Err("two calls with the same number".to_owned());
+        if self.last_call.is_some_and(|last| id <= last) {
+            return Err("call numbers must increase".to_owned());
         }
+        self.last_call = Some(id);
         let parent = match call.parent {
             Some(parent) => {
                 let context = self
@@ -594,6 +636,16 @@ impl Connection {
             || self.process.kill.child_token(),
             |parent| parent.cancel.child_token(),
         );
+        let parent = match parent
+            .map(|context| context.enter_nested().map(|guard| (context, guard)))
+            .transpose()
+        {
+            Ok(parent) => parent,
+            Err(error) => {
+                self.process.reply(id, Err(error));
+                return Ok(());
+            }
+        };
         self.nested_cancels.insert(id, cancel.clone());
         let process = Arc::clone(&self.process);
         let progress: ProgressSink = Arc::new(move |stage, fraction| {

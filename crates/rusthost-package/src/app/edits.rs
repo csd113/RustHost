@@ -41,6 +41,19 @@ impl Edits {
 /// # Errors
 /// Fails if a folder or a file cannot be read.
 pub fn edits(root: &Path, digest: &str) -> io::Result<Edits> {
+    compare(root, digest, false)
+}
+
+/// Include unlisted sidecars when retiring a tree. Neither a clutter name
+/// nor a signature filename proves that the package supplied the file.
+///
+/// # Errors
+/// Fails if a folder or a file cannot be read.
+pub fn edits_to_keep(root: &Path, digest: &str) -> io::Result<Edits> {
+    compare(root, digest, true)
+}
+
+fn compare(root: &Path, digest: &str, retiring: bool) -> io::Result<Edits> {
     let sums = read_sums(root)?
         .filter(|text| sha256(text) == digest)
         .and_then(|text| Sums::parse(&text).ok());
@@ -70,7 +83,8 @@ pub fn edits(root: &Path, digest: &str) -> io::Result<Edits> {
                 .join("/");
             let listed = sums.get(&name);
             // A package may ship a file with a name that is clutter elsewhere.
-            if matches!(name.as_str(), SUMS | SIGNATURE) || (listed.is_none() && is_clutter(&name))
+            if name == SUMS
+                || (!retiring && (name == SIGNATURE || (listed.is_none() && is_clutter(&name))))
             {
                 continue;
             }

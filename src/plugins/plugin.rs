@@ -10,7 +10,7 @@ use std::{
 use futures::future::join_all;
 use rusthost_package::{
     id::PackageId,
-    manifest::{Lifecycle, LimitKey, Operation, OperationKind},
+    manifest::{HostCapability, Lifecycle, LimitKey, Operation, OperationKind},
     plugin::PluginPackage,
     signature::PublisherKey,
 };
@@ -252,6 +252,39 @@ impl Plugin {
         }
         self.current.send_replace(process);
         drop(pool);
+    }
+
+    /// Preflight both restart and live settings, which can retain larger
+    /// startup-only values until the next restart.
+    pub fn check_frames(&self, values: &Effective) -> Result<()> {
+        let mut hello = self.hello(values);
+        if self.approved.host.contains(&HostCapability::SiteIngress) {
+            // Reserve the largest escaped local socket path and the hex token.
+            hello.streams = Some(rusthost_plugin::protocol::StreamAccess {
+                address: "\u{1}".repeat(108),
+                tokens: BTreeMap::from([(
+                    HostCapability::SiteIngress.label().to_owned(),
+                    "0".repeat(64),
+                )]),
+            });
+        }
+        super::process::greeting_frame(hello)?;
+        if self.is_persistent() {
+            let pool = lock(&self.pool);
+            let start = Arc::clone(pool.service_start.as_ref().unwrap_or(&pool.values));
+            drop(pool);
+            let settings = values.service_settings(&self.package, &start);
+            rusthost_plugin::framing::encode(&rusthost_plugin::protocol::HostMessage::Settings(
+                settings,
+            ))
+            .map_err(|_error| {
+                refuse(
+                    super::failure::SETTINGS_INVALID,
+                    "the live plugin settings exceed the 1 MiB message limit",
+                )
+            })?;
+        }
+        Ok(())
     }
 
     pub fn hello(&self, values: &Effective) -> Hello {

@@ -8,21 +8,35 @@ pub const HEADER_BYTES: u64 = 4096;
 
 /// The operating system family and architecture a target names.
 fn expected(target: &str) -> Option<(&'static str, &'static str)> {
-    let architecture = match target.split('-').next()? {
+    // Accept cross-build vendors while requiring a single safe filename
+    // component. The host separately decides which exact triples can run.
+    if target.split('-').any(|part| {
+        part.is_empty()
+            || !part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    }) {
+        return None;
+    }
+    let (arch, platform) = target.split_once('-')?;
+    let architecture = match arch {
         "x86_64" => X86_64,
         "aarch64" => ARM64,
         _ => return None,
     };
-    let system = if target.ends_with("-apple-darwin") {
-        "macOS"
-    } else if target.contains("-linux-") {
-        "Linux"
-    } else if target.contains("-windows-") {
-        "Windows"
-    } else {
-        return None;
+    let (prefix, abi) = platform.rsplit_once('-')?;
+    let system = match prefix.rsplit('-').next()? {
+        "apple" if abi == "darwin" => "macOS",
+        "linux" if prefix.contains('-') => "Linux",
+        "windows" if prefix.contains('-') => "Windows",
+        _ => return None,
     };
     Some((system, architecture))
+}
+
+#[cfg(feature = "pack")]
+pub fn supported(target: &str) -> bool {
+    expected(target).is_some()
 }
 
 /// Why `header` cannot be a program for `target`, if so.

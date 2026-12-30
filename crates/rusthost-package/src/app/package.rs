@@ -38,7 +38,7 @@ impl AppPackage {
             return Err(Problems::one("archive-structure", "archive", "is a folder").into());
         }
         let contents = Contents::open(path, limits)?;
-        work.expect(contents.size());
+        work.expect(contents.payload_size());
         Self::check(contents, work)
     }
 
@@ -129,7 +129,7 @@ impl AppPackage {
     /// Fails on any difference from `package.sums` or any I/O error. The folder
     /// is then incomplete.
     pub fn unpack(&self, folder: &Path, work: &mut Work<'_>) -> Result<(), Error> {
-        work.expect(self.contents.size());
+        work.expect(self.contents.payload_size());
         self.contents.unpack(folder, work)
     }
 }

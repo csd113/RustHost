@@ -27,7 +27,7 @@ use crate::{
 };
 
 pub use build::{Built, build_app, build_app_checked};
-pub use edits::{Edits, edits};
+pub use edits::{Edits, edits, edits_to_keep};
 pub use package::{AppPackage, EXTENSION};
 
 const ROOT_FOLDERS: [&str; 5] = ["public", "handlers", "migrations", "assets", "schemas"];

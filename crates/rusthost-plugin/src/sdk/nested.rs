@@ -1,6 +1,10 @@
 //! Calls to operations of other plugins, through the host.
 
-use std::{path::Path, sync::mpsc::RecvTimeoutError, time::Duration};
+use std::{
+    path::Path,
+    sync::mpsc::RecvTimeoutError,
+    time::{Duration, Instant},
+};
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -102,40 +106,42 @@ impl<'a> NestedCall<'a> {
         let left = self.parent.map_or(Duration::MAX, Call::remaining);
         let timeout = self.timeout.unwrap_or(left).min(left);
         let args = self.args?;
-        let (id, events) = self.session.begin_nested();
+        let started = Instant::now();
         let call = PluginCall {
-            id,
+            id: 0,
             operation: self.operation,
             args,
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             parent: self.parent.map(Call::id),
             inputs: self.inputs,
         };
-        if let Err(error) = self.session.send(&PluginMessage::Call(call)) {
-            self.session.end_nested(id);
-            return Err(unavailable(error));
-        }
+        let (id, events) = self.session.begin_nested(call).map_err(unavailable)?;
         let mut on_progress = self.on_progress;
-        let mut cancelled = false;
         loop {
-            match events.recv_timeout(CANCEL_POLL) {
-                Ok(NestedEvent::Progress(progress)) => {
-                    if let Some(listener) = &mut on_progress {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            let cancelled = self
+                .parent
+                .map_or_else(|| self.session.is_stopping(), Call::is_cancelled);
+            if cancelled || remaining.is_zero() {
+                self.session
+                    .send(&PluginMessage::Cancel(Cancel { call: id }))
+                    .map_err(unavailable)?;
+                return Err(if cancelled {
+                    CallError::new(code::CANCELLED, "the work was cancelled")
+                } else {
+                    CallError::new(code::TIMED_OUT, "the nested call timed out")
+                });
+            }
+            match events.recv_timeout(CANCEL_POLL.min(remaining)) {
+                Ok(NestedEvent::Progress) => {
+                    if let Some(progress) = self.session.take_progress(id)
+                        && let Some(listener) = &mut on_progress
+                    {
                         listener(&progress);
                     }
                 }
                 Ok(NestedEvent::Reply(reply)) => return finish(reply),
-                Err(RecvTimeoutError::Timeout) => {
-                    let unwanted = self
-                        .parent
-                        .map_or_else(|| self.session.is_stopping(), Call::is_cancelled);
-                    if unwanted && !cancelled {
-                        cancelled = true;
-                        self.session
-                            .send(&PluginMessage::Cancel(Cancel { call: id }))
-                            .map_err(unavailable)?;
-                    }
-                }
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(CallError::new(code::UNAVAILABLE, "RustHost is gone"));
                 }

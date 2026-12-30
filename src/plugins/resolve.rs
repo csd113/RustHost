@@ -142,7 +142,7 @@ impl Situation<'_> {
             })
             .filter(|offer| {
                 installed.is_none_or(|present| {
-                    offer.version > present.version
+                    offer.version.cmp_precedence(&present.version).is_gt()
                         && match (&present.publisher, &offer.publisher) {
                             (Some(old), Some(new)) => {
                                 let source = present.source.as_ref();
@@ -153,7 +153,7 @@ impl Situation<'_> {
                         }
                 })
             })
-            .max_by(|left, right| left.version.cmp(&right.version))
+            .max_by(|left, right| left.version.cmp_precedence(&right.version))
     }
 }
 
