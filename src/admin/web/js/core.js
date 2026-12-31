@@ -268,7 +268,8 @@ export async function findSession() {
   session.token = storedToken();
   if (!session.token) return false;
   try {
-    await fetchOnce("/api/settings");
+    // Resume with a fresh catalogue reading just as a new sign-in would.
+    await fetchOnce("/api/settings?resume");
     return true;
   } catch (error) {
     if (error.code === "offline") throw error;

@@ -194,7 +194,7 @@ async fn route(
                 if let Some(part) = path.strip_prefix("/api/downloads/") {
                     return download(admin, part).await;
                 }
-                read(admin, path)
+                read(admin, request.uri())
             }
             path => file(path).ok_or_else(not_found),
         };
@@ -294,10 +294,13 @@ async fn download(admin: &Admin, part: &str) -> Result<Response<Body>> {
     Ok(text(StatusCode::OK, "application/octet-stream", bytes))
 }
 
-fn read(admin: &Admin, path: &str) -> Result<Response<Body>> {
-    match path {
+fn read(admin: &Admin, uri: &hyper::Uri) -> Result<Response<Body>> {
+    match uri.path() {
         "/api/status" => Ok(json_response(admin, status::status(admin))),
         "/api/settings" => {
+            if uri.query() == Some("resume") {
+                admin.watch.wake();
+            }
             let settings = status::settings(&admin.config, &admin.origins);
             Ok(json_response(admin, settings))
         }

@@ -257,7 +257,10 @@ impl Plugin {
         restart_needed
     }
 
-    pub fn begin_service(&self) -> Arc<Effective> {
+    pub async fn begin_service(&self) -> Arc<Effective> {
+        // Serialize only this snapshot with settings publication. An edit
+        // during the greeting can still use the captured restart-only values.
+        let _launch = self.launches.write().await;
         let mut pool = lock(&self.pool);
         let values = Arc::clone(&pool.values);
         pool.service_start = Some(Arc::clone(&values));
@@ -298,15 +301,10 @@ impl Plugin {
         }
         super::process::greeting_frame(hello, None)?;
         if self.is_persistent() {
-            // A supervisor can start with the current values during this
-            // edit. Without a supervisor or a launch there is no live frame.
-            let supervised = lock(&self.service).is_some();
             let pool = lock(&self.pool);
-            let Some(start) = pool
-                .service_start
-                .as_ref()
-                .or_else(|| supervised.then_some(&pool.values))
-            else {
+            // A supervisor waiting for a retry (or stopped after its last
+            // retry) has no live settings and will take a fresh snapshot.
+            let Some(start) = &pool.service_start else {
                 return Ok(());
             };
             let start = Arc::clone(start);

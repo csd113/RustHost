@@ -51,7 +51,7 @@ impl Supervisor {
             } else {
                 self.plugin.set_state(PluginState::Starting, None);
                 self.plugin.clear_status();
-                let values = self.plugin.begin_service();
+                let values = self.plugin.begin_service().await;
                 let started = self
                     .engine
                     .start_process(&self.plugin, &self.stop, &values)

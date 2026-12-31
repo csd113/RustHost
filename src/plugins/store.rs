@@ -7,7 +7,9 @@
 //! as they were.
 //!
 //! A replacement starts on a copy of the private state. The original stays
-//! in `state.before/` until the replacement has succeeded.
+//! in `state.before/` until the replacement has succeeded. A repair of the
+//! same digest keeps it in `state.repair/` until the live handoff, since the
+//! digest alone cannot distinguish a committed repair from an interruption.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -44,6 +46,7 @@ const OLDER: &str = "package.older";
 const RECORD: &str = "install.toml";
 const STATE: &str = "state";
 const STATE_BEFORE: &str = "state.before";
+const STATE_REPAIR: &str = "state.repair";
 const STATE_COPY: &str = "state.copy";
 const MAX_SUMS_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -74,6 +77,12 @@ pub struct Record {
     pub enabled: bool,
     pub monitor: bool,
     pub approved: Approvals,
+}
+
+impl Record {
+    pub(super) fn repairs(&self, previous: Option<&Self>) -> bool {
+        previous.is_some_and(|old| old.installed && self.digest == old.digest)
+    }
 }
 
 #[derive(Clone)]
@@ -445,14 +454,15 @@ impl Store {
     ///
     /// # Errors
     /// Fails if the state cannot be copied completely. Then it is unchanged.
-    pub fn set_state_aside(&self, id: &PackageId) -> Result<()> {
+    pub fn set_state_aside(&self, id: &PackageId, repair: bool) -> Result<()> {
         let folder = self.folder(id);
         let (state, copy) = (folder.join(STATE), folder.join(STATE_COPY));
+        let original = folder.join(if repair { STATE_REPAIR } else { STATE_BEFORE });
         let set_aside = || {
             remove_dir(&copy)?;
             files::copy_dir(&state, &copy)?;
             restrict_to_owner(&copy)?;
-            fs::rename(&state, folder.join(STATE_BEFORE))?;
+            fs::rename(&state, original)?;
             fs::rename(&copy, &state)
         };
         set_aside().map_err(|error| {
@@ -461,6 +471,19 @@ impl Store {
             }
             failed("The state could not be copied, so the replacement was not tried")(error)
         })
+    }
+
+    /// The repaired service passed its last check. Normal cleanup can now
+    /// retire the old state even if `RustHost` stops before finishing the swap.
+    pub(super) fn commit_repair(&self, id: &PackageId) -> Result<()> {
+        let folder = self.folder(id);
+        fs::rename(folder.join(STATE_REPAIR), folder.join(STATE_BEFORE))
+            .map_err(failed("Cannot commit the repaired plugin state"))
+    }
+
+    fn repair_pending(&self, id: &PackageId) -> Result<bool> {
+        files::check_dir(&self.folder(id).join(STATE_REPAIR))
+            .map_err(failed("Cannot check the saved plugin state"))
     }
 
     /// The replacement works and is recorded: its copy is the state now.
@@ -483,7 +506,9 @@ impl Store {
     /// End what an earlier replacement left if it could not do so itself. Otherwise
     /// its old state would later replace the one that is in use.
     pub fn settle_state(&self, record: &Record) -> Result<()> {
-        if record.installed && self.is_recorded(record, PACKAGE) {
+        if self.repair_pending(&record.id)? {
+            self.restore_state(&record.id)
+        } else if record.installed && self.is_recorded(record, PACKAGE) {
             self.drop_state_before(&record.id)
         } else if !record.installed || self.is_recorded(record, PREVIOUS) {
             self.restore_state(&record.id)
@@ -511,9 +536,14 @@ impl Store {
     /// Put back the state as it was before a replacement that did not succeed.
     pub fn restore_state(&self, id: &PackageId) -> Result<()> {
         let folder = self.folder(id);
-        let (state, before) = (folder.join(STATE), folder.join(STATE_BEFORE));
+        let state = folder.join(STATE);
+        let before = folder.join(if self.repair_pending(id)? {
+            STATE_REPAIR
+        } else {
+            STATE_BEFORE
+        });
         let restore = || {
-            if before.exists() {
+            if files::check_dir(&before)? {
                 remove_dir(&state)?;
                 fs::rename(&before, &state)?;
             }
@@ -576,6 +606,9 @@ impl Store {
             }
             // Tried again before the next change.
             if let Err(error) = self.settle_state(record) {
+                if self.repair_pending(&record.id)? {
+                    return Err(error);
+                }
                 log::warn!("Plugin {}: {}", record.id, error.message);
             }
             return Ok(false);

@@ -707,7 +707,7 @@ impl Engine {
     ) -> Result<Option<Arc<Process>>> {
         let live = enabled && self.environment.run_services && plugin.is_persistent();
         let values = if live {
-            plugin.begin_service()
+            plugin.begin_service().await
         } else {
             plugin.values()
         };
@@ -785,10 +785,14 @@ impl Engine {
         record: Record,
         plugin: &Arc<Plugin>,
         service: Option<Arc<Process>>,
+        repair: bool,
     ) -> Result<()> {
         // A service can report failure while the record's directory is
         // syncing. Serialize the live handoff with those reports too.
         let health = plugin.begin_publication(service.as_deref())?;
+        if repair {
+            self.store.commit_repair(&record.id)?;
+        }
         if let Some(process) = service {
             plugin.set_service(Some(process));
         }

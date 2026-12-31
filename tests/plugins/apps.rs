@@ -404,13 +404,14 @@ fn an_application_uses_and_can_recover_its_indirect_dependency() -> TestResult {
             wait_for_page(&mut visitor, call, "\"bops\":2")?;
         }
     }
-    check_repaired_caller(&scratch)?;
+    check_repaired_caller(&scratch, &update)?;
     wait_for_page(&mut visitor, call, "\"bops\":2")?;
     Ok(())
 }
 
-// A repair can reveal a required call without changing either record.
-fn check_repaired_caller(scratch: &Scratch) -> TestResult {
+// A failed activation still has required calls. A repair also changes
+// the live impact of a compatible update without changing either record.
+fn check_repaired_caller(scratch: &Scratch, compatible: &str) -> TestResult {
     use crate::support::Operator;
     use rusthost::management::{PrepareRequest, Request, Response, Wanted};
 
@@ -419,9 +420,14 @@ fn check_repaired_caller(scratch: &Scratch) -> TestResult {
     scratch.write(settings, "invalid = [")?;
     scratch.refused(&["plugin", "restart", "thing"], "settings.toml")?;
     let incompatible = scratch.build(&Package::new("leaf", "0.1.2", &["stall"]))?;
+    scratch.refused(&["plugin", "install", &incompatible], "leaf.bops")?;
+    scratch.refused(
+        &["plugin", "disable", "leaf"],
+        "Application probe via thing",
+    )?;
     let operator = Operator::new(scratch)?;
     let Response::Plan(plan) = operator.ask(Request::Prepare(PrepareRequest {
-        wanted: vec![Wanted::File(incompatible.into())],
+        wanted: vec![Wanted::File(compatible.into())],
         ..PrepareRequest::default()
     }))?
     else {

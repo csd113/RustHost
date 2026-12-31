@@ -73,7 +73,10 @@ impl Scope {
                 links.entry(id).or_default().push(provider);
                 links.entry(provider).or_default().push(id);
             }
-            if dependencies.is_some() {
+            // The plan supplies the new declarations for its targets. An
+            // ungranted reference dropped by a replacement is no longer an
+            // edge in the graph that the resolver has to verify.
+            if dependencies.is_some() && !targets.contains(id) {
                 for need in entry.needs().unwrap_or_default() {
                     if !entry.record.approved.calls.contains_key(&need.id) {
                         links.entry(id).or_default().push(&need.id);
@@ -235,8 +238,7 @@ impl Manager {
     ) -> BTreeMap<PackageId, Dependent> {
         let mut users = BTreeMap::<_, Vec<_>>::new();
         for entry in entries.values().filter(|entry| entry.record.installed) {
-            let Ok(plugin) = &entry.plugin else { continue };
-            for need in &plugin.package.manifest.plugins {
+            for need in entry.needs().unwrap_or_default() {
                 if let Some(grant) = entry.record.approved.calls.get(&need.id) {
                     users.entry(&need.id).or_default().push((
                         &entry.record,
@@ -403,7 +405,7 @@ impl Manager {
                 .engine
                 .store
                 .check_record(&record.id, Some(record))
-                .and_then(|()| self.engine.publish(record.clone(), &plugin, service))
+                .and_then(|()| self.engine.publish(record.clone(), &plugin, service, false))
             {
                 plugin
                     .stop_processes(std::time::Duration::from_secs(5))
@@ -510,11 +512,8 @@ impl Manager {
             .edit(&plugin.package, changes, &secrets)
             .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
         let values = settings.effective(&plugin.package, &secrets);
-        plugin.check_frames(&values)?;
-        if check_only {
-            return Ok(false);
-        }
-        self.save_values(&entry, &plugin, &file, values)
+        self.save_values(&entry, &plugin, &file, values, check_only)
+            .await
     }
 
     /// Set a secret, or clear it with `None`.
@@ -531,19 +530,28 @@ impl Manager {
         let file = edit_secret(&plugin.package, &settings, &mut secrets, name, value)
             .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
         let values = settings.effective(&plugin.package, &secrets);
-        plugin.check_frames(&values)?;
-        self.save_values(&entry, &plugin, &file, values)
+        self.save_values(&entry, &plugin, &file, values, false)
+            .await
     }
 
-    fn save_values(
+    async fn save_values(
         &self,
         entry: &Entry,
         plugin: &Arc<Plugin>,
         file: &SettingsText,
         values: Effective,
+        check_only: bool,
     ) -> Result<bool> {
+        // A service must either have a startup snapshot for check_frames
+        // or take one after both the file and in-memory values are current.
+        let guard = plugin.launches.read().await;
+        plugin.check_frames(&values)?;
+        if check_only {
+            return Ok(false);
+        }
         self.engine.store.save_settings(&plugin.id, file)?;
         let restart_needed = plugin.set_values(values);
+        drop(guard);
         if entry.record.enabled {
             // Also starts a persistent plugin that waited for a value.
             self.engine.start(plugin);
@@ -701,8 +709,7 @@ impl Manager {
                 let mut releases: Vec<_> = compatible(entry)
                     .filter(|(release, _)| release.version.pre.is_empty())
                     .collect();
-                releases
-                    .sort_by(|(left, _), (right, _)| right.version.cmp_precedence(&left.version));
+                releases.sort_by_key(|(release, _)| std::cmp::Reverse(&release.version));
                 let newest = releases.first();
                 available.push(AvailablePlugin {
                     id: entry.id.clone(),
@@ -738,6 +745,15 @@ impl Manager {
     /// Changes to either catalogue view, independent of the package folder
     /// scan. An external edit can withdraw offers without a local write.
     pub(crate) fn catalogue_state(&self) -> impl serde::Serialize + use<> {
+        // A CLI refresh can replace a cache while it is being verified.
+        // Never report that intermediate result under the old revision.
+        let (revision, usable) = loop {
+            let sources = self.sources().clone();
+            let usable = sources.usable_catalogues();
+            if sources.catalogue_revision == self.sources().catalogue_revision {
+                break (sources.catalogue_revision, usable);
+            }
+        };
         let installed: Vec<_> = self
             .engine
             .entries()
@@ -745,11 +761,7 @@ impl Manager {
             .filter(|(_, entry)| entry.record.installed)
             .map(|(id, entry)| (id, entry.record.version))
             .collect();
-        let sources = self.sources();
-        let current = sources.check_current().is_ok();
-        let revision = sources.catalogue_revision;
-        drop(sources);
-        (revision, current, installed)
+        (revision, usable, installed)
     }
 
     /// Installed plugins and packages that wait in the plugins folder.

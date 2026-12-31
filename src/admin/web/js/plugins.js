@@ -488,12 +488,11 @@ function drawAvailable() {
   byId("last-check").textContent = checks.length
     ? `Oldest catalogue check: ${date(Math.min(...checks))}.`
     : "No catalogues checked yet.";
-  draw(byId("available"), [available, problems, latest.error], () => {
+  draw(byId("available"), [available, problems], () => {
     const warnings = problems.map((source) => {
       const cached = source.checked && !source.problem ? " Showing a stale catalogue." : "";
       return notice("warning", `${source.name}: ${sentence((source.checked && source.problem) || source.refresh_error)}${cached}`);
     });
-    if (latest.error) warnings.unshift(notice("warning", `Showing stale catalogues. ${latest.error}`));
     if (!available.length) {
       return [...warnings, h("p", { class: "quiet" }, "No plugins listed. Check for updates to refresh the catalogues or install a file below.")];
     }
@@ -665,6 +664,21 @@ function addSource() {
 
 let pendingRefresh = null;
 
+function drawOffers() {
+  drawAvailable();
+  for (const row of rows.values()) {
+    if (row.view.update) row.version();
+    if (row.details) row.show(row.details);
+  }
+}
+
+function unavailable(message) {
+  Object.assign(latest, { available: [], sources: null, error: message });
+  byId("last-check").textContent = "";
+  for (const id of ["available", "sources-list"]) draw(byId(id), message, () => notice("warning", message));
+  drawOffers();
+}
+
 async function refresh() {
   const request = Promise.all([run("available"), run("sources")]);
   pendingRefresh = request;
@@ -672,28 +686,34 @@ async function refresh() {
     const [available, sources] = await request;
     // A later one knows more.
     if (pendingRefresh !== request) return;
+    // The two reads can straddle a cache change. Every download must
+    // still belong to a usable source with the same number of entries.
+    const counts = new Map(sources.sources.map((source) => [source.name, source.problem ? 0 : source.plugins]));
+    for (const offer of available) counts.set(offer.source, (counts.get(offer.source) ?? 0) - 1);
+    if ([...counts.values()].some((count) => count !== 0)) {
+      unavailable("The catalogue changed while loading. RustHost will check again.");
+      return;
+    }
     Object.assign(latest, { available, sources, error: null });
   } catch (error) {
     if (pendingRefresh !== request || error.code === "signed-out") return;
-    latest.error = error.message;
-    if (!latest.available) {
-      for (const id of ["available", "sources-list"]) draw(byId(id), error.message, () => h("p", { class: "quiet" }, error.message));
-      return;
-    }
+    // Neither half of a failed pair establishes that an old download is
+    // still available. The next status poll retries the read.
+    unavailable(error.message);
+    return;
   } finally {
     if (pendingRefresh === request) pendingRefresh = null;
   }
-  drawAvailable();
+  drawOffers();
   drawSources();
-  for (const row of rows.values()) {
-    if (row.view.update) row.version();
-    if (row.details && !row.body.hidden) row.show(row.details);
-  }
 }
 
 export function renew() {
   pendingRefresh = null;
   Object.assign(latest, { app: null, available: null, sources: null, catalogue: null, error: null });
+  byId("last-check").textContent = "";
+  for (const id of ["available", "sources-list"]) draw(byId(id), null, () => h("p", { class: "quiet" }, "Loading…"));
+  drawOffers();
   for (const row of rows.values()) row.renew();
 }
 
@@ -703,14 +723,21 @@ export function update(status) {
   // The catalogue can change even while a plugin folder scan is failing.
   // Wait for the first reading, then load once per change in any session.
   const reading = status.catalogue;
-  if (!reading?.value) {
-    if (reading?.problem && !latest.available) {
-      for (const id of ["available", "sources-list"]) draw(byId(id), reading.problem, () => h("p", { class: "quiet" }, reading.problem));
-    }
+  if (reading?.problem) {
+    pendingRefresh = null;
+    latest.catalogue = null;
+    unavailable(reading.problem);
     return;
   }
+  if (!reading?.value) return;
   const key = JSON.stringify(reading.value);
   if (latest.catalogue !== key || (!pendingRefresh && latest.error)) {
+    // Withdraw unavailable sources immediately, even if a read will be slow.
+    const [, usable] = reading.value;
+    if (latest.available?.some((offer) => !usable?.includes(offer.source))) {
+      latest.available = latest.available.filter((offer) => usable?.includes(offer.source));
+      drawOffers();
+    }
     latest.catalogue = key;
     refresh();
   }

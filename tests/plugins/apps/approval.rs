@@ -109,6 +109,14 @@ fn optional_dependencies_during_installation() -> TestResult {
     scratch.refused(&install_all(&[&right]), "may not depend on each other")?;
     scratch.write(settings, &saved)?;
     scratch.ok(&["plugin", "restart", "trace-left"])?;
+    // Neither caller granted right access. Its failure cannot block a
+    // replacement removing the old declaration altogether.
+    let provider = scratch.build(&Package::new("right", "0.1.1", &["bops"]))?;
+    scratch.ok(&install_all(&[&provider]))?;
+    scratch.write("data/plugins/right/package/README.md", "changed")?;
+    scratch.refused(&["plugin", "restart", "right"], "README.md")?;
+    let replacement = scratch.build(&Package::new("peer", "0.1.1", &["bops"]))?;
+    scratch.ok(&install_over(&replacement))?;
     Ok(())
 }
 

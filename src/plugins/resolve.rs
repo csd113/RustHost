@@ -153,7 +153,7 @@ impl Situation<'_> {
                         }
                 })
             })
-            .max_by(|left, right| left.version.cmp_precedence(&right.version))
+            .max_by_key(|item| &item.version)
     }
 }
 

@@ -322,6 +322,21 @@ impl Sources {
             .collect()
     }
 
+    /// The browser must notice withdrawn or restored cache files even
+    /// when the source records have not changed. None means the source
+    /// file itself no longer matches the trusted snapshot.
+    pub(super) fn usable_catalogues(&self) -> Option<Vec<String>> {
+        self.check_current().ok()?;
+        Some(
+            self.file
+                .checked
+                .keys()
+                .filter(|name| self.cached(name).is_ok())
+                .cloned()
+                .collect(),
+        )
+    }
+
     pub(super) fn offer(&self, name: &str) -> Result<Offer> {
         self.check_current()?;
         self.cached(name)

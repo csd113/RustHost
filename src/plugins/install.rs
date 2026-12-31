@@ -316,9 +316,9 @@ pub fn newest<'a>(
             format!("several publishers offer {id}; choose one source"),
         ));
     }
-    Ok(matching
-        .into_iter()
-        .max_by(|left, right| left.version.cmp_precedence(&right.version)))
+    // Build metadata breaks ties between offers, but never turns an
+    // equal-precedence build into an upgrade of the installed version.
+    Ok(matching.into_iter().max_by_key(|item| &item.version))
 }
 
 /// Whether `new` may continue what `old` installed from a source.
@@ -371,8 +371,8 @@ fn not_offered(
 
 /// Whether `candidate` may replace what is installed. An older version may, if
 /// the operator confirms that: see [`check_confirmation`].
-fn check_replacement(candidate: &Candidate, entry: &Entry, sources: &Sources) -> Result<()> {
-    let (id, record) = (&candidate.id, &entry.record);
+fn check_replacement(candidate: &Candidate, record: &Record, sources: &Sources) -> Result<()> {
+    let id = &candidate.id;
     if !record.installed || continues(record, candidate, sources) {
         return Ok(());
     }
@@ -602,7 +602,7 @@ pub fn dependency_views<'a>(
                 .filter(|offer| {
                     offer.id == need.id && need.version.matches(&offer.version) && matches(offer)
                 })
-                .max_by(|left, right| left.version.cmp_precedence(&right.version));
+                .max_by_key(|item| &item.version);
             if let Some(planned) = planned
                 .iter()
                 .map(|item| &item.candidate)
@@ -672,7 +672,7 @@ impl Manager {
             let opened = files.remove(&candidate.id);
             let download = staging.0.join(format!("{}.{EXTENSION}", candidate.id));
             if opened.is_none() {
-                self.check_offer(&candidate)?;
+                Self::check_offer(&candidate, &self.sources())?;
                 unless_cancelled(cancel, self.download(&candidate, &download, &phase)).await?;
             }
             phase(
@@ -828,7 +828,7 @@ impl Manager {
                 }
             };
             if let Some(entry) = entries.get(&candidate.id) {
-                check_replacement(&candidate, entry, &sources)?;
+                check_replacement(&candidate, &entry.record, &sources)?;
                 let same = files
                     .get(&candidate.id)
                     .is_some_and(|package| package.digest() == entry.record.digest);
@@ -1253,9 +1253,9 @@ impl Manager {
         Ok(results)
     }
 
-    fn check_offer(&self, candidate: &Candidate) -> Result<()> {
+    fn check_offer(candidate: &Candidate, sources: &Sources) -> Result<()> {
         if let Some(source) = candidate.source() {
-            let offer = self.sources().offer(&source.name)?;
+            let offer = sources.offer(&source.name)?;
             if !candidates(&[offer]).contains(candidate) {
                 return Err(changed_catalogue());
             }
@@ -1266,15 +1266,13 @@ impl Manager {
     /// Whether the operator's trust still covers a package that was checked when
     /// the installation was prepared.
     fn recheck(&self, candidate: &Candidate, transitions: &[PublisherChange]) -> Result<()> {
-        self.check_offer(candidate)?;
-        let sources = self.sources().clone();
-        check_changes(transitions, &sources)?;
-        if let Some(key) = &candidate.publisher {
-            sources.recheck_signer(&candidate.id, key, candidate.source())?;
-        }
-        self.engine.entry(&candidate.id).map_or(Ok(()), |entry| {
-            check_replacement(candidate, &entry, &sources)
-        })
+        let previous = self.engine.entry(&candidate.id);
+        check_trust(
+            candidate,
+            previous.as_ref().map(|entry| &entry.record),
+            transitions,
+            &self.sources(),
+        )
     }
 
     /// Returns whether the plugin is enabled, and why not if it should be.
@@ -1316,17 +1314,16 @@ impl Manager {
             self.engine.stop(plugin).await;
         }
         let mut record = staged.record(request, active);
-        let protect_state = is_downgrade
-            || old
-                .as_ref()
-                .is_some_and(|entry| entry.record.digest != record.digest);
+        // A repair runs the candidate too. The same package can still write
+        // to its private state before failing its greeting or health check.
+        let previous = old.as_ref().map(|entry| &entry.record);
         let is_new = match self.put_in_place(staged, old.as_ref()).await {
             Ok(created) => created && old.is_none(),
             Err(error) => {
                 return Err(self.restore(id, old, None, false, error, phase).await);
             }
         };
-        let started = self.try_new_version(&record, protect_state, phase).await;
+        let started = self.try_new_version(&record, previous, phase).await;
         let (plugin, service, note) = match started {
             Ok(started) => started,
             Err(error) => {
@@ -1342,7 +1339,7 @@ impl Manager {
             .save_activation(
                 &staged.candidate,
                 transitions,
-                old.as_ref().map(|entry| &entry.record),
+                previous,
                 &record,
                 &plugin,
                 service,
@@ -1372,7 +1369,7 @@ impl Manager {
             self.engine.start(&plugin);
         }
         phase(format!("Activated {id} {}", record.version), Some(1.0));
-        if protect_state || had_package {
+        if previous.is_some() || had_package {
             self.finish_swap(record, active, had_package).await;
         }
         Ok((enabled, note))
@@ -1421,7 +1418,7 @@ impl Manager {
     async fn try_new_version(
         self: &Arc<Self>,
         record: &Record,
-        protect_state: bool,
+        previous: Option<&Record>,
         phase: &Phase,
     ) -> Result<(
         Arc<Plugin>,
@@ -1436,9 +1433,11 @@ impl Manager {
             ),
             None,
         );
+        let protect_state = previous.is_some();
+        let repair = record.repairs(previous);
         let plugin = blocking(move || {
             if protect_state {
-                engine.store.set_state_aside(&saved.id)?;
+                engine.store.set_state_aside(&saved.id, repair)?;
             }
             engine.activate(saved).plugin
         })
@@ -1495,21 +1494,29 @@ impl Manager {
                     .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
                 store.save_settings(&plugin.id, &file)?;
             }
-            manager.recheck(&candidate, &transitions)?;
             store.check_record(&plugin.id, previous.as_ref())?;
             plugin.generation.check_installed()?;
+            // Keep the very same trust decisions locked through each handoff.
+            // A revocation can arrive during either sync, even without callers.
+            let trusted = || {
+                let sources = manager.sources();
+                check_trust(&candidate, previous.as_ref(), &transitions, &sources)?;
+                Ok(sources)
+            };
             let write = store.save_record_if(&record, || {
                 store.check_record(&plugin.id, previous.as_ref())?;
-                let sources = manager.sources();
-                check_changes(&transitions, &sources)?;
-                Ok((sources, plugin.begin_publication(service.as_deref())?))
+                Ok((trusted()?, plugin.begin_publication(service.as_deref())?))
             });
             let saved = write.is_ok();
             let published = write.and_then(|()| {
                 store.check_record(&plugin.id, Some(&record))?;
-                let sources = manager.sources();
-                check_changes(&transitions, &sources)?;
-                manager.engine.publish(record.clone(), &plugin, service)
+                let _sources = trusted()?;
+                manager.engine.publish(
+                    record.clone(),
+                    &plugin,
+                    service,
+                    record.repairs(previous.as_ref()),
+                )
             });
             let Err(error) = published else {
                 return Ok(Ok(()));
@@ -1560,6 +1567,11 @@ impl Manager {
             if let Some(entry) = &old
                 && entry.record.installed
             {
+                if entry.plugin.is_err() {
+                    return Ok(format!(
+                        "Restored the previous files. {id} is still unavailable"
+                    ));
+                }
                 self.resume_plugin(entry.record.clone(), phase).await?;
                 return Ok(format!("Recovered {} {}", id, entry.record.version));
             }
@@ -1624,20 +1636,56 @@ fn reviewed_changes(
             }
         }
     }
-    for item in staged {
-        for (id, grant) in &item.grants {
-            if !staged.iter().any(|item| item.candidate.id == *id)
-                && let Some(entry) = entries.get(id).filter(|entry| entry.record.installed)
-            {
+    // A caller also relies on the required chain below its installed
+    // providers. Each staged provider already has its own root in this walk.
+    let mut pending: Vec<_> = staged
+        .iter()
+        .map(|item| (item.candidate.needs.as_slice(), &item.grants, true))
+        .collect();
+    let mut visited = BTreeSet::new();
+    while let Some((needs, calls, direct)) = pending.pop() {
+        for need in needs.iter().filter(|need| direct || need.required) {
+            let id = &need.id;
+            if staged.iter().any(|item| item.candidate.id == *id) {
+                continue;
+            }
+            let Some(entry) = entries.get(id).filter(|entry| entry.record.installed) else {
+                continue;
+            };
+            if let Some(grant) = calls.get(id) {
                 remember(
                     grant,
                     entry.record.publisher.as_ref(),
                     entry.record.source.as_ref(),
                 );
             }
+            if need.required
+                && visited.insert(id)
+                && let Some(children) = entry.needs()
+            {
+                pending.push((children, &entry.record.approved.calls, false));
+            }
         }
     }
     changes.into()
+}
+
+fn check_trust(
+    candidate: &Candidate,
+    previous: Option<&Record>,
+    changes: &[PublisherChange],
+    sources: &Sources,
+) -> Result<()> {
+    Manager::check_offer(candidate, sources)?;
+    if let Some(key) = &candidate.publisher {
+        sources.recheck_signer(&candidate.id, key, candidate.source())?;
+    } else if candidate.source().is_none() {
+        sources.check_current()?;
+    }
+    if let Some(record) = previous {
+        check_replacement(candidate, record, sources)?;
+    }
+    check_changes(changes, sources)
 }
 
 fn check_changes(changes: &[PublisherChange], sources: &Sources) -> Result<()> {
@@ -1667,26 +1715,35 @@ fn affected_by(
     sources: &Sources,
 ) -> Result<Vec<AffectedPlugin>> {
     let (id, manifest) = (&staged.candidate.id, &staged.package.manifest);
-    let planned = plan
-        .iter()
-        .map(|other| (true, true, &other.package.manifest, &other.grants));
+    let planned = plan.iter().map(|other| {
+        let user = &other.package.manifest;
+        (
+            true,
+            true,
+            &user.id,
+            &user.version,
+            user.plugins.as_slice(),
+            &other.grants,
+        )
+    });
     let installed = entries
         .values()
         .filter(|entry| entry.record.installed)
         .filter_map(|entry| {
-            let plugin = entry.plugin.as_ref().ok()?;
-            let is_planned = |other: &Staged| other.candidate.id == entry.record.id;
-            let stays = !plan.iter().any(is_planned);
+            let record = &entry.record;
+            let stays = !plan.iter().any(|other| other.candidate.id == record.id);
             Some((
                 stays,
-                entry.record.enabled,
-                &plugin.package.manifest,
-                &plugin.approved.calls,
+                record.enabled,
+                &record.id,
+                &record.version,
+                entry.needs()?,
+                &record.approved.calls,
             ))
         });
     let mut affected = Vec::new();
-    for (stays, enabled, user, grants) in planned.chain(installed) {
-        let Some(need) = user.plugins.iter().find(|need| need.id == *id) else {
+    for (stays, enabled, caller, version, needs, grants) in planned.chain(installed) {
+        let Some(need) = needs.iter().find(|need| need.id == *id) else {
             continue;
         };
         let fits = grants.get(id).is_some_and(|grant| {
@@ -1709,8 +1766,8 @@ fn affected_by(
                 format!(
                     "{} {} needs {id} {} with {}, which {} does not have; remove it first, \
                      its settings and state are kept",
-                    user.id,
-                    user.version,
+                    caller,
+                    version,
                     need.version,
                     need.operations
                         .iter()
@@ -1723,7 +1780,7 @@ fn affected_by(
         }
         if stays && grants.contains_key(id) {
             affected.push(AffectedPlugin {
-                id: user.id.clone(),
+                id: caller.clone(),
                 requirement: need.version.to_string(),
                 required: need.required,
                 enabled,

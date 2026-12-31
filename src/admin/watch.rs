@@ -127,10 +127,12 @@ impl Watch {
 
     /// Somebody came: read soon what is older than its interval.
     pub fn wake(&self) {
-        // A sign-in needs a current key even after a short gap between
-        // sessions. A second tab will ignore an unchanged key.
-        lock(&self.readings).remove(&Topic::Catalogue);
+        // A sign-in or a resumed page needs a current key even after a
+        // short gap. A second tab will ignore an unchanged key.
+        let mut readings = lock(&self.readings);
+        readings.remove(&Topic::Catalogue);
         self.refresh(&[Topic::Catalogue]);
+        drop(readings);
         for bell in self.bells.values() {
             bell.notify.notify_one();
         }
@@ -180,6 +182,16 @@ impl Watch {
 
     fn keep(&self, topic: Topic, outcome: Result<Value, String>) {
         let mut readings = lock(&self.readings);
+        // A new session or catalogue change requested another sample
+        // while this one was reading the old files.
+        if topic == Topic::Catalogue
+            && self
+                .bells
+                .get(&topic)
+                .is_some_and(|bell| bell.is_late.load(Ordering::Acquire))
+        {
+            return;
+        }
         let old = readings.remove(&topic);
         let sequence = old.as_ref().map_or(0, |reading| reading.sequence);
         let reading = match outcome {

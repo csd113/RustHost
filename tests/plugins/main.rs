@@ -881,6 +881,12 @@ fn a_downgrade_keeps_one_working_version() -> TestResult {
     scratch.write("data/plugins/thing/state/identity", "damaged")?;
     test.keeps("0.1.5")?;
 
+    // A repair has the recorded digest even before it starts. An
+    // interruption between the two state renames must recover the original.
+    std::fs::rename(folder("state"), folder("state.repair"))?;
+    scratch.write("data/plugins/thing/state.copy/identity", "uncommitted")?;
+    test.keeps("0.1.5")?;
+
     scratch.ok(&test.go_back(&test.old))?;
     test.keeps("0.1.0")?;
     // Right after it worked: the copy is the state now.
@@ -1203,6 +1209,22 @@ fn a_review_cannot_outlive_its_callers_publisher_approval() -> TestResult {
         scratch
             .ok(&["plugin", "call", "caller.relay"])?
             .contains("0.1.1")
+    );
+    // Only the outer caller is staged. Its installed dependency still
+    // requires the A to B approval for leaf.
+    let outer = Package::new("outer", "0.1.0", &["relay"]).needs("caller", &["relay"]);
+    let file = scratch.build(&outer)?;
+    sign(&file, &first)?;
+    let operator = Operator::new(&scratch)?;
+    let plan = operator.prepare(&file, &first)?;
+    operator.ask(Request::RemoveSource("chain".to_owned()))?;
+    let refusal = operator
+        .commit(&plan)
+        .err()
+        .ok_or("accepted the withdrawn indirect grant")?;
+    assert!(
+        refusal.to_string().contains("no longer approved"),
+        "{refusal}"
     );
     Ok(())
 }
