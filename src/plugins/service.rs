@@ -19,7 +19,10 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 
 pub fn spawn(engine: &Arc<Engine>, plugin: &Arc<Plugin>) -> ServiceTask {
     let stop = CancellationToken::new();
-    plugin.set_state(PluginState::Starting, None);
+    let ready = plugin.current.borrow().clone();
+    if ready.is_none() {
+        plugin.set_state(PluginState::Starting, None);
+    }
     let supervisor = Supervisor {
         engine: Arc::clone(engine),
         plugin: Arc::clone(plugin),
@@ -27,7 +30,7 @@ pub fn spawn(engine: &Arc<Engine>, plugin: &Arc<Plugin>) -> ServiceTask {
     };
     ServiceTask {
         stop,
-        task: tokio::spawn(supervisor.run()),
+        task: tokio::spawn(supervisor.run(ready)),
     }
 }
 
@@ -38,17 +41,24 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    async fn run(self) {
+    async fn run(self, mut ready: Option<Arc<Process>>) {
         let mut budget = RestartBudget::default();
         loop {
-            self.plugin.set_state(PluginState::Starting, None);
-            self.plugin.clear_status();
-            let values = self.plugin.begin_service();
-            let started = self
-                .engine
-                .start_process(&self.plugin, &self.stop, &values)
-                .await;
-            self.plugin.set_service(started.as_ref().ok().cloned());
+            // A live upgrade hands us the exact process that negotiated
+            // readiness. Only later retries need a new launch.
+            let started = if let Some(process) = ready.take() {
+                Ok(process)
+            } else {
+                self.plugin.set_state(PluginState::Starting, None);
+                self.plugin.clear_status();
+                let values = self.plugin.begin_service();
+                let started = self
+                    .engine
+                    .start_process(&self.plugin, &self.stop, &values)
+                    .await;
+                self.plugin.set_service(started.as_ref().ok().cloned());
+                started
+            };
             // The second one is for the operator only: a plugin may name addresses
             // in its own words, which do not belong in the log.
             let (reason, shown) = match started {

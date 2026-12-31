@@ -84,6 +84,10 @@ pub struct AppManifest {
     pub description: Option<String>,
     pub license: Option<String>,
     pub homepage: Option<String>,
+    /// GitHub owner/repository or the HTTPS catalogue approved at install.
+    pub update_source: Option<String>,
+    /// Private handler selector for the pre-commit startup check.
+    pub readiness: Option<String>,
     /// Settings schema file inside the application.
     pub settings: Option<String>,
     /// The handler component. Without it the application is static.
@@ -114,6 +118,21 @@ impl AppManifest {
         let description = top.text("description", &mut problems);
         let license = top.text("license", &mut problems);
         let homepage = web_address(&mut top, "homepage", &mut problems);
+        let update_source = top.text("update_source", &mut problems);
+        if update_source
+            .as_deref()
+            .is_some_and(|source| !valid_source(source))
+        {
+            problems.push("manifest-value", "update_source", "expected owner/repo or an HTTPS catalogue.json URL without credentials, query or fragment");
+        }
+        let readiness = top.text("readiness", &mut problems);
+        if readiness.as_deref().is_some_and(|name| !is_name(name)) {
+            problems.push(
+                "manifest-value",
+                "readiness",
+                "expected a handler selector like check-startup",
+            );
+        }
         let settings = package_path(&mut top, "settings", "schemas/", &mut problems);
         let module = read_runtime(&mut top, &mut problems);
         let public = read_public(&mut top, &mut problems);
@@ -124,6 +143,7 @@ impl AppManifest {
         let plugins = read_plugins(&mut top, id.as_ref(), &mut problems);
         let has_runtime = top.get("runtime").is_some();
         for (key, is_used) in [
+            ("readiness", readiness.is_some()),
             ("routes", !routes.is_empty()),
             ("database", schema.is_some()),
             ("tasks", !tasks.is_empty()),
@@ -161,6 +181,8 @@ impl AppManifest {
                 description,
                 license,
                 homepage,
+                update_source,
+                readiness,
                 settings,
                 module,
                 public,
@@ -178,6 +200,37 @@ impl AppManifest {
     pub fn task(&self, name: &str) -> Option<&Task> {
         self.tasks.iter().find(|task| task.name == name)
     }
+}
+
+fn valid_source(source: &str) -> bool {
+    let name = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    };
+    if source.len() > 1024 {
+        return false;
+    }
+    let Some(url) = source.strip_prefix("https://") else {
+        return source
+            .split_once('/')
+            .is_some_and(|(owner, repo)| name(owner) && name(repo));
+    };
+    let Some((authority, path)) = url.split_once('/') else {
+        return false;
+    };
+    let host = match authority.split_once(':') {
+        None => authority,
+        Some((host, port)) if port.parse::<u16>().is_ok_and(|port| port > 0) => host,
+        Some(_) => return false,
+    };
+    host.split('.').all(name)
+        && std::path::Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        && path.split('/').all(name)
 }
 
 fn read_runtime(top: &mut Fields<'_>, problems: &mut Problems) -> Option<String> {

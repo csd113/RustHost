@@ -129,6 +129,14 @@ fn check_replacement(package: &AppPackage, kind: ChangeKind, before: &Approved) 
             ),
         ));
     }
+    if let Some(installed) = &before.package
+        && installed.update_source != manifest.update_source
+    {
+        return Err(refuse(
+            NOT_TRUSTED,
+            "the update source differs from the installed package. Use a package with the approved source",
+        ));
+    }
     let problem = match (kind, manifest.version.cmp_precedence(&before.version)) {
         (_, std::cmp::Ordering::Equal) => {
             format!("{} {} is already installed", before.id, before.version)
@@ -277,7 +285,7 @@ impl Host {
         blocking(move || {
             host.recover()?;
             let dropped = host.dropped_name(&request)?;
-            host.stage(&request, dropped, &phase, &cancel)
+            host.stage(&request, dropped, &phase, &cancel, None)
         })
         .await
     }
@@ -300,7 +308,7 @@ impl Host {
             kind: ChangeKind::Install,
             trust_key: None,
         };
-        self.stage(&request, Some(name), phase, cancel)
+        self.stage(&request, Some(name), phase, cancel, None)
     }
 
     /// Whether a new application may be installed, and which file in `site/` it
@@ -339,12 +347,13 @@ impl Host {
         }
     }
 
-    fn stage(
+    pub(super) fn stage(
         &self,
         request: &AppPackageRequest,
         dropped: Option<String>,
         phase: &Phase,
         cancel: &CancellationToken,
+        release: Option<&super::updates::Release>,
     ) -> Result<AppPlan> {
         // Only one waits at a time. Its folder is deleted here.
         drop(lock(&self.shown).take_if(|shown| shown.package.is_some()));
@@ -366,6 +375,15 @@ impl Host {
             check_replacement(&package, request.kind, before)?;
         }
         let signer = self.judge(&package, before.as_ref(), request.trust_key.as_ref())?;
+        if let Some(release) = release
+            && (release.version != package.manifest.version
+                || before.as_ref().and_then(Approved::publisher) != signer.key.as_ref())
+        {
+            return Err(refuse(
+                NOT_TRUSTED,
+                "the package version or publisher differs from the reviewed update. Use manual review for a publisher change",
+            ));
+        }
         let data = self.data(&package.manifest.id);
         // An update may add a signature, but the data has one owner until then.
         let owner = before
@@ -373,23 +391,9 @@ impl Host {
             .map_or(signer.key.as_ref(), Approved::publisher);
         let owner = self.ownership(&package.manifest.id, owner)?;
 
-        files::create_dir_all(&self.site_root())
-            .map_err(failed("The site folder could not be created"))?;
-        let staging = Arc::new(self.staging_folder()?);
-        site_folder::check_movable(&self.site_root(), staging.path())
-            .map_err(|problem| refuse(code::UNAVAILABLE, problem))?;
-        self.check_room(package.size(), "the unpacked application needs")?;
-        let staged = Staged {
-            code: staging.path().join("site"),
-            _folder: staging,
-            step: self.new_step(before.as_ref(), dropped)?,
-        };
-        let mut work = watch(phase, cancel, "Unpacking the package");
-        package
-            .unpack(&staged.code, &mut work)
-            .map_err(|error| package_error(cancel, error))?;
-        drop(work);
+        let staged = self.unpack(&package, before.as_ref(), dropped, phase, cancel)?;
         let from = FromPackage {
+            update_source: package.manifest.update_source.clone(),
             digest: package.digest(),
             publisher: signer.key.clone(),
         };
@@ -400,7 +404,8 @@ impl Host {
             drop(self.compile(&folder)?);
         }
         let manifest = &folder.manifest;
-        let static_drop = manifest.module.is_none()
+        let static_drop = manifest.update_source.is_none()
+            && manifest.module.is_none()
             && manifest.capabilities.is_empty()
             && manifest.plugins.is_empty()
             && manifest.routes.is_empty()
@@ -424,6 +429,11 @@ impl Host {
             edited: Vec::new(),
             warnings: signer.warnings,
         };
+        if let Some(source) = &manifest.update_source {
+            planned.warnings.push(format!(
+                "Update source: {source}. Only an explicit check or download contacts this source"
+            ));
+        }
         if let Some(before) = &before {
             self.compare(&mut planned, &folder, before)?;
         } else if shown.plan.keeps_data {
@@ -443,6 +453,33 @@ impl Host {
         let plan = shown.plan.clone();
         *lock(&self.shown) = Some(shown);
         Ok(plan)
+    }
+
+    fn unpack(
+        &self,
+        package: &AppPackage,
+        before: Option<&Approved>,
+        dropped: Option<String>,
+        phase: &Phase,
+        cancel: &CancellationToken,
+    ) -> Result<Staged> {
+        files::create_dir_all(&self.site_root())
+            .map_err(failed("The site folder could not be created"))?;
+        let staging = Arc::new(self.staging_folder()?);
+        site_folder::check_movable(&self.site_root(), staging.path())
+            .map_err(|problem| refuse(code::UNAVAILABLE, problem))?;
+        self.check_room(package.size(), "the unpacked application needs")?;
+        let staged = Staged {
+            code: staging.path().join("site"),
+            _folder: staging,
+            step: self.new_step(before, dropped)?,
+        };
+        let mut work = watch(phase, cancel, "Staging the application package");
+        package
+            .unpack(&staged.code, &mut work)
+            .map_err(|error| package_error(cancel, error))?;
+        drop(work);
+        Ok(staged)
     }
 
     fn package_migrations(
@@ -675,8 +712,7 @@ impl Host {
             Ok(ready) => {
                 // It cannot be approved twice.
                 drop((shown, package));
-                phase("Replacing the application".to_owned(), None);
-                self.switch(ready).await
+                self.switch(ready, Arc::clone(phase)).await
             }
             Err(error) => {
                 // Nothing was changed. After a missing setting or plugin was

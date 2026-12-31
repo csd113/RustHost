@@ -129,7 +129,7 @@ pub struct Sources {
 }
 
 /// `owner/repo` on GitHub, or the full address of a `catalogue.json`.
-fn catalogue_url(location: &str) -> Result<String> {
+pub fn catalogue_url(location: &str) -> Result<String> {
     let is_name = |part: &str| {
         !part.is_empty()
             && !part.starts_with('.')

@@ -19,7 +19,7 @@ pub mod calls;
 pub mod endpoint;
 pub mod engine;
 pub mod failure;
-mod fetch;
+pub mod fetch;
 mod found;
 mod generation;
 mod github;

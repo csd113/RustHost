@@ -1,6 +1,8 @@
 //! SQL files with which an application's author changes the application's own
 //! tables.
 
+use std::time::{Duration, Instant};
+
 use rusthost_package::app::Migration;
 
 use super::{Link, schema};
@@ -42,7 +44,29 @@ fn applied(link: &Link) -> rusqlite::Result<Vec<(u32, String)>> {
 ///
 /// # Errors
 /// Names the file that failed.
-pub fn apply(link: &Link, migrations: &[Migration]) -> Result<(), String> {
+pub fn apply(link: &mut Link, migrations: &[Migration]) -> Result<(), String> {
+    // Migrations are application code too. Bound runaway SQL even when no
+    // request cancellation token is attached to this startup connection.
+    let start = Instant::now();
+    let limit = Duration::from_mins(1);
+    link.connection
+        .progress_handler(
+            super::CHECK_INTERVAL,
+            Some(move || start.elapsed() >= limit),
+        )
+        .map_err(|error| error.to_string())?;
+    let result = transaction(link, migrations);
+    let watched = link.watched.clone();
+    link.connection
+        .progress_handler(super::CHECK_INTERVAL, Some(move || watched.is_cancelled()))
+        .map_err(|error| error.to_string())?;
+    if result.is_err() && start.elapsed() >= limit {
+        return Err("application migrations exceeded the one-minute SQL limit".to_owned());
+    }
+    result
+}
+
+fn transaction(link: &Link, migrations: &[Migration]) -> Result<(), String> {
     link.connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(|error| error.to_string())?;

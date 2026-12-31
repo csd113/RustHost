@@ -24,7 +24,7 @@ use super::{
     platform,
     plugin::{Plugin, lock},
     sources::{self, SourceView, Sources},
-    store::Approvals,
+    store::{Approvals, Record},
     tor::{self, TorView},
     views::{
         AvailablePlugin, Dependent, OperationView, Overview, PackageView, PluginDetails,
@@ -214,14 +214,62 @@ impl Manager {
         Ok(())
     }
 
-    pub async fn restart(&self, id: &PackageId) -> Result<()> {
+    pub async fn restart(&self, id: &PackageId, phase: &Phase) -> Result<()> {
         let _changes = self.changes.lock().await;
         let entry = self.checked_entry(id)?;
         if !entry.record.enabled {
             return Err(refuse(code::DISABLED, format!("{id} is disabled")));
         }
-        let entry = self.reload(entry).await?;
-        entry.plugin.map(|_| ())
+        super::backup::check_change(&self.engine.environment.data_dir, id)?;
+        phase(format!("Draining {id} {}", entry.record.version), None);
+        if let Ok(plugin) = &entry.plugin {
+            self.engine.stop(plugin).await;
+        }
+        self.resume_plugin(entry.record, phase).await
+    }
+
+    /// Restart or roll back without publishing a partly started activation.
+    pub(super) async fn resume_plugin(&self, record: Record, phase: &Phase) -> Result<()> {
+        let name = format!("{} {}", record.id, record.version);
+        phase(format!("Restarting {name}"), None);
+        let (engine, saved) = (Arc::clone(&self.engine), record.clone());
+        let ready = async {
+            let plugin = blocking(move || {
+                engine.store.check_record(&saved.id, Some(&saved))?;
+                engine.store.recover(&saved)?;
+                engine.activate(&saved)
+            })
+            .await?;
+            let service = if record.enabled {
+                self.engine.check_ready(&plugin)?;
+                phase(format!("Checking startup health of {name}"), None);
+                self.engine.probe(&plugin, true, true).await?
+            } else {
+                None
+            };
+            if let Err(error) = self.engine.store.check_record(&record.id, Some(&record)) {
+                plugin
+                    .stop_processes(std::time::Duration::from_secs(5))
+                    .await;
+                return Err(error);
+            }
+            Ok((plugin, service))
+        }
+        .await;
+        match ready {
+            Ok((plugin, service)) => {
+                self.engine.publish(record, &plugin, service);
+                phase(format!("{name} restored"), Some(1.0));
+                Ok(())
+            }
+            Err(error) => {
+                self.engine.set_entry(Entry {
+                    record,
+                    plugin: Err(error.clone()),
+                });
+                Err(error)
+            }
+        }
     }
 
     /// Remove the package. Settings, secrets and state stay.
@@ -537,7 +585,7 @@ impl Manager {
             .map(|entry| {
                 let id = &entry.record.id;
                 let update = newest(id, None, None, present.get(id), &offers, &sources);
-                let update = update.ok().flatten().map(|found| found.version.clone());
+                let update = update.ok().flatten();
                 self.view(entry, &sources, update)
             })
             .collect();
@@ -566,7 +614,7 @@ impl Manager {
         &self,
         entry: &Entry,
         sources: &Sources,
-        update: Option<rusthost_package::Version>,
+        update: Option<&super::resolve::Candidate>,
     ) -> PluginView {
         let record = &entry.record;
         let (state, problem) = self.engine.state(entry);
@@ -596,7 +644,10 @@ impl Manager {
                 .as_ref()
                 .map_or_else(|| "local file".to_owned(), |source| source.name.clone()),
             monitored: record.monitor,
-            update,
+            update: update.map(|candidate| candidate.version.clone()),
+            update_source: update
+                .and_then(|candidate| candidate.source())
+                .map(|source| source.name.clone()),
         }
     }
 
@@ -606,8 +657,7 @@ impl Manager {
         let present = installed(&entries);
         let sources = self.sources().clone();
         let offers = candidates(&sources.offers());
-        let update = newest(id, None, None, present.get(id), &offers, &sources)?
-            .map(|found| found.version.clone());
+        let update = newest(id, None, None, present.get(id), &offers, &sources)?;
         let view = self.view(&entry, &sources, update);
         let manifest = &plugin.package.manifest;
         let health = plugin.health();

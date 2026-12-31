@@ -30,6 +30,7 @@ pub mod runtime;
 pub mod sessions;
 pub mod site_folder;
 pub mod switch;
+pub mod updates;
 pub mod views;
 
 use std::{

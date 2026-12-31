@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    App, Mode, budget,
+    App, Mode,
     data::{AppData, Owner},
     install::{Prepared, Staged},
     limits::AppLimit,
@@ -130,10 +130,12 @@ pub struct Host {
     pub(super) engine: Arc<Engine>,
     pub(super) records: Records,
     pub(super) gate: Gate,
+    pub(super) offer: Mutex<Option<super::updates::Offer>>,
     pub(super) shown: Mutex<Option<Shown>>,
     pub(super) problem: Mutex<Option<String>>,
     /// Held by everything that changes the state.
     pub(super) changes: tokio::sync::Mutex<()>,
+    pub(super) drain_failed: AtomicBool,
     pub(super) is_stopping: AtomicBool,
 }
 
@@ -143,9 +145,11 @@ impl Host {
             records: Records::new(&engine.environment.data_dir),
             engine,
             gate,
+            offer: Mutex::default(),
             shown: Mutex::default(),
             problem: Mutex::default(),
             changes: tokio::sync::Mutex::default(),
+            drain_failed: AtomicBool::new(false),
             is_stopping: AtomicBool::new(false),
         }
     }
@@ -228,6 +232,7 @@ impl Host {
         };
         self.gate.send_replace(Mode::Closed);
         if !app.stop(DRAIN).await {
+            self.drain_failed.store(true, Ordering::SeqCst);
             let error = refuse(
                 code::UNAVAILABLE,
                 "Application work did not stop cleanly. Restart before backing up",
@@ -276,7 +281,10 @@ impl Host {
         // An existing deployment pins its own digest and signer. Resuming
         // those bytes needs no new trust decision or working plugin store.
         let folder = self.reviewed(&root, package)?;
-        if folder.manifest.id != app.id || folder.manifest.version != app.version {
+        if folder.manifest.id != app.id
+            || folder.manifest.version != app.version
+            || folder.manifest.update_source != package.update_source
+        {
             return Err(refuse(
                 CONFLICT,
                 "the installed package identity differs from the approval",
@@ -601,7 +609,7 @@ impl Host {
         // Whatever fails up to here leaves everything as it was.
         let ready = self.prepare(folder, approved, owner, None).await?;
         phase("Starting the application".to_owned(), None);
-        self.switch(ready).await
+        self.switch(ready, phase).await
     }
 
     pub(super) fn approval(
@@ -755,7 +763,7 @@ impl Host {
         staged: Option<Staged>,
     ) -> Result<Ready> {
         let host = Arc::clone(self);
-        let ready = blocking(move || {
+        blocking(move || {
             let mut approved = approved;
             if approved.package.is_none() {
                 approved.restrict_to(&folder.manifest)?;
@@ -784,19 +792,7 @@ impl Host {
                 staged,
             })
         })
-        .await?;
-        if let Some(program) = &ready.program {
-            program
-                .try_out(budget(&ready.values))
-                .await
-                .map_err(|failure| {
-                    refuse(
-                        code::INCOMPATIBLE,
-                        format!("the handler cannot be started: {failure}"),
-                    )
-                })?;
-        }
-        Ok(ready)
+        .await
     }
 
     /// Compile the handler and check what it imports and exports. No code of it
@@ -861,7 +857,7 @@ impl Host {
             Found::App(found) => *found,
         };
         let ready = self.prepare(folder, approved, owner, None).await?;
-        self.switch(ready).await.map(drop)
+        self.switch(ready, Arc::new(|_, _| {})).await.map(drop)
     }
 
     /// Look at the folder, the settings and the plugins again. Only changed
@@ -869,6 +865,29 @@ impl Host {
     pub async fn reload(self: &Arc<Self>) -> Result<()> {
         let _changes = self.changes.lock().await;
         self.reload_locked().await
+    }
+
+    /// A plugin change only needs to rebind dependencies. Do not pick up
+    /// unrelated edits to the site's code, public files or configuration.
+    pub(crate) async fn refresh_dependencies(self: &Arc<Self>) -> Result<()> {
+        let _changes = self.changes.lock().await;
+        let Some(app) = self.active() else {
+            return self.reload_locked().await;
+        };
+        if !app.manifest.plugins.iter().any(|need| need.required) {
+            return Ok(());
+        }
+        match self.check_approval(&app.folder, &app.approved) {
+            Ok(required) => {
+                app.set_site(app.site(), required);
+                Ok(())
+            }
+            Err(error) => {
+                self.close(DRAIN).await;
+                self.fail(&error, None);
+                Err(error)
+            }
+        }
     }
 
     async fn reload_locked(self: &Arc<Self>) -> Result<()> {
@@ -1058,6 +1077,11 @@ impl Host {
             app: deployment
                 .and_then(|deployment| deployment.app)
                 .map(|app| AppSummary {
+                    release: self.offer_for(&app).map(Box::new),
+                    update_source: app
+                        .package
+                        .as_ref()
+                        .and_then(|package| package.update_source.clone()),
                     has_handler: app.declaration.has_handler,
                     id: app.id,
                     version: app.version,

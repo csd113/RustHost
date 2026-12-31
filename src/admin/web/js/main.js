@@ -41,6 +41,9 @@ function drawStatus(status) {
   known.status = status;
   drawHealth(status, false);
   operations.update(status.operations);
+  draw(byId("update-history"), status.update_history, (history) => history.length
+    ? h("ol", { class: "items" }, history.map((entry) => h("li", {}, entry)))
+    : h("p", { class: "quiet" }, "No checks or changes since RustHost started."));
   overview.update(status);
   application.update(status);
   plugins.update(status);

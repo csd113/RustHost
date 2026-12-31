@@ -615,7 +615,12 @@ impl Session {
         let mut commit = CommitRequest {
             plan: plan.id.clone(),
             enable: !choices.no_enable,
-            without: choices.without.clone(),
+            without: choices
+                .without
+                .iter()
+                .copied()
+                .chain(plan.withheld())
+                .collect(),
             accept: choices.accept.clone(),
         };
         // None is covered by --yes: they need an answer of their own.

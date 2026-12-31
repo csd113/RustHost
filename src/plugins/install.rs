@@ -1004,6 +1004,16 @@ impl Manager {
                 .map(|operation| OperationView::new(operation, &approved))
                 .collect(),
             host: manifest.host.clone(),
+            withheld: manifest
+                .host
+                .iter()
+                .filter(|need| {
+                    !need.required
+                        && active
+                            .is_some_and(|record| !record.approved.host.contains(&need.capability))
+                })
+                .map(|need| need.capability)
+                .collect(),
             calls: calls(&staged.package).into_iter().collect(),
             notes,
             warnings,
@@ -1218,80 +1228,97 @@ impl Manager {
         let had_package = files::check_dir(&self.engine.store.package_dir(id))
             .map_err(failed("Cannot inspect the current package"))?;
         if let Some(plugin) = active.and_then(|entry| entry.plugin.as_ref().ok()) {
+            phase(
+                format!(
+                    "Draining {id} before replacement. Dependent capabilities are temporarily unavailable"
+                ),
+                None,
+            );
             self.engine.stop(plugin).await;
         }
-        let mut record = Record {
-            id: id.clone(),
-            version: staged.candidate.version.clone(),
-            digest: staged.package.digest(),
-            publisher: staged.candidate.publisher.clone(),
-            source: match &staged.candidate.origin {
-                Origin::Catalogue(listing) => Some(listing.source.clone()),
-                Origin::File => None,
-            },
-            installed: true,
-            enabled: active.map_or(request.enable, |entry| entry.record.enabled),
-            monitor: active.is_some_and(|entry| entry.record.monitor),
-            approved: approvals(staged, request),
-        };
+        let mut record = staged.record(request, active);
+        let protect_state = is_downgrade
+            || old
+                .as_ref()
+                .is_some_and(|entry| entry.record.digest != record.digest);
         let is_new = match self.put_in_place(staged, old.as_ref()).await {
             Ok(created) => created && old.is_none(),
             Err(error) => {
-                self.restore(id, old, false).await;
-                return Err(error);
+                return Err(self.restore(id, old, None, false, error, phase).await);
             }
         };
-        let started = self.try_new_version(&record, is_downgrade, phase).await;
-        let plugin = match started {
-            Ok(plugin) => plugin,
+        let started = self.try_new_version(&record, protect_state, phase).await;
+        let (plugin, service, note) = match started {
+            Ok(started) => started,
             Err(error) => {
-                self.undo(id, had_package).await;
-                self.restore(id, old, is_new).await;
-                return Err(error);
+                return Err(self
+                    .restore(id, old, Some(had_package), is_new, error, phase)
+                    .await);
             }
         };
-        let blocked = self.engine.check_ready(&plugin).err();
-        let note = blocked
-            .filter(|_| record.enabled)
-            .map(|error| error.message);
-        // An update keeps the operator's choice; a new plugin is not enabled
-        // before it can work.
-        record.enabled &= note.is_none() || active.is_some();
-        // Starting it took a while, and a key may have been revoked meanwhile.
-        let accepted = self.recheck(&staged.candidate).and_then(|()| {
+        // A blocked new installation is saved disabled. Never replace an
+        // enabled installation with a candidate that cannot run.
+        record.enabled &= note.is_none();
+        let accept = || {
+            self.recheck(&staged.candidate)?;
             self.engine
                 .store
-                .check_record(id, old.as_ref().map(|entry| &entry.record))
-        });
-        if let Err(error) = accepted.and_then(|()| self.engine.store.save_record(&record)) {
-            self.undo(id, had_package).await;
-            self.restore(id, old, is_new).await;
-            return Err(error);
-        }
-        if is_downgrade || had_package {
-            let replaced = active.map(|entry| entry.record.digest.clone());
-            let (engine, record) = (Arc::clone(&self.engine), record.clone());
-            let finished = blocking(move || {
-                if had_package {
-                    let worked = |digest: &str| replaced.as_deref() == Some(digest);
-                    engine.store.finish_swap(&record.id, worked);
-                }
-                engine.store.settle_state(&record)
-            });
-            // It is complete already; the next change or start cleans up.
-            if let Err(error) = finished.await {
-                log::error!("{}", error.message);
+                .check_record(id, old.as_ref().map(|entry| &entry.record))?;
+            plugin.generation.check_installed()?;
+            if service.as_ref().is_some_and(|process| process.has_ended()) {
+                return Err(refuse(
+                    code::UNAVAILABLE,
+                    "the plugin exited during startup",
+                ));
             }
+            Ok(())
+        };
+        let accepted = accept().and_then(|()| self.engine.store.save_record(&record));
+        if let Err(error) = accepted {
+            plugin.stop_processes(PROBE_STOP).await;
+            if self.engine.store.check_record(id, Some(&record)).is_ok()
+                && old.as_ref().is_none_or(|entry| entry.record != record)
+            {
+                let problem = refuse(
+                    code::UNAVAILABLE,
+                    format!(
+                        "{}. The new record is visible but its durability is uncertain. Restart to recover",
+                        error.message
+                    ),
+                );
+                self.engine.set_entry(Entry {
+                    record,
+                    plugin: Err(problem.clone()),
+                });
+                return Err(problem);
+            }
+            return Err(self
+                .restore(id, old, Some(had_package), is_new, error, phase)
+                .await);
         }
         let enabled = record.enabled;
-        self.engine.set_entry(Entry {
-            record,
-            plugin: Ok(Arc::clone(&plugin)),
-        });
-        if enabled {
-            self.engine.start(&plugin);
+        phase(format!("Activated {id} {}", record.version), Some(1.0));
+        self.engine.publish(record.clone(), &plugin, service);
+        if protect_state || had_package {
+            self.finish_swap(record, active, had_package).await;
         }
         Ok((enabled, note))
+    }
+
+    async fn finish_swap(&self, record: Record, active: Option<&Entry>, had_package: bool) {
+        let replaced = active.map(|entry| entry.record.digest.clone());
+        let engine = Arc::clone(&self.engine);
+        let finished = blocking(move || {
+            if had_package {
+                let worked = |digest: &str| replaced.as_deref() == Some(digest);
+                engine.store.finish_swap(&record.id, worked);
+            }
+            engine.store.settle_state(&record)
+        });
+        // It is complete already; the next change or start cleans up.
+        if let Err(error) = finished.await {
+            log::error!("{}", error.message);
+        }
     }
 
     /// Exchange the files. On failure, the old ones are in place again.
@@ -1316,67 +1343,113 @@ impl Manager {
         .await
     }
 
-    /// Start the new files once. An older version gets a copy of the state.
+    /// Try the new code against a private copy of the old state. A failed
+    /// greeting, settings check or health probe leaves the record unchanged.
     async fn try_new_version(
         self: &Arc<Self>,
         record: &Record,
-        is_downgrade: bool,
+        protect_state: bool,
         phase: &Phase,
-    ) -> Result<Arc<Plugin>> {
-        let (engine, record) = (Arc::clone(&self.engine), record.clone());
+    ) -> Result<(
+        Arc<Plugin>,
+        Option<Arc<super::process::Process>>,
+        Option<String>,
+    )> {
+        let (engine, saved) = (Arc::clone(&self.engine), record.clone());
+        phase(
+            format!(
+                "Staging {} {} and its private state",
+                record.id, record.version
+            ),
+            None,
+        );
         let plugin = blocking(move || {
-            if is_downgrade {
-                engine.store.set_state_aside(&record.id)?;
+            if protect_state {
+                engine.store.set_state_aside(&saved.id)?;
             }
-            engine.activate(&record)
+            engine.activate(&saved)
         })
         .await?;
-        phase(format!("Testing {} at startup", plugin.id), None);
-        let process = self.engine.probe(&plugin).await?;
-        process.stop(PROBE_STOP).await;
-        let engine = Arc::clone(&self.engine);
-        blocking(move || {
-            plugin.generation.check_installed()?;
-            // A failed probe must not leave generated settings behind.
-            if engine.store.settings(&plugin.id)?.is_none() {
+        let note = match self.engine.check_ready(&plugin) {
+            Err(error) if record.enabled => {
+                if self
+                    .engine
+                    .entry(&record.id)
+                    .is_some_and(|entry| entry.record.installed)
+                {
+                    return Err(error);
+                }
+                Some(error.message)
+            }
+            _ => None,
+        };
+        phase(
+            format!(
+                "Starting {} {} and checking health",
+                record.id, record.version
+            ),
+            None,
+        );
+        let service = self
+            .engine
+            .probe(&plugin, record.enabled && note.is_none(), false)
+            .await?;
+        let save = || {
+            if self.engine.store.settings(&plugin.id)?.is_none() {
                 let file = crate::config::package::SettingsFile::default()
                     .render(&plugin.package)
                     .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
-                engine.store.save_settings(&plugin.id, &file)?;
+                self.engine.store.save_settings(&plugin.id, &file)?;
             }
-            Ok(plugin)
-        })
-        .await
-    }
-
-    /// Take the new files out again after [`Self::put_in_place`].
-    async fn undo(&self, id: &PackageId, had_package: bool) {
-        let (engine, id) = (Arc::clone(&self.engine), id.clone());
-        if let Err(error) = blocking(move || engine.store.swap_back(&id, had_package)).await {
-            log::error!("{}", error.message);
+            Ok(())
+        };
+        if let Err(error) = save() {
+            plugin.stop_processes(PROBE_STOP).await;
+            return Err(error);
         }
+        Ok((plugin, service, note))
     }
 
-    /// Use the old files again or clean up a new, empty installation.
-    async fn restore(self: &Arc<Self>, id: &PackageId, old: Option<Entry>, is_new: bool) {
-        let (engine, id) = (Arc::clone(&self.engine), id.clone());
-        let restored = blocking(move || {
-            if is_new {
-                engine.store.discard_empty_install(&id)?;
+    async fn restore(
+        &self,
+        id: &PackageId,
+        old: Option<Entry>,
+        swap: Option<bool>,
+        is_new: bool,
+        mut error: CallError,
+        phase: &Phase,
+    ) -> CallError {
+        phase(format!("Rolling back {id}"), None);
+        let (engine, target) = (Arc::clone(&self.engine), id.clone());
+        let restored = async {
+            blocking(move || {
+                if let Some(had_package) = swap {
+                    engine.store.swap_back(&target, had_package)?;
+                }
+                if is_new {
+                    engine.store.discard_empty_install(&target)?;
+                }
+                Ok(())
+            })
+            .await?;
+            if let Some(entry) = &old
+                && entry.record.installed
+            {
+                self.resume_plugin(entry.record.clone(), phase).await?;
+                return Ok(format!("Recovered {} {}", id, entry.record.version));
             }
-            Ok(old.map(|old| engine.load(old.record)))
-        })
+            Ok("No new plugin was activated".to_owned())
+        }
         .await;
-        match restored {
-            Ok(Some(Entry {
-                record,
-                plugin: Ok(plugin),
-            })) if record.enabled => {
-                self.engine.start(&plugin);
+        let outcome = restored.unwrap_or_else(|problem: CallError| {
+            if let Some(mut entry) = old {
+                entry.plugin = Err(problem.clone());
+                self.engine.set_entry(entry);
             }
-            Ok(_) => {}
-            Err(error) => log::error!("{}", error.message),
-        }
+            format!("Rollback failed. {id} is unavailable: {}", problem.message)
+        });
+        error.message = format!("{}. {outcome}", error.message);
+        error
     }
 }
 
@@ -1459,6 +1532,22 @@ fn affected_by(
         }
     }
     Ok(affected)
+}
+
+impl Staged {
+    fn record(&self, request: &CommitRequest, active: Option<&Entry>) -> Record {
+        Record {
+            id: self.candidate.id.clone(),
+            version: self.candidate.version.clone(),
+            digest: self.package.digest(),
+            publisher: self.candidate.publisher.clone(),
+            source: self.candidate.source().cloned(),
+            installed: true,
+            enabled: active.map_or(request.enable, |entry| entry.record.enabled),
+            monitor: active.is_some_and(|entry| entry.record.monitor),
+            approved: approvals(self, request),
+        }
+    }
 }
 
 /// Everything in the manifest, except what the operator withheld.

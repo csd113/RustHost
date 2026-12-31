@@ -31,7 +31,7 @@ use crate::{
     plugins::{
         endpoint::random_name,
         failure::{CONFLICT, CallError, Result, code, failed, refuse},
-        install::blocking,
+        install::{Phase, blocking},
         plugin::lock,
         remove_dir,
     },
@@ -62,13 +62,31 @@ impl Host {
     /// Replace whatever runs, and return the operator's files that were in the
     /// old code. After a failure, an application whose code was replaced runs
     /// as before; another one is unavailable.
-    pub(super) async fn switch(self: &Arc<Self>, ready: Ready) -> Result<Option<SetAside>> {
-        self.close(DRAIN).await;
+    pub(super) async fn switch(
+        self: &Arc<Self>,
+        ready: Ready,
+        phase: Phase,
+    ) -> Result<Option<SetAside>> {
+        let name = format!("{} {}", ready.approved.id, ready.approved.version);
+        phase(
+            format!("Draining requests and jobs before starting {name}"),
+            None,
+        );
+        if !self.close(DRAIN).await {
+            let error = refuse(
+                code::UNAVAILABLE,
+                "Application work did not stop cleanly. No new version was started. Restart RustHost before retrying",
+            );
+            self.fail(&error, None);
+            return Err(error);
+        }
+        phase(format!("Restarting {name}"), None);
         let host = Arc::clone(self);
         let is_replaced = ready.staged.is_some();
         let approved = ready.approved.clone();
+        let report = Arc::clone(&phase);
         let started = blocking(move || {
-            let started = host.start(ready);
+            let started = host.start(ready, &report);
             started.inspect_err(|error| {
                 if !is_replaced {
                     host.fail(error, Some(approved));
@@ -76,7 +94,10 @@ impl Host {
             })
         });
         let ((app, waiting), aside) = match started.await {
-            Err(error) if is_replaced => return Err(self.resume_previous(error).await),
+            Err(error) if is_replaced => {
+                phase(format!("Restoring service after {name} failed"), None);
+                return Err(self.resume_previous(error).await);
+            }
             started => started?,
         };
         if self.is_stopping.load(Ordering::SeqCst) {
@@ -89,6 +110,7 @@ impl Host {
         if self.engine.environment.run_services {
             app.run(waiting);
         }
+        phase(format!("{name} activated"), Some(1.0));
         log::info!("The application is active");
         Ok(aside)
     }
@@ -96,7 +118,13 @@ impl Host {
     /// After a failed replacement: serve what was there before.
     pub(super) async fn resume_previous(self: &Arc<Self>, mut error: CallError) -> CallError {
         log::error!("The change of the application failed: {}", error.message);
-        let outcome = if self.records.is_static() {
+        let outcome = if !matches!(self.records.journal(), Ok(None)) {
+            // An uncertain commit or failed rollback must not start either
+            // deployment until recovery can establish which record is final.
+            let outcome = "Recovery is incomplete. The application is offline. Check the log before restarting";
+            *lock(&self.problem) = Some(format!("{}. {outcome}", error.message));
+            outcome
+        } else if self.records.is_static() {
             self.gate.send_replace(Mode::Static);
             "The site is unchanged"
         } else {
@@ -114,11 +142,14 @@ impl Host {
     }
 
     /// Refuse visitors and stop the application, if one runs.
-    pub(super) async fn close(&self, patience: Duration) {
+    pub(super) async fn close(&self, patience: Duration) -> bool {
         let before = self.gate.send_replace(Mode::Closed);
-        if let Mode::Active(app) = before {
-            app.stop(patience).await;
+        if let Mode::Active(app) = before
+            && !app.stop(patience).await
+        {
+            self.drain_failed.store(true, Ordering::SeqCst);
         }
+        !self.drain_failed.load(Ordering::SeqCst)
     }
 
     /// Remember that it does not run. The next start tries again with what was
@@ -157,7 +188,7 @@ impl Host {
     }
 
     /// From a checked application to a running one. Blocking.
-    fn start(&self, ready: Ready) -> Result<(Started, Option<SetAside>)> {
+    fn start(&self, ready: Ready, phase: &Phase) -> Result<(Started, Option<SetAside>)> {
         // An undo that failed left the only copy of the data in the rollback
         // folder, which the next steps would replace. A completed change whose
         // cleanup fails does not keep its application from running.
@@ -169,25 +200,31 @@ impl Host {
             app: Some(approved),
         };
         let mut journal = None;
-        let result = self.change(ready, &new, &mut journal);
+        let result = self.change(ready, &new, &mut journal, phase);
         let Some(journal) = journal else {
             let started = result?;
             // A damaged record is replaced as well.
-            let is_saved = || matches!(self.records.load(), Ok(Some(found)) if found == new);
-            if !is_saved()
-                && let Err(error) = self.records.save(&new)
-                // It is in place, although the system could not promise that it
-                // lasts.
-                && !is_saved()
-            {
-                return Err(error);
+            if !matches!(self.records.load(), Ok(Some(found)) if found == new) {
+                self.records.save(&new)?;
             }
             return Ok((started, None));
         };
-        let result = result.and_then(|started| self.commit(&journal).map(|()| started));
+        let result = result.and_then(|started| {
+            phase("Committing the deployment".to_owned(), None);
+            if let Err(error) = self.records.commit(&journal) {
+                if let Ok(database) = started.0.database() {
+                    database.close();
+                }
+                return Err(error);
+            }
+            Ok(started)
+        });
         match result {
             Ok(started) => Ok((started, self.finish_or_warn(&journal))),
-            Err(error) => Err(self.undo_after(error, &journal)),
+            Err(error) => {
+                phase("Rolling back the application and its data".to_owned(), None);
+                Err(self.undo_after(error, &journal))
+            }
         }
     }
 
@@ -212,6 +249,7 @@ impl Host {
         ready: Ready,
         new: &Deployment,
         journal: &mut Option<Journal>,
+        phase: &Phase,
     ) -> Result<Started> {
         let Ready {
             mut folder,
@@ -236,32 +274,10 @@ impl Host {
         }
         let data = self.data(&approved.id);
         data.recheck(owner.as_ref())?;
-        let mut link = None;
-        let database = if program.is_some() {
-            let exists = database::file(&data.folder)
-                .try_exists()
-                .map_err(failed("The database could not be found"))?;
-            if exists {
-                let open = open_database(&data, &values)?;
-                let pending = migrations::pending(&open, &folder.migrations).map_err(unusable)?;
-                approved.check_migrations(pending.len())?;
-                // Dropping the only connection closes the database cleanly.
-                if pending.is_empty() {
-                    link = Some(open);
-                    None
-                } else {
-                    drop(open);
-                    Some(
-                        snapshot::migration(&data.folder)
-                            .map_err(failed("The database could not be checked"))?,
-                    )
-                }
-            } else {
-                approved.check_migrations(folder.migrations.len())?;
-                Some(DatabaseStep::Create)
-            }
+        let (mut link, database) = if program.is_some() {
+            prepare_database(&data, &values, &folder, &approved)?
         } else {
-            None
+            (None, None)
         };
         if database.is_some() || staged.is_some() {
             if staged.is_none() {
@@ -295,6 +311,10 @@ impl Host {
             .and_then(|entry| entry.data.as_ref())
             .and_then(|data| data.database.as_ref())
         {
+            phase(
+                "Preparing the database and applying migrations".to_owned(),
+                None,
+            );
             link = Some(self.migrate(&data, &values, &folder, &approved, step)?);
         }
         if let Some(staged) = &staged {
@@ -304,6 +324,20 @@ impl Host {
             site = self.snapshot_site(&folder)?;
         }
         data.recheck(Some(&claimed))?;
+        let name = format!("{} {}", approved.id, approved.version);
+        phase(format!("Checking startup health of {name}"), None);
+        if let Some(program) = &program {
+            check_startup(program, &values, &folder)?;
+        }
+        if staged.is_some()
+            && self.engine.environment.run_services
+            && let Some(plugin) = required.iter().find(|plugin| !plugin.available())
+        {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                format!("required plugin {} is unavailable", plugin.id),
+            ));
+        }
         let parts = Parts {
             approved,
             required,
@@ -331,11 +365,11 @@ impl Host {
                 "The database could not be copied before its migration",
             ))?;
         }
-        let open = open_database(data, values)?;
+        let mut open = open_database(data, values)?;
         let pending = migrations::pending(&open, &folder.migrations).map_err(unusable)?;
         approved.check_migrations(pending.len())?;
         if !pending.is_empty() {
-            migrations::apply(&open, pending).map_err(unusable)?;
+            migrations::apply(&mut open, pending).map_err(unusable)?;
         }
         Ok(open)
     }
@@ -539,7 +573,10 @@ impl Host {
     /// operator are now.
     fn undo_after(&self, mut error: CallError, journal: &Journal) -> CallError {
         match self.undo(journal) {
-            Err(problem) => problem,
+            Err(problem) => refuse(
+                code::UNAVAILABLE,
+                format!("{}. Rollback failed: {}", error.message, problem.message),
+            ),
             Ok(None) => error,
             Ok(Some(aside)) => {
                 error.message = format!(
@@ -619,7 +656,23 @@ impl Host {
             }
         } else {
             log::warn!("An interrupted change of the application is undone");
-            self.undo(&journal)?;
+            let restored = self.undo(&journal);
+            let target = journal
+                .new
+                .as_ref()
+                .and_then(|record| record.app.as_ref())
+                .map_or_else(
+                    || "application removal".to_owned(),
+                    |app| format!("{} {}", app.id, app.version),
+                );
+            let outcome = restored.as_ref().map_or_else(
+                |problem| format!("Rollback failed: {}", problem.message),
+                |_| "Recovered the previous deployment".to_owned(),
+            );
+            self.engine
+                .history
+                .add(&format!("Interrupted change to {target}. {outcome}"));
+            restored?;
         }
         if self.records.is_static() {
             // Closed until now, because the journal said that something is left.
@@ -678,8 +731,47 @@ pub(super) fn site_step(before: Option<&Approved>, site: &Path) -> Result<SiteSt
     })
 }
 
+/// Complete the sandboxed call on the transaction's blocking thread, before
+/// opening files or recovering any queued jobs.
+fn check_startup(
+    program: &super::Program,
+    values: &Effective<AppLimit>,
+    folder: &AppFolder,
+) -> Result<()> {
+    let check = program.check_startup(super::budget(values), folder.manifest.readiness.as_deref());
+    tokio::runtime::Handle::current()
+        .block_on(check)
+        .map_err(|failure| unusable(format!("application readiness failed: {failure}")))
+}
+
 fn unusable(problem: String) -> CallError {
     refuse(code::UNAVAILABLE, problem)
+}
+
+/// Keep the connection only if no snapshot is necessary.
+fn prepare_database(
+    data: &AppData,
+    values: &Effective<AppLimit>,
+    folder: &AppFolder,
+    approved: &Approved,
+) -> Result<(Option<Link>, Option<DatabaseStep>)> {
+    if !database::file(&data.folder)
+        .try_exists()
+        .map_err(failed("The database could not be found"))?
+    {
+        approved.check_migrations(folder.migrations.len())?;
+        return Ok((None, Some(DatabaseStep::Create)));
+    }
+    let open = open_database(data, values)?;
+    let pending = migrations::pending(&open, &folder.migrations).map_err(unusable)?;
+    approved.check_migrations(pending.len())?;
+    if pending.is_empty() {
+        return Ok((Some(open), None));
+    }
+    drop(open);
+    let step =
+        snapshot::migration(&data.folder).map_err(failed("The database could not be checked"))?;
+    Ok((None, Some(step)))
 }
 
 fn open_database(data: &AppData, values: &Effective<AppLimit>) -> Result<Link> {

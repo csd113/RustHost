@@ -13,7 +13,7 @@ use rusthost_package::{
     id::PackageId,
     manifest::{CallerKind, HostCapability},
 };
-use rusthost_plugin::protocol::StreamAccess;
+use rusthost_plugin::protocol::{ServiceState, StreamAccess};
 use tokio::{
     task::JoinSet,
     time::{Instant, sleep},
@@ -95,6 +95,7 @@ pub struct Engine {
     pub nested_open: Arc<AtomicU32>,
     entries: RwLock<BTreeMap<PackageId, Entry>>,
     pub monitor: Monitor,
+    pub(crate) history: crate::management::history::History,
 }
 
 impl Engine {
@@ -132,6 +133,7 @@ impl Engine {
             nested_open: Arc::new(AtomicU32::new(0)),
             entries: RwLock::default(),
             monitor: Monitor::default(),
+            history: crate::management::history::History::default(),
             store,
             environment,
         });
@@ -152,9 +154,15 @@ impl Engine {
         let plugin = if let Err(error) = saved {
             Err(error)
         } else if record.installed {
-            self.store
-                .recover(&record)
-                .and_then(|()| self.activate(&record))
+            self.store.recover(&record).and_then(|recovered| {
+                if recovered {
+                    self.history.add(&format!(
+                        "Recovered {} {} and its state after an interrupted plugin update",
+                        record.id, record.version
+                    ));
+                }
+                self.activate(&record)
+            })
         } else {
             // An interrupted attempt to install an older version than the one
             // that was removed.
@@ -166,6 +174,10 @@ impl Engine {
         if let Err(error) = &plugin
             && record.installed
         {
+            self.history.add(&format!(
+                "Failed to load {} {}: {}",
+                record.id, record.version, error.message
+            ));
             log::error!("Plugin {} cannot be used: {}", record.id, error.message);
         }
         let entry = Entry { record, plugin };
@@ -467,6 +479,12 @@ impl Engine {
             Ok(plugin) => plugin,
             Err(error) => return (PluginState::Unusable, Some(error.message.clone())),
         };
+        if plugin.retiring.is_cancelled() {
+            return (
+                PluginState::Stopping,
+                Some("Temporarily unavailable while the plugin stops or is replaced".to_owned()),
+            );
+        }
         let ready = self.check_ready(plugin);
         if !entry.record.enabled {
             return (
@@ -522,7 +540,13 @@ impl Engine {
         if lock(&plugin.service).is_some() {
             return;
         }
-        let ready = self.check_ready(plugin);
+        let ready = if plugin.current.borrow().is_some() {
+            // This process already passed the activation check. Always
+            // supervise it, including when a dependency just became unavailable.
+            Ok(())
+        } else {
+            self.check_ready(plugin)
+        };
         let mut service = lock(&plugin.service);
         if plugin.retiring.is_cancelled() {
             return;
@@ -604,11 +628,83 @@ impl Engine {
         started
     }
 
-    /// Before the record is installed, the manager holds its change lock
-    /// through this probe and any rollback. Use the same verified launch.
-    pub(super) async fn probe(self: &Arc<Self>, plugin: &Arc<Plugin>) -> Result<Arc<Process>> {
-        self.launch(plugin, &plugin.retiring, &plugin.values(), None)
-            .await
+    /// An unpublished activation can negotiate its protocol and answer a
+    /// ping, but cannot receive calls, call dependencies or serve ingress.
+    pub(super) async fn probe(
+        self: &Arc<Self>,
+        plugin: &Arc<Plugin>,
+        enabled: bool,
+        reuse_worker: bool,
+    ) -> Result<Option<Arc<Process>>> {
+        let live = enabled && self.environment.run_services && plugin.is_persistent();
+        let values = if live {
+            plugin.begin_service()
+        } else {
+            plugin.values()
+        };
+        plugin.check_frames(&values)?;
+        let process = self.launch(plugin, &plugin.retiring, &values, None).await?;
+        if enabled && (!plugin.is_persistent() || live) {
+            let check = async {
+                // Ready authenticates the greeting. A service still starting
+                // must finish before the replacement can receive clients.
+                if live {
+                    sleep(Duration::from_millis(100)).await;
+                }
+                loop {
+                    match plugin.health().status.map(|status| status.state) {
+                        Some(ServiceState::Failed) => return false,
+                        Some(ServiceState::Starting) if !process.has_ended() => {
+                            sleep(Duration::from_millis(50)).await;
+                        }
+                        _ => return !process.has_ended() && process.ping(STOP_GRACE).await,
+                    }
+                }
+            };
+            if !matches!(tokio::time::timeout(DRAIN, check).await, Ok(true)) || process.has_ended()
+            {
+                process.stop(STOP_GRACE).await;
+                return Err(refuse(
+                    code::UNAVAILABLE,
+                    format!(
+                        "{} failed its startup health check. Check the plugin log and settings",
+                        plugin.id
+                    ),
+                ));
+            }
+        }
+        if reuse_worker && !plugin.is_persistent() && plugin.id.as_str() != super::backup::ID {
+            if let Some(unused) = plugin.keep_idle(process, &values) {
+                unused.stop(STOP_GRACE).await;
+            }
+            Ok(None)
+        } else if live {
+            Ok(Some(process))
+        } else {
+            process.stop(STOP_GRACE).await;
+            Ok(None)
+        }
+    }
+
+    /// Publish only after the record and private state agree on the version.
+    pub(super) fn publish(
+        self: &Arc<Self>,
+        record: Record,
+        plugin: &Arc<Plugin>,
+        service: Option<Arc<Process>>,
+    ) {
+        let enabled = record.enabled;
+        if let Some(process) = service {
+            plugin.set_service(Some(process));
+            plugin.set_state(PluginState::Running, None);
+        }
+        self.set_entry(Entry {
+            record,
+            plugin: Ok(Arc::clone(plugin)),
+        });
+        if enabled {
+            self.start(plugin);
+        }
     }
 
     async fn launch(
@@ -618,6 +714,7 @@ impl Engine {
         values: &Effective,
         expected: Option<Record>,
     ) -> Result<Arc<Process>> {
+        let probing = expected.is_none();
         let guard = tokio::select! {
             guard = Arc::clone(&plugin.launches).read_owned() => guard,
             () = cancel.cancelled() => return Err(cancelled()),
@@ -696,7 +793,14 @@ impl Engine {
         drop(guard);
         if let Some((endpoint, ingress)) = endpoint {
             let process = Arc::clone(&process);
+            let mut service = plugin.current.subscribe();
             tokio::spawn(async move {
+                if probing {
+                    tokio::select! {
+                        () = process.ended() => return,
+                        ready = service.wait_for(Option::is_some) => if ready.is_err() { return },
+                    }
+                }
                 let accept = || endpoint.accept();
                 forward_streams(accept, &endpoint.token, ingress, &process).await;
             });

@@ -6,8 +6,8 @@
 //! in `package.older/`, so a failed or interrupted update leaves both versions
 //! as they were.
 //!
-//! A downgrade starts an old version on state that a newer one wrote. It works on
-//! a copy, and the original waits in `state.before/` until that has succeeded.
+//! A replacement starts on a copy of the private state. The original stays
+//! in `state.before/` until the replacement has succeeded.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -405,7 +405,7 @@ impl Store {
         }
     }
 
-    /// Give an older version a copy of the state, and keep the original until
+    /// Give a replacement a copy of the state, and keep the original until
     /// [`Self::settle_state`] or [`Self::swap_back`]. Only between
     /// [`Self::swap_in`] and the new record, so that an interruption is undone.
     ///
@@ -425,11 +425,11 @@ impl Store {
             if let Err(error) = remove_dir(&copy) {
                 log::warn!("Plugin {id}: a copy of its state could not be deleted: {error}");
             }
-            failed("The state could not be copied, so an older version was not tried")(error)
+            failed("The state could not be copied, so the replacement was not tried")(error)
         })
     }
 
-    /// The older version works and is recorded: its copy is the state now.
+    /// The replacement works and is recorded: its copy is the state now.
     fn drop_state_before(&self, id: &PackageId) -> Result<()> {
         let folder = self.folder(id);
         let (before, copy) = (folder.join(STATE_BEFORE), folder.join(STATE_COPY));
@@ -442,17 +442,29 @@ impl Store {
             remove_dir(&copy)
         };
         drop().map_err(failed(
-            "The state from before a downgrade could not be deleted",
+            "The state from before replacement could not be deleted",
         ))
     }
 
-    /// End what an earlier downgrade left if it could not do so itself. Otherwise
+    /// End what an earlier replacement left if it could not do so itself. Otherwise
     /// its old state would later replace the one that is in use.
     pub fn settle_state(&self, record: &Record) -> Result<()> {
         if record.installed && self.is_recorded(record, PACKAGE) {
             self.drop_state_before(&record.id)
-        } else {
+        } else if !record.installed || self.is_recorded(record, PREVIOUS) {
             self.restore_state(&record.id)
+        } else if self
+            .folder(&record.id)
+            .join(STATE_BEFORE)
+            .try_exists()
+            .map_err(failed("Cannot check the saved plugin state"))?
+        {
+            Err(refuse(
+                super::failure::PACKAGE_INVALID,
+                "the active plugin state is uncertain. Check the installation record and retained packages",
+            ))
+        } else {
+            Ok(())
         }
     }
 
@@ -462,7 +474,7 @@ impl Store {
         files::read_bounded(&sums, MAX_SUMS_BYTES).is_ok_and(|sums| sha256(&sums) == record.digest)
     }
 
-    /// Put back the state as it was before a downgrade that did not succeed.
+    /// Put back the state as it was before a replacement that did not succeed.
     pub fn restore_state(&self, id: &PackageId) -> Result<()> {
         let folder = self.folder(id);
         let (state, before) = (folder.join(STATE), folder.join(STATE_BEFORE));
@@ -522,7 +534,7 @@ impl Store {
     /// # Errors
     /// Fails if neither package matches the record. A previous version is not
     /// a replacement for damaged files.
-    pub fn recover(&self, record: &Record) -> Result<()> {
+    pub fn recover(&self, record: &Record) -> Result<bool> {
         let folder = self.folder(&record.id);
         if self.is_recorded(record, PACKAGE) {
             if folder.join(OLDER).exists() {
@@ -532,7 +544,7 @@ impl Store {
             if let Err(error) = self.settle_state(record) {
                 log::warn!("Plugin {}: {}", record.id, error.message);
             }
-            return Ok(());
+            return Ok(false);
         }
         if self.is_recorded(record, PREVIOUS) {
             log::warn!(
@@ -540,10 +552,10 @@ impl Store {
                 record.id,
                 record.version
             );
-            return self.swap_back(&record.id, true);
+            self.swap_back(&record.id, true)?;
+            return Ok(true);
         }
-        // The record is not that of a tried version, so its state counts.
-        self.restore_state(&record.id)?;
+        // Neither package establishes which state was committed. Keep both.
         Err(refuse(
             super::failure::PACKAGE_INVALID,
             "the installed files were changed or are missing; install the plugin again",

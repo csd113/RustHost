@@ -64,6 +64,8 @@ impl SiteState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSummary {
+    pub update_source: Option<String>,
+    pub release: Option<Box<super::updates::Release>>,
     pub id: PackageId,
     pub has_handler: bool,
     pub version: Version,

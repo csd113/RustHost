@@ -46,6 +46,10 @@ pub enum AppAction {
     },
     // Packages.
     BuildApp(String),
+    CheckAppUpdates,
+    DownloadAppUpdate {
+        sha256: String,
+    },
     PrepareApp {
         upload: String,
         kind: ChangeKind,
@@ -96,6 +100,13 @@ impl AppAction {
             Self::InspectFolder(name) => (change("Checking").of(name).cancellable(), &[]),
             Self::InspectUpload { upload: _ } => {
                 (change("Checking the package").cancellable(), &[])
+            }
+            Self::CheckAppUpdates => (
+                change("Checking for application updates").cancellable(),
+                APP,
+            ),
+            Self::DownloadAppUpdate { sha256: _ } => {
+                (change("Downloading the application").cancellable(), APP)
             }
             Self::BuildApp(name) => (change("Building").of(name).cancellable(), &[]),
             Self::PrepareApp {
@@ -158,6 +169,8 @@ impl AppAction {
                 let path = file.path();
                 return inspect(context, move || Ok(path)).await;
             }
+            Self::CheckAppUpdates => Request::CheckAppUpdates,
+            Self::DownloadAppUpdate { sha256 } => Request::DownloadAppUpdate { sha256 },
             Self::BuildApp(name) => return build(context, name).await,
             Self::PrepareApp {
                 upload,

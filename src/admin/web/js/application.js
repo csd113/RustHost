@@ -56,6 +56,15 @@ async function returnToStatic() {
   changed();
 }
 
+const checkUpdates = () => activity.only(async () => {
+  const view = await activity.run("Checking for application updates", "check-app-updates");
+  changed();
+  const release = view?.app?.release;
+  if (release) activity.show("good", release.newer
+    ? `Version ${release.version} is available. Review the release notes before downloading.`
+    : "No newer compatible release was found.");
+});
+
 function drawApplication(reading) {
   draw(byId("application-body"), [reading?.value, age(reading)], () => {
     const view = reading?.value;
@@ -71,6 +80,9 @@ function drawApplication(reading) {
         !isStatic && view.problem && ["Reason", view.problem],
         app && ["Application", app.id, h("span", { class: "quiet" }, `Version ${app.version}`)],
         app && ["Installed from", app.package ? "Application package" : "Site folder", app.package && h("span", { class: "quiet" }, view.publisher ? ["Signing key ", h("code", {}, view.publisher)] : "Unsigned package"), app.package && h("span", { class: "quiet" }, "Package digest ", h("code", {}, app.package))],
+        app?.package && ["Update source", app.update_source || "Local packages only"],
+        app?.release && ["Latest compatible", app.release.version, h("span", { class: "quiet" }, app.release.newer ? "Update available" : "No newer version"),
+          h("details", { class: "plain" }, h("summary", {}, "Release notes"), h("p", { class: "notes" }, app.release.notes || "No release notes provided."))],
         app && ["Runtime", packages.runtime(app), h("span", { class: "quiet" }, `${app.schema ? `Database schema ${app.schema}` : "No database migrations"}. Queued or running jobs and tasks: ${app.jobs}`)],
         app && ["Permissions", app.capabilities.join(", ") || "No additional permissions"],
         app && ["Approved plugins", app.plugins.join(", ") || "None", h("span", { class: "quiet" }, "Review the application to check plugin availability or change permissions.")],
@@ -79,6 +91,8 @@ function drawApplication(reading) {
         isStatic && view.has_manifest && notice("warning", "The application is inactive. Visitors can download app.toml and other files in the site folder, including handlers and templates. Keep secrets out of this folder."),
         view.state === "static" && !view.has_manifest && h("p", { class: "quiet" }, "Keep private files out of the site folder. Adding app.toml alone won’t start an application or protect its files."),
         buttons(
+          app?.update_source && button("Check for updates", checkUpdates, null, app.id),
+          app?.release?.newer && button(`Download ${app.release.version} for review`, () => packages.downloadUpdate(app.release.sha256), "primary", app.id),
           (!isStatic || view.has_manifest) && button(view.state === "active" ? "Review permissions" : "Review application", () => preview(isStatic), view.state === "active" ? null : "primary"),
           !isStatic && button("Reload", reload),
           // An installed package leaves only by its removal, below.

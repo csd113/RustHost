@@ -97,7 +97,10 @@ class Row {
     try {
       this.show(await run("plugin", this.id));
     } catch (error) {
-      if (!this.details) this.body.replaceChildren(notice("error", error.message));
+      if (!this.details) {
+        this.body.replaceChildren(notice("error", error.message));
+        if (this.view.enabled) this.body.append(button("Restart", () => this.restart(), null, this.view.name));
+      }
     }
   }
 
@@ -121,7 +124,7 @@ class Row {
 
   restart() {
     return this.activity.only(async () => {
-      if ((await this.act("Restarting", "restart")) !== undefined) this.activity.show("good", "Restart requested.");
+      if ((await this.act("Restarting", "restart")) !== undefined) this.activity.show("good", "Restarted and checked startup health.");
       changed();
     });
   }
@@ -188,14 +191,16 @@ class Row {
 
   top(details) {
     const { plugin } = details;
-    const offer = offerOf(this.id, plugin.source) ?? offerOf(this.id);
+    const offer = plugin.update
+      ? latest.available?.find((item) => item.id === this.id && item.version === plugin.update && item.source === plugin.update_source)
+      : offerOf(this.id, plugin.source);
     const others = (offer?.versions ?? []).filter((version) => version !== plugin.version && version !== plugin.update);
     const pick = h("select", { "aria-label": `Other versions of ${plugin.name}` }, others.map((version) => h("option", { value: version }, version)));
-    const get = (version) => install(this.activity, "prepare-plugins", { wanted: [{ id: this.id, version, source: offer?.source ?? null }] });
+    const get = (version) => install(this.activity, "prepare-plugins", { wanted: [{ id: this.id, version, source: offer?.source ?? plugin.update_source ?? null }] });
     return [
       h("p", {}, quoted(details.description)),
-      plugin.update && [
-        h("details", { class: "plain" }, h("summary", {}, `What's new in ${plugin.update}`), h("p", { class: "notes" }, offer?.notes || "No release notes provided.")),
+      offer?.version && [
+        h("details", { class: "plain" }, h("summary", {}, `What's new in ${offer.version}`), h("p", { class: "notes" }, offer?.notes || "No release notes provided.")),
       ],
       buttons(
         plugin.update && button(`Download ${plugin.update} for review`, () => get(plugin.update), "primary", plugin.name),
@@ -205,6 +210,7 @@ class Row {
         ["Runs", details.lifecycle === "persistent" ? "Continuously" : "On demand", details.restarts > 0 && h("span", { class: "quiet" }, `${count(details.restarts, "restart", "restarts")} after recent failures. RustHost tries up to 5 restarts in 10 minutes. If those fail, restart it manually.`)],
         details.status && ["Status report", report(details.status), h("span", { class: "quiet" }, UNCHECKED, plugin.state === "running" ? "" : " Showing the last report.")],
         ["Calls since start", `${details.counts.succeeded} succeeded, ${details.counts.failed} failed, ${details.counts.cancelled} cancelled`],
+        ["Latest compatible", offer?.version ?? plugin.update ?? (offer ? "No compatible version" : "No matching catalogue checked"), offer && h("span", { class: "quiet" }, `From ${offer.source}`)],
         ["Source", plugin.source, h("span", { class: "quiet" }, `${bytes(details.size)} on disk. License: ${details.license}`)],
         plugin.publisher && ["Signing key", h("code", {}, plugin.publisher)],
         details.homepage && ["Homepage", h("a", { href: safeLink(details.homepage), target: "_blank", rel: "noreferrer" }, details.homepage)],

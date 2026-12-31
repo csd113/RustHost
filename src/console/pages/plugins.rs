@@ -198,7 +198,7 @@ impl PluginsPage {
                     let request = Request::Commit(CommitRequest {
                         plan: plan.id.clone(),
                         enable: true,
-                        without: std::collections::BTreeSet::new(),
+                        without: plan.withheld().collect(),
                         accept: needed.clone(),
                     });
                     if !doubts.is_empty() {

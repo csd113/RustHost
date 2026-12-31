@@ -132,7 +132,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             Some("revise") => plugin.job(id, move |call, args| revise(call, &args, &first)),
             Some("watch") => plugin.service(id, watch),
             Some("linger") => plugin.service(id, linger),
-            Some("quit") => plugin.service(id, |_: &Service| Err(failed("the service gave up"))),
+            Some("quit") => plugin.service(id, |service: &Service| {
+                // A runtime failure, after the startup health check.
+                if service.wait_stopping(Duration::from_millis(500)) {
+                    Ok(())
+                } else {
+                    Err(failed("the service gave up"))
+                }
+            }),
             _ => return Err(format!("{id} has no behaviour in this fixture").into()),
         };
     }

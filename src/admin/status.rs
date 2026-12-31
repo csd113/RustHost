@@ -182,6 +182,7 @@ pub fn status(admin: &Admin) -> Value {
         "site_url": status.local_url(),
         "process": admin.watch.samples(),
         "operations": admin.operations.lasting(),
+        "update_history": admin.management.update_history(),
         "warnings": warnings,
         "account": account,
     });

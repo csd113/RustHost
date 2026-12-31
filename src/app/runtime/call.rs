@@ -264,9 +264,48 @@ impl Program {
         store
     }
 
+    /// Run the private startup selector without an application, visitor or
+    /// request body. No host capability (including jobs and logs) is attached.
+    pub async fn check_startup(
+        &self,
+        mut budget: Budget,
+        selector: Option<&str>,
+    ) -> Result<(), Failure> {
+        budget.total_time = budget.total_time.min(Duration::from_secs(5));
+        budget.handler_time = budget.handler_time.min(budget.total_time);
+        let Some(route) = selector else {
+            return self.try_out(budget).await;
+        };
+        let call = Call::new(None, None, CancellationToken::new());
+        let request = |body| GuestRequest {
+            route: route.to_owned(),
+            method: "CHECK".to_owned(),
+            path: String::new(),
+            params: Vec::new(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            https: false,
+            body,
+        };
+        let result = self
+            .request(call, budget, RequestBody::Spent, request)
+            .await
+            .result?;
+        match result {
+            Ok(response) if (200..300).contains(&response.status) => Ok(()),
+            Ok(response) => Err(Failure::Trapped(format!(
+                "startup selector {route} returned status {}",
+                response.status
+            ))),
+            Err(_) => Err(Failure::Trapped(format!(
+                "startup selector {route} returned an error. Host services are disabled during this check"
+            ))),
+        }
+    }
+
     /// Create an instance and drop it, to see that it can be created. None of
     /// its host calls has any effect.
-    pub async fn try_out(&self, budget: Budget) -> Result<(), Failure> {
+    async fn try_out(&self, budget: Budget) -> Result<(), Failure> {
         let call = Call::new(None, None, CancellationToken::new());
         let (cancel, clock) = (call.cancel.clone(), call.clock.clone());
         let mut store = self.store(call, budget);

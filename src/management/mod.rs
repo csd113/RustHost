@@ -8,6 +8,7 @@
 pub mod app_text;
 pub mod client;
 mod control;
+pub(crate) mod history;
 pub mod packages;
 pub mod text;
 
@@ -146,6 +147,10 @@ pub enum Request {
     PreviewApp,
     /// Check a package and unpack it next to the site.
     PrepareApp(AppPackageRequest),
+    CheckAppUpdates,
+    DownloadAppUpdate {
+        sha256: String,
+    },
     /// Delete a prepared package.
     DiscardApp {
         plan: String,
@@ -272,6 +277,14 @@ impl Management {
             .ok()
             .and_then(|opened| opened.clone())
             .unwrap_or_else(|| Err(refuse(code::UNAVAILABLE, "RustHost is stopping")))
+    }
+
+    pub(crate) fn update_history(&self) -> Vec<String> {
+        self.manager
+            .borrow()
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map_or_default(|services| services.engine.history.recent())
     }
 
     pub(crate) fn access(&self) -> Arc<Access> {
@@ -408,8 +421,13 @@ async fn handle(
     cancel: CancellationToken,
 ) -> Result<Response> {
     let affects_app = affects_app(&request);
-    let response = handle_app(manager, request, progress, cancel).await?;
-    if affects_app && let Err(error) = manager.app.reload().await {
+    let (progress, attempt) = history::track(&request, progress);
+    let response = handle_app(manager, request, progress, cancel).await;
+    if let Some(attempt) = attempt {
+        manager.engine.history.add(&attempt.finish(&response));
+    }
+    let response = response?;
+    if affects_app && let Err(error) = manager.app.refresh_dependencies().await {
         log::debug!("The application did not take the change: {}", error.message);
     }
     Ok(response)
@@ -428,6 +446,14 @@ async fn handle_app(
     match request {
         Request::PreviewApp => app
             .preview(progress, &cancel)
+            .await
+            .map(|plan| Response::AppPlan(Box::new(plan))),
+        Request::CheckAppUpdates => {
+            app.check_updates(&progress, &cancel).await?;
+            blocking(move || Ok(host.view())).await.map(Response::App)
+        }
+        Request::DownloadAppUpdate { sha256 } => app
+            .download_update(&sha256, progress, &cancel)
             .await
             .map(|plan| Response::AppPlan(Box::new(plan))),
         Request::PrepareApp(request) => app
@@ -518,7 +544,7 @@ async fn answer(
         }
         Request::Enable(id) => manager.enable(&id).await.map(done),
         Request::Disable { id, confirmed } => manager.disable(&id, confirmed).await.map(done),
-        Request::Restart(id) => manager.restart(&id).await.map(done),
+        Request::Restart(id) => manager.restart(&id, &progress).await.map(done),
         Request::Remove { id, confirmed } => manager.remove(&id, confirmed).await.map(done),
         Request::DeleteData(id) => manager.delete_data(&id).await.map(done),
         Request::Dependents(id) => {

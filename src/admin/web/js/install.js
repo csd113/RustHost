@@ -89,7 +89,7 @@ export async function askForKey(message) {
 function review({ plan, consents }, canAdd, chosen) {
   const needed = [...new Set(consents.flat())];
   const accepted = new Map();
-  const withheld = new Map();
+  const withheld = [];
   const added = new Map();
   const isNew = plan.items.some((item) => item.change === "install");
   const enable = h("input", { type: "checkbox", id: "enable-new", checked: true });
@@ -127,8 +127,8 @@ function review({ plan, consents }, canAdd, chosen) {
       ...item.calls.map((call) => point(`Call ${call} on another plugin`)),
     ]),
     item.host.filter((host) => !host.required).map((host) => {
-      const box = h("input", { type: "checkbox", checked: true });
-      withheld.set(host.capability, box);
+      const box = h("input", { type: "checkbox", checked: !item.withheld.includes(host.capability) });
+      withheld.push([host.capability, box]);
       return h("label", { class: "check" }, box, h("span", {}, `Allow: ${quoted(host.reason)}`, h("span", { class: "sub" }, `Optional RustHost service: ${host.capability}`)));
     }),
     item.affected.length > 0 && [h("h4", {}, "Plugins that use it"), list(item.affected.map((other) =>
@@ -172,7 +172,7 @@ function review({ plan, consents }, canAdd, chosen) {
         commit: {
           enable: enable.checked,
           accept: needed,
-          without: [...withheld].filter(([, box]) => !box.checked).map(([capability]) => capability),
+          without: withheld.filter(([, box]) => !box.checked).map(([capability]) => capability),
         },
       }),
     },

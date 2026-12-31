@@ -232,13 +232,20 @@ fn an_update_rechecks_its_record_after_the_probe() -> TestResult {
             .is_ok_and(|s| s.ends_with("0.2.0\n"))
     })?;
     scratch.write(path, "damaged")?;
-    fs::remove_file(hold)?;
+    fs::remove_file(&hold)?;
     let outcome = update.wait_with_output()?;
     assert!(!outcome.status.success());
     assert!(super::support::printed(&outcome).contains("install.toml"));
     assert_eq!(scratch.read(path)?, "damaged");
     let call = ["plugin", "call", "trace-commit.bops"];
     scratch.refused(&call, "install.toml")?;
+    // Releasing the candidate changed its copy only. The original marker
+    // and launch log must be back before we release the restored version.
+    assert_eq!(
+        scratch.read("data/plugins/trace-commit/state/starts")?,
+        "0.1.0\n"
+    );
+    fs::remove_file(hold)?;
     scratch.write(path, &record)?;
     scratch.ok(&["plugin", "restart", id])?;
     assert_eq!(scratch.json(&call)?.text("/data/result/version"), "0.1.0");

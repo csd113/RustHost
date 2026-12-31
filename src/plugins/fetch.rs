@@ -93,14 +93,50 @@ impl Fetcher {
         output: &mut (dyn io::Write + Send),
         mut progress: impl FnMut(u64) + Send,
     ) -> Result<()> {
+        self.transfer(url, max, output, &mut progress, false).await
+    }
+
+    /// Package authors cannot redirect operator checks to another origin.
+    /// GitHub release downloads use a separate, fixed asset host.
+    pub(crate) async fn app_file(
+        &self,
+        url: &str,
+        max: u64,
+        output: &mut (dyn io::Write + Send),
+        mut progress: impl FnMut(u64) + Send,
+    ) -> Result<()> {
+        self.transfer(url, max, output, &mut progress, true).await
+    }
+
+    async fn transfer(
+        &self,
+        url: &str,
+        max: u64,
+        output: &mut (dyn io::Write + Send),
+        progress: &mut (impl FnMut(u64) + Send),
+        app: bool,
+    ) -> Result<()> {
         let mut url: Uri = url
             .parse()
             .map_err(|_invalid| refuse(SOURCE_FAILED, "the address is not valid"))?;
+        let origin = url.authority().cloned();
         let release = url.host() == Some("github.com")
             && url
                 .path()
                 .starts_with("/csd113/RustHost-Plugins/releases/download/");
         for _ in 0..=MAX_REDIRECTS {
+            if app
+                && url.authority() != origin.as_ref()
+                && !(origin.as_ref().is_some_and(|a| a.as_str() == "github.com")
+                    && url
+                        .authority()
+                        .is_some_and(|a| a.as_str() == "release-assets.githubusercontent.com"))
+            {
+                return Err(refuse(
+                    SOURCE_FAILED,
+                    "the application source redirected to an unapproved host",
+                ));
+            }
             if release
                 && !matches!(
                     url.authority().map(hyper::http::uri::Authority::as_str),
@@ -109,7 +145,7 @@ impl Fetcher {
             {
                 return Err(refuse(SOURCE_FAILED, "unexpected GitHub release redirect"));
             }
-            match self.request(&url, max, output, &mut progress).await? {
+            match self.request(&url, max, output, progress).await? {
                 Some(location) => url = follow(&url, &location)?,
                 None => return Ok(()),
             }

@@ -26,6 +26,18 @@ bindings::export!(App with_types_in bindings);
 
 impl Guest for App {
     fn handle(request: Request) -> Result<Response, Error> {
+        if request.method == "CHECK" && request.route == "blocked" {
+            // A real application handle would let this candidate queue a task
+            // before the operator's deployment was committed.
+            jobs::start_task("act", r#""log""#)
+                .err()
+                .ok_or_else(|| Error {
+                    code: "unexpected".to_owned(),
+                    message: "started a job".to_owned(),
+                    retryable: false,
+                })?;
+            act("loop", "")?;
+        }
         let what = request.params.first().map_or("", |param| &param.value);
         let mut headers = Vec::new();
         let text = match what {

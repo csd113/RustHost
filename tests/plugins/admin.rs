@@ -789,3 +789,224 @@ fn damaged_plugin_records_leave_recovery_available() -> TestResult {
     }
     Ok(())
 }
+
+/// A failed guest must not publish the migrated database or start scheduled
+/// work, even when the host and its separate administration listener are up.
+#[test]
+#[ignore = "needs the test application, built for wasm32-wasip2"]
+fn reviewed_releases_wait_for_guest_readiness() -> TestResult {
+    use crate::support::{catalogue_host, copy_folder, test_app};
+    use rusthost_package::container::sums::sha256;
+    use std::path::Path;
+
+    let host = catalogue_host()?;
+    let scratch = Scratch::new("")?.trusting(&host);
+    fs::remove_file(scratch.path("data/site/index.html"))?;
+    copy_folder(
+        Path::new("tests/fixtures/test_app/app"),
+        Path::new(&scratch.path("source")),
+    )?;
+    fs::create_dir_all(scratch.path("source/handlers"))?;
+    fs::copy(test_app("probe")?, scratch.path("source/handlers/app.wasm"))?;
+    let manifest = scratch.read("source/app.toml")?;
+    let source = host.url();
+    let build = |version: &str, selector: &str| -> TestResult<String> {
+        let mut text = manifest.replace("0.1.0", version);
+        if selector == "blocked" {
+            text = text
+                .replace("schema = 1", "schema = 2")
+                .replace("1 min", "50 ms");
+            scratch.write("source/migrations/0002_reset.sql", "DELETE FROM marks;")?;
+        }
+        scratch.write(
+            "source/app.toml",
+            &format!("update_source = {source:?}\nreadiness = {selector:?}\n{text}"),
+        )?;
+        let built = scratch.json(&["package", "build", "source", "--out", "packages"])?;
+        Ok(scratch.path(&built.text("/file")))
+    };
+    let first = build("0.1.0", "ok")?;
+    let next = build("0.2.0", "ok")?;
+    let broken = build("0.3.0", "blocked")?;
+    let instance = Instance::start(&scratch)?;
+    wait_for_admin(&scratch)?;
+    let browser = Browser::signed_in(&scratch)?;
+    scratch.ok(&["app", "install", &first, "--yes"])?;
+    assert_eq!(instance.get("/probe/mark?text=keep")?, "done");
+    for (version, path) in [("0.2.0", next), ("0.3.0", broken)] {
+        let bytes = fs::read(path)?;
+        let hash = sha256(&bytes);
+        let release = json!({
+            "version": version, "url": source.replace("catalogue.json", "releases/probe.rha"),
+            "engine": env!("CARGO_PKG_VERSION"), "api": "^1.0", "size": bytes.len(),
+            "sha256": hash, "notes": "Read this first"
+        });
+        let incompatible = json!({
+            "version": "9.0.0", "url": source.replace("catalogue.json", "next.rha"),
+            "engine": env!("CARGO_PKG_VERSION"), "api": "^9.0", "size": bytes.len(), "sha256": hash
+        });
+        let catalogue = json!({"id":"probe","releases":[incompatible,release]});
+        host.server()
+            .write("data/site/catalogue.json", &catalogue.to_string())?;
+        let checked = browser.act(&json!({"type":"check-app-updates"}))?;
+        assert_eq!(
+            checked.text("/result/app/release/version"),
+            version,
+            "{checked}"
+        );
+        assert_eq!(checked.text("/result/app/release/notes"), "Read this first");
+        let download = json!({"type":"download-app-update","data":{"sha256":hash}});
+        if version == "0.2.0" {
+            host.server()
+                .write("data/site/releases/probe.rha", "wrong bytes")?;
+            let refused = browser.act(&download)?;
+            assert_eq!(refused.text("/error/code"), "not-trusted", "{refused}");
+        }
+        fs::write(host.server().path("data/site/releases/probe.rha"), bytes)?;
+        let prepared = browser.act(&download)?;
+        assert_eq!(prepared.text("/result/plan/version"), version, "{prepared}");
+        assert_eq!(instance.get("/probe/count?text=keep")?, "1");
+        let approve = json!({
+            "type": "approve-app",
+            "data": { "plan": prepared.text("/result/plan/plan"), "without": [] }
+        });
+        if version == "0.2.0" {
+            let done = browser.act(&approve)?;
+            assert!(done.text("/error/message").is_empty(), "{done}");
+        } else {
+            check_rollback(&scratch, &browser, &instance, &approve)?;
+        }
+        assert_eq!(
+            scratch.json(&["app", "status"])?.text("/data/app/version"),
+            "0.2.0"
+        );
+        assert_eq!(instance.get("/probe/count?text=keep")?, "1");
+    }
+    Ok(())
+}
+
+fn check_rollback(
+    scratch: &Scratch,
+    browser: &Browser,
+    instance: &Instance,
+    approve: &Value,
+) -> TestResult {
+    let mut operation = browser.post("/api/actions", approve)?.body;
+    let path = format!("/api/operations/{}", operation.text("/id"));
+    while operation.text("/is_finished") == "false"
+        && !operation.text("/phase").contains("startup health")
+    {
+        operation = browser.get(&path)?.body;
+    }
+    assert_eq!(operation.text("/is_finished"), "false", "{operation}");
+    assert_eq!(browser.get("/api/status")?.status, 200);
+    assert!(
+        instance
+            .get("/probe/ok")
+            .is_err_and(|e| e.to_string().contains("503"))
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let db = rusqlite::Connection::open(scratch.path("data/app-data/probe/database.sqlite"))?;
+    for table in ["marks", "_rusthost_jobs"] {
+        let count: i64 = db.query_row(&format!("SELECT count(*) FROM {table}"), (), |row| {
+            row.get(0)
+        })?;
+        assert_eq!(count, 0, "{table}");
+    }
+    drop(db);
+    while operation.text("/is_finished") == "false" {
+        std::thread::sleep(Duration::from_millis(100));
+        operation = browser.get(&path)?.body;
+    }
+    let failure = operation.text("/error/message");
+    assert!(
+        failure.contains("readiness failed")
+            && (failure.contains("handler_time") || failure.contains("request_timeout"))
+            && failure.contains("previous version is running again"),
+        "{operation}"
+    );
+    assert!(
+        browser
+            .get("/api/status")?
+            .body
+            .text("/update_history/0")
+            .contains("Rolling back")
+    );
+
+    Ok(())
+}
+
+/// A failed replacement must leave the checked service and its original
+/// private state usable. Other clients can still work during the handshake.
+#[test]
+fn live_service_update_and_restart_keep_admin_available() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let id = "trace-watch";
+    let package =
+        |version, ops: &[&str]| scratch.build(&Package::new(id, version, ops).persistent());
+    let first = package("0.1.0", &["watch", "bops"])?;
+    let second = package("0.2.0", &["watch", "bops"])?;
+    let broken = package("0.3.0", &["watch", "bops", "nonsense"])?;
+    let other = scratch.build(&Package::new("other", "1.0.0", &["bops"]))?;
+    let instance = Instance::start(&scratch)?;
+    wait_for_admin(&scratch)?;
+    let browser = Browser::signed_in(&scratch)?;
+    scratch.ok(&super::install_all(&[&first, &other]))?;
+    let starts = "data/plugins/trace-watch/state/starts";
+    let hold = scratch.write("data/plugins/trace-watch/state/hold-start", "")?;
+    let updating = scratch.spawn(&super::install_over(&second))?;
+    scratch.wait_for(&["plugin", "show", id], |_| {
+        scratch
+            .read(starts)
+            .is_ok_and(|text| text.ends_with("0.2.0\n"))
+    })?;
+    assert_eq!(browser.get("/api/status")?.status, 200);
+    scratch.ok(&["plugin", "call", "other.bops"])?;
+    assert_eq!(instance.get("/")?, "a page");
+    fs::remove_file(hold)?;
+    let finished = updating.wait_with_output()?;
+    assert!(
+        finished.status.success(),
+        "{}",
+        super::support::printed(&finished)
+    );
+    let restarted = browser.act(&json!({"type":"restart","data":id}))?;
+    assert!(restarted.text("/error/message").is_empty(), "{restarted}");
+    assert_eq!(scratch.read(starts)?, "0.1.0\n0.2.0\n0.2.0\n");
+    let sent = browser.send(
+        "POST",
+        "/api/uploads",
+        "application/octet-stream",
+        &fs::read(broken)?,
+    )?;
+    let plan = browser
+        .act(&json!({"type":"prepare-upload","data":{"upload":sent.body.text("/upload")}}))?;
+    let refused = browser.act(&json!({
+        "type": "commit",
+        "data": {
+            "plan": plan.text("/result/plan/id"), "enable": true,
+            "accept": ["unverified", "reuse-data"]
+        }
+    }))?;
+    assert!(
+        refused
+            .text("/result/0/error/message")
+            .contains("Recovered trace-watch 0.2.0"),
+        "{refused}"
+    );
+    assert_eq!(scratch.read(starts)?, "0.1.0\n0.2.0\n0.2.0\n0.2.0\n");
+    assert_eq!(
+        scratch
+            .json(&["plugin", "call", "trace-watch.bops"])?
+            .text("/data/result/version"),
+        "0.2.0"
+    );
+    assert!(
+        browser
+            .get("/api/status")?
+            .body
+            .text("/update_history/0")
+            .contains("Recovered")
+    );
+    Ok(())
+}

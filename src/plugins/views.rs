@@ -107,6 +107,8 @@ pub struct PlanItem {
     pub lifecycle: Lifecycle,
     pub operations: Vec<OperationView>,
     pub host: Vec<HostRequest>,
+    /// Optional services not granted to the installed version.
+    pub withheld: Vec<HostCapability>,
     /// Operations of other plugins it may call.
     pub calls: Vec<OperationId>,
     pub notes: Option<String>,
@@ -151,6 +153,12 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn withheld(&self) -> impl Iterator<Item = HostCapability> + '_ {
+        self.items
+            .iter()
+            .flat_map(|item| item.withheld.iter().copied())
+    }
+
     #[must_use]
     pub fn consents(&self) -> BTreeSet<Consent> {
         self.items.iter().flat_map(PlanItem::consents).collect()
@@ -183,6 +191,7 @@ pub struct PluginView {
     pub monitored: bool,
     /// A newer version in a catalogue that was downloaded before.
     pub update: Option<Version>,
+    pub update_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

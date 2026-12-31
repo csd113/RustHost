@@ -182,10 +182,13 @@ async function takePackage(file, kind) {
   await prepare(data);
 }
 
+export const downloadUpdate = (sha256) => activity.only(() => prepare({ sha256 }));
+
 async function prepare(data, choices, previous) {
+  const type = data.sha256 ? "download-app-update" : "prepare-app";
   for (;;) {
     try {
-      const prepared = await activity.run("Checking the package", "prepare-app", data, ["not-trusted"]);
+      const prepared = await activity.run("Checking the package", type, data, data.sha256 ? [] : ["not-trusted"]);
       changed();
       if (previous) {
         await discard(previous);

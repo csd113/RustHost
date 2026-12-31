@@ -19,6 +19,7 @@ fn view(state: PluginState, status: Option<&Status>) -> Result<TorView> {
         source: String::new(),
         monitored: false,
         update: None,
+        update_source: None,
     };
     Ok(TorView::new(plugin, status))
 }

@@ -341,3 +341,39 @@ Select the checks relevant to the app; do not generate an exhaustive test matrix
 Publish the compiled, portable `.rha`, SHA-256, minimum compatible engine/API and a list of required/optional plugin versions with your application's release. Native plugins are separate packages per platform; use their official release/approval flow. No compiler, SDK, source checkout or media tools are required on an operator's machine to run a completed compatible RHA. An app-specific distribution may bundle a verified engine binary, its RHA and verified native plugin packages for one OS/architecture; keep them separate inside the distribution and use ordinary install/review, not a second platform implementation.
 
 The [operations guide](operations.md#activation-and-operation) covers maintenance and recovery. The current engine alpha has no promise of legacy application or plugin compatibility. Preserve app identity, keep private data outside the public tree, use explicit version and migration decisions and follow the actual contract rather than assuming a roadmap item is implemented.
+
+### Optional release catalogue
+
+Put these optional fields at the top level of `app.toml`, before the first table.
+
+```toml
+update_source = "example/notes"
+readiness = "check-startup" # dynamic apps only
+```
+
+For GitHub, put `catalogue/catalogue.json` on the default branch of `example/notes` and publish each archive at a URL such as `https://github.com/example/notes/releases/download/v0.2.0/notes.rha`. For a hosted catalogue use `update_source = "https://downloads.example.org/notes/catalogue.json"` instead. Keep archives on the same HTTPS origin. Use simple filenames without credentials, query strings or fragments.
+
+For example, the hosted catalogue for an application with ID `notes` could contain the following entry. Replace the illustrative byte count and digest with the output of `wc -c < notes.rha` and `shasum -a 256 notes.rha` on the final archive.
+
+```json
+{
+  "id": "notes",
+  "releases": [{
+    "version": "0.2.0",
+    "engine": "=2.0.0-alpha.1",
+    "api": "^1.0",
+    "notes": "Adds an archive view.",
+    "url": "https://downloads.example.org/notes/0.2.0/notes.rha",
+    "size": 12345,
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  }]
+}
+```
+
+Keep the JSON within 512 KiB. List each version once. Use SemVer requirements for the engine and application API, including an explicit prerelease when targeting an alpha engine. Release notes are optional plain text. RustHost selects the highest stable version within both ranges and the host package size limit. Only a newer version can be downloaded for review. Keep the same ID, publisher and source across releases. A checksum from the catalogue verifies the transfer. Publisher authentication still requires a signature.
+
+### Application startup check
+
+RustHost validates the public files and instantiates a dynamic component under its normal resource limits with a five-second ceiling for the guest check. With `readiness` set, handle a private request through the existing request export. Match method `CHECK` and the configured route selector, for example `check-startup`. The path, parameters, query and headers are empty. There is no readable body, visitor or application service access. Check internal initialization and return a 2xx response. Do not register a public route for this check or depend on settings, SQLite, files, jobs or plugins in it.
+
+The check runs after migrations. An error, trap, timeout or other response status fails activation. RustHost keeps normal requests, queued work and schedules closed until the deployment is committed. Without a selector the guest check ends after instantiation. Static packages need no selector.
