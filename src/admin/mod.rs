@@ -31,7 +31,7 @@ use tokio_rustls::TlsAcceptor;
 
 use self::{
     access::Access,
-    actions::{Action, Context},
+    actions::{Action, Context, EngineAction},
     folders::Folders,
     operations::{Operation, Operations},
     policy::Entrance,
@@ -80,9 +80,13 @@ struct Admin {
 
 impl Admin {
     /// Begin an action. It goes on whether or not anybody waits for it.
-    fn start(self: &Arc<Self>, action: Action) -> Result<Arc<Operation>> {
+    async fn start(self: &Arc<Self>, action: Action) -> Result<Arc<Operation>> {
         let (about, affected) = action.about();
         let shows_settings = action.shows_settings();
+        let replacing = matches!(
+            action,
+            Action::Engine(EngineAction::Restart(_) | EngineAction::Commit(_))
+        );
         let operation = self.operations.start(about)?;
         let (admin, running) = (Arc::clone(self), Arc::clone(&operation));
         tokio::spawn(async move {
@@ -103,6 +107,11 @@ impl Admin {
             admin.watch.refresh(affected);
             running.finish(outcome);
         });
+        // During a long drain or startup check the previous service may
+        // already be unavailable. Refresh once, independently of viewer polls.
+        if !operation.settle().await && replacing {
+            self.watch.refresh(affected);
+        }
         Ok(operation)
     }
 }

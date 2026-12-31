@@ -1,4 +1,5 @@
 use std::{
+    fs,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -9,7 +10,40 @@ use std::{
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
-use super::{MAX_ORDER_WAIT, PLUGINS_INTERVAL, STORAGE_INTERVAL, Topic, Watch};
+use super::{MAX_ORDER_WAIT, PLUGINS_INTERVAL, STORAGE_INTERVAL, Topic, Watch, storage};
+use crate::test_support::TestSite;
+
+/// The retained Tor cache is a subtotal. Identity, rollback copies, other
+/// plugins and linked directories must never inflate it.
+#[test]
+fn arti_cache_excludes_other_state() -> Result<(), Box<dyn std::error::Error>> {
+    let site = TestSite::new()?;
+    let plugins = site.data_dir().join("plugins");
+    let cache = plugins.join("rusthost-arti/state/cache");
+    fs::create_dir_all(cache.join("nested"))?;
+    fs::write(cache.join("index"), b"123")?;
+    fs::write(cache.join("nested/data"), b"45")?;
+    for other in [
+        "rusthost-arti/state/arti",
+        "rusthost-arti/state.before/cache",
+        "another/state/cache",
+    ] {
+        fs::create_dir_all(plugins.join(other))?;
+        fs::write(plugins.join(other).join("private"), b"abcd")?;
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&plugins, cache.join("loop"))?;
+    let reading = storage(site.data_dir(), None);
+    assert_eq!(
+        reading.get("arti_cache"),
+        Some(&json!({"bytes": 5, "all": true}))
+    );
+    assert_eq!(
+        reading.get("plugins"),
+        Some(&json!({"bytes": 17, "all": true}))
+    );
+    Ok(())
+}
 
 /// Count how often `topic` is read while somebody is signed in.
 fn follow(watch: &Arc<Watch>, topic: Topic, interval: Duration) -> Arc<AtomicUsize> {

@@ -67,10 +67,28 @@ fn tor_hosting_comes_from_a_trusted_catalogue_or_not_at_all() -> TestResult {
     assert_eq!(tor.text("/data/version"), "0.1.0");
     assert_eq!(tor.text("/data/enabled"), "true");
 
+    // A later viewer must see that the retained offers are stale, even
+    // though the manager can still read the verified catalogue.
+    let source = || -> TestResult<serde_json::Value> {
+        scratch
+            .json(&["source", "list"])?
+            .list("/data")
+            .into_iter()
+            .find(|source| source.text("/name") == "test")
+            .ok_or_else(|| "missing test source".into())
+    };
+    host.publish_again(2, &key)?;
+    scratch.refused(&CHECK, "test: the catalogue has serial 2, older than 3")?;
+    let stale = source()?;
+    assert_eq!(stale.text("/serial"), "3");
+    assert_eq!(stale.text("/problem"), "");
+    assert!(stale.text("/refresh_error").contains("older than 3"));
+
     // A version that does not start leaves the working one alone.
     scratch.write("data/plugins/rusthost-arti/state/identity", "mine")?;
     host.publish(&scratch.build(&package("0.4.0", "nonsense"))?, 4, &key)?;
     scratch.ok(&CHECK)?;
+    assert_eq!(source()?.text("/refresh_error"), "");
     scratch.refused(&CONFIRM, "rusthost-arti 0.4.0 failed")?;
     let tor = scratch.wait_for(&STATUS, |tor| tor.text("/data/state") == "running")?;
     assert_eq!(tor.text("/data/version"), "0.1.0");

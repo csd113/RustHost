@@ -336,6 +336,7 @@ fn an_application_uses_and_can_recover_its_indirect_dependency() -> TestResult {
     scratch.write(path, &manifest)?;
     let relay = Package::new("thing", "0.1.0", &["relay"]).needs("leaf", &["bops"]);
     let leaf = scratch.build(&Package::new("leaf", "0.1.0", &["bops"]))?;
+    let update = scratch.build(&Package::new("leaf", "0.1.1", &["bops"]))?;
     scratch.ok(&install_all(&[&scratch.build(&relay)?, &leaf]))?;
     let _instance = Instance::start(&scratch)?;
     let mut visitor = Visitor::new(&scratch);
@@ -349,6 +350,19 @@ fn an_application_uses_and_can_recover_its_indirect_dependency() -> TestResult {
         }
         approve(&scratch)?;
         assert!(visitor.get(call)?.body.contains("\"bops\":2"));
+        let review = scratch.refused(
+            &["plugin", "install", &update],
+            "Application probe via thing",
+        )?;
+        let impact = if required {
+            "may return 503"
+        } else {
+            "may temporarily lose a feature"
+        };
+        assert!(
+            review.contains(impact) && review.contains("Used by thing"),
+            "{review}"
+        );
         let impact = scratch.refused(
             &["plugin", "disable", "leaf"],
             "Application probe via thing",

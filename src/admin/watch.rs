@@ -30,8 +30,8 @@ use tokio_util::sync::CancellationToken;
 use super::{access::Access, actions::describe};
 use crate::{
     management::{Management, Request},
-    plugins::{install::blocking, plugin::lock},
-    storage::{free_space, layout},
+    plugins::{install::blocking, plugin::lock, tor},
+    storage::{files, free_space, layout},
 };
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -332,52 +332,84 @@ fn in_use(access: &Arc<Access>) -> impl Fn() -> bool + Send + use<> {
     move || access.is_in_use()
 }
 
-/// Bytes of the files below `folder`, and whether all of them were counted.
-fn size_of(folder: &Path) -> Option<(u64, bool)> {
-    let mut waiting: Vec<PathBuf> = vec![folder.to_owned()];
-    let (mut bytes, mut counted) = (0_u64, 0_usize);
+#[derive(Clone, Copy, Serialize)]
+struct Size {
+    bytes: u64,
+    all: bool,
+}
+
+/// Count a subtree in the same walk, with the same limit, as its parent.
+fn sizes(folder: PathBuf, part: Option<&Path>) -> Option<(Size, Size)> {
+    let mut waiting = vec![folder];
+    let (mut total, mut subtotal, mut counted) = (0_u64, 0_u64, 0_usize);
+    let measured = |bytes, all| Size { bytes, all };
     while let Some(folder) = waiting.pop() {
-        let entries = match fs::read_dir(&folder) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_unreadable) => return None,
-        };
-        for entry in entries.flatten() {
-            counted = counted.saturating_add(1);
-            if counted > MAX_COUNTED {
-                return Some((bytes, false));
+        if !files::check_dir(&folder).ok()? {
+            continue;
+        }
+        let included = part.is_some_and(|path| folder.starts_with(path));
+        for entry in fs::read_dir(folder).ok()? {
+            if counted == MAX_COUNTED {
+                return Some((measured(total, false), measured(subtotal, false)));
             }
-            // Links are not followed.
-            match entry.metadata() {
-                Ok(metadata) if metadata.is_dir() => waiting.push(entry.path()),
-                Ok(metadata) => bytes = bytes.saturating_add(metadata.len()),
-                Err(_gone) => {}
+            counted += 1;
+            let entry = entry.ok()?;
+            let metadata = entry.metadata().ok()?;
+            if files::is_link(&metadata) {
+                continue;
+            }
+            if metadata.is_dir() {
+                waiting.push(entry.path());
+            } else if metadata.is_file() {
+                total = total.saturating_add(metadata.len());
+                if included {
+                    subtotal = subtotal.saturating_add(metadata.len());
+                }
             }
         }
     }
-    Some((bytes, true))
+    Some((measured(total, true), measured(subtotal, true)))
+}
+
+/// A missing database or journal counts as zero. An unreadable or redirected
+/// file makes the figure unknown, even if the other file is available.
+fn database_size(folder: &Path) -> Option<u64> {
+    ["database.sqlite", "database.sqlite-wal"]
+        .into_iter()
+        .try_fold(0_u64, |bytes, name| {
+            match folder.join(name).symlink_metadata() {
+                Ok(file) if file.is_file() && !files::is_link(&file) => {
+                    bytes.checked_add(file.len())
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(bytes),
+                _ => None,
+            }
+        })
 }
 
 /// Blocking.
 fn storage(data_dir: &Path, app: Option<&str>) -> Value {
     let disk = free_space::space(data_dir);
-    let size = |folder: PathBuf| {
-        size_of(&folder).map(|(bytes, is_complete)| json!({ "bytes": bytes, "all": is_complete }))
-    };
+    let cache = tor::cache_dir(data_dir);
+    let plugins = sizes(layout::plugins(data_dir), Some(&cache));
+    let arti_cache = plugins
+        .filter(|_| files::check_dirs(&cache, 4).is_ok())
+        .map(|(_, cache)| cache);
     let app = app.map(|id| {
         let folder = layout::app_data(data_dir, id);
-        let database: u64 = ["database.sqlite", "database.sqlite-wal"]
-            .iter()
-            .filter_map(|name| folder.join(name).metadata().ok())
-            .map(|metadata| metadata.len())
-            .sum();
-        json!({ "database": database, "files": size(folder.join("files")) })
+        let checked = files::check_dirs(&folder, 2).ok();
+        let database = checked.and_then(|()| database_size(&folder));
+        let files = checked
+            .and_then(|()| sizes(folder.join("files"), None))
+            .map(|(total, _)| total);
+        json!({ "database": database, "files": files })
     });
     json!({
         "available": disk.map(|disk| disk.available),
         "total": disk.map(|disk| disk.total),
         "app": app,
-        "plugins": size(layout::plugins(data_dir)),
+        "plugins": plugins.map(|(total, _)| total),
+        "arti_cache": arti_cache,
     })
 }
 

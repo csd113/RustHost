@@ -19,7 +19,7 @@ export const TOR_STATES = {
   published: ["good", "Published (plugin report)"],
   reconnecting: ["warning", "Reconnecting"],
   running: ["", "Running, publication unconfirmed"],
-  stopping: ["warning", "Stopping"],
+  stopping: ["warning", "Temporarily unavailable"],
   failed: ["error", "Failed"],
 };
 
@@ -124,9 +124,12 @@ class Chart {
     const lines = [0, 0.5, 1].map((part) => svg("g", {},
       svg("line", { class: "grid", x1: EDGE.left, x2: right, y1: y(top * part), y2: y(top * part) }),
       svg("text", { x: EDGE.left - 6, y: y(top * part) + 4, "text-anchor": "end" }, this.format(top * part, ""))));
-    const latest = values.length ? values[values.length - 1] : null;
+    const sample = this.samples.at(-1);
+    const latest = sample && sample[0] <= this.gap ? sample[this.index] : null;
     const peak = values.length ? Math.max(...values) : null;
-    this.now.textContent = latest === null ? "Measuring…" : `Latest ${this.format(latest)}, peak ${this.format(peak)}`;
+    const current = latest !== null ? `Latest ${this.format(latest)}`
+      : !sample || (this.samples.length === 1 && sample[0] <= this.gap) ? "Measuring…" : "Current reading unavailable";
+    this.now.textContent = peak === null ? current : `${current}, peak ${this.format(peak)}`;
     this.plot.setAttribute("viewBox", `0 0 ${this.width} ${HEIGHT}`);
     this.plot.setAttribute("aria-label", `${this.title} during the last five minutes. ${this.now.textContent}. Use the left and right arrow keys to read each value.`);
     this.cursor = svg("g", {});
@@ -181,10 +184,11 @@ const size = (measured) => (measured ? `${measured.all ? "" : "At least "}${byte
 function drawStorage(reading) {
   draw(byId("storage"), [reading?.value, reading?.problem, reading && Math.floor(reading.age / 60)], () => {
     if (!reading?.value) return h("p", { class: "quiet" }, reading?.problem ?? "Measuring…");
-    const { available, total, app, plugins } = reading.value;
+    const { available, total, app, plugins, arti_cache } = reading.value;
     return facts([
       ["Disk", total === null ? "Free space unavailable" : `${bytes(available)} free of ${bytes(total)}`],
       ["Plugins", size(plugins)],
+      ["Arti cache", size(arti_cache), h("span", { class: "quiet" }, "Included in Plugins. Excludes onion identity and other Tor state.")],
       app && ["Application database", bytes(app.database)],
       app && ["Application files", size(app.files), h("span", { class: "quiet" }, "Includes uploads")],
       ["Measured", reading.age < 60 ? "Less than a minute ago" : `${duration(reading.age)} ago`, h("span", { class: "quiet" }, "Updated every minute while an administrator is signed in")],

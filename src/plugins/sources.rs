@@ -111,6 +111,8 @@ pub struct SourceView {
     pub plugins: usize,
     /// Why the source cannot be used now.
     pub problem: Option<String>,
+    /// A failed refresh does not invalidate a previously verified catalogue.
+    pub refresh_error: Option<String>,
 }
 
 /// A verified catalogue and where it came from.
@@ -126,6 +128,8 @@ pub struct Sources {
     file: SourcesFile,
     /// The on-disk record from which this snapshot was opened.
     revision: Option<String>,
+    /// Local to this process. Never write download errors into the trust file.
+    refresh_errors: BTreeMap<String, String>,
 }
 
 /// `owner/repo` on GitHub, or the full address of a `catalogue.json`.
@@ -210,6 +214,7 @@ impl Sources {
             folder,
             file,
             revision,
+            refresh_errors: BTreeMap::new(),
         })
     }
 
@@ -275,10 +280,18 @@ impl Sources {
                         .as_ref()
                         .map_or(0, |offer| offer.catalogue.plugins.len()),
                     problem: offer.err().map(|error| error.message),
+                    refresh_error: self.refresh_errors.get(&name).cloned(),
                     name,
                 }
             })
             .collect()
+    }
+
+    pub(super) fn refresh_failed(&mut self, source: &SourceId, message: &str) {
+        if self.identity(&source.name).as_ref() == Ok(source) {
+            self.refresh_errors
+                .insert(source.name.clone(), super::process::clean(message));
+        }
     }
 
     pub fn identity(&self, name: &str) -> Result<SourceId> {
@@ -435,6 +448,7 @@ impl Sources {
         self.change(|file| {
             file.checked.insert(name.to_owned(), checked);
         })?;
+        self.refresh_errors.remove(name);
         if let Some(previous) = old.filter(|old| old != &file) {
             self.discard_cache(&previous, signature.is_some());
         }
@@ -496,6 +510,7 @@ impl Sources {
             file.checked.remove(name);
             file.key_changes.retain(|change| change.source.name != name);
         })?;
+        self.refresh_errors.remove(name);
         if let Some(file) = old {
             self.discard_cache(&file, true);
         }

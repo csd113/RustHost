@@ -233,8 +233,7 @@ export class SettingsForm {
     this.after.replaceChildren();
     if (saved?.restart_needed && this.scope.restart) {
       this.after.replaceChildren(notice("warning", "Settings saved. Restart the plugin to apply all changes.", button("Restart now", async () => {
-        this.after.replaceChildren();
-        await this.scope.restart();
+        if (await this.scope.restart()) this.after.replaceChildren();
       })));
     } else if (refreshed) {
       const pending = [...this.fields.values()].some(({ input, old }) => valueOf(input) !== old);

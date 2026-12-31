@@ -143,6 +143,7 @@ impl Context<'_> {
 pub enum EngineAction {
     // These change nothing.
     Plugin(PackageId),
+    Dependents(PackageId),
     Available,
     Settings(PackageId),
     Sources,
@@ -248,6 +249,7 @@ impl EngineAction {
         let change = |title| About::new(title, Lane::Change);
         match self {
             Self::Plugin(_)
+            | Self::Dependents(_)
             | Self::Available
             | Self::Settings(_)
             | Self::Sources
@@ -326,6 +328,7 @@ impl EngineAction {
     fn work(self) -> Result<Work> {
         let request = match self {
             Self::Plugin(id) => Request::Plugin(id),
+            Self::Dependents(id) => Request::Dependents(id),
             Self::Available => Request::Available,
             Self::Settings(id) => Request::Settings(id),
             Self::Sources => Request::Sources,

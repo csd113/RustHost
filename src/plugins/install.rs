@@ -959,17 +959,12 @@ impl Manager {
                 "Another publisher’s plugin used this ID and left saved data".to_owned()
             });
         }
-        warnings.extend(app_dependencies::impact(
-            application,
-            manifest,
-            candidate,
-            &self.sources(),
-        ));
-        let users = affected_by(staged, plan, entries, &self.sources())?;
-        let mut affected = Vec::new();
+        warnings.extend(self.application_impact(staged, application, active));
+        let mut affected = affected_by(staged, plan, entries, &self.sources())?;
         if let Change::Downgrade { from } = &change {
-            affected = users;
             warnings.extend(self.downgrade_warnings(&staged.package, from)?);
+        } else if active.is_none() {
+            affected.clear();
         }
         let approved = active.map_or_else(Default::default, |record| {
             record.approved.operations.clone()
@@ -1021,6 +1016,40 @@ impl Manager {
             foreign_data,
             affected,
         })
+    }
+
+    /// A compatible replacement still drains the running plugin. Include
+    /// applications that call it through another plugin.
+    fn application_impact(
+        &self,
+        staged: &Staged,
+        application: &Result<Option<Approved>>,
+        active: Option<&Record>,
+    ) -> Option<String> {
+        let candidate = &staged.candidate;
+        let problem = app_dependencies::impact(
+            application,
+            &staged.package.manifest,
+            candidate,
+            &self.sources(),
+        );
+        if problem.is_some()
+            || !matches!(application, Ok(Some(_)))
+            || active.is_none_or(|record| !record.enabled)
+        {
+            return problem;
+        }
+        let id = &candidate.id;
+        let user = self
+            .dependents(id)
+            .into_iter()
+            .find(|user| user.application)?;
+        let effect = if user.required {
+            "may return 503"
+        } else {
+            "may temporarily lose a feature"
+        };
+        Some(format!("{} {effect} while {id} is replaced", user.label()))
     }
 
     /// What an older version may do to the data of a newer one. `RustHost` knows
@@ -1392,7 +1421,7 @@ impl Manager {
         );
         let service = self
             .engine
-            .probe(&plugin, record.enabled && note.is_none(), false)
+            .probe(&plugin, record.enabled && note.is_none(), false, phase)
             .await?;
         let save = || {
             if self.engine.store.settings(&plugin.id)?.is_none() {
@@ -1521,7 +1550,7 @@ fn affected_by(
                 ),
             ));
         }
-        if stays {
+        if stays && grants.contains_key(id) {
             affected.push(AffectedPlugin {
                 id: user.id.clone(),
                 requirement: need.version.to_string(),

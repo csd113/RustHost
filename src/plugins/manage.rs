@@ -22,7 +22,7 @@ use super::{
     },
     monitor::{self, Usage},
     platform,
-    plugin::{Plugin, lock},
+    plugin::{Plugin, PluginState, lock},
     sources::{self, SourceView, Sources},
     store::{Approvals, Record},
     tor::{self, TorView},
@@ -243,7 +243,7 @@ impl Manager {
             let service = if record.enabled {
                 self.engine.check_ready(&plugin)?;
                 phase(format!("Checking startup health of {name}"), None);
-                self.engine.probe(&plugin, true, true).await?
+                self.engine.probe(&plugin, true, true, phase).await?
             } else {
                 None
             };
@@ -258,6 +258,9 @@ impl Manager {
         .await;
         match ready {
             Ok((plugin, service)) => {
+                if service.is_some() {
+                    plugin.record_restart();
+                }
                 self.engine.publish(record, &plugin, service);
                 phase(format!("{name} restored"), Some(1.0));
                 Ok(())
@@ -400,9 +403,7 @@ impl Manager {
         entry.record.monitor = enabled;
         self.engine.store.save_record(&entry.record)?;
         self.engine.set_entry(entry);
-        if enabled {
-            self.engine.monitor.wanted.notify_one();
-        } else {
+        if !enabled {
             self.engine.monitor.forget(id);
         }
         Ok(())
@@ -410,12 +411,12 @@ impl Manager {
 
     pub fn usage(&self, id: &PackageId) -> Result<Usage> {
         let entry = self.checked_entry(id)?;
-        Ok(self.engine.monitor.usage(id, entry.record.monitor))
+        Ok(self.engine.monitor.usage(&entry))
     }
 
     pub fn report(&self, id: &PackageId) -> Result<String> {
-        let (_, plugin) = self.plugin(id)?;
-        Ok(monitor::report(&plugin, &self.usage(id)?))
+        let (entry, plugin) = self.plugin(id)?;
+        Ok(monitor::report(&plugin, &self.engine.monitor.usage(&entry)))
     }
 
     pub fn source_views(&self) -> Vec<SourceView> {
@@ -447,16 +448,24 @@ impl Manager {
             let sources = self.sources();
             (sources.identity(name)?, sources.address(name)?)
         };
+        let result = self.download_catalogue(&source, &address).await;
+        if let Err(error) = &result {
+            self.sources().refresh_failed(&source, &error.message);
+        }
+        result
+    }
+
+    async fn download_catalogue(&self, source: &sources::SourceId, address: &str) -> Result<()> {
         if source.is_official() {
             let catalogue = github::catalogue(self.fetcher()?).await?;
             return self.sources().accept_official(&catalogue);
         }
-        let (bytes, signature) = sources::download(self.fetcher()?, &address).await?;
+        let (bytes, signature) = sources::download(self.fetcher()?, address).await?;
         let mut sources = self.sources();
-        if sources.identity(name)? != source {
+        if sources.identity(&source.name)? != *source {
             return Err(refuse(CONFLICT, "the source changed during download"));
         }
-        sources.accept(name, &bytes, &signature)
+        sources.accept(&source.name, &bytes, &signature)
     }
 
     /// Download the catalogues that `wanted` may come from.
@@ -618,10 +627,12 @@ impl Manager {
     ) -> PluginView {
         let record = &entry.record;
         let (state, problem) = self.engine.state(entry);
-        let reported = entry.plugin.as_ref().ok().and_then(|plugin| {
-            let status = plugin.health().status?;
-            status.message.map(|message| plain_text(&message))
-        });
+        let plugin = entry.plugin.as_deref().ok();
+        let health = plugin.map(Plugin::health);
+        let report = health
+            .as_ref()
+            .filter(|_| state == PluginState::Running)
+            .and_then(|health| health.status.as_ref());
         PluginView {
             id: record.id.clone(),
             name: entry.plugin.as_ref().map_or_else(
@@ -631,7 +642,10 @@ impl Manager {
             version: record.version.clone(),
             enabled: record.enabled,
             state,
-            message: problem.or(reported),
+            service: report.map(|status| status.state),
+            message: problem.or_else(|| report?.message.as_deref().map(plain_text)),
+            last_restart: health.and_then(|health| health.last_restart),
+            restart_needed: plugin.is_some_and(Plugin::restart_needed),
             trust: trust_label(
                 &record.id,
                 record.publisher.as_ref(),
@@ -684,6 +698,7 @@ impl Manager {
             dependents: self.dependents(id),
             status: health.status,
             restarts: health.restarts,
+            last_failure: health.last_failure,
             counts: plugin.counts(),
             size: plugin.package.size(),
         })

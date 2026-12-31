@@ -4,7 +4,7 @@
 //! What it reports is read here
 //! into one description for every interface, and is never checked by `RustHost`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusthost_package::{Version, id::PackageId};
 use rusthost_plugin::protocol::{ServiceState, Status};
@@ -70,6 +70,12 @@ pub fn is_known(data_dir: &Path) -> bool {
     layout::plugins(data_dir).join(PLUGIN).exists()
 }
 
+/// Arti keeps its directory cache apart from its identity and other state.
+/// The cache can remain on disk when Tor is off or the package is removed.
+pub fn cache_dir(data_dir: &Path) -> PathBuf {
+    layout::plugins(data_dir).join(PLUGIN).join("state/cache")
+}
+
 /// Only the official source can supply the recommendation. A custom source
 /// or file is a separate, explicit choice in the generic plugin manager.
 ///
@@ -114,10 +120,7 @@ impl TorView {
             state: state(plugin.state, status),
             version: Some(plugin.version),
             enabled: plugin.enabled,
-            percent: data
-                .and_then(|data| data.get("bootstrap_percent"))
-                .and_then(Value::as_u64)
-                .filter(|percent| *percent <= 100),
+            percent: percent(data).map(u64::from),
             onion_address: data
                 .and_then(|data| data.get("onion_address"))
                 .and_then(Value::as_str)
@@ -128,6 +131,24 @@ impl TorView {
             plugin: plugin.id,
         }
     }
+}
+
+fn percent(data: Option<&Value>) -> Option<u8> {
+    let number = data?.get("bootstrap_percent")?.as_u64()?;
+    u8::try_from(number).ok().filter(|number| *number <= 100)
+}
+
+/// An activation under review is not yet the published service. Only pass
+/// known phase labels and a checked percentage to the operation history.
+pub(super) fn progress(id: &PackageId, status: &Status) -> Option<(&'static str, Option<u8>)> {
+    if id.as_str() != PLUGIN || status.state != ServiceState::Starting {
+        return None;
+    }
+    Some(match state(PluginState::Starting, Some(status)) {
+        TorState::Bootstrapping => ("Connecting to Tor", percent(status.data.as_ref())),
+        TorState::Publishing => ("Publishing the site on Tor", None),
+        _ => ("Starting Tor hosting", None),
+    })
 }
 
 fn state(plugin: PluginState, status: Option<&Status>) -> TorState {

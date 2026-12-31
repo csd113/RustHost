@@ -12,15 +12,25 @@ const STATES = {
   idle: ["good", "Ready"],
   starting: ["warning", "Starting"],
   running: ["good", "Running"],
-  stopping: ["warning", "Stopping"],
+  stopping: ["warning", "Temporarily unavailable"],
   "backing-off": ["warning", "Waiting to restart"],
   unhealthy: ["error", "Failed"],
   unusable: ["error", "Unavailable"],
   removed: ["", "Removed"],
 };
 
+const REPORTS = {
+  starting: ["warning", "Service starting"],
+  degraded: ["warning", "Service degraded"],
+  failed: ["error", "Service failed"],
+};
+
+export function pluginStatus(view) {
+  return REPORTS[view.service] ?? STATES[view.state] ?? ["", view.state];
+}
+
 // In these states a message comes from the plugin, in others from RustHost.
-const OWN_WORDS = ["idle", "starting", "running", "stopping"];
+const OWN_WORDS = ["idle", "starting", "running"];
 const MAX_REPORTED = 12;
 
 const latest = { app: null, available: null, sources: null, installed: null };
@@ -33,8 +43,41 @@ const dependentName = (other) => {
   return `${other.application ? "Application " : ""}${other.id}${via}${calls}`;
 };
 const offerOf = (id, source) => latest.available?.find((offer) => offer.id === id && (!source || offer.source === source));
+const isStale = (name) => latest.sources?.sources.some((source) => source.name === name && source.refresh_error);
 
 // Installed
+
+// A failed activation may have no readable package. Its users still know
+// which operations they depend on, including through other plugins.
+export async function interrupt(activity, id, name, type, note) {
+  const word = { disable: "Disable", remove: "Remove", restart: "Restart" }[type];
+  const dependents = await activity.run("Checking dependencies", "dependents", id);
+  if (!dependents) return false;
+  const users = dependents.filter((other) => other.enabled).map((other) =>
+    point(dependentName(other), other.application && other.required
+      ? "Visitors get a 503 error while this plugin is unavailable."
+      : other.required ? `Requires ${name} to run.` : `Some features depend on ${name}.`));
+  const title = `${word} ${name}?`;
+  if (users.length || type === "remove" || note) {
+    const content = [
+      users.length && h("div", {}, h("p", {}, "Affected applications and plugins"), list(users)),
+      note ?? (type === "restart" ? "Calls may be interrupted during the restart." : "Settings, secrets and state are kept."),
+    ].filter(Boolean);
+    if (!(await confirm(title, content, word, type === "remove" ? "danger" : "primary"))) return false;
+  }
+  if (type === "restart") {
+    if ((await activity.run("Restarting", type, id)) === undefined) return false;
+    activity.show("good", "Restarted and checked startup health.");
+    return true;
+  }
+  try {
+    return (await activity.run(word, type, { id, confirmed: users.length > 0 }, ["dependency"])) !== undefined;
+  } catch (error) {
+    // Something else began to use it meanwhile.
+    if (!(await confirm(title, [notice("warning", error.message), note].filter(Boolean), word, "danger"))) return false;
+    return (await activity.run(word, type, { id, confirmed: true })) !== undefined;
+  }
+}
 
 class Row {
   constructor(view) {
@@ -43,11 +86,14 @@ class Row {
     this.sub = h("span", { class: "sub" });
     this.head = h("button", { type: "button", class: "disclosure", "aria-expanded": "false", onclick: () => this.toggle() }, icon("arrow"), h("span", {}, this.title, this.sub));
     this.state = h("span", {});
-    this.box = h("input", { type: "checkbox", role: "switch", onchange: () => this.switchTo(this.box.checked) });
-    this.side = h("div", { class: "row-side" }, this.state, h("label", { class: "switch" }, this.box, h("span", { class: "visually-hidden" }, view.name)));
+    this.box = h("input", { id: `plugin-switch-${this.id}`, type: "checkbox", role: "switch", onchange: () => this.switchTo(this.box.checked) });
+    this.switchName = h("span", { class: "visually-hidden" });
+    this.side = h("div", { class: "row-side" }, this.state, h("label", { class: "switch" }, this.box, this.switchName));
     this.line = h("div", { class: "activity" });
     this.activity = new Activity(this.line);
-    this.body = h("div", { class: "body", hidden: true });
+    this.problem = h("div", {});
+    this.panels = h("div", {});
+    this.body = h("div", { class: "body", hidden: true }, this.problem, this.panels);
     this.message = h("div", {});
     this.node = h("div", { class: "row" },
       h("div", { class: "row-head" }, h("div", { class: "row-main" }, this.head), this.side), this.message, this.line, this.body);
@@ -59,18 +105,31 @@ class Row {
     const key = JSON.stringify(view);
     if (key === this.key && !isNews) return;
     this.key = key;
+    this.header(view);
+    if (!this.body.hidden) this.load();
+  }
+
+  // A detail read can be newer than the shared list during a restart.
+  header(view) {
     const isOther = this.view && this.view.version !== view.version;
+    const monitoringChanged = this.view && this.view.monitored !== view.monitored;
+    if (this.view?.restart_needed && !view.restart_needed) this.form?.after.replaceChildren();
     this.view = view;
     // Another version can have other settings.
     if (isOther && this.form?.isLoaded) this.form.load();
-    const [kind, label] = STATES[view.state] ?? ["", view.state];
-    this.title.textContent = view.name;
+    const [kind, label] = pluginStatus(view);
+    this.title.textContent = this.switchName.textContent = view.name;
     this.sub.replaceChildren(`${view.version}, ${view.trust}`, ...(view.update ? [" ", h("span", { class: "badge accent" }, `${view.update} available`)] : []));
     this.state.replaceChildren(state(kind, label));
     this.box.checked = view.enabled;
-    const isShown = view.message && !OWN_WORDS.includes(view.state);
-    this.message.replaceChildren(...(isShown ? [notice(kind || "warning", sentence(view.message))] : []));
-    if (!this.body.hidden) this.load();
+    if (monitoringChanged && this.usage?.open && !this.body.hidden && !this.panels.hidden) this.showUsage();
+    this.failure = view.message && !OWN_WORDS.includes(view.state) ? sentence(view.message) : null;
+    // The operation, shared status and detail request can all report the same failure.
+    if (this.failure && this.activity.error === this.failure) this.activity.clear();
+    draw(this.message, [this.failure, view.restart_needed, kind], () => [
+      this.failure && notice(kind || "warning", this.failure),
+      view.restart_needed && notice("warning", "Restart the plugin to apply all saved settings."),
+    ]);
   }
 
   toggle() {
@@ -78,14 +137,14 @@ class Row {
     this.head.setAttribute("aria-expanded", String(!this.body.hidden));
     if (this.body.hidden) return;
     this.load();
-    if (this.usage?.open) this.showUsage();
+    if (this.details && this.usage?.open) this.showUsage();
   }
 
   // Somebody signed in again. What is shown can have changed since.
   renew() {
     this.key = null;
     if (this.form?.isLoaded) this.form.load();
-    if (this.usage?.open && !this.body.hidden) this.showUsage();
+    if (this.details && this.usage?.open && !this.body.hidden) this.showUsage();
   }
 
   act(title, type, data = this.id, expected = []) {
@@ -93,29 +152,43 @@ class Row {
   }
 
   async load() {
-    if (!this.body.childNodes.length) this.body.replaceChildren(h("p", { class: "quiet" }, "Loading…"));
+    if (!this.parts && !this.problem.childNodes.length) this.problem.replaceChildren(h("p", { class: "quiet" }, "Loading…"));
+    const request = run("plugin", this.id);
+    this.request = request;
     try {
-      this.show(await run("plugin", this.id));
+      const details = await request;
+      if (this.request !== request) return;
+      const recovered = this.panels.hidden;
+      this.header(details.plugin);
+      this.panels.hidden = false;
+      this.problem.replaceChildren();
+      this.show(details);
+      if (recovered && this.form?.isLoaded) this.form.load();
+      if (recovered && this.usage?.open) this.showUsage();
     } catch (error) {
-      if (!this.details) {
-        this.body.replaceChildren(notice("error", error.message));
-        if (this.view.enabled) this.body.append(button("Restart", () => this.restart(), null, this.view.name));
-      }
+      if (this.request !== request || error.code === "signed-out") return;
+      this.details = null;
+      this.panels.hidden = true;
+      const explanation = this.failure === sentence(error.message)
+        ? h("p", { class: "quiet" }, this.view.enabled ? "Correct the problem and restart, or switch the plugin off to check its settings." : "Check the installed package and try again.")
+        : notice("error", error.message);
+      replace(this.problem, explanation, buttons(
+        button("Retry details", () => this.load(), null, this.view.name),
+        this.controls()));
     }
   }
 
-  // Who stops working without this plugin.
-  users(details) {
-    return details.dependents.filter((other) => other.enabled).map((other) =>
-      point(dependentName(other), other.application && other.required
-        ? "Visitors will see a 503 error until the dependency is restored."
-        : other.required ? `Requires ${this.view.name} to run.` : `Some features depend on ${this.view.name}.`));
+  controls() {
+    return [
+      this.view.enabled && button("Restart", () => this.restart(), null, this.view.name),
+      button("Remove", () => this.remove(), "danger", this.view.name),
+    ];
   }
 
   async switchTo(isOn) {
     const isDone = await this.activity.only(() => (isOn
       ? this.act("Enabling", "enable")
-      : this.stop("disable", "Disable", "Settings, secrets and state are kept. You can enable the plugin again later.")));
+      : interrupt(this.activity, this.id, this.view.name, "disable")));
     // Enabling answers with `null`. The next status shows what really happened.
     if (isDone === undefined || isDone === false) this.box.checked = this.view.enabled;
     this.key = null;
@@ -124,34 +197,16 @@ class Row {
 
   restart() {
     return this.activity.only(async () => {
-      if ((await this.act("Restarting", "restart")) !== undefined) this.activity.show("good", "Restarted and checked startup health.");
+      const done = await interrupt(this.activity, this.id, this.view.name, "restart");
+      this.key = null;
       changed();
+      return done;
     });
-  }
-
-  async stop(type, word, note) {
-    const details = await this.act("Checking dependencies", "plugin");
-    if (!details) return false;
-    const users = this.users(details);
-    if (type === "remove" || users.length) {
-      const isSure = await confirm(`${word} ${this.view.name}?`, [
-        users.length ? h("div", {}, h("p", {}, "Affected applications and plugins"), list(users)) : null,
-        note,
-      ].filter(Boolean), word, type === "remove" ? "danger" : "primary");
-      if (!isSure) return false;
-    }
-    try {
-      return (await this.act(word, type, { id: this.id, confirmed: users.length > 0 }, ["dependency"])) !== undefined;
-    } catch (error) {
-      // Something else began to use it meanwhile.
-      if (!(await confirm(`${word} ${this.view.name}?`, [notice("warning", error.message), note], word, "danger"))) return false;
-      return (await this.act(word, type, { id: this.id, confirmed: true })) !== undefined;
-    }
   }
 
   remove() {
     return this.activity.only(async () => {
-      if (await this.stop("remove", "Remove", "RustHost removes the program and keeps its settings, secrets and state. Reinstall to reuse them or delete the data separately.")) {
+      if (await interrupt(this.activity, this.id, this.view.name, "remove", "RustHost removes the program and keeps its settings, secrets and state. Reinstall to reuse them or delete the data separately.")) {
         // The line of this plugin goes with it. The common one can be in use.
         await activity.only(() => activity.show("good", `${this.view.name} was removed. Settings, secrets and state were kept.`));
       }
@@ -184,16 +239,17 @@ class Row {
         },
       }, h("summary", {}, "CPU and memory use"), this.parts.usage, line);
       this.usage = usage;
-      this.body.replaceChildren(this.parts.top, settings, usage);
+      this.panels.replaceChildren(this.parts.top, settings, usage);
     }
-    draw(this.parts.top, [details, offerOf(this.id)], () => this.top(details));
+    const { plugin } = details;
+    const source = plugin.update_source ?? plugin.source;
+    const candidate = offerOf(this.id, source);
+    const offer = !plugin.update || candidate?.version === plugin.update ? candidate : null;
+    draw(this.parts.top, [details, offer, isStale(source)], () => this.top(details, offer));
   }
 
-  top(details) {
+  top(details, offer) {
     const { plugin } = details;
-    const offer = plugin.update
-      ? latest.available?.find((item) => item.id === this.id && item.version === plugin.update && item.source === plugin.update_source)
-      : offerOf(this.id, plugin.source);
     const others = (offer?.versions ?? []).filter((version) => version !== plugin.version && version !== plugin.update);
     const pick = h("select", { "aria-label": `Other versions of ${plugin.name}` }, others.map((version) => h("option", { value: version }, version)));
     const get = (version) => install(this.activity, "prepare-plugins", { wanted: [{ id: this.id, version, source: offer?.source ?? plugin.update_source ?? null }] });
@@ -204,13 +260,16 @@ class Row {
       ],
       buttons(
         plugin.update && button(`Download ${plugin.update} for review`, () => get(plugin.update), "primary", plugin.name),
-        plugin.enabled && button("Restart", () => this.restart(), null, plugin.name),
-        button("Remove", () => this.remove(), "danger", plugin.name)),
+        this.controls()),
       facts([
-        ["Runs", details.lifecycle === "persistent" ? "Continuously" : "On demand", details.restarts > 0 && h("span", { class: "quiet" }, `${count(details.restarts, "restart", "restarts")} after recent failures. RustHost tries up to 5 restarts in 10 minutes. If those fail, restart it manually.`)],
+        ["Runs", details.lifecycle === "persistent" ? "Continuously" : "On demand"],
+        plugin.last_restart && ["Last restart", date(plugin.last_restart)],
+        details.last_failure && ["Last failure", details.last_failure,
+          h("span", { class: "quiet" }, plugin.state === "unhealthy" ? "Automatic retries stopped. Restart manually after correcting the problem."
+            : `Automatic restarts at last failure: ${details.restarts} of 5 in 10 minutes.`)],
         details.status && ["Status report", report(details.status), h("span", { class: "quiet" }, UNCHECKED, plugin.state === "running" ? "" : " Showing the last report.")],
         ["Calls since start", `${details.counts.succeeded} succeeded, ${details.counts.failed} failed, ${details.counts.cancelled} cancelled`],
-        ["Latest compatible", offer?.version ?? plugin.update ?? (offer ? "No compatible version" : "No matching catalogue checked"), offer && h("span", { class: "quiet" }, `From ${offer.source}`)],
+        ["Latest compatible", offer?.version ?? plugin.update ?? (offer ? "No compatible version" : "No matching catalogue checked"), offer && h("span", { class: "quiet" }, `From ${offer.source}${isStale(offer.source) ? " · Stale catalogue" : ""}`)],
         ["Source", plugin.source, h("span", { class: "quiet" }, `${bytes(details.size)} on disk. License: ${details.license}`)],
         plugin.publisher && ["Signing key", h("code", {}, plugin.publisher)],
         details.homepage && ["Homepage", h("a", { href: safeLink(details.homepage), target: "_blank", rel: "noreferrer" }, details.homepage)],
@@ -265,18 +324,20 @@ class Row {
         draw(values, usage, () => facts([
           ["CPU", `${cpu(usage.current.cpu)} now, ${cpu(usage.peak.cpu)} peak`, h("span", { class: "quiet" }, "Includes all plugin processes. 100% equals one CPU core.")],
           ["Memory", `${memory(usage.current.memory)} now, ${memory(usage.peak.memory)} peak`],
-          ["Measured for", usage.seconds ? duration(usage.seconds) : "No readings yet"],
+          ["Sample window", usage.seconds ? duration(usage.seconds) : usage.current.memory !== null ? "First reading" : "No recent readings"],
+          usage.worker_threads !== null && ["Worker threads", usage.worker_threads],
+          usage.max_concurrent_jobs !== null && ["Concurrent jobs", `Up to ${usage.max_concurrent_jobs}`],
         ], true));
         return true;
       } catch (error) {
-        values.replaceChildren(h("p", { class: "quiet" }, error.message));
+        draw(values, error.message, () => h("p", { class: "quiet" }, error.message));
         return error.code !== "signed-out";
       }
     };
     // The next question waits for the last answer. Another panel has taken the
     // place of this one if `values` is gone.
     const repeat = async () => {
-      if (!values.isConnected || !this.usage.open || this.body.hidden) return;
+      if (!values.isConnected || !this.usage.open || this.body.hidden || this.panels.hidden) return;
       if (document.hidden || (await show())) setTimeout(repeat, 2000);
     };
     await repeat();
@@ -332,7 +393,10 @@ function safeLink(address) {
   }
 }
 
-const issueLink = (address) => safeLink(address)?.replace(/\/$/, "") ?? null;
+function issueLink(address) {
+  const link = safeLink(address)?.replace(/\/$/, "");
+  return /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues(?:\/new)?$/.test(link) ? link : null;
+}
 
 function prefilled(address, id, body) {
   const url = new URL(address);
@@ -400,22 +464,27 @@ function drawAvailable() {
   const { available, sources } = latest;
   if (!available || !sources) return;
   const checks = sources.sources.map((source) => source.checked).filter(Boolean);
-  const problems = sources.sources.filter((source) => source.checked && source.problem);
+  const problems = sources.sources.filter((source) => source.refresh_error || (source.checked && source.problem));
   byId("last-check").textContent = checks.length
     ? `Oldest catalogue check: ${date(Math.min(...checks))}.`
     : "No catalogues checked yet.";
   draw(byId("available"), [available, problems], () => {
+    const warnings = problems.map((source) => {
+      const cached = source.checked && !source.problem ? " Showing a stale catalogue." : "";
+      return notice("warning", `${source.name}: ${sentence(source.refresh_error || source.problem)}${cached}`);
+    });
     if (!available.length) {
-      return h("p", { class: "quiet" }, "No plugins listed. Check for updates to refresh the catalogues or install a file below.");
+      return [...warnings, h("p", { class: "quiet" }, "No plugins listed. Check for updates to refresh the catalogues or install a file below.")];
     }
     const names = available.map((offer) => offer.id);
-    return available.map((offer) => {
+    return [warnings, available.map((offer) => {
       const isTwice = names.filter((id) => id === offer.id).length > 1;
       const get = () => install(activity, "prepare-plugins", { wanted: [{ id: offer.id, version: offer.version, source: offer.source }] });
       const isCurrent = offer.installed === offer.version;
       return h("div", { class: "row" }, h("div", { class: "row-head flat" },
         h("div", { class: "row-main" },
-          h("p", {}, offer.name, " ", isTwice && h("span", { class: "badge" }, `from ${offer.source}`)),
+          h("p", {}, offer.name, " ", isTwice && h("span", { class: "badge" }, `from ${offer.source}`),
+            isStale(offer.source) && h("span", { class: "badge" }, "Stale catalogue")),
           h("p", { class: "sub" }, quoted(offer.summary)),
           h("p", { class: "sub" }, [offer.id, offer.version ?? "no compatible version", offer.size !== null && bytes(offer.size), offer.target, `source: ${offer.source}`, `catalogue: ${offer.trust}`].filter(Boolean).join(", ")),
           h("details", { class: "plain quiet" }, h("summary", { "data-key": `${offer.id} ${offer.source}` }, "Details", h("span", { class: "visually-hidden" }, ` of ${offer.name}`)),
@@ -425,7 +494,7 @@ function drawAvailable() {
           offer.installed && h("span", { class: "quiet" }, isCurrent ? "Installed" : `Installed: ${offer.installed}`),
           offer.version && !isCurrent && button("Download and review", get, null, `${offer.name} from ${offer.source}`),
           !offer.version && state("", "Incompatible"))));
-    });
+    })];
   });
 }
 
@@ -536,6 +605,7 @@ function sourceRow(source, key, act) {
         source.key && button("Change key", exchange, null, source.name),
         source.key && button("Revoke key", revoke, "danger", source.name),
         !isOfficial && button("Remove", remove, "danger", source.name))),
+    source.refresh_error && notice("warning", sentence(source.refresh_error)),
     source.problem && source.checked && notice("warning", sentence(source.problem)));
 }
 

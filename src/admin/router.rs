@@ -250,8 +250,7 @@ async fn route(
                     "enter the administrator password again to confirm this action",
                 ));
             }
-            let operation = admin.start(action)?;
-            operation.settle().await;
+            let operation = admin.start(action).await?;
             show(admin, &operation)
         }
         "/api/authorize" => {

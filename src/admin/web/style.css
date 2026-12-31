@@ -105,6 +105,14 @@ p, li, dd, .dialog-body h2, .package > h3, .disclosure .name { overflow-wrap: an
 .brand { font-weight: 600; margin-right: auto; }
 .brand span { color: var(--quiet); font-weight: 400; margin-left: 0.25rem; }
 main { padding-block: 1.5rem 2rem; min-height: calc(100vh - 8rem); }
+nav { display: flex; flex-wrap: wrap; gap: 0 1.25rem; margin-block: -0.75rem 1rem; font-size: 0.875rem; font-weight: 500; }
+nav a { padding-block: 0.5rem; text-decoration: none; }
+nav a:hover, nav a:focus-visible { text-decoration: underline; }
+#installed [role="switch"] { scroll-margin-top: 3rem; }
+@media (min-width: 46rem) {
+  html { scroll-padding-top: 7rem; }
+  nav { position: sticky; top: 3.5rem; z-index: 1; padding-block: 0.25rem; background: var(--page); border-bottom: 1px solid var(--line); }
+}
 section { padding-block: 0.5rem 2.5rem; }
 section + section { border-top: 1px solid var(--line); padding-top: 2rem; }
 footer.column { width: calc(100% - 3rem); max-width: 57rem; padding-inline: 0; }
@@ -219,6 +227,8 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 
 .charts { align-items: start; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; margin-block: 0.75rem 0.5rem; }
 .charts .panel { margin: 0; padding: 0.75rem 1rem 0.5rem; }
+#update-history { overflow-wrap: anywhere; }
+.charts + p { margin-bottom: 0.75rem; }
 .chart-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 0.5rem; }
 .chart-head figcaption { font-weight: 600; }
 .chart-now { font-size: 0.875rem; }

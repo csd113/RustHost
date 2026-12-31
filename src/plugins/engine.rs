@@ -27,7 +27,7 @@ use super::{
     failure::{CallError, Result, code, failed, refuse},
     generation::{self, Generation},
     grant::PluginGrant,
-    install::blocking,
+    install::{Phase, blocking},
     jobs::Jobs,
     monitor::Monitor,
     plugin::{Activation, Plugin, PluginState, lock},
@@ -37,6 +37,7 @@ use super::{
     service,
     sources::Sources,
     store::{Record, Store, remove_dir},
+    tor,
 };
 use crate::{
     config::{
@@ -50,6 +51,10 @@ use crate::{
 /// How long running calls may finish when their plugin is stopped, before they
 /// are cancelled. Provisional.
 const DRAIN: Duration = Duration::from_secs(10);
+/// Provisional deadlines after the protocol greeting. A private ingress can
+/// still be connecting to its network (typically one to two minutes for Tor).
+const STARTUP: Duration = Duration::from_secs(10);
+const INGRESS_STARTUP: Duration = Duration::from_mins(3);
 /// How long a call may take to react to its cancellation. Provisional.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -278,10 +283,15 @@ impl Engine {
     }
 
     pub fn set_entry(&self, entry: Entry) {
+        let watched = (entry.record.monitor && entry.record.enabled && entry.plugin.is_ok())
+            .then(|| entry.record.id.clone());
         self.entries
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(entry.record.id.clone(), entry);
+        if let Some(id) = watched {
+            self.monitor.watch(id);
+        }
     }
 
     pub fn forget(&self, id: &PackageId) {
@@ -566,6 +576,7 @@ impl Engine {
 
     async fn stop_within(&self, plugin: &Plugin, drain: Duration) {
         plugin.retiring.cancel();
+        self.monitor.forget(&plugin.id);
         self.scheduler.close(&plugin.id);
         if !plugin.is_persistent() || plugin.current.borrow().is_some() {
             plugin.set_state(PluginState::Stopping, None);
@@ -635,6 +646,7 @@ impl Engine {
         plugin: &Arc<Plugin>,
         enabled: bool,
         reuse_worker: bool,
+        phase: &Phase,
     ) -> Result<Option<Arc<Process>>> {
         let live = enabled && self.environment.run_services && plugin.is_persistent();
         let values = if live {
@@ -645,23 +657,38 @@ impl Engine {
         plugin.check_frames(&values)?;
         let process = self.launch(plugin, &plugin.retiring, &values, None).await?;
         if enabled && (!plugin.is_persistent() || live) {
+            let patience = if live && plugin.approved.host.contains(&HostCapability::SiteIngress) {
+                INGRESS_STARTUP
+            } else {
+                STARTUP
+            };
             let check = async {
                 // Ready authenticates the greeting. A service still starting
                 // must finish before the replacement can receive clients.
                 if live {
                     sleep(Duration::from_millis(100)).await;
                 }
+                let mut shown = None;
                 loop {
-                    match plugin.health().status.map(|status| status.state) {
-                        Some(ServiceState::Failed) => return false,
-                        Some(ServiceState::Starting) if !process.has_ended() => {
-                            sleep(Duration::from_millis(50)).await;
+                    let report = plugin
+                        .read_status(|status| (status.state, tor::progress(&plugin.id, status)));
+                    match report {
+                        Some((ServiceState::Failed, _)) => return false,
+                        Some((ServiceState::Starting, step)) if !process.has_ended() => {
+                            if step != shown
+                                && let Some((label, percent)) = step
+                            {
+                                phase(label.to_owned(), percent.map(|n| f64::from(n) / 100.0));
+                                shown = step;
+                            }
+                            sleep(Duration::from_millis(100)).await;
                         }
                         _ => return !process.has_ended() && process.ping(STOP_GRACE).await,
                     }
                 }
             };
-            if !matches!(tokio::time::timeout(DRAIN, check).await, Ok(true)) || process.has_ended()
+            if !matches!(tokio::time::timeout(patience, check).await, Ok(true))
+                || process.has_ended()
             {
                 process.stop(STOP_GRACE).await;
                 return Err(refuse(

@@ -493,7 +493,7 @@ pub fn plan(plan: &Plan) -> String {
         for warning in &item.warnings {
             line!(out, "  Note: {warning}.");
         }
-        if item.is_downgrade() {
+        if item.is_downgrade() || !item.affected.is_empty() {
             affected(&mut out, item);
         }
         for setting in &item.rejected_settings {
@@ -512,7 +512,7 @@ pub fn plan(plan: &Plan) -> String {
     printable(&out)
 }
 
-/// What was checked for a downgrade, and who else is concerned.
+/// What was checked for a replacement, and who else is concerned.
 fn affected(out: &mut String, item: &PlanItem) {
     line!(
         out,
@@ -528,7 +528,7 @@ fn affected(out: &mut String, item: &PlanItem) {
         let effect = if user.fits {
             "still has what it needs"
         } else {
-            "loses a feature, because this version is too old for it"
+            "loses a feature because this version is incompatible"
         };
         line!(
             out,
@@ -671,6 +671,9 @@ fn sources(sources: &[SourceView]) -> String {
         }
         if let Some(problem) = &source.problem {
             line!(out, "    {problem}");
+        }
+        if let Some(error) = &source.refresh_error {
+            line!(out, "    Last refresh failed: {error}");
         }
     }
     out

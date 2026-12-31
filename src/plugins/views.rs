@@ -8,7 +8,7 @@ use rusthost_package::{
     manifest::{HostCapability, HostRequest, Lifecycle, Operation, OperationKind},
     signature::PublisherKey,
 };
-use rusthost_plugin::protocol::Status;
+use rusthost_plugin::protocol::{ServiceState, Status};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -76,14 +76,14 @@ pub enum Change {
     Reinstall,
 }
 
-/// An installed plugin that uses one that is about to be downgraded.
+/// A plugin that uses the one being replaced.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AffectedPlugin {
     pub id: PackageId,
     pub requirement: String,
     pub required: bool,
     pub enabled: bool,
-    /// The older version has what it asks for.
+    /// The proposed version has what it asks for.
     pub fits: bool,
 }
 
@@ -119,7 +119,7 @@ pub struct PlanItem {
     /// Settings or state exist that another publisher's plugin of this name may
     /// have left. An unsigned package only has a claim to its own.
     pub foreign_data: bool,
-    /// Other plugins that a downgrade touches. Empty for any other change.
+    /// Other plugins with approved calls to this plugin during a replacement.
     pub affected: Vec<AffectedPlugin>,
 }
 
@@ -183,6 +183,10 @@ pub struct PluginView {
     pub version: Version,
     pub enabled: bool,
     pub state: PluginState,
+    /// A live process can report that its service is failing.
+    pub service: Option<ServiceState>,
+    pub last_restart: Option<i64>,
+    pub restart_needed: bool,
     /// What is wrong, or what a persistent plugin reports.
     pub message: Option<String>,
     pub trust: String,
@@ -208,6 +212,7 @@ pub struct PluginDetails {
     pub dependents: Vec<Dependent>,
     pub status: Option<Status>,
     pub restarts: usize,
+    pub last_failure: Option<String>,
     pub counts: CallCounts,
     pub size: u64,
 }

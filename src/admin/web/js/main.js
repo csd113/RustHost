@@ -50,7 +50,7 @@ function drawStatus(status) {
   drawSettings();
   byId("version").textContent = `RustHost ${status.version}`;
   draw(byId("account-note"), status.account.factory_password, () => (status.account.factory_password
-    ? "Change the default administrator password (admin). It works only on this computer. Access over a private network also requires HTTPS and an explicit address in settings.toml."
+    ? "Choose your own username and change the default password. You can keep using the default login on this computer. Private network access requires a changed password, HTTPS and an explicit address in settings.toml."
     : "This is the only RustHost administrator account. Your application manages its own user accounts."));
   const name = byId("new-name");
   if (!name.dataset.touched && document.activeElement !== name) name.value = status.account.username ?? "";

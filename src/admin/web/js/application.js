@@ -4,6 +4,7 @@ import { Activity, button, buttons, byId, changed, confirm, draw, facts, h, noti
 import { install } from "./install.js";
 import * as packages from "./packages.js";
 import { TOR_STATES, age } from "./overview.js";
+import { interrupt, pluginStatus } from "./plugins.js";
 import { SettingsForm } from "./settings.js";
 
 const activity = new Activity(byId("application-activity"));
@@ -23,7 +24,7 @@ const MEANING = {
   static: "RustHost serves files directly from the site folder.",
   requested: "Visitors see a 503 error until you approve the application or return to static hosting.",
   active: "The application handles requests to your site.",
-  unavailable: "Visitors see a 503 error. Fix the problem below, then reload the application or restart RustHost.",
+  unavailable: "Visitors see a 503 error. Fix the problem below. If the site stays offline, reload the application.",
 };
 
 const preview = (isStatic) => activity.only(() => check(isStatic));
@@ -65,8 +66,15 @@ const checkUpdates = () => activity.only(async () => {
     : "No newer compatible release was found.");
 });
 
-function drawApplication(reading) {
-  draw(byId("application-body"), [reading?.value, age(reading)], () => {
+function drawApplication(reading, plugins) {
+  const installed = plugins?.value?.plugins;
+  const dependencies = reading?.value?.app?.plugins.map((id) => {
+    const plugin = installed?.find((item) => item.id === id);
+    const [kind, label] = plugin ? pluginStatus(plugin) : installed ? ["error", "Missing"] : ["", "Status unknown"];
+    return { id, kind, label, href: plugin ? `#plugin-switch-${id}` : "#plugins-title" };
+  }) ?? [];
+  const stale = dependencies.length && age(plugins, 60);
+  draw(byId("application-body"), [reading?.value, age(reading), dependencies, stale], () => {
     const view = reading?.value;
     if (!view) return h("p", { class: "quiet" }, reading?.problem ?? "Waiting for status…");
     const { app } = view;
@@ -85,7 +93,11 @@ function drawApplication(reading) {
           h("details", { class: "plain" }, h("summary", {}, "Release notes"), h("p", { class: "notes" }, app.release.notes || "No release notes provided."))],
         app && ["Runtime", packages.runtime(app), h("span", { class: "quiet" }, `${app.schema ? `Database schema ${app.schema}` : "No database migrations"}. Queued or running jobs and tasks: ${app.jobs}`)],
         app && ["Permissions", app.capabilities.join(", ") || "No additional permissions"],
-        app && ["Approved plugins", app.plugins.join(", ") || "None", h("span", { class: "quiet" }, "Review the application to check plugin availability or change permissions.")],
+        app && ["Approved plugins", dependencies.length ? dependencies.map(({ id, kind, label, href }) =>
+          h("div", {}, h("a", { href }, id), " ", state(kind, label))) : "None",
+          view.state === "active" && dependencies.some((item) => item.kind === "error" || item.kind === "warning" || item.label === "Off")
+            && h("span", { class: "quiet" }, "Some features may be unavailable. Open the affected plugin to restore them."),
+          stale ? h("span", { class: "quiet" }, stale) : null],
       ], true),
       !isMissing && (!isStatic || view.state === "static") && h("div", { class: "inner" },
         isStatic && view.has_manifest && notice("warning", "The application is inactive. Visitors can download app.toml and other files in the site folder, including handlers and templates. Keep secrets out of this folder."),
@@ -150,22 +162,23 @@ function drawTor(reading) {
     if (!view) return h("p", { class: "quiet" }, reading?.problem ?? "Waiting for status…");
     if (view.state === "not-installed") return offer(reading);
     const [kind, label] = TOR_STATES[view.state] ?? ["", view.state];
-    const act = (title, type, data) => () => torActivity.only(async () => {
-      await torActivity.run(title, type, data);
+    const restart = () => torActivity.only(async () => {
+      await interrupt(torActivity, view.plugin, "Tor hosting", "restart");
       changed();
     });
     const box = h("input", { type: "checkbox", role: "switch", checked: view.enabled, onchange: async () => {
       const isOn = box.checked;
       const isDone = await torActivity.only(async () => (isOn
         ? (await torActivity.run("Enabling Tor hosting", "enable", view.plugin)) !== undefined
-        : switchTorOff(view.plugin)));
+        : interrupt(torActivity, view.plugin, "Tor hosting", "disable", "The onion address is kept. Your other listeners stay online.")));
       if (!isDone) box.checked = !isOn;
       changed();
     } });
     return [
       facts([
         ["State", state(kind, label), age(reading) && h("span", { class: "quiet" }, age(reading))],
-        view.message && ["Message", quoted(view.message), view.state !== "failed" && h("span", { class: "quiet" }, UNCHECKED)],
+        view.message && ["Message", view.state === "stopping" ? sentence(view.message) : quoted(view.message),
+          !["failed", "stopping", "disabled"].includes(view.state) && h("span", { class: "quiet" }, UNCHECKED)],
         typeof view.percent === "number" && ["Connection", `${view.percent}%`, h("progress", { max: 100, value: view.percent, "aria-label": "Connecting to Tor" })],
         ["Onion address", view.onion_address ? h("code", {}, `http://${view.onion_address}`) : "Not available yet",
           h("span", { class: "quiet" }, "The plugin reports this address. RustHost doesn’t check whether visitors can reach it.")],
@@ -175,20 +188,10 @@ function drawTor(reading) {
         h("label", { class: "switch" }, box, "Tor hosting"),
         h("p", { class: "quiet" }, "Disabling Tor hosting keeps the plugin’s identity so you can use the same onion address again."),
         h("div", { class: "buttons" },
-          view.enabled && button("Restart", act("Restarting", "restart", view.plugin), null, "Tor hosting"),
+          view.enabled && button("Restart", restart, null, "Tor hosting"),
           button("Review update", () => install(torActivity, "prepare-tor"), null, "Tor hosting"))),
     ];
   });
-}
-
-// Others may depend on the plugin too.
-async function switchTorOff(id) {
-  const off = async (confirmed) => (await torActivity.run("Disabling Tor hosting", "disable", { id, confirmed }, confirmed ? [] : ["dependency"])) !== undefined;
-  try {
-    return await off(false);
-  } catch (error) {
-    return (await confirm("Disable Tor hosting?", [notice("warning", error.message), "The onion address is kept."], "Disable", "danger")) && off(true);
-  }
 }
 
 function offer(reading) {
@@ -203,7 +206,7 @@ function offer(reading) {
 }
 
 export function update(status) {
-  drawApplication(status.app);
+  drawApplication(status.app, status.plugins);
   packages.update(status);
   if (status.app?.value) drawSettings(status.app.value);
   drawTor(status.tor);

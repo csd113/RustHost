@@ -4,16 +4,16 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt::Write as _,
     sync::{Mutex, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use rusthost_package::{id::PackageId, manifest::LimitKey};
+use rusthost_package::{id::PackageId, manifest::LimitKey, units::format_size};
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::{sync::Notify, task::spawn_blocking, time::sleep};
 
 use super::{
-    engine::Engine,
+    engine::{Engine, Entry},
     plugin::{Plugin, lock},
 };
 
@@ -33,6 +33,8 @@ pub struct Sample {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub enabled: bool,
+    pub worker_threads: Option<u64>,
+    pub max_concurrent_jobs: Option<u64>,
     pub current: Sample,
     pub peak: Sample,
     /// Time covered by the samples.
@@ -41,46 +43,69 @@ pub struct Usage {
 
 #[derive(Default)]
 pub struct Monitor {
-    history: Mutex<BTreeMap<PackageId, VecDeque<Sample>>>,
+    history: Mutex<BTreeMap<PackageId, VecDeque<(Instant, Sample)>>>,
     /// Wakes the sampler when a plugin is switched on.
-    pub wanted: Notify,
+    wanted: Notify,
 }
 
 impl Monitor {
+    pub(super) fn watch(&self, id: PackageId) {
+        lock(&self.history).entry(id).or_default();
+        self.wanted.notify_one();
+    }
+
     pub fn forget(&self, id: &PackageId) {
         lock(&self.history).remove(id);
     }
 
-    fn add(&self, id: &PackageId, sample: Sample) {
+    fn add(&self, plugin: &Plugin, sample: Sample) {
         let mut history = lock(&self.history);
-        let samples = history.entry(id.clone()).or_default();
+        // An in-flight reading must not recreate a history after opt-out,
+        // or add the retiring process to its replacement's history.
+        let Some(samples) = history.get_mut(&plugin.id) else {
+            return;
+        };
+        if plugin.retiring.is_cancelled() {
+            return;
+        }
         if samples.len() >= MAX_SAMPLES {
             samples.pop_front();
         }
-        samples.push_back(sample);
+        samples.push_back((Instant::now(), sample));
         drop(history);
     }
 
-    pub fn usage(&self, id: &PackageId, enabled: bool) -> Usage {
-        let history = lock(&self.history);
-        let Some(samples) = history.get(id).filter(|_| enabled) else {
-            return Usage {
-                enabled,
-                ..Usage::default()
-            };
+    pub(super) fn usage(&self, entry: &Entry) -> Usage {
+        let mut usage = Usage {
+            enabled: entry.record.monitor,
+            ..Usage::default()
         };
-        let covered = u64::try_from(samples.len()).unwrap_or(0);
-        let usage = Usage {
-            enabled,
-            current: samples.back().copied().unwrap_or_default(),
-            peak: Sample {
-                cpu: samples
-                    .iter()
-                    .filter_map(|sample| sample.cpu)
-                    .max_by(f64::total_cmp),
-                memory: samples.iter().filter_map(|sample| sample.memory).max(),
-            },
-            seconds: covered.saturating_mul(INTERVAL.as_secs()),
+        let Ok(plugin) = &entry.plugin else {
+            return usage;
+        };
+        if !entry.record.enabled || plugin.retiring.is_cancelled() {
+            return usage;
+        }
+        usage.worker_threads = Some(plugin.worker_threads());
+        usage.max_concurrent_jobs = Some(plugin.capacity().jobs);
+        let mut history = lock(&self.history);
+        let Some(samples) = history.get_mut(&entry.record.id).filter(|_| usage.enabled) else {
+            return usage;
+        };
+        let now = Instant::now();
+        samples.retain(|(at, _)| now.duration_since(*at) <= Duration::from_mins(5));
+        if let (Some((first, _)), Some((last, sample))) = (samples.front(), samples.back()) {
+            usage.seconds = last.duration_since(*first).as_secs();
+            if now.duration_since(*last) <= INTERVAL * 3 {
+                usage.current = *sample;
+            }
+        }
+        usage.peak = Sample {
+            cpu: samples
+                .iter()
+                .filter_map(|(_, sample)| sample.cpu)
+                .max_by(f64::total_cmp),
+            memory: samples.iter().filter_map(|(_, sample)| sample.memory).max(),
         };
         drop(history);
         usage
@@ -146,7 +171,7 @@ pub async fn run(engine: Weak<Engine>) {
         };
         (system, known) = (returned, pids);
         for (plugin, sample) in samples {
-            current.monitor.add(&plugin.id, sample);
+            current.monitor.add(&plugin, sample);
         }
         drop(current);
         sleep(INTERVAL).await;
@@ -193,10 +218,7 @@ pub fn show_cpu(cpu: Option<f64>) -> String {
 
 #[must_use]
 pub fn show_memory(memory: Option<u64>) -> String {
-    memory.map_or_else(
-        || "unavailable".to_owned(),
-        |bytes| format!("{} MiB", bytes / (1024 * 1024)),
-    )
+    memory.map_or_else(|| "unavailable".to_owned(), format_size)
 }
 
 /// A report the operator may pass on. It names no address, path, account or
@@ -229,7 +251,12 @@ pub fn report(plugin: &Plugin, usage: &Usage) -> String {
     );
     let _ = writeln!(text, "Limits:");
     for key in LimitKey::ALL {
-        let value = key.unit().display(values.limit(key));
+        let limit = if key == LimitKey::WorkerThreads {
+            plugin.worker_threads()
+        } else {
+            values.limit(key)
+        };
+        let value = key.unit().display(limit);
         let _ = writeln!(text, "  {}: {value}", key.name());
     }
     let _ = writeln!(

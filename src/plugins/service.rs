@@ -85,7 +85,8 @@ impl Supervisor {
                 Err(error) => (error.message.clone(), error.message),
             };
             let delay = budget.failed(Instant::now());
-            self.plugin.set_restarts(budget.count());
+            // Keep the host's diagnosis, never the plugin's private status payload.
+            self.plugin.record_failure(&reason, budget.count());
             let Some(delay) = delay else {
                 log::error!(
                     "Plugin {} failed too often and stays stopped: {reason}",
@@ -108,6 +109,7 @@ impl Supervisor {
                 () = self.stop.cancelled() => return,
                 () = sleep(delay) => {}
             }
+            self.plugin.record_restart();
         }
     }
 

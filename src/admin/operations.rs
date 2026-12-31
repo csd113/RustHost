@@ -142,9 +142,11 @@ impl Operation {
         self.finished.cancel();
     }
 
-    /// Wait a moment for the end.
-    pub async fn settle(&self) {
-        drop(tokio::time::timeout(PATIENCE, self.finished.cancelled()).await);
+    /// Whether the operation finished within the initial response window.
+    pub async fn settle(&self) -> bool {
+        tokio::time::timeout(PATIENCE, self.finished.cancelled())
+            .await
+            .is_ok()
     }
 
     fn is_running(&self) -> bool {

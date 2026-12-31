@@ -399,7 +399,7 @@ export function findOperations() {
 }
 
 // These change nothing, so nobody has to know whether one had begun.
-const LOOKS = ["plugin", "available", "settings", "sources", "usage", "report", "app-settings", "kept-app-data", "build-folders", "inspect-folder", "inspect-upload", "build-app"];
+const LOOKS = ["plugin", "dependents", "available", "settings", "sources", "usage", "report", "app-settings", "kept-app-data", "build-folders", "inspect-folder", "inspect-upload", "build-app"];
 const MAX_LOST = 120000;
 const MAX_PAUSE = 10000;
 
@@ -489,6 +489,7 @@ export class Activity {
   }
 
   clear() {
+    this.error = null;
     this.target.replaceChildren();
   }
 
@@ -498,6 +499,7 @@ export class Activity {
   }
 
   show(kind, text, ...actions) {
+    this.error = kind === "error" && typeof text === "string" ? sentence(text) : null;
     replace(this.target, notice(kind, text, ...actions, button("Close", () => replace(this.target), "link")));
     this.reveal();
   }
@@ -521,6 +523,7 @@ export class Activity {
   }
 
   progress(title, { phase, fraction, id, lane, can_cancel: canCancel } = {}) {
+    this.error = null;
     const measured = typeof fraction === "number";
     // The phases of a job are words of its plugin.
     const text = phase ? (lane === "job" ? `${title}: ${quoted(phase)}` : phase) : title;

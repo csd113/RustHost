@@ -112,12 +112,18 @@ fn warnings(admin: &Admin, status: &RuntimeStatus, account: &AdminView) -> Vec<V
         .and_then(Value::as_array);
     for plugin in plugins.into_iter().flatten() {
         let text = |key: &str| plugin.get(key).and_then(Value::as_str).unwrap_or_default();
-        if matches!(text("state"), "unhealthy" | "unusable") {
+        if matches!(text("state"), "unhealthy" | "unusable") || text("service") == "failed" {
             let text = format!(
                 "The plugin “{}” is unavailable. Check its status.",
                 text("id")
             );
             warnings.push(warning("error", "plugins", text));
+        } else if text("service") == "degraded" {
+            warnings.push(warning(
+                "warning",
+                "plugins",
+                format!("The plugin “{}” reports degraded service.", text("id")),
+            ));
         }
     }
     let now = unix(SystemTime::now()).unwrap_or(0);
@@ -142,8 +148,8 @@ fn warnings(admin: &Admin, status: &RuntimeStatus, account: &AdminView) -> Vec<V
         warnings.push(warning(
             "warning",
             "account",
-            "Change the default administrator password. It only works locally, but any user \
-             or program on this computer could use it.",
+            "Change the default administrator password and choose your own username. \
+             Any user or program on this computer could use the default login.",
         ));
     }
     warnings
@@ -199,7 +205,14 @@ pub fn status(admin: &Admin) -> Value {
 pub fn settings(config: &Config, origins: &Origins) -> Value {
     let mut rows = Vec::new();
     // Every setting has a JSON form.
-    if let Ok(Value::Object(sections)) = serde_json::to_value(config) {
+    if let Ok(Value::Object(mut sections)) = serde_json::to_value(config) {
+        // The default depends on the effective job budget, even when omitted.
+        if let Some(limit) = sections
+            .get_mut("plugins")
+            .and_then(|plugins| plugins.get_mut("max_nested_calls"))
+        {
+            *limit = Value::from(config.plugins.nested_calls());
+        }
         add_rows("", &sections, origins, &mut rows);
     }
     Value::Array(rows)

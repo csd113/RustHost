@@ -132,7 +132,8 @@ function review({ plan, consents }, canAdd, chosen) {
       return h("label", { class: "check" }, box, h("span", {}, `Allow: ${quoted(host.reason)}`, h("span", { class: "sub" }, `Optional RustHost service: ${host.capability}`)));
     }),
     item.affected.length > 0 && [h("h4", {}, "Plugins that use it"), list(item.affected.map((other) =>
-      point(`${other.id} needs ${other.requirement}`, other.fits ? "The older version meets this requirement." : "The older version is incompatible. This plugin may stop working.")))],
+      point(`${other.id}${other.enabled ? "" : " (disabled)"} · ${other.required ? "required" : "optional"} · ${other.requirement}`,
+        other.fits ? "Compatible. Calls may be interrupted during the change." : "Incompatible. This plugin will lose a feature.")))],
     item.notes && h("details", { class: "plain" }, h("summary", {}, "What's new"), h("p", { class: "notes" }, item.notes))));
 
   const isDowngrade = needed.includes("downgrade");

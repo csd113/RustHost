@@ -17,6 +17,7 @@ use std::{
 };
 
 use rusthost_package::container::sums::sha256;
+use serde_json::Value;
 
 use rusthost::management::{Consent, Request};
 use support::{
@@ -312,6 +313,12 @@ fn an_instance_keeps_serving_whatever_its_plugins_do() -> TestResult {
         shown.text("/data/plugin/state") == "running" && shown.text("/data/restarts") == "1"
     })?;
     assert_eq!(shown.text("/data/plugin/enabled"), "true");
+    assert!(
+        shown
+            .pointer("/data/plugin/last_restart")
+            .is_some_and(Value::is_i64)
+    );
+    assert_ne!(shown.text("/data/last_failure"), "");
     page("the start page")?;
     scratch.ok(&["plugin", "call", "watcher.bops"])?;
 

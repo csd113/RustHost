@@ -37,6 +37,15 @@
 
   <div id="page" hidden>
     <h1 class="visually-hidden">RustHost administration</h1>
+    <nav aria-label="Administration">
+      <a href="#overview-title">Overview</a>
+      <a href="#monitor-title">Monitor</a>
+      <a href="#application-title">Application</a>
+      <a href="#plugins-title">Plugins</a>
+      <a href="#tor-title">Tor hosting</a>
+      <a href="#configuration-title">Configuration</a>
+      <a href="#account-title">Account</a>
+    </nav>
     <div id="offline" hidden></div>
     <ul id="warnings" class="warnings" aria-label="Needs attention" hidden></ul>
     <div id="operations" class="warnings"></div>
@@ -44,6 +53,7 @@
     <section aria-labelledby="overview-title" id="overview">
       <h2 id="overview-title" tabindex="-1">Overview</h2>
       <div class="panel" id="overview-facts"></div>
+      <h3 id="monitor-title" tabindex="-1">Resource monitor</h3>
       <div class="charts">
         <figure class="panel" id="cpu-chart"></figure>
         <figure class="panel" id="memory-chart"></figure>

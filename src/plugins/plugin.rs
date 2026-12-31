@@ -72,6 +72,8 @@ pub struct Health {
     /// The last status a persistent plugin reported.
     pub status: Option<Status>,
     pub restarts: usize,
+    pub last_failure: Option<String>,
+    pub last_restart: Option<i64>,
 }
 
 /// Finished calls since this activation.
@@ -170,6 +172,8 @@ impl Plugin {
                 message: None,
                 status: None,
                 restarts: 0,
+                last_failure: None,
+                last_restart: None,
             }),
             counts: Mutex::default(),
             pool: Mutex::new(Pool {
@@ -203,6 +207,22 @@ impl Plugin {
             jobs: values.limit(LimitKey::MaxConcurrentJobs),
             requests: values.limit(LimitKey::MaxConcurrentRequests),
         }
+    }
+
+    /// Persistent services keep the thread count from their greeting until restart.
+    pub(super) fn worker_threads(&self) -> u64 {
+        let pool = lock(&self.pool);
+        pool.service_start
+            .as_ref()
+            .unwrap_or(&pool.values)
+            .limit(LimitKey::WorkerThreads)
+    }
+
+    pub(super) fn restart_needed(&self) -> bool {
+        let pool = lock(&self.pool);
+        pool.service_start
+            .as_ref()
+            .is_some_and(|start| pool.values.needs_restart(&self.package, start))
     }
 
     /// Returns whether the service needs a restart to apply all saved values.
@@ -366,8 +386,14 @@ impl Plugin {
         health.message = message;
     }
 
-    pub fn set_restarts(&self, restarts: usize) {
-        lock(&self.health).restarts = restarts;
+    pub(super) fn record_failure(&self, reason: &str, restarts: usize) {
+        let mut health = lock(&self.health);
+        health.restarts = restarts;
+        health.last_failure = Some(clean(reason));
+    }
+
+    pub(super) fn record_restart(&self) {
+        lock(&self.health).last_restart = Some(time::OffsetDateTime::now_utc().unix_timestamp());
     }
 
     /// Keep a status report of a persistent plugin.
@@ -391,15 +417,26 @@ impl Plugin {
         if status.state == ServiceState::Failed {
             log::warn!("Plugin {} reports a failure", self.id);
         }
-        lock(&self.health).status = Some(status);
+        let mut health = lock(&self.health);
+        if status.state == ServiceState::Failed {
+            health.last_failure = Some("The service reported a failure".to_owned());
+        }
+        health.status = Some(status);
+        drop(health);
         Ok(())
+    }
+
+    /// Inspect a report without copying its payload at each startup check.
+    pub(super) fn read_status<T>(&self, read: impl FnOnce(&Status) -> T) -> Option<T> {
+        lock(&self.health).status.as_ref().map(read)
     }
 
     /// Why the service said it failed, if it did.
     pub fn reported_failure(&self) -> Option<String> {
-        let status = lock(&self.health).status.clone()?;
-        let message = status.message.as_deref().map(clean)?;
-        (status.state == ServiceState::Failed && !message.is_empty()).then_some(message)
+        self.read_status(|status| {
+            let message = status.message.as_deref().map(clean)?;
+            (status.state == ServiceState::Failed && !message.is_empty()).then_some(message)
+        })?
     }
 
     pub fn clear_status(&self) {
