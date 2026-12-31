@@ -221,11 +221,20 @@ pub fn resolve(
         }
         if found.is_empty() && unneeded.is_empty() {
             let graph = graph(&chosen, situation);
-            check_graph(graph.keys(), |id| {
-                Ok(graph.get(id).into_iter().flatten().collect())
-            })
+            // Complete dependencies first, including paths through installed
+            // plugins. Every published prefix must be safe if a later step fails.
+            let mut ordered = Vec::with_capacity(chosen.len());
+            visit_graph(
+                graph.keys(),
+                |id| Ok(graph.get(id).into_iter().flatten().collect()),
+                |id| {
+                    if let Some(candidate) = chosen.remove(id) {
+                        ordered.push(candidate);
+                    }
+                },
+            )
             .map_err(|error| vec![error.message])?;
-            return Ok(in_order(chosen, &graph));
+            return Ok(ordered);
         }
         chosen.retain(|id, _| !unneeded.contains(id));
         chosen.extend(found.into_iter().map(|offer| (offer.id.clone(), offer)));
@@ -334,7 +343,15 @@ fn graph(
 /// bounds call-stack use when a restored graph has an unusually long chain.
 pub(super) fn check_graph<'a>(
     roots: impl IntoIterator<Item = &'a PackageId>,
+    children: impl FnMut(&'a PackageId) -> super::failure::Result<Vec<&'a PackageId>>,
+) -> super::failure::Result<()> {
+    visit_graph(roots, children, |_| {})
+}
+
+fn visit_graph<'a>(
+    roots: impl IntoIterator<Item = &'a PackageId>,
     mut children: impl FnMut(&'a PackageId) -> super::failure::Result<Vec<&'a PackageId>>,
+    mut complete: impl FnMut(&'a PackageId),
 ) -> super::failure::Result<()> {
     enum Visit<'a> {
         Enter(&'a PackageId),
@@ -352,6 +369,7 @@ pub(super) fn check_graph<'a>(
                     active.remove(id);
                     path.pop();
                     done.insert(id);
+                    complete(id);
                 }
                 Visit::Enter(id) if done.contains(id) => {}
                 Visit::Enter(id) => {
@@ -374,30 +392,6 @@ pub(super) fn check_graph<'a>(
         }
     }
     Ok(())
-}
-
-/// Dependencies before the plugins that use them. The graph has no cycles.
-fn in_order(
-    mut chosen: BTreeMap<PackageId, Candidate>,
-    graph: &BTreeMap<PackageId, Vec<PackageId>>,
-) -> Vec<Candidate> {
-    let mut ordered = Vec::new();
-    while !chosen.is_empty() {
-        let ready: Vec<PackageId> = chosen
-            .keys()
-            .filter(|id| {
-                graph
-                    .get(*id)
-                    .is_none_or(|needs| !needs.iter().any(|need| chosen.contains_key(need)))
-            })
-            .cloned()
-            .collect();
-        if ready.is_empty() {
-            break;
-        }
-        ordered.extend(ready.iter().filter_map(|id| chosen.remove(id)));
-    }
-    ordered
 }
 
 #[cfg(test)]

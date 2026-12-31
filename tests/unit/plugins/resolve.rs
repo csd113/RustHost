@@ -97,7 +97,7 @@ fn picks_the_newest_version_that_every_plugin_accepts() -> TestResult {
 fn refuses_updates_that_break_others_and_cycles() -> TestResult {
     let mut situation = situation(vec![]);
     for (id, version, needs) in [
-        ("base", "1.0.0", vec![]),
+        ("base", "1.0.0", vec![needs("alpha", "^1", false)?]),
         ("user", "1.0.0", vec![needs("base", "^1", true)?]),
     ] {
         let present = Present {
@@ -124,6 +124,24 @@ fn refuses_updates_that_break_others_and_cycles() -> TestResult {
         &situation,
     );
     assert!(cycle.is_err_and(|problems| problems.join("").contains("base → user → base")));
+    // Adding alpha -> user before replacing base would close a cycle
+    // through the installed user if base then failed to start.
+    let batch = resolve(
+        vec![
+            candidate("alpha", "1.0.0", vec![needs("user", "^1", true)?])?,
+            candidate("base", "1.1.0", vec![])?,
+        ],
+        &BTreeSet::new(),
+        &situation,
+    )
+    .map_err(|problems| problems.join("\n"))?;
+    assert_eq!(
+        batch
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["base", "alpha"]
+    );
     Ok(())
 }
 

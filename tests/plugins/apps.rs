@@ -325,9 +325,6 @@ fn accounts_keep_their_notes_files_and_jobs_apart() -> TestResult {
 #[test]
 #[ignore = "needs the test application, built for wasm32-wasip2"]
 fn an_application_uses_and_can_recover_its_indirect_dependency() -> TestResult {
-    use crate::support::Operator;
-    use rusthost::management::{PrepareRequest, Request, Response, Wanted};
-
     let scratch = with_probe()?;
     let path = "data/site/app.toml";
     let manifest = scratch.read(path)?;
@@ -381,32 +378,48 @@ fn an_application_uses_and_can_recover_its_indirect_dependency() -> TestResult {
                 && impact.contains("leaf.bops"),
             "{impact}"
         );
-        scratch.ok(&["plugin", "disable", "leaf", "--yes"])?;
-        assert_eq!(
-            visitor.get("/probe/ok")?.status,
-            if required { 503 } else { 200 }
-        );
-        assert_ne!(visitor.get(call)?.status, 200);
-        // A disabled caller still needs a link to the provider that must
-        // be enabled first.
-        scratch.ok(&["plugin", "disable", "thing", "--yes"])?;
-        scratch.refused(&["plugin", "enable", "thing"], "leaf")?;
-        let status = scratch.json(&["app", "status"])?;
-        assert!(
-            status.pointer("/data/app/plugin_checks/leaf").is_some(),
-            "{status}"
-        );
-        scratch.ok(&["plugin", "enable", "leaf"])?;
-        scratch.ok(&["plugin", "enable", "thing"])?;
-        wait_for_page(&mut visitor, call, "\"bops\":2")?;
+        for disable_caller in [false, true] {
+            scratch.ok(&["plugin", "disable", "leaf", "--yes"])?;
+            if disable_caller {
+                // A disabled caller still needs a link to its provider.
+                scratch.ok(&["plugin", "disable", "thing", "--yes"])?;
+                scratch.refused(&["plugin", "enable", "thing"], "leaf")?;
+            } else {
+                assert_eq!(
+                    visitor.get("/probe/ok")?.status,
+                    if required { 503 } else { 200 }
+                );
+                assert_ne!(visitor.get(call)?.status, 200);
+            }
+            let status = scratch.json(&["app", "status"])?;
+            assert!(
+                status.pointer("/data/app/plugin_checks/leaf").is_some(),
+                "{status}"
+            );
+            // An enabled caller must recover when only its provider returns.
+            scratch.ok(&["plugin", "enable", "leaf"])?;
+            if disable_caller {
+                scratch.ok(&["plugin", "enable", "thing"])?;
+            }
+            wait_for_page(&mut visitor, call, "\"bops\":2")?;
+        }
     }
-    // A repair can reveal a required call without changing either record.
+    check_repaired_caller(&scratch)?;
+    wait_for_page(&mut visitor, call, "\"bops\":2")?;
+    Ok(())
+}
+
+// A repair can reveal a required call without changing either record.
+fn check_repaired_caller(scratch: &Scratch) -> TestResult {
+    use crate::support::Operator;
+    use rusthost::management::{PrepareRequest, Request, Response, Wanted};
+
     let settings = "data/plugins/thing/settings.toml";
     let saved = scratch.read(settings)?;
     scratch.write(settings, "invalid = [")?;
     scratch.refused(&["plugin", "restart", "thing"], "settings.toml")?;
     let incompatible = scratch.build(&Package::new("leaf", "0.1.2", &["stall"]))?;
-    let operator = Operator::new(&scratch)?;
+    let operator = Operator::new(scratch)?;
     let Response::Plan(plan) = operator.ask(Request::Prepare(PrepareRequest {
         wanted: vec![Wanted::File(incompatible.into())],
         ..PrepareRequest::default()
@@ -424,7 +437,6 @@ fn an_application_uses_and_can_recover_its_indirect_dependency() -> TestResult {
         error.to_string().contains("changed during review"),
         "{error}"
     );
-    wait_for_page(&mut visitor, call, "\"bops\":2")?;
     Ok(())
 }
 

@@ -279,6 +279,18 @@ impl Management {
             .unwrap_or_else(|| Err(refuse(code::UNAVAILABLE, "RustHost is stopping")))
     }
 
+    pub(crate) async fn catalogue_state(&self) -> Result<impl Serialize + use<>> {
+        let manager = self.manager().await?;
+        blocking(move || {
+            Ok(manager
+                .plugins
+                .as_ref()
+                .map_err(Clone::clone)?
+                .catalogue_state())
+        })
+        .await
+    }
+
     pub(crate) fn update_history(&self) -> Vec<String> {
         self.manager
             .borrow()

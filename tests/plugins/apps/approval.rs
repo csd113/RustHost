@@ -71,6 +71,7 @@ fn optional_dependencies_during_installation() -> TestResult {
     };
     let left = package("trace-left", "right")?;
     let right = package("right", "trace-left")?;
+    let peer = package("peer", "right")?;
     let app = asking(&scratch, &needs("trace-left", false))?;
     let instance = Instance::start(&scratch)?;
     let operator = Operator::new(&scratch)?;
@@ -81,6 +82,8 @@ fn optional_dependencies_during_installation() -> TestResult {
         scratch.read("data/plugins/trace-left/state/starts").is_ok()
     })?;
     let conflict = scratch.refused(&install_all(&[&right]), "change in progress");
+    // An independent reference to the same absent provider is harmless.
+    let independent = scratch.ok(&install_all(&[&peer]));
     let approved = operator.ask(Request::ApproveApp {
         plan,
         without: vec!["plugin:trace-left".to_owned()],
@@ -88,6 +91,7 @@ fn optional_dependencies_during_installation() -> TestResult {
     fs::remove_file(hold)?;
     let finished = starting.wait_with_output()?;
     conflict?;
+    independent?;
     approved?;
     assert!(
         finished.status.success(),
@@ -96,6 +100,15 @@ fn optional_dependencies_during_installation() -> TestResult {
     );
     assert_eq!(instance.get("/")?, "it runs");
     scratch.refused(&install_all(&[&right]), "may not depend on each other")?;
+    // The missing optional provider received no grant. The declaration
+    // must still be visible after an unrelated configuration failure.
+    let settings = "data/plugins/trace-left/settings.toml";
+    let saved = scratch.read(settings)?;
+    scratch.write(settings, "invalid = [")?;
+    scratch.refused(&["plugin", "restart", "trace-left"], "settings.toml")?;
+    scratch.refused(&install_all(&[&right]), "may not depend on each other")?;
+    scratch.write(settings, &saved)?;
+    scratch.ok(&["plugin", "restart", "trace-left"])?;
     Ok(())
 }
 

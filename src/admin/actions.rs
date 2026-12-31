@@ -242,6 +242,7 @@ enum Work {
 
 /// What a plugin, a source or its settings can change.
 const PLUGINS: &[Topic] = &[Topic::Plugins, Topic::App, Topic::Tor];
+const CATALOGUES: &[Topic] = &[Topic::Plugins, Topic::App, Topic::Tor, Topic::Catalogue];
 
 impl EngineAction {
     fn about(&self) -> (About, &'static [Topic]) {
@@ -277,13 +278,13 @@ impl EngineAction {
                 with: _,
                 refresh: true,
             }
-            | Self::PrepareTor => (change("Checking packages").cancellable(), PLUGINS),
-            Self::Commit(_) => (change("Installing"), PLUGINS),
+            | Self::PrepareTor => (change("Checking packages").cancellable(), CATALOGUES),
+            Self::Commit(_) => (change("Installing"), CATALOGUES),
             Self::Discard { plan: _ } => (About::new("Discarding", Lane::Control), &[]),
             Self::Enable(id) => (change("Enabling").of(id), PLUGINS),
             Self::Disable { id, confirmed: _ } => (change("Disabling").of(id), PLUGINS),
             Self::Restart(id) => (change("Restarting").of(id), PLUGINS),
-            Self::Remove { id, confirmed: _ } => (change("Removing").of(id), PLUGINS),
+            Self::Remove { id, confirmed: _ } => (change("Removing").of(id), CATALOGUES),
             Self::DeleteData(id) => (change("Deleting data").of(id), PLUGINS),
             Self::ChangeSettings {
                 id,
@@ -303,14 +304,14 @@ impl EngineAction {
                 name: _,
                 location: _,
                 key: _,
-            } => (change("Adding a source"), PLUGINS),
-            Self::RemoveSource(name) => (change("Removing the source").of(name), PLUGINS),
+            } => (change("Adding a source"), CATALOGUES),
+            Self::RemoveSource(name) => (change("Removing the source").of(name), CATALOGUES),
             Self::ChangeSourceKey {
                 name,
                 old: _,
                 key: _,
-            } => (change("Changing the key").of(name), PLUGINS),
-            Self::RevokeKey(_) => (change("Revoking a key"), PLUGINS),
+            } => (change("Changing the key").of(name), CATALOGUES),
+            Self::RevokeKey(_) => (change("Revoking a key"), CATALOGUES),
             Self::CancelJob(id) => (
                 About::new("Cancelling", Lane::Control).of(&format!("job {id}")),
                 &[Topic::Jobs],
@@ -321,7 +322,10 @@ impl EngineAction {
                     .cancellable(),
                 &[Topic::Jobs],
             ),
-            Self::CheckUpdates => (change("Checking for plugin updates").cancellable(), PLUGINS),
+            Self::CheckUpdates => (
+                change("Checking for plugin updates").cancellable(),
+                CATALOGUES,
+            ),
         }
     }
 

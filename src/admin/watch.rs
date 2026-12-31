@@ -68,6 +68,7 @@ struct Reading {
 #[serde(rename_all = "kebab-case")]
 pub enum Topic {
     Plugins,
+    Catalogue,
     App,
     Tor,
     Jobs,
@@ -75,8 +76,9 @@ pub enum Topic {
 }
 
 impl Topic {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Plugins,
+        Self::Catalogue,
         Self::App,
         Self::Tor,
         Self::Jobs,
@@ -86,6 +88,7 @@ impl Topic {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Plugins => "plugins",
+            Self::Catalogue => "catalogue",
             Self::App => "app",
             Self::Tor => "tor",
             Self::Jobs => "jobs",
@@ -124,6 +127,10 @@ impl Watch {
 
     /// Somebody came: read soon what is older than its interval.
     pub fn wake(&self) {
+        // A sign-in needs a current key even after a short gap between
+        // sessions. A second tab will ignore an unchanged key.
+        lock(&self.readings).remove(&Topic::Catalogue);
+        self.refresh(&[Topic::Catalogue]);
         for bell in self.bells.values() {
             bell.notify.notify_one();
         }
@@ -233,6 +240,23 @@ impl Watch {
             };
             tasks.spawn(Arc::clone(self).follow(topic, interval, in_use(access), ask));
         }
+        let management = management.clone();
+        let catalogue = move || {
+            let management = management.clone();
+            async move {
+                management
+                    .catalogue_state()
+                    .await
+                    .map(|state| json!(state))
+                    .map_err(|error| error.message)
+            }
+        };
+        tasks.spawn(Arc::clone(self).follow(
+            Topic::Catalogue,
+            PLUGINS_INTERVAL,
+            in_use(access),
+            catalogue,
+        ));
         let (watch, data_dir) = (Arc::clone(self), data_dir.to_owned());
         let measure = move || {
             let (watch, data_dir) = (Arc::clone(&watch), data_dir.clone());

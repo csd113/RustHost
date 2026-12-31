@@ -11,7 +11,8 @@ use std::{
 use futures::future::{BoxFuture, join_all};
 use rusthost_package::{
     id::PackageId,
-    manifest::{CallerKind, HostCapability},
+    manifest::{CallerKind, HostCapability, PluginDependency},
+    plugin::PluginPackage,
 };
 use rusthost_plugin::protocol::{ServiceState, StreamAccess};
 use tokio::{
@@ -74,6 +75,26 @@ pub struct Entry {
     pub record: Record,
     /// Or why the installed files cannot be used.
     pub plugin: Result<Arc<Plugin>>,
+    /// A settings or startup failure does not change the verified package's
+    /// declarations. Some optional dependencies have no saved grant.
+    pub(super) failed_needs: Option<Arc<[PluginDependency]>>,
+}
+
+impl Entry {
+    pub(super) fn needs(&self) -> Option<&[PluginDependency]> {
+        self.plugin
+            .as_ref()
+            .map_or(self.failed_needs.as_deref(), |plugin| {
+                Some(plugin.package.manifest.plugins.as_slice())
+            })
+    }
+
+    pub(super) fn fail(&mut self, error: CallError) {
+        if let Ok(plugin) = &self.plugin {
+            self.failed_needs = Some(plugin.package.manifest.plugins.clone().into());
+        }
+        self.plugin = Err(error);
+    }
 }
 
 /// Where plugins live and what they may use.
@@ -155,18 +176,24 @@ impl Engine {
 
     /// Load the files of a record into a new, stopped activation. Blocking.
     pub fn load(&self, record: Record) -> Entry {
+        let entry = self.read_entry(record);
+        self.set_entry(entry.clone());
+        entry
+    }
+
+    /// Read without publishing, so restart can still check service health.
+    pub(super) fn read_entry(&self, record: Record) -> Entry {
         let saved = self.store.check_record(&record.id, Some(&record));
-        let plugin = if let Err(error) = saved {
+        let recovered = if let Err(error) = saved {
             Err(error)
         } else if record.installed {
-            self.store.recover(&record).and_then(|recovered| {
+            self.store.recover(&record).map(|recovered| {
                 if recovered {
                     self.history.add(&format!(
                         "Recovered {} {} and its state after an interrupted plugin update",
                         record.id, record.version
                     ));
                 }
-                self.activate(&record)
             })
         } else {
             // An interrupted attempt to install an older version than the one
@@ -176,7 +203,16 @@ impl Engine {
             }
             Err(not_installed(&record.id))
         };
-        if let Err(error) = &plugin
+        let entry = match recovered {
+            Ok(()) => self.activate(record),
+            Err(error) => Entry {
+                record,
+                plugin: Err(error),
+                failed_needs: None,
+            },
+        };
+        let record = &entry.record;
+        if let Err(error) = &entry.plugin
             && record.installed
         {
             self.history.add(&format!(
@@ -185,15 +221,13 @@ impl Engine {
             ));
             log::error!("Plugin {} cannot be used: {}", record.id, error.message);
         }
-        let entry = Entry { record, plugin };
-        self.set_entry(entry.clone());
         entry
     }
 
     /// Open the active package of a record.
     ///
     /// Blocking: it checks every file.
-    pub fn activate(&self, record: &Record) -> Result<Arc<Plugin>> {
+    fn checked_package(&self, record: &Record) -> Result<PluginPackage> {
         let id = &record.id;
         let package = self.store.open_package(id)?;
         if id.as_str() == super::backup::ID
@@ -234,22 +268,42 @@ impl Engine {
             }
             None => {}
         }
-        let settings = self.store.settings(id)?.unwrap_or_default();
-        let secrets = self.store.secrets(id)?;
-        self.store.prepare_folder(id)?;
-        Ok(Plugin::new(Activation {
-            values: settings.effective(&package, &secrets),
-            approved: record.approved.clone(),
-            publisher: record.publisher.clone(),
-            source: record.source.clone(),
-            generation: Generation::new(self.store.package_dir(id), &package)?,
-            state_dir: self.store.state_dir(id),
-            log: Arc::new(PluginLog::open(&layout::plugin_log(
-                &self.environment.data_dir,
-                id.as_str(),
-            ))),
-            package,
-        }))
+        Ok(package)
+    }
+
+    pub(super) fn activate(&self, record: Record) -> Entry {
+        let mut failed_needs = None;
+        let plugin = self.checked_package(&record).and_then(|package| {
+            let id = &record.id;
+            let configure = || -> Result<_> {
+                let settings = self.store.settings(id)?.unwrap_or_default();
+                let secrets = self.store.secrets(id)?;
+                self.store.prepare_folder(id)?;
+                let generation = Generation::new(self.store.package_dir(id), &package)?;
+                Ok((settings, secrets, generation))
+            };
+            let (settings, secrets, generation) = configure().inspect_err(|_| {
+                failed_needs = Some(package.manifest.plugins.clone().into());
+            })?;
+            Ok(Plugin::new(Activation {
+                values: settings.effective(&package, &secrets),
+                approved: record.approved.clone(),
+                publisher: record.publisher.clone(),
+                source: record.source.clone(),
+                generation,
+                state_dir: self.store.state_dir(id),
+                log: Arc::new(PluginLog::open(&layout::plugin_log(
+                    &self.environment.data_dir,
+                    id.as_str(),
+                ))),
+                package,
+            }))
+        });
+        Entry {
+            record,
+            plugin,
+            failed_needs,
+        }
     }
 
     pub fn entries(&self) -> BTreeMap<PackageId, Entry> {
@@ -727,22 +781,24 @@ impl Engine {
 
     /// Publish only after the record and private state agree on the version.
     pub(super) fn publish(
-        self: &Arc<Self>,
+        &self,
         record: Record,
         plugin: &Arc<Plugin>,
         service: Option<Arc<Process>>,
-    ) {
-        let enabled = record.enabled;
+    ) -> Result<()> {
+        // A service can report failure while the record's directory is
+        // syncing. Serialize the live handoff with those reports too.
+        let health = plugin.begin_publication(service.as_deref())?;
         if let Some(process) = service {
             plugin.set_service(Some(process));
         }
         self.set_entry(Entry {
             record,
             plugin: Ok(Arc::clone(plugin)),
+            failed_needs: None,
         });
-        if enabled {
-            self.start(plugin);
-        }
+        drop(health);
+        Ok(())
     }
 
     async fn launch(

@@ -1149,6 +1149,64 @@ fn signed_compatibility_claims_must_agree_before_launch() -> TestResult {
     Ok(())
 }
 
+/// The provider can still move from B to C after a separate source
+/// withdraws the direct A to C confirmation used by the original caller.
+#[test]
+fn a_review_cannot_outlive_its_callers_publisher_approval() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let first = scratch.key("first.key")?;
+    let second = scratch.key("second.key")?;
+    let third = scratch.key("third.key")?;
+    let operator = Operator::new(&scratch)?;
+    let prepare = |package: &Package, key: &Key| {
+        let file = scratch.build(package)?;
+        sign(&file, key)?;
+        operator.prepare(&file, key)
+    };
+    let provider = |version| Package::new("leaf", version, &["bops"]);
+    let caller = Package::new("caller", "0.1.0", &["relay"]).needs("leaf", &["bops"]);
+    for package in [provider("0.1.0"), caller] {
+        let installed = operator.commit(&prepare(&package, &first)?)?;
+        assert!(installed.iter().all(|item| item.enabled), "{installed:?}");
+    }
+    for name in ["chain", "direct"] {
+        operator.ask(Request::AddSource {
+            name: Some(name.to_owned()),
+            location: format!("https://localhost/{name}.json"),
+            key: first.public.parse()?,
+        })?;
+    }
+    let change = |name: &str, old: &Key, new: &Key| {
+        operator.ask(Request::ChangeSourceKey {
+            name: name.to_owned(),
+            old: old.public.parse()?,
+            key: new.public.parse()?,
+        })
+    };
+    change("chain", &first, &second)?;
+    let installed = operator.commit(&prepare(&provider("0.1.1"), &second)?)?;
+    assert!(installed.iter().all(|item| item.enabled), "{installed:?}");
+    change("chain", &second, &third)?;
+    change("direct", &first, &third)?;
+    let update = prepare(&provider("0.1.2"), &third)?;
+    operator.ask(Request::RemoveSource("direct".to_owned()))?;
+    let refusal = operator
+        .commit(&update)
+        .err()
+        .ok_or("accepted the withdrawn grant")?;
+    assert!(
+        refusal.to_string().contains("no longer approved"),
+        "{refusal}"
+    );
+    drop(operator);
+    assert!(
+        scratch
+            .ok(&["plugin", "call", "caller.relay"])?
+            .contains("0.1.1")
+    );
+    Ok(())
+}
+
 /// Late installation and removal do not change a caller's grant. Use a new
 /// engine for each call so a dispatched call must also start a process.
 #[test]

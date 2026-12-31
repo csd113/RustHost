@@ -44,26 +44,74 @@ pub struct Manager {
     /// Serializes short writes and admission of longer changes. Backup needs
     /// exclusive access to the entire store.
     pub(super) changes: tokio::sync::Mutex<()>,
-    reserved: Mutex<BTreeSet<PackageId>>,
+    reserved: Mutex<Vec<Arc<Scope>>>,
     pub prepared: Mutex<Vec<Prepared>>,
     sources: Arc<Mutex<Sources>>,
     fetcher: OnceLock<Fetcher>,
     found: Found,
 }
 
+/// A missing provider can be referenced by several plans at once. Installing
+/// it is exclusive, since that can add a grant or close a dependency cycle.
+#[derive(Default)]
+pub(super) struct Scope {
+    pub exclusive: BTreeSet<PackageId>,
+    missing: BTreeSet<PackageId>,
+}
+
+impl Scope {
+    /// Follow grants in both directions. During installation also follow
+    /// ungranted declarations towards providers, including failed activations.
+    pub fn for_change(
+        entries: &BTreeMap<PackageId, Entry>,
+        targets: &BTreeSet<PackageId>,
+        dependencies: Option<&BTreeSet<PackageId>>,
+    ) -> Self {
+        let mut links = BTreeMap::<_, Vec<_>>::new();
+        for (id, entry) in entries {
+            for provider in entry.record.approved.calls.keys() {
+                links.entry(id).or_default().push(provider);
+                links.entry(provider).or_default().push(id);
+            }
+            if dependencies.is_some() {
+                for need in entry.needs().unwrap_or_default() {
+                    if !entry.record.approved.calls.contains_key(&need.id) {
+                        links.entry(id).or_default().push(&need.id);
+                    }
+                }
+            }
+        }
+        let mut scope = Self::default();
+        let mut pending: Vec<_> = targets
+            .iter()
+            .chain(dependencies.into_iter().flatten())
+            .collect();
+        while let Some(id) = pending.pop() {
+            if !targets.contains(id) && !entries.get(id).is_some_and(|entry| entry.record.installed)
+            {
+                scope.missing.insert(id.clone());
+            } else if scope.exclusive.insert(id.clone()) {
+                pending.extend(links.get(id).into_iter().flatten().copied());
+            }
+        }
+        scope
+    }
+
+    fn contains(&self, id: &PackageId) -> bool {
+        self.exclusive.contains(id) || self.missing.contains(id)
+    }
+}
+
 /// Keep a plugin and its callers and providers stable through startup and
 /// rollback. Dropping the operation releases its reservation on every exit.
 pub struct Reservation<'a> {
-    reserved: &'a Mutex<BTreeSet<PackageId>>,
-    ids: BTreeSet<PackageId>,
+    reserved: &'a Mutex<Vec<Arc<Scope>>>,
+    scope: Arc<Scope>,
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        let mut reserved = lock(self.reserved);
-        for id in &self.ids {
-            reserved.remove(id);
-        }
+        lock(self.reserved).retain(|other| !Arc::ptr_eq(other, &self.scope));
     }
 }
 
@@ -109,55 +157,31 @@ impl Manager {
 
     async fn change(&self, id: &PackageId) -> Result<tokio::sync::MutexGuard<'_, ()>> {
         let guard = self.changes.lock().await;
-        if lock(&self.reserved).contains(id) {
+        if lock(&self.reserved).iter().any(|scope| scope.contains(id)) {
             return Err(busy(id));
         }
         Ok(guard)
     }
 
-    /// Caller holds `changes` until admission. Follow grants in both directions.
-    /// An install can also close a cycle through ungranted declarations.
-    pub(super) fn reserve(
-        &self,
-        mut ids: BTreeSet<PackageId>,
-        installing: bool,
-    ) -> Result<Reservation<'_>> {
-        if !ids.is_empty() {
-            let entries = self.engine.entries();
-            let mut links = BTreeMap::<_, Vec<_>>::new();
-            for (id, entry) in &entries {
-                for provider in entry.record.approved.calls.keys() {
-                    links.entry(id).or_default().push(provider);
-                    links.entry(provider).or_default().push(id);
-                }
-                // Follow those declarations only towards providers. Other
-                // callers of the same missing plugin can keep working.
-                if installing && let Ok(plugin) = &entry.plugin {
-                    for need in &plugin.package.manifest.plugins {
-                        if !entry.record.approved.calls.contains_key(&need.id) {
-                            links.entry(id).or_default().push(&need.id);
-                        }
-                    }
-                }
-            }
-            let mut pending: Vec<_> = ids.iter().cloned().collect();
-            while let Some(id) = pending.pop() {
-                for &next in links.get(&id).into_iter().flatten() {
-                    if ids.insert(next.clone()) {
-                        pending.push(next.clone());
-                    }
-                }
-            }
-        }
+    /// Caller holds `changes` until admission. Only missing references may overlap.
+    pub(super) fn reserve(&self, scope: Scope) -> Result<Reservation<'_>> {
         let mut reserved = lock(&self.reserved);
-        if let Some(id) = ids.intersection(&reserved).next() {
-            return Err(busy(id));
+        for other in reserved.iter() {
+            if let Some(id) = scope
+                .exclusive
+                .iter()
+                .find(|id| other.contains(id))
+                .or_else(|| other.exclusive.intersection(&scope.missing).next())
+            {
+                return Err(busy(id));
+            }
         }
-        reserved.extend(ids.iter().cloned());
+        let scope = Arc::new(scope);
+        reserved.push(Arc::clone(&scope));
         drop(reserved);
         Ok(Reservation {
             reserved: &self.reserved,
-            ids,
+            scope,
         })
     }
 
@@ -167,7 +191,8 @@ impl Manager {
         without: &BTreeSet<String>,
     ) -> Result<Reservation<'_>> {
         let _changes = self.changes.lock().await;
-        self.reserve(self.app.reviewed_plugins(plan, without)?, false)
+        let ids = self.app.reviewed_plugins(plan, without)?;
+        self.reserve(Scope::for_change(&self.engine.entries(), &ids, None))
     }
 
     /// Created when something is downloaded for the first time.
@@ -311,7 +336,7 @@ impl Manager {
         // A disabled activation may still have values from an earlier failed
         // attempt. Launch with exactly the files validated by this attempt.
         let values = settings.effective(&plugin.package, &secrets);
-        plugin.check_greeting(&values)?;
+        plugin.check_frames(&values)?;
         plugin.set_values(values);
         entry.record.enabled = true;
         self.engine.store.save_record(&entry.record)?;
@@ -341,7 +366,11 @@ impl Manager {
             return Err(refuse(code::DISABLED, format!("{id} is disabled")));
         }
         super::backup::check_change(&self.engine.environment.data_dir, id)?;
-        let _reserved = self.reserve(BTreeSet::from([id.clone()]), false)?;
+        let _reserved = self.reserve(Scope::for_change(
+            &self.engine.entries(),
+            &BTreeSet::from([id.clone()]),
+            None,
+        ))?;
         drop(changes);
         phase(format!("Draining {id} {}", entry.record.version), None);
         if let Ok(plugin) = &entry.plugin {
@@ -354,14 +383,11 @@ impl Manager {
     pub(super) async fn resume_plugin(&self, record: Record, phase: &Phase) -> Result<()> {
         let name = format!("{} {}", record.id, record.version);
         phase(format!("Restarting {name}"), None);
-        let (engine, saved) = (Arc::clone(&self.engine), record.clone());
+        let engine = Arc::clone(&self.engine);
+        let mut entry = blocking(move || Ok(engine.read_entry(record))).await?;
+        let record = &entry.record;
         let ready = async {
-            let plugin = blocking(move || {
-                engine.store.check_record(&saved.id, Some(&saved))?;
-                engine.store.recover(&saved)?;
-                engine.activate(&saved)
-            })
-            .await?;
+            let plugin = entry.plugin.clone()?;
             let service = if record.enabled {
                 self.engine.check_ready(&plugin)?;
                 phase(format!("Checking startup health of {name}"), None);
@@ -376,28 +402,28 @@ impl Manager {
             if let Err(error) = self
                 .engine
                 .store
-                .check_record(&record.id, Some(&record))
-                .and_then(|()| plugin.begin_publication(service.as_deref()).map(drop))
+                .check_record(&record.id, Some(record))
+                .and_then(|()| self.engine.publish(record.clone(), &plugin, service))
             {
                 plugin
                     .stop_processes(std::time::Duration::from_secs(5))
                     .await;
                 return Err(error);
             }
-            Ok((plugin, service))
+            if record.enabled {
+                self.engine.start(&plugin);
+            }
+            Ok(())
         }
         .await;
         match ready {
-            Ok((plugin, service)) => {
-                self.engine.publish(record, &plugin, service);
+            Ok(()) => {
                 phase(format!("{name} restored"), Some(1.0));
                 Ok(())
             }
             Err(error) => {
-                self.engine.set_entry(Entry {
-                    record,
-                    plugin: Err(error.clone()),
-                });
+                entry.fail(error.clone());
+                self.engine.set_entry(entry);
                 Err(error)
             }
         }
@@ -707,6 +733,23 @@ impl Manager {
             }
         }
         available
+    }
+
+    /// Changes to either catalogue view, independent of the package folder
+    /// scan. An external edit can withdraw offers without a local write.
+    pub(crate) fn catalogue_state(&self) -> impl serde::Serialize + use<> {
+        let installed: Vec<_> = self
+            .engine
+            .entries()
+            .into_iter()
+            .filter(|(_, entry)| entry.record.installed)
+            .map(|(id, entry)| (id, entry.record.version))
+            .collect();
+        let sources = self.sources();
+        let current = sources.check_current().is_ok();
+        let revision = sources.catalogue_revision;
+        drop(sources);
+        (revision, current, installed)
     }
 
     /// Installed plugins and packages that wait in the plugins folder.

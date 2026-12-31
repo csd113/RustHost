@@ -37,7 +37,7 @@ use super::{
     },
     github,
     grant::PluginGrant,
-    manage::{Manager, Reservation},
+    manage::{Manager, Reservation, Scope},
     platform,
     plugin::{Plugin, lock},
     resolve::{Candidate, Listing, Origin, Present, Situation, resolve},
@@ -168,8 +168,9 @@ pub struct Prepared {
     created: Instant,
     plan: Plan,
     staged: Vec<Staged>,
-    /// The records and whether each manifest was available for review.
+    /// Only the activations that supplied this review's checks and warnings.
     basis: BTreeMap<PackageId, (Record, bool)>,
+    transitions: Arc<[PublisherChange]>,
     /// The application and grants used for the impact warnings.
     application: Result<Option<Approved>>,
     /// Trusted from now on, once this is confirmed.
@@ -260,10 +261,7 @@ pub fn installed(entries: &BTreeMap<PackageId, Entry>) -> BTreeMap<PackageId, Pr
         .values()
         .filter(|entry| entry.record.installed)
         .map(|entry| {
-            let needs = entry.plugin.as_ref().map_or_else(
-                |_| Vec::new(),
-                |plugin| plugin.package.manifest.plugins.clone(),
-            );
+            let needs = entry.needs().unwrap_or_default().to_vec();
             let present = Present {
                 version: entry.record.version.clone(),
                 publisher: entry.record.publisher.clone(),
@@ -443,13 +441,40 @@ pub async fn blocking<T: Send + 'static>(
         .map_err(failed("The operation stopped unexpectedly"))?
 }
 
-/// A repaired activation can reveal callers that were absent from the
-/// compatibility and impact checks, without changing install.toml.
-fn basis(entries: &BTreeMap<PackageId, Entry>) -> BTreeMap<PackageId, (Record, bool)> {
-    entries
+fn scope(staged: &[Staged], entries: &BTreeMap<PackageId, Entry>) -> Scope {
+    let targets = staged
         .iter()
-        .map(|(id, entry)| (id.clone(), (entry.record.clone(), entry.plugin.is_ok())))
-        .collect()
+        .map(|item| item.candidate.id.clone())
+        .collect();
+    let dependencies = staged
+        .iter()
+        .flat_map(|item| item.candidate.needs.iter().map(|need| need.id.clone()))
+        .collect();
+    Scope::for_change(entries, &targets, Some(&dependencies))
+}
+
+/// Recompute the scope so new callers and repaired activations both count.
+/// An unrelated restart does not change the operator's decision.
+fn basis(
+    staged: &[Staged],
+    entries: &BTreeMap<PackageId, Entry>,
+) -> Result<BTreeMap<PackageId, (Record, bool)>> {
+    let mut basis = BTreeMap::new();
+    for id in scope(staged, entries).exclusive {
+        if let Some(entry) = entries.get(&id) {
+            if entry.record.installed
+                && entry.needs().is_none()
+                && !staged.iter().any(|item| item.candidate.id == id)
+            {
+                return Err(refuse(
+                    CONFLICT,
+                    format!("Cannot verify the dependencies of {id}. Repair its package first"),
+                ));
+            }
+            basis.insert(id, (entry.record.clone(), entry.plugin.is_ok()));
+        }
+    }
+    Ok(basis)
 }
 
 /// Refresh all the offers used in a preview together. Even the first
@@ -681,26 +706,26 @@ impl Manager {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        if basis(&entries) != basis(&self.engine.entries()) {
+        let reviewed = basis(&staged, &entries)?;
+        if reviewed != basis(&staged, &self.engine.entries())? {
             return Err(refuse(
                 CONFLICT,
                 "plugins changed during preparation. Review the installation again",
             ));
         }
+        let sources = self.sources().clone();
+        let offers = verified_offers(&staged, &sources)?;
         let needs = staged.iter().flat_map(|staged| {
             let needs = staged.package.manifest.plugins.iter();
             needs.map(|need| (&staged.candidate.id, need))
         });
-        let sources = self.sources().clone();
-        let offers = verified_offers(&staged, &sources)?;
         self.check_installed_providers(&staged, &entries)?;
-        let dependencies = dependency_views(needs, &entries, &staged, &offers, &sources);
         let plan = Plan {
             id: plan_id,
-            dependencies,
+            dependencies: dependency_views(needs, &entries, &staged, &offers, &sources),
             items: staged
                 .iter()
-                .map(|item| self.describe(item, &staged, &entries, &application))
+                .map(|item| self.describe(item, &staged, &entries, &application, &sources))
                 .collect::<Result<_>>()?,
         };
         let is_used = |key: &PublisherKey| {
@@ -712,8 +737,9 @@ impl Manager {
             created: Instant::now(),
             plan: plan.clone(),
             trust_key: trust_key.filter(is_used),
+            transitions: reviewed_changes(&staged, &entries, &application, &sources),
             staged,
-            basis: basis(&entries),
+            basis: reviewed,
             application,
             _folder: staging,
         });
@@ -926,6 +952,7 @@ impl Manager {
         plan: &[Staged],
         entries: &BTreeMap<PackageId, Entry>,
         application: &Result<Option<Approved>>,
+        sources: &Sources,
     ) -> Result<PlanItem> {
         let (candidate, manifest) = (&staged.candidate, &staged.package.manifest);
         let id = &candidate.id;
@@ -963,8 +990,13 @@ impl Manager {
                 "Another publisher’s plugin used this ID and left saved data".to_owned()
             });
         }
-        warnings.extend(self.application_impact(staged, application, entries));
-        let mut affected = affected_by(staged, plan, entries, &self.sources())?;
+        warnings.extend(Self::application_impact(
+            staged,
+            application,
+            entries,
+            sources,
+        ));
+        let mut affected = affected_by(staged, plan, entries, sources)?;
         if let Change::Downgrade { from } = &change {
             warnings.extend(self.downgrade_warnings(&staged.package, from)?);
         } else if active.is_none() {
@@ -991,7 +1023,7 @@ impl Manager {
                 id,
                 candidate.publisher.as_ref(),
                 candidate.source(),
-                &self.sources(),
+                sources,
             ),
             source: source_name(&candidate.origin).to_owned(),
             target: manifest.target.clone(),
@@ -1025,18 +1057,14 @@ impl Manager {
     /// A compatible replacement still drains the running plugin. Include
     /// applications that call it through another plugin.
     fn application_impact(
-        &self,
         staged: &Staged,
         application: &Result<Option<Approved>>,
         entries: &BTreeMap<PackageId, Entry>,
+        sources: &Sources,
     ) -> Option<String> {
         let candidate = &staged.candidate;
-        let problem = app_dependencies::impact(
-            application,
-            &staged.package.manifest,
-            candidate,
-            &self.sources(),
-        );
+        let problem =
+            app_dependencies::impact(application, &staged.package.manifest, candidate, sources);
         let id = &candidate.id;
         if problem.is_some()
             || !entries
@@ -1135,14 +1163,7 @@ impl Manager {
                     "this installation review expired. Start a new review",
                 )
             })?;
-        let mut affected = BTreeSet::new();
-        for staged in &prepared.staged {
-            affected.insert(staged.candidate.id.clone());
-            // The resolver checks cycles through optional declarations even
-            // when a missing provider could not receive a grant yet.
-            affected.extend(staged.candidate.needs.iter().map(|need| need.id.clone()));
-        }
-        let reserved = self.reserve(affected, true)?;
+        let reserved = self.reserve(scope(&prepared.staged, &self.engine.entries()))?;
         // Another installation or removal may have left data since.
         for (item, staged) in prepared.plan.items.iter_mut().zip(&prepared.staged) {
             let entry = self.engine.entry(&item.id);
@@ -1174,18 +1195,22 @@ impl Manager {
                 "the application changed during review. Review the plugin installation again",
             ));
         }
-        if prepared.basis != basis(&self.engine.entries()) {
+        if prepared.basis != basis(&prepared.staged, &self.engine.entries())? {
             return Err(refuse(
                 CONFLICT,
                 "the installed plugins changed during review. Review the installation again",
             ));
         }
-        verified_offers(&prepared.staged, &self.sources())?;
+        {
+            let sources = self.sources();
+            verified_offers(&prepared.staged, &sources)?;
+            check_changes(&prepared.transitions, &sources)?;
+        }
         if let Some(key) = &prepared.trust_key {
             self.sources().trust(key.clone())?;
         }
         for staged in &prepared.staged {
-            self.recheck(&staged.candidate)?;
+            self.recheck(&staged.candidate, &prepared.transitions)?;
         }
         drop(changes);
         let mut results = Vec::new();
@@ -1197,7 +1222,10 @@ impl Manager {
                     super::failure::DEPENDENCY,
                     format!("not installed because {id} failed"),
                 )),
-                None => self.activate(staged, &request, &phase).await,
+                None => {
+                    self.activate(staged, &prepared.transitions, &request, &phase)
+                        .await
+                }
             };
             let mut result = InstallResult {
                 id: candidate.id.clone(),
@@ -1237,9 +1265,10 @@ impl Manager {
 
     /// Whether the operator's trust still covers a package that was checked when
     /// the installation was prepared.
-    fn recheck(&self, candidate: &Candidate) -> Result<()> {
+    fn recheck(&self, candidate: &Candidate, transitions: &[PublisherChange]) -> Result<()> {
         self.check_offer(candidate)?;
         let sources = self.sources().clone();
+        check_changes(transitions, &sources)?;
         if let Some(key) = &candidate.publisher {
             sources.recheck_signer(&candidate.id, key, candidate.source())?;
         }
@@ -1252,6 +1281,7 @@ impl Manager {
     async fn activate(
         self: &Arc<Self>,
         staged: &Staged,
+        transitions: &Arc<[PublisherChange]>,
         request: &CommitRequest,
         phase: &Phase,
     ) -> Result<(bool, Option<String>)> {
@@ -1261,7 +1291,7 @@ impl Manager {
             .store
             .check_record(id, old.as_ref().map(|entry| &entry.record))?;
         let active = old.as_ref().filter(|entry| entry.record.installed);
-        self.recheck(&staged.candidate)?;
+        self.recheck(&staged.candidate, transitions)?;
         let is_downgrade = old.as_ref().is_some_and(|entry| {
             let newer = self.newer_version(&entry.record, &staged.candidate);
             newer.is_some()
@@ -1311,45 +1341,37 @@ impl Manager {
         let checked = self
             .save_activation(
                 &staged.candidate,
+                transitions,
                 old.as_ref().map(|entry| &entry.record),
                 &record,
                 &plugin,
-                service.as_ref(),
+                service,
             )
             .await;
-        let attempted_write = checked.is_ok();
-        if let Err(error) = checked.flatten() {
+        if !matches!(checked, Ok(Ok(()))) {
             plugin.stop_processes(PROBE_STOP).await;
-            // A post-rename I/O failure may leave the new record in place.
-            // A failed preflight never published, even if the record was
-            // damaged externally while the candidate was starting.
-            if attempted_write
-                && self
-                    .engine
-                    .store
-                    .check_record(id, old.as_ref().map(|entry| &entry.record))
-                    .is_err()
-            {
-                let problem = refuse(
-                    code::UNAVAILABLE,
-                    format!(
-                        "{}. The installation record is uncertain. Restart to recover",
-                        error.message
-                    ),
-                );
+        }
+        match checked {
+            Err(error) => {
+                return Err(self
+                    .restore(id, old, Some(had_package), is_new, error, phase)
+                    .await);
+            }
+            Ok(Err(problem)) => {
                 self.engine.set_entry(Entry {
                     record,
                     plugin: Err(problem.clone()),
+                    failed_needs: Some(staged.candidate.needs.clone().into()),
                 });
                 return Err(problem);
             }
-            return Err(self
-                .restore(id, old, Some(had_package), is_new, error, phase)
-                .await);
+            Ok(Ok(())) => {}
         }
         let enabled = record.enabled;
+        if enabled {
+            self.engine.start(&plugin);
+        }
         phase(format!("Activated {id} {}", record.version), Some(1.0));
-        self.engine.publish(record.clone(), &plugin, service);
         if protect_state || had_package {
             self.finish_swap(record, active, had_package).await;
         }
@@ -1418,7 +1440,7 @@ impl Manager {
             if protect_state {
                 engine.store.set_state_aside(&saved.id)?;
             }
-            engine.activate(&saved)
+            engine.activate(saved).plugin
         })
         .await?;
         let note = match self.engine.check_ready(&plugin) {
@@ -1450,18 +1472,21 @@ impl Manager {
 
     /// Keep the runtime free to receive failures while syncing the staged
     /// record, even when there is only one async worker.
-    /// The outer result is the final preflight, the inner one the write.
+    /// An outer error permits swapping the package and state back. An
+    /// inner error means the record is uncertain. Keep both generations.
     async fn save_activation(
         self: &Arc<Self>,
         candidate: &Candidate,
+        transitions: &Arc<[PublisherChange]>,
         previous: Option<&Record>,
         record: &Record,
         plugin: &Arc<Plugin>,
-        service: Option<&Arc<super::process::Process>>,
+        service: Option<Arc<super::process::Process>>,
     ) -> Result<Result<()>> {
         let (manager, candidate) = (Arc::clone(self), candidate.clone());
+        let transitions = Arc::clone(transitions);
         let (previous, record) = (previous.cloned(), record.clone());
-        let (plugin, service) = (Arc::clone(plugin), service.cloned());
+        let plugin = Arc::clone(plugin);
         blocking(move || {
             let store = &manager.engine.store;
             if store.settings(&plugin.id)?.is_none() {
@@ -1470,10 +1495,42 @@ impl Manager {
                     .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
                 store.save_settings(&plugin.id, &file)?;
             }
-            manager.recheck(&candidate)?;
+            manager.recheck(&candidate, &transitions)?;
             store.check_record(&plugin.id, previous.as_ref())?;
             plugin.generation.check_installed()?;
-            Ok(store.save_record_if(&record, || plugin.begin_publication(service.as_deref())))
+            let write = store.save_record_if(&record, || {
+                store.check_record(&plugin.id, previous.as_ref())?;
+                let sources = manager.sources();
+                check_changes(&transitions, &sources)?;
+                Ok((sources, plugin.begin_publication(service.as_deref())?))
+            });
+            let saved = write.is_ok();
+            let published = write.and_then(|()| {
+                store.check_record(&plugin.id, Some(&record))?;
+                let sources = manager.sources();
+                check_changes(&transitions, &sources)?;
+                manager.engine.publish(record.clone(), &plugin, service)
+            });
+            let Err(error) = published else {
+                return Ok(Ok(()));
+            };
+            // Undo the record before waiting for shutdown. Until it is
+            // restored, crash recovery would accept the rejected version.
+            let restored = if saved {
+                store.undo_activation(&record, previous.as_ref())
+            } else {
+                store.check_record(&record.id, previous.as_ref())
+            };
+            match restored {
+                Ok(()) => Err(error),
+                Err(problem) => Ok(Err(refuse(
+                    code::UNAVAILABLE,
+                    format!(
+                        "{}. The installation record is uncertain: {}. Restart to recover",
+                        error.message, problem.message
+                    ),
+                ))),
+            }
         })
         .await
     }
@@ -1511,7 +1568,7 @@ impl Manager {
         .await;
         let outcome = restored.unwrap_or_else(|problem: CallError| {
             if let Some(mut entry) = old {
-                entry.plugin = Err(problem.clone());
+                entry.fail(problem.clone());
                 self.engine.set_entry(entry);
             }
             format!("Rollback failed. {id} is unavailable: {}", problem.message)
@@ -1519,6 +1576,81 @@ impl Manager {
         error.message = format!("{}. {outcome}", error.message);
         error
     }
+}
+
+/// Only a direct, source-scoped key change can keep an existing grant
+/// valid across publishers. Keep that exact decision for the whole plan.
+struct PublisherChange {
+    from: PublisherKey,
+    to: PublisherKey,
+    source: Option<SourceId>,
+}
+
+fn reviewed_changes(
+    staged: &[Staged],
+    entries: &BTreeMap<PackageId, Entry>,
+    application: &Result<Option<Approved>>,
+    sources: &Sources,
+) -> Arc<[PublisherChange]> {
+    let mut changes = Vec::new();
+    let mut remember =
+        |grant: &PluginGrant, publisher: Option<&PublisherKey>, source: Option<&SourceId>| {
+            if let (Some(from), Some(to)) = (grant.publisher(), publisher)
+                && from != to
+                && grant.permits(publisher, source, sources)
+            {
+                changes.push(PublisherChange {
+                    from: from.clone(),
+                    to: to.clone(),
+                    source: source.cloned(),
+                });
+            }
+        };
+    let app = application.as_ref().ok().and_then(Option::as_ref);
+    let callers = entries
+        .values()
+        .filter(|entry| entry.record.installed)
+        .map(|entry| &entry.record.approved.calls)
+        .chain(staged.iter().map(|item| &item.grants))
+        .chain(app.map(|app| &app.plugins));
+    for calls in callers {
+        for (id, grant) in calls {
+            if let Some(provider) = staged.iter().find(|item| item.candidate.id == *id) {
+                remember(
+                    grant,
+                    provider.candidate.publisher.as_ref(),
+                    provider.candidate.source(),
+                );
+            }
+        }
+    }
+    for item in staged {
+        for (id, grant) in &item.grants {
+            if !staged.iter().any(|item| item.candidate.id == *id)
+                && let Some(entry) = entries.get(id).filter(|entry| entry.record.installed)
+            {
+                remember(
+                    grant,
+                    entry.record.publisher.as_ref(),
+                    entry.record.source.as_ref(),
+                );
+            }
+        }
+    }
+    changes.into()
+}
+
+fn check_changes(changes: &[PublisherChange], sources: &Sources) -> Result<()> {
+    for change in changes {
+        // A catalogue grant could only pass permits for this same source.
+        if !sources.is_successor(None, change.source.as_ref(), &change.from, &change.to) {
+            return Err(refuse(
+                NOT_TRUSTED,
+                "A publisher change required by a caller is no longer approved. Review the installation again",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Check required calls against the actual replacement, including callers

@@ -1,6 +1,6 @@
 // Installed plugins, what the sources offer, files and the sources themselves.
 
-import { Activity, button, buttons, busy, byId, bytes, changed, confirm, count, date, draw, duration, facts, h, icon, notice, onChange, openDialog, quoted, replace, run, sentence, state, UNCHECKED, upload } from "./core.js";
+import { Activity, button, buttons, busy, byId, bytes, changed, confirm, count, date, draw, duration, facts, h, icon, notice, openDialog, quoted, replace, run, sentence, state, UNCHECKED, upload } from "./core.js";
 import { install, proceed } from "./install.js";
 import { age } from "./overview.js";
 import { SettingsForm } from "./settings.js";
@@ -33,7 +33,7 @@ export function pluginStatus(view) {
 const OWN_WORDS = ["idle", "starting", "running"];
 const MAX_REPORTED = 12;
 
-const latest = { app: null, available: null, sources: null, installed: null, error: null };
+const latest = { app: null, available: null, sources: null, catalogue: null, error: null };
 
 const list = (items) => h("ul", { class: "items" }, items);
 const point = (text, sub) => h("li", {}, text, sub && h("span", { class: "sub" }, sub));
@@ -137,7 +137,8 @@ class Row {
   version() {
     const { version, trust, update, update_source } = this.view;
     this.sub.textContent = `${version}, ${trust}`;
-    if (update) this.sub.append(" ", h("span", { class: "badge accent" },
+    // The installed reading may predate a withdrawn offer.
+    if (update && offerOf(this.id, update_source)?.version === update) this.sub.append(" ", h("span", { class: "badge accent" },
       `${update} available${isStale(update_source) ? " · Stale catalogue" : ""}`));
   }
 
@@ -264,7 +265,9 @@ class Row {
   top(details, offer) {
     const { plugin } = details;
     const others = (offer?.versions ?? []).filter((version) => version !== plugin.version && version !== plugin.update);
-    const pick = h("select", { "aria-label": `Other versions of ${plugin.name}` }, others.map((version) => h("option", { value: version }, version)));
+    const previous = this.parts.top.querySelector("select");
+    const pick = h("select", { "data-source": offer?.source, "aria-label": `Other versions of ${plugin.name}` }, others.map((version) => h("option", { value: version }, version)));
+    if (previous && previous.dataset.source === offer?.source && others.includes(previous.value)) pick.value = previous.value;
     const get = (version) => install(this.activity, "prepare-plugins", { wanted: [{ id: this.id, version, source: offer?.source ?? plugin.update_source ?? null }] });
     return [
       h("p", {}, quoted(details.description)),
@@ -272,7 +275,7 @@ class Row {
         h("details", { class: "plain" }, h("summary", {}, `What's new in ${offer.version}`), h("p", { class: "notes" }, offer?.notes || "No release notes provided.")),
       ],
       buttons(
-        plugin.update && button(`Download ${plugin.update} for review`, () => get(plugin.update), "primary", plugin.name),
+        plugin.update && offer && button(`Download ${plugin.update} for review`, () => get(plugin.update), "primary", plugin.name),
         this.controls()),
       facts([
         ["Runs", details.lifecycle === "persistent" ? "Continuously" : "On demand"],
@@ -282,7 +285,7 @@ class Row {
             : `Automatic restarts at last failure: ${details.restarts} of 5 in 10 minutes.`)],
         details.status && ["Status report", report(details.status), h("span", { class: "quiet" }, UNCHECKED, plugin.state === "running" ? "" : " Showing the last report.")],
         ["Calls since start", `${details.counts.succeeded} succeeded, ${details.counts.failed} failed, ${details.counts.cancelled} cancelled`],
-        ["Latest compatible", offer?.version ?? plugin.update ?? (offer ? "No compatible version" : "No matching catalogue checked"), offer && h("span", { class: "quiet" }, `From ${offer.source}${isStale(offer.source) ? " · Stale catalogue" : ""}`)],
+        ["Latest compatible", offer?.version ?? (offer ? "No compatible version" : "No matching catalogue checked"), offer && h("span", { class: "quiet" }, `From ${offer.source}${isStale(offer.source) ? " · Stale catalogue" : ""}`)],
         ["Source", plugin.source, h("span", { class: "quiet" }, `${bytes(details.size)} on disk. License: ${details.license}`)],
         plugin.publisher && ["Signing key", h("code", {}, plugin.publisher)],
         details.homepage && ["Homepage", h("a", { href: safeLink(details.homepage), target: "_blank", rel: "noreferrer" }, details.homepage)],
@@ -488,7 +491,7 @@ function drawAvailable() {
   draw(byId("available"), [available, problems, latest.error], () => {
     const warnings = problems.map((source) => {
       const cached = source.checked && !source.problem ? " Showing a stale catalogue." : "";
-      return notice("warning", `${source.name}: ${sentence(source.refresh_error || source.problem)}${cached}`);
+      return notice("warning", `${source.name}: ${sentence((source.checked && source.problem) || source.refresh_error)}${cached}`);
     });
     if (latest.error) warnings.unshift(notice("warning", `Showing stale catalogues. ${latest.error}`));
     if (!available.length) {
@@ -689,27 +692,31 @@ async function refresh() {
 }
 
 export function renew() {
-  Object.assign(latest, { app: null, available: null, sources: null, installed: null, error: null });
+  pendingRefresh = null;
+  Object.assign(latest, { app: null, available: null, sources: null, catalogue: null, error: null });
   for (const row of rows.values()) row.renew();
 }
 
 export function update(status) {
   latest.app = status.app?.value;
   drawInstalled(status.plugins);
-  // The shared reading covers this tab, other tabs and the CLI. A failed
-  // folder scan can leave the old reading in place while sources still work.
-  const view = status.plugins?.value;
-  const installed = view && !status.plugins.problem
-    ? JSON.stringify([view.catalogue_revision, view.plugins.map(({ id, version }) => [id, version])])
-    : null;
-  if (latest.installed !== installed || (!pendingRefresh && (!latest.available || latest.error))) refresh();
-  latest.installed = installed;
+  // The catalogue can change even while a plugin folder scan is failing.
+  // Wait for the first reading, then load once per change in any session.
+  const reading = status.catalogue;
+  if (!reading?.value) {
+    if (reading?.problem && !latest.available) {
+      for (const id of ["available", "sources-list"]) draw(byId(id), reading.problem, () => h("p", { class: "quiet" }, reading.problem));
+    }
+    return;
+  }
+  const key = JSON.stringify(reading.value);
+  if (latest.catalogue !== key || (!pendingRefresh && latest.error)) {
+    latest.catalogue = key;
+    refresh();
+  }
 }
 
 export function start() {
-  onChange(() => {
-    if (latest.installed === null) refresh();
-  });
   byId("check-updates").addEventListener("click", (event) => busy(event.currentTarget, () => activity.only(checkUpdates)));
   setUpFiles();
   byId("add-source").append(addSource());

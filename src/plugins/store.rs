@@ -300,6 +300,26 @@ impl Store {
         self.write(&record.id, RECORD, &text, check)
     }
 
+    /// Undo a completed rename if the candidate fails the live handoff.
+    /// Never overwrite an intervening record or discard private state.
+    pub(super) fn undo_activation(
+        &self,
+        candidate: &Record,
+        previous: Option<&Record>,
+    ) -> Result<()> {
+        let current = || self.check_record(&candidate.id, Some(candidate));
+        if let Some(previous) = previous {
+            return self.save_record_if(previous, current);
+        }
+        files::check_dir(&self.root).map_err(failed("The plugins folder is unsafe"))?;
+        let folder = self.folder(&candidate.id);
+        let _lock =
+            files::Directory::open(&folder).map_err(failed("Cannot lock the plugin folder"))?;
+        current()?;
+        files::remove(&folder.join(RECORD))
+            .map_err(failed("Cannot undo the new installation record"))
+    }
+
     /// # Errors
     /// Fails if the file is damaged; the message says how.
     pub fn settings(&self, id: &PackageId) -> Result<Option<SettingsFile>> {

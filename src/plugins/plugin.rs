@@ -282,9 +282,9 @@ impl Plugin {
         drop(pool);
     }
 
-    /// A disabled plugin has no live service to update. Only its new
-    /// greeting needs to fit, regardless of any previously rejected values.
-    pub(super) fn check_greeting(&self, values: &Effective) -> Result<()> {
+    /// Always check the next greeting. Only a live service can retain
+    /// restart-only values from an earlier settings file.
+    pub(super) fn check_frames(&self, values: &Effective) -> Result<()> {
         let mut hello = self.hello(values);
         if self.approved.host.contains(&HostCapability::SiteIngress) {
             // Reserve the largest escaped local socket path and the hex token.
@@ -296,16 +296,20 @@ impl Plugin {
                 )]),
             });
         }
-        super::process::greeting_frame(hello, None).map(drop)
-    }
-
-    /// Preflight both restart and live settings, which can retain larger
-    /// startup-only values until the next restart.
-    pub fn check_frames(&self, values: &Effective) -> Result<()> {
-        self.check_greeting(values)?;
+        super::process::greeting_frame(hello, None)?;
         if self.is_persistent() {
+            // A supervisor can start with the current values during this
+            // edit. Without a supervisor or a launch there is no live frame.
+            let supervised = lock(&self.service).is_some();
             let pool = lock(&self.pool);
-            let start = Arc::clone(pool.service_start.as_ref().unwrap_or(&pool.values));
+            let Some(start) = pool
+                .service_start
+                .as_ref()
+                .or_else(|| supervised.then_some(&pool.values))
+            else {
+                return Ok(());
+            };
+            let start = Arc::clone(start);
             drop(pool);
             let settings = values.service_settings(&self.package, &start);
             rusthost_plugin::framing::encode(&rusthost_plugin::protocol::HostMessage::Settings(
