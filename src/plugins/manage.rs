@@ -115,9 +115,13 @@ impl Manager {
         Ok(guard)
     }
 
-    /// Caller holds `changes` until admission. Include both ends of existing
-    /// grants, even for a damaged package. A plan also supplies its new edges.
-    pub(super) fn reserve(&self, mut ids: BTreeSet<PackageId>) -> Result<Reservation<'_>> {
+    /// Caller holds `changes` until admission. Follow grants in both directions.
+    /// An install can also close a cycle through ungranted declarations.
+    pub(super) fn reserve(
+        &self,
+        mut ids: BTreeSet<PackageId>,
+        installing: bool,
+    ) -> Result<Reservation<'_>> {
         if !ids.is_empty() {
             let entries = self.engine.entries();
             let mut links = BTreeMap::<_, Vec<_>>::new();
@@ -125,6 +129,15 @@ impl Manager {
                 for provider in entry.record.approved.calls.keys() {
                     links.entry(id).or_default().push(provider);
                     links.entry(provider).or_default().push(id);
+                }
+                // Follow those declarations only towards providers. Other
+                // callers of the same missing plugin can keep working.
+                if installing && let Ok(plugin) = &entry.plugin {
+                    for need in &plugin.package.manifest.plugins {
+                        if !entry.record.approved.calls.contains_key(&need.id) {
+                            links.entry(id).or_default().push(&need.id);
+                        }
+                    }
                 }
             }
             let mut pending: Vec<_> = ids.iter().cloned().collect();
@@ -148,9 +161,13 @@ impl Manager {
         })
     }
 
-    pub(crate) async fn reserve_approval(&self, plan: &str) -> Result<Reservation<'_>> {
+    pub(crate) async fn reserve_approval(
+        &self,
+        plan: &str,
+        without: &BTreeSet<String>,
+    ) -> Result<Reservation<'_>> {
         let _changes = self.changes.lock().await;
-        self.reserve(self.app.reviewed_plugins(plan)?)
+        self.reserve(self.app.reviewed_plugins(plan, without)?, false)
     }
 
     /// Created when something is downloaded for the first time.
@@ -290,7 +307,12 @@ impl Manager {
             entry = self.reload(entry).await?;
         }
         let plugin = entry.plugin.clone()?;
-        self.engine.check_ready(&plugin)?;
+        let (settings, secrets) = self.engine.check_ready(&plugin)?;
+        // A disabled activation may still have values from an earlier failed
+        // attempt. Launch with exactly the files validated by this attempt.
+        let values = settings.effective(&plugin.package, &secrets);
+        plugin.check_greeting(&values)?;
+        plugin.set_values(values);
         entry.record.enabled = true;
         self.engine.store.save_record(&entry.record)?;
         self.engine.set_entry(entry);
@@ -319,7 +341,7 @@ impl Manager {
             return Err(refuse(code::DISABLED, format!("{id} is disabled")));
         }
         super::backup::check_change(&self.engine.environment.data_dir, id)?;
-        let _reserved = self.reserve(BTreeSet::from([id.clone()]))?;
+        let _reserved = self.reserve(BTreeSet::from([id.clone()]), false)?;
         drop(changes);
         phase(format!("Draining {id} {}", entry.record.version), None);
         if let Ok(plugin) = &entry.plugin {
@@ -347,11 +369,15 @@ impl Manager {
             } else {
                 None
             };
+            if record.enabled {
+                let previous = self.engine.entry(&record.id);
+                plugin.record_restart(previous.as_ref().map(|entry| entry.plugin.as_deref()));
+            }
             if let Err(error) = self
                 .engine
                 .store
                 .check_record(&record.id, Some(&record))
-                .and_then(|()| plugin.check_startup(service.as_deref()))
+                .and_then(|()| plugin.begin_publication(service.as_deref()).map(drop))
             {
                 plugin
                     .stop_processes(std::time::Duration::from_secs(5))
@@ -363,10 +389,6 @@ impl Manager {
         .await;
         match ready {
             Ok((plugin, service)) => {
-                if service.is_some() {
-                    let previous = self.engine.entry(&record.id);
-                    plugin.record_restart(previous.as_ref().map(|entry| entry.plugin.as_deref()));
-                }
                 self.engine.publish(record, &plugin, service);
                 phase(format!("{name} restored"), Some(1.0));
                 Ok(())

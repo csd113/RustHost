@@ -42,7 +42,7 @@ use super::{
 use crate::{
     config::{
         Config,
-        package::{Effective, SettingsFile},
+        package::{Effective, Secrets, SettingsFile},
     },
     logging::PluginLog,
     storage::{files, layout},
@@ -390,12 +390,12 @@ impl Engine {
         Ok(dependencies)
     }
 
-    /// Whether settings and required dependencies let this plugin run.
+    /// Check required dependencies and return the validated configuration.
     ///
     /// # Errors
     /// Names what the operator has to do.
-    pub fn check_ready(&self, plugin: &Plugin) -> Result<()> {
-        self.check_settings(plugin)?;
+    pub(super) fn check_ready(&self, plugin: &Plugin) -> Result<(SettingsFile, Secrets)> {
+        let configuration = self.check_settings(plugin)?;
         if !plugin
             .package
             .manifest
@@ -403,7 +403,7 @@ impl Engine {
             .iter()
             .any(|need| need.required)
         {
-            return Ok(());
+            return Ok(configuration);
         }
         let entries = self.entries();
         check_graph([&plugin.id], |id| {
@@ -416,12 +416,14 @@ impl Engine {
                 found
             };
             self.required_children(parent, &entries)
-        })
+        })?;
+        Ok(configuration)
     }
 
-    fn check_settings(&self, plugin: &Plugin) -> Result<()> {
+    fn check_settings(&self, plugin: &Plugin) -> Result<(SettingsFile, Secrets)> {
         let settings = self.settings(plugin)?;
-        let problems = settings.problems(&plugin.package, &self.store.secrets(&plugin.id)?);
+        let secrets = self.store.secrets(&plugin.id)?;
+        let problems = settings.problems(&plugin.package, &secrets);
         if !problems.is_empty() {
             let problems: Vec<String> = problems
                 .iter()
@@ -432,7 +434,7 @@ impl Engine {
                 format!("settings of {}: {}", plugin.id, problems.join("; ")),
             ));
         }
-        Ok(())
+        Ok((settings, secrets))
     }
 
     /// Settings as saved, or none if there is no file.
@@ -495,7 +497,7 @@ impl Engine {
                 Some("Temporarily unavailable while the plugin stops or is replaced".to_owned()),
             );
         }
-        let ready = self.check_ready(plugin);
+        let ready = self.check_ready(plugin).map(drop);
         if !entry.record.enabled {
             return (
                 PluginState::Disabled,
@@ -555,7 +557,7 @@ impl Engine {
             // supervise it, including when a dependency just became unavailable.
             Ok(())
         } else {
-            self.check_ready(plugin)
+            self.check_ready(plugin).map(drop)
         };
         let mut service = lock(&plugin.service);
         if plugin.retiring.is_cancelled() {
@@ -631,6 +633,7 @@ impl Engine {
             match &started {
                 Ok(_) => plugin.set_state(PluginState::Idle, None),
                 Err(error) if error.code != code::CANCELLED => {
+                    plugin.record_failure(&error.message, 0);
                     plugin.set_state(PluginState::Unusable, Some(error.message.clone()));
                 }
                 Err(_) => {}
@@ -732,7 +735,6 @@ impl Engine {
         let enabled = record.enabled;
         if let Some(process) = service {
             plugin.set_service(Some(process));
-            plugin.set_state(PluginState::Running, None);
         }
         self.set_entry(Entry {
             record,

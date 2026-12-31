@@ -17,7 +17,7 @@ use super::{
 };
 use crate::app::{
     record::Approved,
-    views::{PlannedPlugin, PluginOffer},
+    views::{PlannedPlugin, PluginCheck, PluginOffer},
 };
 
 /// A plugin update can remove an operation even if the version still
@@ -62,30 +62,28 @@ impl Engine {
     /// An installed plugin can be healthy but incompatible with a saved grant.
     /// Trace approved edges in memory, including the actual provider to repair
     /// when a direct dependency is only reporting a downstream failure.
-    pub(crate) fn app_plugin_checks(&self, app: &Approved) -> BTreeMap<PackageId, Option<String>> {
+    pub(crate) fn app_plugin_checks(&self, app: &Approved) -> BTreeMap<PackageId, PluginCheck> {
         let mut checks = BTreeMap::new();
         if app.plugins.is_empty() {
             return checks;
         }
         let entries = self.entries();
-        let enabled = |id: &PackageId| {
+        // A disabled caller still needs its providers before it can be enabled.
+        let installed = |id: &PackageId| {
             entries
                 .get(id)
-                .filter(|entry| entry.record.installed && entry.record.enabled)
+                .filter(|entry| entry.record.installed)
                 .and_then(|entry| entry.plugin.as_deref().ok())
         };
         let mut pending = Vec::new();
         for (id, grant) in &app.plugins {
-            let problem = enabled(id).and_then(|plugin| {
+            let check = checks.entry(id.clone()).or_default();
+            if let Some(plugin) = installed(id) {
                 match self.check_recipient(grant, plugin, CallerKind::App) {
-                    Ok(()) => {
-                        pending.push(plugin);
-                        None
-                    }
-                    Err(error) => Some(error.message),
+                    Ok(()) => pending.push(plugin),
+                    Err(error) => check.problem = Some(error.message),
                 }
-            });
-            checks.insert(id.clone(), problem);
+            }
         }
         let mut visited = BTreeSet::new();
         while let Some(parent) = pending.pop() {
@@ -96,12 +94,12 @@ impl Engine {
                 if !need.required && !parent.approved.calls.contains_key(&need.id) {
                     continue;
                 }
-                let problem = checks.entry(need.id.clone()).or_default();
-                if let Some(child) = enabled(&need.id) {
+                let check = checks.entry(need.id.clone()).or_default();
+                if let Some(child) = installed(&need.id) {
                     match self.check_dependency(parent, need, child) {
                         Ok(()) => pending.push(child),
                         Err(error) => {
-                            problem.get_or_insert(error.message);
+                            check.caller_errors.insert(parent.id.clone(), error.message);
                         }
                     }
                 }
@@ -158,6 +156,7 @@ impl Engine {
                     item.offers.push(PluginOffer {
                         version: candidate.version.clone(),
                         source: name.clone(),
+                        stale: sources.is_stale(name),
                         publisher: catalogue.key.clone(),
                         size: candidate.size,
                     });

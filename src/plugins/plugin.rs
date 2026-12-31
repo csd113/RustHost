@@ -76,6 +76,14 @@ pub struct Health {
     pub last_restart: Option<i64>,
 }
 
+impl Health {
+    fn startup_complete(&self) -> bool {
+        self.status.as_ref().is_none_or(|status| {
+            !matches!(status.state, ServiceState::Starting | ServiceState::Failed)
+        })
+    }
+}
+
 /// Finished calls since this activation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallCounts {
@@ -274,9 +282,9 @@ impl Plugin {
         drop(pool);
     }
 
-    /// Preflight both restart and live settings, which can retain larger
-    /// startup-only values until the next restart.
-    pub fn check_frames(&self, values: &Effective) -> Result<()> {
+    /// A disabled plugin has no live service to update. Only its new
+    /// greeting needs to fit, regardless of any previously rejected values.
+    pub(super) fn check_greeting(&self, values: &Effective) -> Result<()> {
         let mut hello = self.hello(values);
         if self.approved.host.contains(&HostCapability::SiteIngress) {
             // Reserve the largest escaped local socket path and the hex token.
@@ -288,7 +296,13 @@ impl Plugin {
                 )]),
             });
         }
-        super::process::greeting_frame(hello, None)?;
+        super::process::greeting_frame(hello, None).map(drop)
+    }
+
+    /// Preflight both restart and live settings, which can retain larger
+    /// startup-only values until the next restart.
+    pub fn check_frames(&self, values: &Effective) -> Result<()> {
+        self.check_greeting(values)?;
         if self.is_persistent() {
             let pool = lock(&self.pool);
             let start = Arc::clone(pool.service_start.as_ref().unwrap_or(&pool.values));
@@ -362,10 +376,7 @@ impl Plugin {
             .as_ref()
             .is_some_and(|process| !process.has_ended());
         let health = lock(&self.health);
-        live && health.state == PluginState::Running
-            && health.status.as_ref().is_none_or(|status| {
-                !matches!(status.state, ServiceState::Starting | ServiceState::Failed)
-            })
+        live && health.state == PluginState::Running && health.startup_complete()
     }
 
     pub fn health(&self) -> Health {
@@ -411,26 +422,31 @@ impl Plugin {
     }
 
     pub(super) fn startup_complete(&self) -> bool {
-        !matches!(
-            self.read_status(|status| status.state),
-            Some(ServiceState::Starting | ServiceState::Failed)
-        )
+        lock(&self.health).startup_complete()
     }
 
-    /// Recheck after any filesystem work between the ping and publication.
-    pub(super) fn check_startup(&self, service: Option<&Process>) -> Result<()> {
-        if let Some(process) = service {
-            if process.has_ended() {
-                return Err(refuse(
-                    code::UNAVAILABLE,
-                    "the plugin exited during startup",
-                ));
-            }
-            if !self.startup_complete() {
-                return Err(refuse(code::UNAVAILABLE, "the service is no longer ready"));
-            }
+    /// Check and mark a service ready under the same lock as status reports.
+    /// For a new installation, keep that lock until the record is renamed.
+    pub(super) fn begin_publication(
+        &self,
+        service: Option<&Process>,
+    ) -> Result<Option<MutexGuard<'_, Health>>> {
+        let Some(process) = service else {
+            return Ok(None);
+        };
+        let mut health = lock(&self.health);
+        if process.has_ended() {
+            return Err(refuse(
+                code::UNAVAILABLE,
+                "the plugin exited during startup",
+            ));
         }
-        Ok(())
+        if !health.startup_complete() {
+            return Err(refuse(code::UNAVAILABLE, "the service is no longer ready"));
+        }
+        health.state = PluginState::Running;
+        health.message = None;
+        Ok(Some(health))
     }
 
     /// Keep a status report of a persistent plugin.

@@ -121,7 +121,7 @@ class Row {
     if (isOther && this.form?.isLoaded) this.form.load();
     const [kind, label] = pluginStatus(view);
     this.title.textContent = this.switchName.textContent = view.name;
-    this.sub.replaceChildren(`${view.version}, ${view.trust}`, ...(view.update ? [" ", h("span", { class: "badge accent" }, `${view.update} available`)] : []));
+    this.version();
     this.state.replaceChildren(state(kind, label));
     this.box.checked = view.enabled;
     if (monitoringChanged && this.usage?.open && !this.body.hidden && !this.panels.hidden) this.showUsage();
@@ -132,6 +132,13 @@ class Row {
       this.failure && notice(kind || "warning", this.failure),
       view.restart_needed && notice("warning", "Restart the plugin to apply all saved settings."),
     ]);
+  }
+
+  version() {
+    const { version, trust, update, update_source } = this.view;
+    this.sub.textContent = `${version}, ${trust}`;
+    if (update) this.sub.append(" ", h("span", { class: "badge accent" },
+      `${update} available${isStale(update_source) ? " · Stale catalogue" : ""}`));
   }
 
   toggle() {
@@ -271,7 +278,7 @@ class Row {
         ["Runs", details.lifecycle === "persistent" ? "Continuously" : "On demand"],
         plugin.last_restart && ["Last restart", date(plugin.last_restart)],
         details.last_failure && ["Last failure", details.last_failure,
-          h("span", { class: "quiet" }, plugin.state === "unhealthy" ? "Automatic retries stopped. Restart manually after correcting the problem."
+          details.lifecycle === "persistent" && h("span", { class: "quiet" }, plugin.state === "unhealthy" ? "Automatic retries stopped. Restart manually after correcting the problem."
             : `Automatic restarts at last failure: ${details.restarts} of 5 in 10 minutes.`)],
         details.status && ["Status report", report(details.status), h("span", { class: "quiet" }, UNCHECKED, plugin.state === "running" ? "" : " Showing the last report.")],
         ["Calls since start", `${details.counts.succeeded} succeeded, ${details.counts.failed} failed, ${details.counts.cancelled} cancelled`],
@@ -581,7 +588,7 @@ function drawSources() {
   if (!sources) return;
   const act = (title, type, data, done) => () => sourcesActivity.only(async () => {
     if ((await sourcesActivity.run(title, type, data)) !== undefined) {
-      await refresh();
+      changed();
       sourcesActivity.show("good", done);
     }
   });
@@ -640,7 +647,7 @@ function addSource() {
     for (const field of [location, key, name]) field.value = "";
     form.open = false;
     form.querySelector("summary").focus({ preventScroll: true });
-    await refresh();
+    changed();
     sourcesActivity.show("good", "Source added. Check for plugin updates to load its catalogue.");
   };
   const submit = (event) => {
@@ -675,29 +682,35 @@ async function refresh() {
   }
   drawAvailable();
   drawSources();
-  for (const row of rows.values()) if (row.details && !row.body.hidden) row.show(row.details);
+  for (const row of rows.values()) {
+    if (row.view.update) row.version();
+    if (row.details && !row.body.hidden) row.show(row.details);
+  }
 }
 
 export function renew() {
   Object.assign(latest, { app: null, available: null, sources: null, installed: null, error: null });
   for (const row of rows.values()) row.renew();
-  refresh();
 }
 
 export function update(status) {
   latest.app = status.app?.value;
   drawInstalled(status.plugins);
-  // Other clients can install, remove or refresh a catalogue without changing versions.
-  const plugins = status.plugins?.value?.plugins;
-  if (!plugins) return;
-  const installed = JSON.stringify([status.plugins.value.catalogue_revision, plugins.map(({ id, version }) => [id, version])]);
-  if ((latest.installed !== null && latest.installed !== installed) || (latest.error && !pendingRefresh)) refresh();
+  // The shared reading covers this tab, other tabs and the CLI. A failed
+  // folder scan can leave the old reading in place while sources still work.
+  const view = status.plugins?.value;
+  const installed = view && !status.plugins.problem
+    ? JSON.stringify([view.catalogue_revision, view.plugins.map(({ id, version }) => [id, version])])
+    : null;
+  if (latest.installed !== installed || (!pendingRefresh && (!latest.available || latest.error))) refresh();
   latest.installed = installed;
 }
 
 export function start() {
+  onChange(() => {
+    if (latest.installed === null) refresh();
+  });
   byId("check-updates").addEventListener("click", (event) => busy(event.currentTarget, () => activity.only(checkUpdates)));
   setUpFiles();
   byId("add-source").append(addSource());
-  onChange(refresh);
 }

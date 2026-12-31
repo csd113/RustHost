@@ -291,6 +291,10 @@ impl Sources {
             .collect()
     }
 
+    pub(super) fn is_stale(&self, name: &str) -> bool {
+        self.refresh_errors.contains_key(name)
+    }
+
     pub(super) fn refresh_failed(&mut self, source: &SourceId, message: &str) {
         if self.identity(&source.name).as_ref() == Ok(source) {
             self.catalogue_revision = self.catalogue_revision.wrapping_add(1);

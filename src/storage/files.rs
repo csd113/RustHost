@@ -91,6 +91,17 @@ impl Directory {
     }
 
     pub fn write(&self, name: impl AsRef<std::ffi::OsStr>, contents: &[u8]) -> io::Result<()> {
+        self.write_guarded(name, contents, || Ok(()))?
+    }
+
+    /// Stage and sync before acquiring the guard. Hold it only across the
+    /// atomic rename. A rejected commit is distinct from a storage failure.
+    pub(crate) fn write_guarded<G, E>(
+        &self,
+        name: impl AsRef<std::ffi::OsStr>,
+        contents: &[u8],
+        check: impl FnOnce() -> Result<G, E>,
+    ) -> io::Result<Result<(), E>> {
         let name = name.as_ref();
         if name == ".rusthost-persist.lock"
             || name == ".rusthost-persist.tmp"
@@ -107,19 +118,26 @@ impl Directory {
         }
         let target = self.path.join(name);
         let temporary = self.path.join(".rusthost-persist.tmp");
-        let result = (|| {
+        let result: io::Result<_> = (|| {
             reject_special(&target)?;
             let mut file = private_options().create_new(true).open(&temporary)?;
             file.write_all(contents)?;
             file.sync_all()?;
             drop(file);
+            let guard = match check() {
+                Ok(guard) => guard,
+                Err(error) => return Ok(Err(error)),
+            };
             std::fs::rename(&temporary, &target)?;
+            drop(guard);
             #[cfg(unix)]
             sync_dir(&self.path)?;
-            Ok(())
+            Ok(Ok(()))
         })();
         let cleanup = self.clean_stage();
-        result.and(cleanup)
+        let outcome = result?;
+        cleanup?;
+        Ok(outcome)
     }
 }
 

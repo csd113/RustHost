@@ -72,6 +72,12 @@ fn a_changed_program_never_receives_a_greeting() -> TestResult {
     assert_eq!(scratch.read(&starts)?, before);
     fs::write(&manifest, original)?;
     scratch.ok(&["plugin", "restart", id])?;
+    let restarted = scratch.json(&["plugin", "show", id])?;
+    assert!(
+        restarted
+            .text("/data/last_failure")
+            .contains("changed since activation")
+    );
     let answer = scratch.json(&call)?;
     assert_eq!(answer.text("/data/result/greeting"), "kept");
     assert_eq!(scratch.read(&starts)?.lines().count(), 2);

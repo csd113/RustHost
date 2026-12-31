@@ -567,7 +567,7 @@ impl Host {
     pub async fn approve(
         self: &Arc<Self>,
         plan: &str,
-        without: &[String],
+        without: BTreeSet<String>,
         phase: Phase,
         cancel: &CancellationToken,
     ) -> Result<Option<SetAside>> {
@@ -581,7 +581,6 @@ impl Host {
                     "this review is out of date. Review the application again",
                 )
             })?;
-        let without: BTreeSet<String> = without.iter().cloned().collect();
         if let Some(package) = shown.package.take() {
             return self
                 .approve_package(shown, package, without, &phase, cancel)
@@ -1117,11 +1116,27 @@ impl Host {
 
     /// Reserve only the dependencies of the matching review. Approval itself
     /// still checks the plan and every grant against the live installation.
-    pub(crate) fn reviewed_plugins(&self, plan: &str) -> Result<BTreeSet<PackageId>> {
+    pub(crate) fn reviewed_plugins(
+        &self,
+        plan: &str,
+        without: &BTreeSet<String>,
+    ) -> Result<BTreeSet<PackageId>> {
         lock(&self.shown)
             .as_ref()
             .filter(|shown| shown.plan.plan == plan)
-            .map(|shown| shown.plugins.keys().cloned().collect())
+            .map(|shown| {
+                shown
+                    .plan
+                    .plugins
+                    .iter()
+                    .filter(|need| {
+                        need.required
+                            || (!without.contains(need.id.as_str())
+                                && !without.contains(&format!("plugin:{}", need.id)))
+                    })
+                    .map(|need| need.id.clone())
+                    .collect()
+            })
             .ok_or_else(|| {
                 refuse(
                     CONFLICT,

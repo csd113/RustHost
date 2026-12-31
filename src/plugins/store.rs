@@ -235,11 +235,17 @@ impl Store {
         }
     }
 
-    fn write(&self, id: &PackageId, name: &str, text: &str) -> Result<()> {
+    fn write<G>(
+        &self,
+        id: &PackageId,
+        name: &str,
+        text: &str,
+        check: impl FnOnce() -> Result<G>,
+    ) -> Result<()> {
         files::check_dir(&self.root).map_err(failed("The plugins folder is unsafe"))?;
         files::Directory::open(&self.folder(id))
-            .and_then(|folder| folder.write(name, text.as_bytes()))
-            .map_err(failed("A plugin file could not be saved"))
+            .and_then(|folder| folder.write_guarded(name, text.as_bytes(), check))
+            .map_err(failed("A plugin file could not be saved"))?
     }
 
     pub fn record(&self, id: &PackageId) -> Result<Option<Record>> {
@@ -279,11 +285,19 @@ impl Store {
     }
 
     pub fn save_record(&self, record: &Record) -> Result<()> {
+        self.save_record_if(record, || Ok(()))
+    }
+
+    pub(super) fn save_record_if<G>(
+        &self,
+        record: &Record,
+        check: impl FnOnce() -> Result<G>,
+    ) -> Result<()> {
         let text = toml::to_string(record).map_err(failed("install.toml could not be written"))?;
         if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
             return Err(refuse(CONFLICT, "install.toml would be too large"));
         }
-        self.write(&record.id, RECORD, &text)
+        self.write(&record.id, RECORD, &text, check)
     }
 
     /// # Errors
@@ -302,7 +316,7 @@ impl Store {
     }
 
     pub fn save_settings(&self, id: &PackageId, file: &SettingsText) -> Result<()> {
-        self.write(id, file.name, &file.text)
+        self.write(id, file.name, &file.text, || Ok(()))
     }
 
     pub fn secrets(&self, id: &PackageId) -> Result<Secrets> {

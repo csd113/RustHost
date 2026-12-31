@@ -59,7 +59,7 @@ function downloads(plugins) {
   const selections = [];
   const fields = plugins.filter((plugin) => plugin.offers.length).map(({ id, offers }) => {
     const select = h("select", {}, h("option", {}, "No download"),
-      offers.map((offer) => h("option", {}, `${offer.version} from ${offer.source} (${bytes(offer.size)})`)));
+      offers.map((offer) => h("option", {}, `${offer.version} from ${offer.source} (${bytes(offer.size)})${offer.stale ? " · Stale catalogue" : ""}`)));
     const selected = () => offers[select.selectedIndex - 1];
     selections.push(() => selected() && { id, version: selected().version, source: selected().source });
     return h("div", { class: "field wide" }, h("label", {}, `Download ${id}`, select),

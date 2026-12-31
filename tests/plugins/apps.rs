@@ -325,6 +325,9 @@ fn accounts_keep_their_notes_files_and_jobs_apart() -> TestResult {
 #[test]
 #[ignore = "needs the test application, built for wasm32-wasip2"]
 fn an_application_uses_and_can_recover_its_indirect_dependency() -> TestResult {
+    use crate::support::Operator;
+    use rusthost::management::{PrepareRequest, Request, Response, Wanted};
+
     let scratch = with_probe()?;
     let path = "data/site/app.toml";
     let manifest = scratch.read(path)?;
@@ -384,14 +387,44 @@ fn an_application_uses_and_can_recover_its_indirect_dependency() -> TestResult {
             if required { 503 } else { 200 }
         );
         assert_ne!(visitor.get(call)?.status, 200);
+        // A disabled caller still needs a link to the provider that must
+        // be enabled first.
+        scratch.ok(&["plugin", "disable", "thing", "--yes"])?;
+        scratch.refused(&["plugin", "enable", "thing"], "leaf")?;
         let status = scratch.json(&["app", "status"])?;
         assert!(
             status.pointer("/data/app/plugin_checks/leaf").is_some(),
             "{status}"
         );
         scratch.ok(&["plugin", "enable", "leaf"])?;
+        scratch.ok(&["plugin", "enable", "thing"])?;
         wait_for_page(&mut visitor, call, "\"bops\":2")?;
     }
+    // A repair can reveal a required call without changing either record.
+    let settings = "data/plugins/thing/settings.toml";
+    let saved = scratch.read(settings)?;
+    scratch.write(settings, "invalid = [")?;
+    scratch.refused(&["plugin", "restart", "thing"], "settings.toml")?;
+    let incompatible = scratch.build(&Package::new("leaf", "0.1.2", &["stall"]))?;
+    let operator = Operator::new(&scratch)?;
+    let Response::Plan(plan) = operator.ask(Request::Prepare(PrepareRequest {
+        wanted: vec![Wanted::File(incompatible.into())],
+        ..PrepareRequest::default()
+    }))?
+    else {
+        return Err("missing provider update plan".into());
+    };
+    scratch.write(settings, &saved)?;
+    scratch.ok(&["plugin", "restart", "thing"])?;
+    let error = operator
+        .commit(&plan)
+        .err()
+        .ok_or("accepted a stale provider update")?;
+    assert!(
+        error.to_string().contains("changed during review"),
+        "{error}"
+    );
+    wait_for_page(&mut visitor, call, "\"bops\":2")?;
     Ok(())
 }
 

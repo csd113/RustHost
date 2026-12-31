@@ -168,8 +168,8 @@ pub struct Prepared {
     created: Instant,
     plan: Plan,
     staged: Vec<Staged>,
-    /// The installed packages it was made for.
-    basis: BTreeMap<PackageId, Record>,
+    /// The records and whether each manifest was available for review.
+    basis: BTreeMap<PackageId, (Record, bool)>,
     /// The application and grants used for the impact warnings.
     application: Result<Option<Approved>>,
     /// Trusted from now on, once this is confirmed.
@@ -443,11 +443,12 @@ pub async fn blocking<T: Send + 'static>(
         .map_err(failed("The operation stopped unexpectedly"))?
 }
 
-/// Which package of each plugin is installed, or was removed and left its data.
-fn basis(entries: &BTreeMap<PackageId, Entry>) -> BTreeMap<PackageId, Record> {
+/// A repaired activation can reveal callers that were absent from the
+/// compatibility and impact checks, without changing install.toml.
+fn basis(entries: &BTreeMap<PackageId, Entry>) -> BTreeMap<PackageId, (Record, bool)> {
     entries
         .iter()
-        .map(|(id, entry)| (id.clone(), entry.record.clone()))
+        .map(|(id, entry)| (id.clone(), (entry.record.clone(), entry.plugin.is_ok())))
         .collect()
 }
 
@@ -1137,9 +1138,11 @@ impl Manager {
         let mut affected = BTreeSet::new();
         for staged in &prepared.staged {
             affected.insert(staged.candidate.id.clone());
-            affected.extend(staged.grants.keys().cloned());
+            // The resolver checks cycles through optional declarations even
+            // when a missing provider could not receive a grant yet.
+            affected.extend(staged.candidate.needs.iter().map(|need| need.id.clone()));
         }
-        let reserved = self.reserve(affected)?;
+        let reserved = self.reserve(affected, true)?;
         // Another installation or removal may have left data since.
         for (item, staged) in prepared.plan.items.iter_mut().zip(&prepared.staged) {
             let entry = self.engine.entry(&item.id);
@@ -1305,24 +1308,32 @@ impl Manager {
         // A blocked new installation is saved disabled. Never replace an
         // enabled installation with a candidate that cannot run.
         record.enabled &= note.is_none();
-        let accept = || {
-            self.recheck(&staged.candidate)?;
-            self.engine
-                .store
-                .check_record(id, old.as_ref().map(|entry| &entry.record))?;
-            plugin.generation.check_installed()?;
-            plugin.check_startup(service.as_deref())
-        };
-        let accepted = accept().and_then(|()| self.engine.store.save_record(&record));
-        if let Err(error) = accepted {
+        let checked = self
+            .save_activation(
+                &staged.candidate,
+                old.as_ref().map(|entry| &entry.record),
+                &record,
+                &plugin,
+                service.as_ref(),
+            )
+            .await;
+        let attempted_write = checked.is_ok();
+        if let Err(error) = checked.flatten() {
             plugin.stop_processes(PROBE_STOP).await;
-            if self.engine.store.check_record(id, Some(&record)).is_ok()
-                && old.as_ref().is_none_or(|entry| entry.record != record)
+            // A post-rename I/O failure may leave the new record in place.
+            // A failed preflight never published, even if the record was
+            // damaged externally while the candidate was starting.
+            if attempted_write
+                && self
+                    .engine
+                    .store
+                    .check_record(id, old.as_ref().map(|entry| &entry.record))
+                    .is_err()
             {
                 let problem = refuse(
                     code::UNAVAILABLE,
                     format!(
-                        "{}. The new record is visible but its durability is uncertain. Restart to recover",
+                        "{}. The installation record is uncertain. Restart to recover",
                         error.message
                     ),
                 );
@@ -1434,20 +1445,37 @@ impl Manager {
             .engine
             .probe(&plugin, record.enabled && note.is_none(), false, phase)
             .await?;
-        let save = || {
-            if self.engine.store.settings(&plugin.id)?.is_none() {
+        Ok((plugin, service, note))
+    }
+
+    /// Keep the runtime free to receive failures while syncing the staged
+    /// record, even when there is only one async worker.
+    /// The outer result is the final preflight, the inner one the write.
+    async fn save_activation(
+        self: &Arc<Self>,
+        candidate: &Candidate,
+        previous: Option<&Record>,
+        record: &Record,
+        plugin: &Arc<Plugin>,
+        service: Option<&Arc<super::process::Process>>,
+    ) -> Result<Result<()>> {
+        let (manager, candidate) = (Arc::clone(self), candidate.clone());
+        let (previous, record) = (previous.cloned(), record.clone());
+        let (plugin, service) = (Arc::clone(plugin), service.cloned());
+        blocking(move || {
+            let store = &manager.engine.store;
+            if store.settings(&plugin.id)?.is_none() {
                 let file = crate::config::package::SettingsFile::default()
                     .render(&plugin.package)
                     .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
-                self.engine.store.save_settings(&plugin.id, &file)?;
+                store.save_settings(&plugin.id, &file)?;
             }
-            Ok(())
-        };
-        if let Err(error) = save() {
-            plugin.stop_processes(PROBE_STOP).await;
-            return Err(error);
-        }
-        Ok((plugin, service, note))
+            manager.recheck(&candidate)?;
+            store.check_record(&plugin.id, previous.as_ref())?;
+            plugin.generation.check_installed()?;
+            Ok(store.save_record_if(&record, || plugin.begin_publication(service.as_deref())))
+        })
+        .await
     }
 
     async fn restore(

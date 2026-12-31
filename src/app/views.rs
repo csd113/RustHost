@@ -62,6 +62,13 @@ impl SiteState {
     }
 }
 
+/// A provider can serve the application while refusing another plugin's grant.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCheck {
+    pub problem: Option<String>,
+    pub caller_errors: BTreeMap<PackageId, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSummary {
     pub update_source: Option<String>,
@@ -73,7 +80,7 @@ pub struct AppSummary {
     pub plugins: Vec<PackageId>,
     /// Reachable providers and any grant errors. The shared plugin list
     /// supplies current service and settings health.
-    pub plugin_checks: BTreeMap<PackageId, Option<String>>,
+    pub plugin_checks: BTreeMap<PackageId, PluginCheck>,
     /// Number of the last applied migration.
     pub schema: u32,
     /// Jobs and tasks that wait or run now.
@@ -212,6 +219,7 @@ pub struct PlannedCapability {
 pub struct PluginOffer {
     pub version: Version,
     pub source: String,
+    pub stale: bool,
     pub publisher: Option<PublisherKey>,
     pub size: u64,
 }

@@ -57,6 +57,48 @@ fn refusal(result: TestResult) -> TestResult<String> {
     Ok(result.err().ok_or("it was accepted")?.to_string())
 }
 
+/// An ungranted optional declaration matters for plugin cycles, but a
+/// declined plugin must not delay an independent application approval.
+#[test]
+fn optional_dependencies_during_installation() -> TestResult {
+    let scratch = empty_site()?;
+    let package = |id, other| {
+        scratch.build(
+            &Package::new(id, "0.1.0", &["bops"])
+                .needs(other, &["bops"])
+                .optional(),
+        )
+    };
+    let left = package("trace-left", "right")?;
+    let right = package("right", "trace-left")?;
+    let app = asking(&scratch, &needs("trace-left", false))?;
+    let instance = Instance::start(&scratch)?;
+    let operator = Operator::new(&scratch)?;
+    let plan = operator.prepare_app(&app, "install")?;
+    let hold = scratch.write("data/plugins/trace-left/state/hold-start", "")?;
+    let starting = scratch.spawn(&install_over(&left))?;
+    scratch.wait_for(&["job", "list"], |_| {
+        scratch.read("data/plugins/trace-left/state/starts").is_ok()
+    })?;
+    let conflict = scratch.refused(&install_all(&[&right]), "change in progress");
+    let approved = operator.ask(Request::ApproveApp {
+        plan,
+        without: vec!["plugin:trace-left".to_owned()],
+    });
+    fs::remove_file(hold)?;
+    let finished = starting.wait_with_output()?;
+    conflict?;
+    approved?;
+    assert!(
+        finished.status.success(),
+        "{}",
+        crate::support::printed(&finished)
+    );
+    assert_eq!(instance.get("/")?, "it runs");
+    scratch.refused(&install_all(&[&right]), "may not depend on each other")?;
+    Ok(())
+}
+
 /// Detects a way to end an installed package without its removal, which would
 /// publish its private files without the administrator password.
 #[test]
@@ -311,7 +353,7 @@ fn optional_plugin_and_capability_have_separate_grants() -> TestResult {
     );
     assert!(
         status
-            .pointer("/data/app/plugin_checks/files")
+            .pointer("/data/app/plugin_checks/files/problem")
             .is_some_and(serde_json::Value::is_string),
         "{status}"
     );

@@ -465,11 +465,12 @@ async fn handle_app(
             Ok(Response::Done)
         }
         Request::ApproveApp { plan, without } => {
+            let without = without.into_iter().collect();
             let _reserved = match &manager.plugins {
-                Ok(plugins) => Some(plugins.reserve_approval(&plan).await?),
+                Ok(plugins) => Some(plugins.reserve_approval(&plan, &without).await?),
                 Err(_) => None,
             };
-            app.approve(&plan, &without, progress, &cancel)
+            app.approve(&plan, without, progress, &cancel)
                 .await
                 .map(Response::AppChanged)
         }

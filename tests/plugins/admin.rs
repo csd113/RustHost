@@ -776,13 +776,28 @@ fn damaged_plugin_records_leave_recovery_available() -> TestResult {
     // Disabling loads a fresh activation, which cannot read these settings.
     // Repairing them must suffice to enable it without restarting the host.
     let settings = "data/plugins/healthy/settings.toml";
-    let saved = scratch.read(settings)?;
     scratch.write(settings, "invalid = [")?;
     scratch.ok(&["plugin", "disable", "healthy"])?;
     scratch.refused(&["plugin", "enable", "healthy"], "settings.toml")?;
-    scratch.write(settings, &saved)?;
+    // Valid TOML can still leave a rejected value in a cached activation.
+    scratch.write(settings, "[settings]\ngreeting = \"\"")?;
+    scratch.refused(&["plugin", "enable", "healthy"], "greeting")?;
+    let corrected = "[settings]\ngreeting = \"fixed\"";
+    scratch.write(settings, corrected)?;
     scratch.ok(&["plugin", "enable", "healthy"])?;
-    scratch.ok(&["plugin", "call", "healthy.bops"])?;
+    let reply = scratch.json(&["plugin", "call", "healthy.bops"])?;
+    assert_eq!(reply.text("/data/result/greeting"), "fixed");
+    scratch.write(settings, "invalid = [")?;
+    scratch.refused(&["plugin", "restart", "healthy"], "settings.toml")?;
+    scratch.write(settings, corrected)?;
+    scratch.ok(&["plugin", "restart", "healthy"])?;
+    let shown = scratch.json(&["plugin", "show", "healthy"])?;
+    assert!(shown.text("/data/last_failure").contains("settings.toml"));
+    assert!(
+        shown
+            .pointer("/data/plugin/last_restart")
+            .is_some_and(Value::is_i64)
+    );
     instance.stop()?;
 
     let damaged = "data/runtime/plugins/sources.toml";

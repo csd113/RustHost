@@ -70,12 +70,16 @@ function drawApplication(reading, plugins) {
   const installed = plugins?.value?.plugins;
   const approved = reading?.value?.app;
   const direct = new Set(approved?.plugins);
-  const dependencies = Object.entries(approved?.plugin_checks ?? {}).flatMap(([id, problem]) => {
+  const dependencies = Object.entries(approved?.plugin_checks ?? {}).flatMap(([id, { problem, caller_errors }]) => {
     const plugin = installed?.find((item) => item.id === id);
     const status = plugin ? pluginStatus(plugin) : installed ? ["error", "Missing"] : ["", "Status unknown"];
-    if (!direct.has(id) && !problem && status[0] === "good") return [];
-    const [kind, label] = problem && status[0] === "good" ? ["error", "Unavailable to this app"] : status;
-    return [{ id, kind, label, problem, indirect: !direct.has(id), href: plugin ? `#plugin-switch-${id}` : "#plugins-title" }];
+    const indirect = !direct.has(id);
+    const callers = Object.entries(caller_errors);
+    if (indirect && !callers.length && status[0] === "good") return [];
+    const [kind, label] = status[0] !== "good" ? status
+      : problem ? ["error", "Unavailable to this app"]
+        : indirect ? ["warning", "Dependency mismatch"] : status;
+    return [{ id, kind, label, problem, callers, indirect, href: plugin ? `#plugin-switch-${id}` : "#plugins-title" }];
   });
   const stale = dependencies.length && age(plugins, 60);
   draw(byId("application-body"), [reading?.value, age(reading), dependencies, stale], () => {
@@ -97,9 +101,11 @@ function drawApplication(reading, plugins) {
           h("details", { class: "plain" }, h("summary", {}, "Release notes"), h("p", { class: "notes" }, app.release.notes || "No release notes provided."))],
         app && ["Runtime", packages.runtime(app), h("span", { class: "quiet" }, `${app.schema ? `Database schema ${app.schema}` : "No database migrations"}. Queued or running jobs and tasks: ${app.jobs}`)],
         app && ["Permissions", app.capabilities.join(", ") || "No additional permissions"],
-        app && ["Approved plugins", dependencies.length ? dependencies.map(({ id, kind, label, problem, indirect, href }) =>
-          h("div", {}, h("a", { href }, id), indirect ? " (indirect) " : " ", state(kind, label), problem && h("span", { class: "quiet" }, sentence(problem)))) : "None",
-          view.state === "active" && dependencies.some((item) => item.problem || item.kind === "error" || item.kind === "warning" || item.label === "Off")
+        app && ["Approved plugins", dependencies.length ? dependencies.map(({ id, kind, label, problem, callers, indirect, href }) =>
+          h("div", {}, h("a", { href }, id), indirect ? " (indirect) " : " ", state(kind, label),
+            problem && h("span", { class: "quiet" }, sentence(problem)),
+            callers.map(([caller, reason]) => h("span", { class: "quiet" }, `${caller} cannot use ${id}. ${sentence(reason)}`)))) : "None",
+          view.state === "active" && dependencies.some((item) => item.problem || item.callers.length || item.kind === "error" || item.kind === "warning" || item.label === "Off")
             && h("span", { class: "quiet" }, "Some features may be unavailable. Open the affected plugin to restore them."),
           stale ? h("span", { class: "quiet" }, stale) : null],
       ], true),
