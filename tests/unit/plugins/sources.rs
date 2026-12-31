@@ -286,6 +286,57 @@ fn a_key_change_covers_only_the_approved_pair_and_source() -> TestResult {
     Ok(())
 }
 
+/// A new signature can leave the content digest unchanged. Interruption
+/// before publication must preserve the signer, state and rollback version.
+#[tokio::test]
+async fn an_uncommitted_key_change_restores_both_versions() -> TestResult {
+    let site = TestSite::new()?;
+    let original = Signer::new()?;
+    let successor = Signer::new()?;
+    let manager = start(&site)?;
+    let store = &manager.engine.store;
+    let id = "thing".parse()?;
+    store.prepare_folder(&id)?;
+    let state = store.state_dir(&id);
+    let previous = state.with_file_name("package.previous");
+    let build =
+        |version: &str, signer: &Signer| dependency_package(&site, "thing", version, signer, &[]);
+    fs::rename(build("0.1.0", &original)?, &previous)?;
+    fs::rename(build("0.2.0", &original)?, store.package_dir(&id))?;
+    fs::write(state.join("identity"), "original")?;
+    let record = Record {
+        digest: store.open_package(&id)?.digest(),
+        id,
+        version: "0.2.0".parse()?,
+        publisher: Some(original.public),
+        source: None,
+        installed: true,
+        enabled: true,
+        monitor: false,
+        approved: Approvals::default(),
+    };
+    store.save_record(&record)?;
+    let next = Record {
+        publisher: Some(successor.public.clone()),
+        ..record.clone()
+    };
+    for between_renames in [true, false] {
+        let staged = build("0.2.0", &successor)?;
+        store.swap_in(&next, Some(&record), &staged, true)?;
+        fs::write(state.join("identity"), "uncommitted")?;
+        if between_renames {
+            fs::rename(&state, state.with_file_name("state.copy"))?;
+        }
+        let reopened = start(&site)?;
+        let active = reopened.engine.installed(&record.id)?;
+        assert_eq!(active.record, record);
+        assert_eq!(active.plugin?.package.digest(), next.digest);
+        assert_eq!(fs::read_to_string(state.join("identity"))?, "original");
+        assert!(fs::read_to_string(previous.join("plugin.toml"))?.contains("0.1.0"));
+    }
+    Ok(())
+}
+
 /// Each package is valid on its own. Restore all the records together to
 /// reach graphs that a normal installation plan would reject.
 #[tokio::test]

@@ -77,21 +77,32 @@ pub struct Entry {
     pub plugin: Result<Arc<Plugin>>,
     /// A settings or startup failure does not change the verified package's
     /// declarations. Some optional dependencies have no saved grant.
-    pub(super) failed_needs: Option<Arc<[PluginDependency]>>,
+    pub(super) inactive: Option<Inactive>,
+}
+
+#[derive(Clone)]
+pub(super) enum Inactive {
+    Needs(Arc<[PluginDependency]>),
+    /// A failed restart may still have a verified settings schema. Keep it
+    /// outside the live registry so calls cannot start the failed service.
+    Settings(Arc<Plugin>),
 }
 
 impl Entry {
     pub(super) fn needs(&self) -> Option<&[PluginDependency]> {
-        self.plugin
-            .as_ref()
-            .map_or(self.failed_needs.as_deref(), |plugin| {
-                Some(plugin.package.manifest.plugins.as_slice())
-            })
+        let plugin = match &self.inactive {
+            Some(Inactive::Needs(needs)) => return Some(needs),
+            Some(Inactive::Settings(plugin)) => plugin,
+            None => self.plugin.as_ref().ok()?,
+        };
+        Some(&plugin.package.manifest.plugins)
     }
 
     pub(super) fn fail(&mut self, error: CallError) {
         if let Ok(plugin) = &self.plugin {
-            self.failed_needs = Some(plugin.package.manifest.plugins.clone().into());
+            self.inactive = Some(Inactive::Needs(
+                plugin.package.manifest.plugins.clone().into(),
+            ));
         }
         self.plugin = Err(error);
     }
@@ -198,7 +209,7 @@ impl Engine {
         } else {
             // An interrupted attempt to install an older version than the one
             // that was removed.
-            if let Err(error) = self.store.restore_state(&record.id) {
+            if let Err(error) = self.store.recover_pending(&record.id, Some(&record)) {
                 log::error!("Plugin {}: {}", record.id, error.message);
             }
             Err(not_installed(&record.id))
@@ -208,7 +219,7 @@ impl Engine {
             Err(error) => Entry {
                 record,
                 plugin: Err(error),
-                failed_needs: None,
+                inactive: None,
             },
         };
         let record = &entry.record;
@@ -272,7 +283,7 @@ impl Engine {
     }
 
     pub(super) fn activate(&self, record: Record) -> Entry {
-        let mut failed_needs = None;
+        let mut inactive = None;
         let plugin = self.checked_package(&record).and_then(|package| {
             let id = &record.id;
             let configure = || -> Result<_> {
@@ -283,7 +294,7 @@ impl Engine {
                 Ok((settings, secrets, generation))
             };
             let (settings, secrets, generation) = configure().inspect_err(|_| {
-                failed_needs = Some(package.manifest.plugins.clone().into());
+                inactive = Some(Inactive::Needs(package.manifest.plugins.clone().into()));
             })?;
             Ok(Plugin::new(Activation {
                 values: settings.effective(&package, &secrets),
@@ -302,7 +313,7 @@ impl Engine {
         Entry {
             record,
             plugin,
-            failed_needs,
+            inactive,
         }
     }
 
@@ -680,7 +691,9 @@ impl Engine {
         self.check_current(plugin)?;
         self.check_ready(plugin)?;
         let record = self.installed(&plugin.id)?.record;
-        let started = self.launch(plugin, cancel, values, Some(record)).await;
+        let started = self
+            .launch(plugin, cancel, values, Some(record), || Ok(()))
+            .await;
         // A required on-demand dependency has no supervisor to report a
         // failed launch. Keep the application closed until a successful start.
         if !plugin.is_persistent() && !plugin.retiring.is_cancelled() {
@@ -698,12 +711,13 @@ impl Engine {
 
     /// An unpublished activation can negotiate its protocol and answer a
     /// ping, but cannot receive calls, call dependencies or serve ingress.
-    pub(super) async fn probe(
+    pub(super) async fn probe<G>(
         self: &Arc<Self>,
         plugin: &Arc<Plugin>,
         enabled: bool,
         reuse_worker: bool,
         phase: &Phase,
+        before_spawn: impl FnOnce() -> Result<G>,
     ) -> Result<Option<Arc<Process>>> {
         let live = enabled && self.environment.run_services && plugin.is_persistent();
         let values = if live {
@@ -712,7 +726,9 @@ impl Engine {
             plugin.values()
         };
         plugin.check_frames(&values)?;
-        let process = self.launch(plugin, &plugin.retiring, &values, None).await?;
+        let process = self
+            .launch(plugin, &plugin.retiring, &values, None, before_spawn)
+            .await?;
         if enabled && (!plugin.is_persistent() || live) {
             let patience = if live && plugin.approved.host.contains(&HostCapability::SiteIngress) {
                 INGRESS_STARTUP
@@ -785,13 +801,13 @@ impl Engine {
         record: Record,
         plugin: &Arc<Plugin>,
         service: Option<Arc<Process>>,
-        repair: bool,
+        has_swap: bool,
     ) -> Result<()> {
         // A service can report failure while the record's directory is
         // syncing. Serialize the live handoff with those reports too.
         let health = plugin.begin_publication(service.as_deref())?;
-        if repair {
-            self.store.commit_repair(&record.id)?;
+        if has_swap {
+            self.store.commit_swap(&record)?;
         }
         if let Some(process) = service {
             plugin.set_service(Some(process));
@@ -799,18 +815,19 @@ impl Engine {
         self.set_entry(Entry {
             record,
             plugin: Ok(Arc::clone(plugin)),
-            failed_needs: None,
+            inactive: None,
         });
         drop(health);
         Ok(())
     }
 
-    async fn launch(
+    async fn launch<G>(
         self: &Arc<Self>,
         plugin: &Arc<Plugin>,
         cancel: &CancellationToken,
         values: &Effective,
         expected: Option<Record>,
+        before_spawn: impl FnOnce() -> Result<G>,
     ) -> Result<Arc<Process>> {
         let probing = expected.is_none();
         let guard = tokio::select! {
@@ -884,6 +901,7 @@ impl Engine {
                 host: Arc::new(PluginHost::new(self, plugin)),
             },
             cancel,
+            before_spawn,
             || image.check_program(),
         )
         .await?;

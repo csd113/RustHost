@@ -490,6 +490,20 @@ fn an_update_keeps_one_working_version() -> TestResult {
     refused()?;
     assert_eq!(scratch.read(note)?, "only copy");
 
+    // The first failed launch left data but no record. A failed retry
+    // must not append its own launch to the retained state.
+    let trace = scratch.build(&Package::new("trace-failed", "0.1.0", &["nonsense"]))?;
+    for _ in 0..2 {
+        scratch.refused(
+            &install_over(&trace),
+            "the plugin ended before it was ready",
+        )?;
+        assert_eq!(
+            scratch.read("data/plugins/trace-failed/state/starts")?,
+            "0.1.0\n"
+        );
+    }
+
     install(&package("0.1.0", &["bops"])?)?;
     scratch.ok(&["plugin", "settings", "thing", "--set", "greeting=good day"])?;
     scratch.write("data/plugins/thing/state/identity", "mine")?;
@@ -805,6 +819,10 @@ fn only_the_operator_goes_back_to_an_older_version() -> TestResult {
     let mut both = test.go_back(old);
     both.insert(3, &easy);
     scratch.refused(&both, "user 0.1.0 needs thing ^0.1 with thing.crash")?;
+    // A broken caller cannot supply a manifest, but its approved
+    // operations still constrain the first step of a batch.
+    scratch.write("data/plugins/user/package/README.md", "damaged")?;
+    scratch.refused(&both, "user 0.1.0 needs thing ^0.1 with thing.crash")?;
     test.keeps("0.1.5")?;
     scratch.ok(&["plugin", "remove", "user"])?;
 
@@ -881,10 +899,11 @@ fn a_downgrade_keeps_one_working_version() -> TestResult {
     scratch.write("data/plugins/thing/state/identity", "damaged")?;
     test.keeps("0.1.5")?;
 
-    // A repair has the recorded digest even before it starts. An
-    // interruption between the two state renames must recover the original.
-    std::fs::rename(folder("state"), folder("state.repair"))?;
-    scratch.write("data/plugins/thing/state.copy/identity", "uncommitted")?;
+    // A directory alone is never authority to replace the live identity.
+    std::fs::create_dir(folder("state.repair"))?;
+    runs(scratch, "0.1.5")?;
+    assert_eq!(scratch.read("data/plugins/thing/state/identity")?, "mine");
+    std::fs::remove_dir(folder("state.repair"))?;
     test.keeps("0.1.5")?;
 
     scratch.ok(&test.go_back(&test.old))?;
@@ -1222,6 +1241,16 @@ fn a_review_cannot_outlive_its_callers_publisher_approval() -> TestResult {
         .commit(&plan)
         .err()
         .ok_or("accepted the withdrawn indirect grant")?;
+    assert!(
+        refusal.to_string().contains("no longer approved"),
+        "{refusal}"
+    );
+    // A missing transition must not silently disappear from the next
+    // preview. It could be restored before commit and withdrawn again.
+    let refusal = operator
+        .prepare(&file, &first)
+        .err()
+        .ok_or("reviewed an unapproved indirect publisher change")?;
     assert!(
         refusal.to_string().contains("no longer approved"),
         "{refusal}"

@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     app_dependencies,
     endpoint::random_name,
-    engine::Entry,
+    engine::{Entry, Inactive},
     failure::{
         CONFLICT, CallError, NOT_FOUND, NOT_TRUSTED, PACKAGE_INVALID, Result, SETTINGS_INVALID,
         code, failed, invalid_package, refuse,
@@ -42,7 +42,7 @@ use super::{
     plugin::{Plugin, lock},
     resolve::{Candidate, Listing, Origin, Present, Situation, resolve},
     sources::{Offer, SourceId, Sources, show_key},
-    store::{Approvals, Record, remove_dir},
+    store::{Approvals, Record, Store, remove_dir},
     views::{
         AffectedPlugin, Change, DependencyView, InstallResult, OperationView, Plan, PlanItem,
         plain_text, trust_label,
@@ -318,7 +318,9 @@ pub fn newest<'a>(
     }
     // Build metadata breaks ties between offers, but never turns an
     // equal-precedence build into an upgrade of the installed version.
-    Ok(matching.into_iter().max_by_key(|item| &item.version))
+    Ok(matching
+        .into_iter()
+        .max_by(|a, b| a.compare_update(b, present)))
 }
 
 /// Whether `new` may continue what `old` installed from a source.
@@ -733,11 +735,12 @@ impl Manager {
                 .iter()
                 .any(|staged| staged.candidate.publisher.as_ref() == Some(key))
         };
+        let store = &self.engine.store;
         self.keep(Prepared {
             created: Instant::now(),
             plan: plan.clone(),
             trust_key: trust_key.filter(is_used),
-            transitions: reviewed_changes(&staged, &entries, &application, &sources),
+            transitions: reviewed_changes(&staged, &entries, &application, &sources, store)?,
             staged,
             basis: reviewed,
             application,
@@ -969,7 +972,7 @@ impl Manager {
                 from: record.version.clone(),
             },
         };
-        let foreign_data = self.has_foreign_data(staged, record);
+        let foreign_data = self.has_foreign_data(staged, record, sources);
         let mut warnings = vec![
             "Plugins are native programs with the same privileges as the account running \
              RustHost. Each plugin runs during installation, even if you leave it disabled"
@@ -1108,13 +1111,18 @@ impl Manager {
     /// Whether there are settings or state that this package has no claim to.
     ///
     /// An unsigned local file can only reclaim its own exact data.
-    fn has_foreign_data(&self, staged: &Staged, record: Option<&Record>) -> bool {
+    fn has_foreign_data(
+        &self,
+        staged: &Staged,
+        record: Option<&Record>,
+        sources: &Sources,
+    ) -> bool {
         let new = staged.candidate.publisher.as_ref();
         let is_known = record.is_some_and(|record| match (&record.publisher, new) {
             (None, None) if record.source.is_none() && staged.candidate.source().is_none() => {
                 record.digest == staged.package.digest()
             }
-            _ => continues(record, &staged.candidate, &self.sources()),
+            _ => continues(record, &staged.candidate, sources),
         });
         !is_known && self.engine.store.has_kept_data(&staged.candidate.id)
     }
@@ -1170,8 +1178,23 @@ impl Manager {
             self.engine
                 .store
                 .check_record(&item.id, entry.as_ref().map(|entry| &entry.record))?;
-            item.foreign_data =
-                self.has_foreign_data(staged, entry.as_ref().map(|entry| &entry.record));
+            // Consent for a different item cannot cover data whose owner
+            // changed after this preview.
+            if !item.foreign_data
+                && self.has_foreign_data(
+                    staged,
+                    entry.as_ref().map(|entry| &entry.record),
+                    &self.sources(),
+                )
+            {
+                return Err(refuse(
+                    CONFLICT,
+                    format!(
+                        "The saved data for {} now requires reuse consent. Review the installation again",
+                        item.id
+                    ),
+                ));
+            }
             item.rejected_settings = self.rejected_settings(&staged.package)?;
         }
         check_confirmation(&prepared.plan, request)?;
@@ -1267,12 +1290,23 @@ impl Manager {
     /// the installation was prepared.
     fn recheck(&self, candidate: &Candidate, transitions: &[PublisherChange]) -> Result<()> {
         let previous = self.engine.entry(&candidate.id);
-        check_trust(
+        self.trusted(
             candidate,
             previous.as_ref().map(|entry| &entry.record),
             transitions,
-            &self.sources(),
         )
+        .map(drop)
+    }
+
+    fn trusted(
+        &self,
+        candidate: &Candidate,
+        previous: Option<&Record>,
+        transitions: &[PublisherChange],
+    ) -> Result<MutexGuard<'_, Sources>> {
+        let sources = self.sources();
+        check_trust(candidate, previous, transitions, &sources)?;
+        Ok(sources)
     }
 
     /// Returns whether the plugin is enabled, and why not if it should be.
@@ -1317,13 +1351,17 @@ impl Manager {
         // A repair runs the candidate too. The same package can still write
         // to its private state before failing its greeting or health check.
         let previous = old.as_ref().map(|entry| &entry.record);
-        let is_new = match self.put_in_place(staged, old.as_ref()).await {
+        let is_new = match self.put_in_place(staged, previous, &record).await {
             Ok(created) => created && old.is_none(),
             Err(error) => {
                 return Err(self.restore(id, old, None, false, error, phase).await);
             }
         };
-        let started = self.try_new_version(&record, previous, phase).await;
+        let started = self
+            .try_new_version(&record, phase, || {
+                self.trusted(&staged.candidate, previous, transitions)
+            })
+            .await;
         let (plugin, service, note) = match started {
             Ok(started) => started,
             Err(error) => {
@@ -1339,10 +1377,10 @@ impl Manager {
             .save_activation(
                 &staged.candidate,
                 transitions,
-                previous,
-                &record,
+                (previous, &record),
                 &plugin,
                 service,
+                !is_new,
             )
             .await;
         if !matches!(checked, Ok(Ok(()))) {
@@ -1358,7 +1396,7 @@ impl Manager {
                 self.engine.set_entry(Entry {
                     record,
                     plugin: Err(problem.clone()),
-                    failed_needs: Some(staged.candidate.needs.clone().into()),
+                    inactive: Some(Inactive::Needs(staged.candidate.needs.clone().into())),
                 });
                 return Err(problem);
             }
@@ -1369,7 +1407,7 @@ impl Manager {
             self.engine.start(&plugin);
         }
         phase(format!("Activated {id} {}", record.version), Some(1.0));
-        if previous.is_some() || had_package {
+        if !is_new || had_package {
             self.finish_swap(record, active, had_package).await;
         }
         Ok((enabled, note))
@@ -1379,11 +1417,13 @@ impl Manager {
         let replaced = active.map(|entry| entry.record.digest.clone());
         let engine = Arc::clone(&self.engine);
         let finished = blocking(move || {
+            engine.store.settle_state(&record)?;
             if had_package {
-                let worked = |digest: &str| replaced.as_deref() == Some(digest);
+                let worked =
+                    |digest: &str| digest != record.digest && replaced.as_deref() == Some(digest);
                 engine.store.finish_swap(&record.id, worked);
             }
-            engine.store.settle_state(&record)
+            Ok(())
         });
         // It is complete already; the next change or start cleans up.
         if let Err(error) = finished.await {
@@ -1392,17 +1432,27 @@ impl Manager {
     }
 
     /// Exchange the files. On failure, the old ones are in place again.
-    async fn put_in_place(&self, staged: &Staged, old: Option<&Entry>) -> Result<bool> {
+    async fn put_in_place(
+        &self,
+        staged: &Staged,
+        old: Option<&Record>,
+        record: &Record,
+    ) -> Result<bool> {
         let (engine, id) = (Arc::clone(&self.engine), staged.candidate.id.clone());
-        let old = old.map(|entry| entry.record.clone());
+        let (old, record) = (old.cloned(), record.clone());
         let folder = staged.folder.clone();
         blocking(move || {
             engine.store.check_record(&id, old.as_ref())?;
             if let Some(old) = &old {
                 engine.store.settle_state(old)?;
+            } else {
+                engine.store.recover_pending(&id, None)?;
             }
             let created = engine.store.prepare_folder(&id)?;
-            if let Err(error) = engine.store.swap_in(&id, &folder) {
+            if let Err(error) = engine
+                .store
+                .swap_in(&record, old.as_ref(), &folder, !created)
+            {
                 if created && old.is_none() {
                     engine.store.discard_empty_install(&id)?;
                 }
@@ -1415,11 +1465,11 @@ impl Manager {
 
     /// Try the new code against a private copy of the old state. A failed
     /// greeting, settings check or health probe leaves the record unchanged.
-    async fn try_new_version(
+    async fn try_new_version<G>(
         self: &Arc<Self>,
         record: &Record,
-        previous: Option<&Record>,
         phase: &Phase,
+        before_spawn: impl FnOnce() -> Result<G>,
     ) -> Result<(
         Arc<Plugin>,
         Option<Arc<super::process::Process>>,
@@ -1433,15 +1483,7 @@ impl Manager {
             ),
             None,
         );
-        let protect_state = previous.is_some();
-        let repair = record.repairs(previous);
-        let plugin = blocking(move || {
-            if protect_state {
-                engine.store.set_state_aside(&saved.id, repair)?;
-            }
-            engine.activate(saved).plugin
-        })
-        .await?;
+        let plugin = blocking(move || engine.activate(saved).plugin).await?;
         let note = match self.engine.check_ready(&plugin) {
             Err(error) if record.enabled => {
                 if self
@@ -1464,7 +1506,13 @@ impl Manager {
         );
         let service = self
             .engine
-            .probe(&plugin, record.enabled && note.is_none(), false, phase)
+            .probe(
+                &plugin,
+                record.enabled && note.is_none(),
+                false,
+                phase,
+                before_spawn,
+            )
             .await?;
         Ok((plugin, service, note))
     }
@@ -1477,10 +1525,10 @@ impl Manager {
         self: &Arc<Self>,
         candidate: &Candidate,
         transitions: &Arc<[PublisherChange]>,
-        previous: Option<&Record>,
-        record: &Record,
+        (previous, record): (Option<&Record>, &Record),
         plugin: &Arc<Plugin>,
         service: Option<Arc<super::process::Process>>,
+        has_swap: bool,
     ) -> Result<Result<()>> {
         let (manager, candidate) = (Arc::clone(self), candidate.clone());
         let transitions = Arc::clone(transitions);
@@ -1498,11 +1546,7 @@ impl Manager {
             plugin.generation.check_installed()?;
             // Keep the very same trust decisions locked through each handoff.
             // A revocation can arrive during either sync, even without callers.
-            let trusted = || {
-                let sources = manager.sources();
-                check_trust(&candidate, previous.as_ref(), &transitions, &sources)?;
-                Ok(sources)
-            };
+            let trusted = || manager.trusted(&candidate, previous.as_ref(), &transitions);
             let write = store.save_record_if(&record, || {
                 store.check_record(&plugin.id, previous.as_ref())?;
                 Ok((trusted()?, plugin.begin_publication(service.as_deref())?))
@@ -1511,12 +1555,9 @@ impl Manager {
             let published = write.and_then(|()| {
                 store.check_record(&plugin.id, Some(&record))?;
                 let _sources = trusted()?;
-                manager.engine.publish(
-                    record.clone(),
-                    &plugin,
-                    service,
-                    record.repairs(previous.as_ref()),
-                )
+                manager
+                    .engine
+                    .publish(record.clone(), &plugin, service, has_swap)
             });
             let Err(error) = published else {
                 return Ok(Ok(()));
@@ -1603,8 +1644,27 @@ fn reviewed_changes(
     entries: &BTreeMap<PackageId, Entry>,
     application: &Result<Option<Approved>>,
     sources: &Sources,
-) -> Arc<[PublisherChange]> {
+    store: &Store,
+) -> Result<Arc<[PublisherChange]>> {
     let mut changes = Vec::new();
+    // A removed plugin has no callers but its saved data still has an
+    // owner. Keep the exact approval that made reuse consent unnecessary.
+    for item in staged {
+        let candidate = &item.candidate;
+        if let Some(old) = entries.get(&candidate.id).map(|entry| &entry.record)
+            && !old.installed
+            && let (Some(from), Some(to)) = (&old.publisher, &candidate.publisher)
+            && from != to
+            && continues(old, candidate, sources)
+            && store.has_kept_data(&candidate.id)
+        {
+            changes.push(PublisherChange {
+                from: from.clone(),
+                to: to.clone(),
+                source: old.source.as_ref().or_else(|| candidate.source()).cloned(),
+            });
+        }
+    }
     let mut remember =
         |grant: &PluginGrant, publisher: Option<&PublisherKey>, source: Option<&SourceId>| {
             if let (Some(from), Some(to)) = (grant.publisher(), publisher)
@@ -1653,6 +1713,20 @@ fn reviewed_changes(
                 continue;
             };
             if let Some(grant) = calls.get(id) {
+                if need.required
+                    && !grant.permits(
+                        entry.record.publisher.as_ref(),
+                        entry.record.source.as_ref(),
+                        sources,
+                    )
+                {
+                    return Err(refuse(
+                        NOT_TRUSTED,
+                        format!(
+                            "The required publisher or source of {id} is no longer approved. Review its caller again"
+                        ),
+                    ));
+                }
                 remember(
                     grant,
                     entry.record.publisher.as_ref(),
@@ -1667,7 +1741,7 @@ fn reviewed_changes(
             }
         }
     }
-    changes.into()
+    Ok(changes.into())
 }
 
 fn check_trust(
@@ -1694,7 +1768,7 @@ fn check_changes(changes: &[PublisherChange], sources: &Sources) -> Result<()> {
         if !sources.is_successor(None, change.source.as_ref(), &change.from, &change.to) {
             return Err(refuse(
                 NOT_TRUSTED,
-                "A publisher change required by a caller is no longer approved. Review the installation again",
+                "A required publisher change is no longer approved. Review the installation again",
             ));
         }
     }
@@ -1729,24 +1803,32 @@ fn affected_by(
     let installed = entries
         .values()
         .filter(|entry| entry.record.installed)
-        .filter_map(|entry| {
+        .map(|entry| {
             let record = &entry.record;
             let stays = !plan.iter().any(|other| other.candidate.id == record.id);
-            Some((
+            (
                 stays,
                 record.enabled,
                 &record.id,
                 &record.version,
-                entry.needs()?,
+                entry.needs().unwrap_or_default(),
                 &record.approved.calls,
-            ))
+            )
         });
     let mut affected = Vec::new();
     for (stays, enabled, caller, version, needs, grants) in planned.chain(installed) {
-        let Some(need) = needs.iter().find(|need| need.id == *id) else {
+        let need = needs.iter().find(|need| need.id == *id);
+        let grant = grants.get(id);
+        // A damaged caller can be in the same batch. Its old grant still
+        // has to work if only the provider's replacement succeeds.
+        let (required, requirement) = if let Some(need) = need {
+            (need.required, &need.version)
+        } else if let Some(grant) = grant {
+            (true, &grant.version)
+        } else {
             continue;
         };
-        let fits = grants.get(id).is_some_and(|grant| {
+        let fits = grant.is_some_and(|grant| {
             grant
                 .check_target(
                     manifest,
@@ -1760,7 +1842,17 @@ fn affected_by(
                 )
                 .is_ok()
         });
-        if need.required && !fits {
+        if required && !fits {
+            let operations: Vec<_> = need.map_or_else(
+                || {
+                    grant
+                        .into_iter()
+                        .flat_map(|grant| &grant.operations)
+                        .map(ToString::to_string)
+                        .collect()
+                },
+                |need| need.operations.iter().map(ToString::to_string).collect(),
+            );
             return Err(refuse(
                 super::failure::DEPENDENCY,
                 format!(
@@ -1768,21 +1860,17 @@ fn affected_by(
                      its settings and state are kept",
                     caller,
                     version,
-                    need.version,
-                    need.operations
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                    requirement,
+                    operations.join(", "),
                     manifest.version
                 ),
             ));
         }
-        if stays && grants.contains_key(id) {
+        if stays && grant.is_some() {
             affected.push(AffectedPlugin {
                 id: caller.clone(),
-                requirement: need.version.to_string(),
-                required: need.required,
+                requirement: requirement.to_string(),
+                required,
                 enabled,
                 fits,
             });

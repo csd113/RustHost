@@ -3,6 +3,7 @@
 
 import { Activity, ask, button, buttons, byId, bytes, changed, count, download, draw, facts, h, notice, openDialog, quoted, run, upload } from "./core.js";
 import { askForKey, proceed } from "./install.js";
+import { watchOffers } from "./plugins.js";
 
 const activity = new Activity(byId("packages-activity"));
 
@@ -57,18 +58,36 @@ function pluginDetails(plugin) {
 // resolves their own dependencies and asks before running any native code.
 function downloads(plugins) {
   const selections = [];
+  const refresh = [];
   const fields = plugins.filter((plugin) => plugin.offers.length).map(({ id, offers }) => {
-    const select = h("select", {}, h("option", {}, "No download"),
-      offers.map((offer) => h("option", {}, `${offer.version} from ${offer.source} (${bytes(offer.size)})${offer.stale ? " · Stale catalogue" : ""}`)));
-    const selected = () => offers[select.selectedIndex - 1];
-    selections.push(() => selected() && { id, version: selected().version, source: selected().source });
-    return h("div", { class: "field wide" }, h("label", {}, `Download ${id}`, select),
-      offers.filter((offer) => offer.publisher).map((offer) => h("p", { class: "quiet" }, `Signing key for ${offer.source} `, h("code", {}, offer.publisher))));
+    const select = h("select");
+    const keys = h("div");
+    let current = [];
+    const selected = () => current[select.selectedIndex - 1];
+    selections.push(() => {
+      const offer = selected();
+      return offer && { id, version: offer.version, source: offer.source };
+    });
+    refresh.push((offerOf, isStale) => {
+      const previous = selected();
+      current = offers.filter(({ source, publisher, version }) => {
+        const live = offerOf(id, source);
+        return live && live.publisher === publisher && live.versions.includes(version);
+      });
+      select.disabled = !current.length;
+      select.replaceChildren(h("option", {}, current.length ? "No download" : "No matching release available"),
+        ...current.map((offer) => h("option", {}, `${offer.version} from ${offer.source} (${bytes(offer.size)})${isStale(offer.source) ? " · Stale catalogue" : ""}`)));
+      select.selectedIndex = current.indexOf(previous) + 1;
+      keys.replaceChildren(...current.filter((offer) => offer.publisher).map((offer) => h("p", { class: "quiet" }, `Signing key for ${offer.source} `, h("code", {}, offer.publisher))));
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    return h("div", { class: "field wide" }, h("label", {}, `Download ${id}`, select), keys);
   });
   const wanted = () => selections.map((choice) => choice()).filter(Boolean);
   const any = () => selections.some((choice) => choice());
   return {
     any,
+    stop: fields.length ? watchOffers((...args) => refresh.forEach((update) => update(...args))) : undefined,
     fields: fields.length > 0 && [
       h("h4", {}, "Available from trusted sources"),
       h("p", {}, "Select a plugin to review its permissions separately. After installation, RustHost checks which operations are available."),
@@ -130,7 +149,7 @@ export async function review(shown, { plan, permissions, publisher }, uploadData
     { text: "Not now", value: null },
     ...offers.actions,
     { text: action, kind: isDowngrade ? "danger" : "primary", value: () => [...boxes].filter(([, box]) => !box.checked).map(([name]) => name), ready: () => !isBlocked && !offers.any() && (!risk || risk.checked) },
-  ]);
+  ]).finally(offers.stop);
   if (answer?.wanted) {
     const installed = await proceed(shown, "prepare-plugins", answer);
     changed();

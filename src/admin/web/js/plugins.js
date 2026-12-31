@@ -44,6 +44,16 @@ const dependentName = (other) => {
 };
 const offerOf = (id, source) => latest.available?.find((offer) => offer.id === id && (!source || offer.source === source));
 const isStale = (name) => Boolean(latest.error) || latest.sources?.sources.some((source) => source.name === name && source.refresh_error);
+const updateOf = ({ id, version }) => latest.available?.find((offer) => offer.isUpdate && offer.id === id && offer.installed === version);
+
+// An open application review follows the same withdrawals as the plugin list.
+const watchers = new Set();
+export function watchOffers(refresh) {
+  const check = () => refresh(offerOf, isStale);
+  check();
+  watchers.add(check);
+  return () => watchers.delete(check);
+}
 
 // Installed
 
@@ -135,11 +145,11 @@ class Row {
   }
 
   version() {
-    const { version, trust, update, update_source } = this.view;
+    const { version, trust } = this.view;
+    const update = updateOf(this.view);
     this.sub.textContent = `${version}, ${trust}`;
-    // The installed reading may predate a withdrawn offer.
-    if (update && offerOf(this.id, update_source)?.version === update) this.sub.append(" ", h("span", { class: "badge accent" },
-      `${update} available${isStale(update_source) ? " · Stale catalogue" : ""}`));
+    if (update) this.sub.append(" ", h("span", { class: "badge accent" },
+      `${update.version} available${isStale(update.source) ? " · Stale catalogue" : ""}`));
   }
 
   toggle() {
@@ -172,7 +182,8 @@ class Row {
       const details = await request;
       if (this.request !== request) return;
       const recovered = this.panels.hidden;
-      this.header(details.plugin);
+      // The folder reading excludes updates. Compare like with like.
+      this.header({ ...details.plugin, update: null, update_source: null });
       this.panels.hidden = false;
       this.problem.replaceChildren();
       this.show(details);
@@ -256,26 +267,25 @@ class Row {
       this.panels.replaceChildren(this.parts.top, settings, usage);
     }
     const { plugin } = details;
-    const source = plugin.update_source ?? plugin.source;
-    const candidate = offerOf(this.id, source);
-    const offer = !plugin.update || candidate?.version === plugin.update ? candidate : null;
-    draw(this.parts.top, [details, offer, isStale(source)], () => this.top(details, offer));
+    const update = updateOf(plugin);
+    const offer = update ?? offerOf(this.id, plugin.source);
+    draw(this.parts.top, [details, offer, isStale(offer?.source)], () => this.top(details, offer, update?.version));
   }
 
-  top(details, offer) {
+  top(details, offer, update) {
     const { plugin } = details;
-    const others = (offer?.versions ?? []).filter((version) => version !== plugin.version && version !== plugin.update);
+    const others = (offer?.versions ?? []).filter((version) => version !== plugin.version && version !== update);
     const previous = this.parts.top.querySelector("select");
     const pick = h("select", { "data-source": offer?.source, "aria-label": `Other versions of ${plugin.name}` }, others.map((version) => h("option", { value: version }, version)));
     if (previous && previous.dataset.source === offer?.source && others.includes(previous.value)) pick.value = previous.value;
-    const get = (version) => install(this.activity, "prepare-plugins", { wanted: [{ id: this.id, version, source: offer?.source ?? plugin.update_source ?? null }] });
+    const get = (version) => install(this.activity, "prepare-plugins", { wanted: [{ id: this.id, version, source: offer.source }] });
     return [
       h("p", {}, quoted(details.description)),
       offer?.version && [
         h("details", { class: "plain" }, h("summary", {}, `What's new in ${offer.version}`), h("p", { class: "notes" }, offer?.notes || "No release notes provided.")),
       ],
       buttons(
-        plugin.update && offer && button(`Download ${plugin.update} for review`, () => get(plugin.update), "primary", plugin.name),
+        update && button(`Download ${update} for review`, () => get(update), "primary", plugin.name),
         this.controls()),
       facts([
         ["Runs", details.lifecycle === "persistent" ? "Continuously" : "On demand"],
@@ -665,9 +675,10 @@ function addSource() {
 let pendingRefresh = null;
 
 function drawOffers() {
+  for (const check of watchers) check();
   drawAvailable();
   for (const row of rows.values()) {
-    if (row.view.update) row.version();
+    row.version();
     if (row.details) row.show(row.details);
   }
 }
@@ -679,18 +690,26 @@ function unavailable(message) {
   drawOffers();
 }
 
-async function refresh() {
+async function refresh([, usable, plugins]) {
   const request = Promise.all([run("available"), run("sources")]);
   pendingRefresh = request;
   try {
     const [available, sources] = await request;
     // A later one knows more.
     if (pendingRefresh !== request) return;
-    // The two reads can straddle a cache change. Every download must
-    // still belong to a usable source with the same number of entries.
-    const counts = new Map(sources.sources.map((source) => [source.name, source.problem ? 0 : source.plugins]));
-    for (const offer of available) counts.set(offer.source, (counts.get(offer.source) ?? 0) - 1);
-    if ([...counts.values()].some((count) => count !== 0)) {
+    // Both reads can agree with each other yet disagree with the watcher.
+    // In that case an unchanged key would otherwise keep the wrong result.
+    const expected = new Set(usable);
+    const counts = new Map(sources.sources.filter((source) => !source.problem).map((source) => [source.name, source.plugins]));
+    const installed = new Map(plugins.map(([id, version, update, source]) => [id, { version, update, source }]));
+    const consistent = available.every((offer) => {
+      const plugin = installed.get(offer.id);
+      if (!counts.has(offer.source) || (plugin?.version ?? null) !== offer.installed) return false;
+      counts.set(offer.source, counts.get(offer.source) - 1);
+      offer.isUpdate = plugin?.source === offer.source && plugin.update === offer.version;
+      return true;
+    });
+    if (!consistent || expected.size !== counts.size || [...counts].some(([name, count]) => !expected.has(name) || count !== 0)) {
       unavailable("The catalogue changed while loading. RustHost will check again.");
       return;
     }
@@ -739,7 +758,7 @@ export function update(status) {
       drawOffers();
     }
     latest.catalogue = key;
-    refresh();
+    refresh(reading.value);
   }
 }
 

@@ -425,6 +425,16 @@ fn check_repaired_caller(scratch: &Scratch, compatible: &str) -> TestResult {
         &["plugin", "disable", "leaf"],
         "Application probe via thing",
     )?;
+    let readme = "data/plugins/thing/package/README.md";
+    let original = scratch.read(readme)?;
+    scratch.write(readme, "damaged")?;
+    scratch.refused(&["plugin", "restart", "thing"], "README.md")?;
+    scratch.refused(
+        &["plugin", "disable", "leaf"],
+        "Application probe via thing",
+    )?;
+    scratch.write(readme, &original)?;
+    scratch.refused(&["plugin", "restart", "thing"], "settings.toml")?;
     let operator = Operator::new(scratch)?;
     let Response::Plan(plan) = operator.ask(Request::Prepare(PrepareRequest {
         wanted: vec![Wanted::File(compatible.into())],

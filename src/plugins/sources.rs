@@ -313,26 +313,18 @@ impl Sources {
 
     /// Verified catalogues that were downloaded earlier.
     pub fn offers(&self) -> Vec<Offer> {
-        if self.check_current().is_err() {
-            return Vec::new();
-        }
-        self.names()
-            .iter()
-            .filter_map(|name| self.cached(name).ok())
-            .collect()
+        self.current_offers().unwrap_or_default()
     }
 
     /// The browser must notice withdrawn or restored cache files even
     /// when the source records have not changed. None means the source
     /// file itself no longer matches the trusted snapshot.
-    pub(super) fn usable_catalogues(&self) -> Option<Vec<String>> {
+    pub(super) fn current_offers(&self) -> Option<Vec<Offer>> {
         self.check_current().ok()?;
         Some(
-            self.file
-                .checked
-                .keys()
-                .filter(|name| self.cached(name).is_ok())
-                .cloned()
+            self.names()
+                .iter()
+                .filter_map(|name| self.cached(name).ok())
                 .collect(),
         )
     }

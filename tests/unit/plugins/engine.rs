@@ -204,6 +204,7 @@ async fn a_broken_endpoint_ends_the_process_with_a_reason() -> TestResult {
         },
         &CancellationToken::new(),
         || Ok(()),
+        || Ok(()),
     )
     .await?;
     assert!(!process.has_ended());

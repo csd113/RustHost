@@ -114,9 +114,10 @@ impl Process {
     /// # Errors
     /// Fails if it cannot start or does not accept the protocol in time. It is
     /// then no longer running.
-    pub(super) async fn start(
+    pub(super) async fn start<G>(
         launch: Launch,
         cancel: &CancellationToken,
+        before_spawn: impl FnOnce() -> Result<G>,
         before_greeting: impl FnOnce() -> Result<()>,
     ) -> Result<Arc<Self>> {
         let Launch {
@@ -130,8 +131,14 @@ impl Process {
         let (protocols, plugin) = (hello.protocols.clone(), hello.plugin.clone());
         let coordinated = backup.is_some();
         let frame = greeting_frame(hello, backup)?;
+        // A candidate can lose approval while the old service drains or
+        // its launch image is copied. Keep the decision through spawn only.
+        let child = {
+            let _approval = before_spawn()?;
+            spawn(&executable, &state_dir)?
+        };
         let mut tree = ChildTree {
-            child: spawn(&executable, &state_dir)?,
+            child,
             signalled: false,
         };
         if let Err(error) = before_greeting() {

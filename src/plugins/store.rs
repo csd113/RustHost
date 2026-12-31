@@ -7,9 +7,9 @@
 //! as they were.
 //!
 //! A replacement starts on a copy of the private state. The original stays
-//! in `state.before/` until the replacement has succeeded. A repair of the
-//! same digest keeps it in `state.repair/` until the live handoff, since the
-//! digest alone cannot distinguish a committed repair from an interruption.
+//! in `state.before/` until the replacement has succeeded. The in-progress
+//! swap identifies the actual directories even when two packages have the
+//! same digest or an earlier attempt left data without an installation record.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,8 +46,8 @@ const OLDER: &str = "package.older";
 const RECORD: &str = "install.toml";
 const STATE: &str = "state";
 const STATE_BEFORE: &str = "state.before";
-const STATE_REPAIR: &str = "state.repair";
 const STATE_COPY: &str = "state.copy";
+const PENDING: &str = "install.pending";
 const MAX_SUMS_BYTES: u64 = 8 * 1024 * 1024;
 
 /// What the operator approved when installing the current version.
@@ -79,9 +79,40 @@ pub struct Record {
     pub approved: Approvals,
 }
 
+// Never infer a rollback from the name of an operator's directory. These
+// identities survive a rename and must still match before removing a copy.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    original: files::DirectoryId,
+    copy: files::DirectoryId,
+    previous: Option<files::DirectoryId>,
+    package: files::DirectoryId,
+    before: Option<String>,
+    after: String,
+}
+
+impl Pending {
+    fn matches_candidate(&self, record: &Record) -> Result<bool> {
+        if record.fingerprint()? == self.after {
+            return Ok(true);
+        }
+        // A new plugin awaiting configuration can be saved disabled.
+        Ok(!record.enabled
+            && Record {
+                enabled: true,
+                ..record.clone()
+            }
+            .fingerprint()?
+                == self.after)
+    }
+}
+
 impl Record {
-    pub(super) fn repairs(&self, previous: Option<&Self>) -> bool {
-        previous.is_some_and(|old| old.installed && self.digest == old.digest)
+    fn fingerprint(&self) -> Result<String> {
+        toml::to_string(self)
+            .map(|text| sha256(text.as_bytes()))
+            .map_err(failed("Cannot identify the installation record"))
     }
 }
 
@@ -167,7 +198,11 @@ impl Store {
         for id in self.folders()? {
             match self.record(&id) {
                 Ok(Some(record)) => records.push(record),
-                Ok(None) => {}
+                Ok(None) => {
+                    if let Err(error) = self.recover_pending(&id, None) {
+                        log::error!("Plugin {id}: {}", error.message);
+                    }
+                }
                 Err(error) => log::error!("Plugin {id}: {}", error.message),
             }
         }
@@ -383,12 +418,22 @@ impl Store {
     /// Put `staged` in place and keep the active package as the previous one.
     /// If this fails, everything is as before. Otherwise [`Self::finish_swap`]
     /// or [`Self::swap_back`] has to follow.
-    pub fn swap_in(&self, id: &PackageId, staged: &Path) -> Result<()> {
+    pub fn swap_in(
+        &self,
+        record: &Record,
+        previous_record: Option<&Record>,
+        staged: &Path,
+        protect: bool,
+    ) -> Result<()> {
+        let id = &record.id;
         let folder = self.folder(id);
         let (package, previous) = (folder.join(PACKAGE), folder.join(PREVIOUS));
         let replaces =
             files::check_dir(&package).map_err(failed("Cannot inspect the current package"))?;
-        let swap = || {
+        if protect {
+            self.stage_copy(record, previous_record, staged)?;
+        }
+        let swap = || -> io::Result<()> {
             if replaces {
                 if previous.exists() {
                     let older = folder.join(OLDER);
@@ -397,7 +442,12 @@ impl Store {
                 }
                 fs::rename(&package, &previous)?;
             }
-            fs::rename(staged, &package)
+            fs::rename(staged, &package)?;
+            if protect {
+                fs::rename(folder.join(STATE), folder.join(STATE_BEFORE))?;
+                fs::rename(folder.join(STATE_COPY), folder.join(STATE))?;
+            }
+            Ok(())
         };
         swap().map_err(|error| {
             let hint = if error.kind() == io::ErrorKind::CrossesDevices {
@@ -406,8 +456,8 @@ impl Store {
                 ""
             };
             // Whatever was moved goes back, so the old version stays usable.
-            let undone = if replaces && !package.exists() {
-                self.swap_back(id, true)
+            let undone = if protect || (replaces && !package.exists()) {
+                self.swap_back(id, replaces)
             } else {
                 self.bring_back_older(id)
                     .map_err(failed("The previous version could not be kept"))
@@ -448,42 +498,156 @@ impl Store {
         }
     }
 
-    /// Give a replacement a copy of the state, and keep the original until
-    /// [`Self::settle_state`] or [`Self::swap_back`]. Only between
-    /// [`Self::swap_in`] and the new record, so that an interruption is undone.
-    ///
-    /// # Errors
-    /// Fails if the state cannot be copied completely. Then it is unchanged.
-    pub fn set_state_aside(&self, id: &PackageId, repair: bool) -> Result<()> {
+    /// Save evidence before the first rename. Without it, a re-signed
+    /// package cannot be distinguished from the one that it replaced.
+    fn stage_copy(&self, record: &Record, old: Option<&Record>, staged: &Path) -> Result<()> {
+        let id = &record.id;
         let folder = self.folder(id);
-        let (state, copy) = (folder.join(STATE), folder.join(STATE_COPY));
-        let original = folder.join(if repair { STATE_REPAIR } else { STATE_BEFORE });
-        let set_aside = || {
+        let state = folder.join(STATE);
+        let copy = folder.join(STATE_COPY);
+        let package = folder.join(PACKAGE);
+        if files::check_dir(&folder.join(STATE_BEFORE))
+            .map_err(failed("Cannot check the previous state"))?
+        {
+            return Err(refuse(
+                CONFLICT,
+                "The previous plugin state is still pending",
+            ));
+        }
+        let prepare = || -> io::Result<_> {
             remove_dir(&copy)?;
             files::copy_dir(&state, &copy)?;
             restrict_to_owner(&copy)?;
-            fs::rename(&state, original)?;
-            fs::rename(&copy, &state)
+            Ok((
+                files::DirectoryId::read(&state)?,
+                files::DirectoryId::read(&copy)?,
+                files::check_dir(&package)?
+                    .then(|| files::DirectoryId::read(&package))
+                    .transpose()?,
+                files::DirectoryId::read(staged)?,
+            ))
         };
-        set_aside().map_err(|error| {
-            if let Err(error) = remove_dir(&copy) {
-                log::warn!("Plugin {id}: a copy of its state could not be deleted: {error}");
+        let (original, copy_id, previous, package) = prepare().map_err(|error| {
+            if let Err(problem) = remove_dir(&copy) {
+                log::warn!("Plugin {id}: a copy of its state could not be deleted: {problem}");
             }
             failed("The state could not be copied, so the replacement was not tried")(error)
+        })?;
+        let pending = Pending {
+            original,
+            copy: copy_id,
+            previous,
+            package,
+            before: old.map(Record::fingerprint).transpose()?,
+            after: record.fingerprint()?,
+        };
+        let text = toml::to_string(&pending).map_err(failed("Cannot describe the plugin swap"))?;
+        self.write(id, PENDING, &text, || {
+            self.check_record(id, old)?;
+            if self.pending(id)?.is_some() {
+                return Err(refuse(CONFLICT, "An earlier plugin swap is still pending"));
+            }
+            Ok(())
         })
     }
 
-    /// The repaired service passed its last check. Normal cleanup can now
-    /// retire the old state even if `RustHost` stops before finishing the swap.
-    pub(super) fn commit_repair(&self, id: &PackageId) -> Result<()> {
-        let folder = self.folder(id);
-        fs::rename(folder.join(STATE_REPAIR), folder.join(STATE_BEFORE))
-            .map_err(failed("Cannot commit the repaired plugin state"))
+    fn pending(&self, id: &PackageId) -> Result<Option<Pending>> {
+        self.read(id, PENDING)?
+            .map(|text| {
+                toml::from_str(&text)
+                    .map_err(|_error| refuse(CONFLICT, "install.pending is damaged"))
+            })
+            .transpose()
     }
 
-    fn repair_pending(&self, id: &PackageId) -> Result<bool> {
-        files::check_dir(&self.folder(id).join(STATE_REPAIR))
-            .map_err(failed("Cannot check the saved plugin state"))
+    /// Removing the marker commits even an identical repair. Flush the
+    /// directory before cleanup, outside the live publication guard.
+    pub(super) fn commit_swap(&self, record: &Record) -> Result<()> {
+        let pending = self
+            .pending(&record.id)?
+            .ok_or_else(|| refuse(CONFLICT, "The pending plugin swap is missing"))?;
+        if !record.installed || !pending.matches_candidate(record)? {
+            return Err(refuse(
+                CONFLICT,
+                "The plugin record changed during the swap. Both versions were kept",
+            ));
+        }
+        let folder = self.folder(&record.id);
+        pending
+            .package
+            .verify(&folder.join(PACKAGE))
+            .and_then(|()| pending.copy.verify(&folder.join(STATE)))
+            .and_then(|()| pending.original.verify(&folder.join(STATE_BEFORE)))
+            .and_then(|()| fs::remove_file(folder.join(PENDING)))
+            .map_err(failed("Cannot commit the plugin swap"))
+    }
+
+    /// The installation record is the commit point for a changed record.
+    /// An identical record needs the extra decision made by `commit_swap`.
+    pub(super) fn recover_pending(&self, id: &PackageId, record: Option<&Record>) -> Result<bool> {
+        let Some(pending) = self.pending(id)? else {
+            return Ok(false);
+        };
+        let current = record.map(Record::fingerprint).transpose()?;
+        if current == pending.before {
+            self.undo_pending(id, &pending)?;
+            return Ok(true);
+        }
+        let record = record
+            .ok_or_else(|| refuse(CONFLICT, "The plugin record disappeared during the swap"))?;
+        self.commit_swap(record)?;
+        Ok(false)
+    }
+
+    /// Validate both directory pairs before changing either. A crash can
+    /// leave either pair between renames, including during rollback itself.
+    fn undo_pending(&self, id: &PackageId, pending: &Pending) -> Result<()> {
+        let folder = self.folder(id);
+        let package = folder.join(PACKAGE);
+        let previous = folder.join(PREVIOUS);
+        let state = folder.join(STATE);
+        let before = folder.join(STATE_BEFORE);
+        let copy = folder.join(STATE_COPY);
+        let restore = || -> io::Result<()> {
+            let moved = files::check_dir(&before)?;
+            if moved {
+                pending.original.verify(&before)?;
+                if files::check_dir(&state)? {
+                    pending.copy.verify(&state)?;
+                }
+            } else {
+                pending.original.verify(&state)?;
+            }
+            if files::check_dir(&copy)? {
+                pending.copy.verify(&copy)?;
+            }
+            let current = files::check_dir(&package)?
+                .then(|| files::DirectoryId::read(&package))
+                .transpose()?;
+            let replaced = current != pending.previous;
+            if replaced {
+                if current.is_some() {
+                    pending.package.verify(&package)?;
+                }
+                if let Some(original) = &pending.previous {
+                    original.verify(&previous)?;
+                }
+            }
+            if moved {
+                remove_dir(&state)?;
+                fs::rename(&before, &state)?;
+            }
+            remove_dir(&copy)?;
+            if replaced {
+                remove_dir(&package)?;
+                if pending.previous.is_some() {
+                    fs::rename(&previous, &package)?;
+                }
+            }
+            self.bring_back_older(id)?;
+            files::remove(&folder.join(PENDING))
+        };
+        restore().map_err(failed("Cannot restore the interrupted plugin swap"))
     }
 
     /// The replacement works and is recorded: its copy is the state now.
@@ -493,6 +657,11 @@ impl Store {
         // Under its own name it could be restored later.
         let drop = || {
             if before.exists() {
+                if !files::check_dir(&folder.join(STATE))? {
+                    return Err(io::Error::other("the active plugin state is missing"));
+                }
+                #[cfg(unix)]
+                files::sync_parent(&before)?;
                 remove_dir(&copy)?;
                 fs::rename(&before, &copy)?;
             }
@@ -506,11 +675,10 @@ impl Store {
     /// End what an earlier replacement left if it could not do so itself. Otherwise
     /// its old state would later replace the one that is in use.
     pub fn settle_state(&self, record: &Record) -> Result<()> {
-        if self.repair_pending(&record.id)? {
-            self.restore_state(&record.id)
-        } else if record.installed && self.is_recorded(record, PACKAGE) {
+        self.recover_pending(&record.id, Some(record))?;
+        if record.installed && self.is_recorded(record, PACKAGE) {
             self.drop_state_before(&record.id)
-        } else if !record.installed || self.is_recorded(record, PREVIOUS) {
+        } else if record.installed && self.is_recorded(record, PREVIOUS) {
             self.restore_state(&record.id)
         } else if self
             .folder(&record.id)
@@ -534,14 +702,10 @@ impl Store {
     }
 
     /// Put back the state as it was before a replacement that did not succeed.
-    pub fn restore_state(&self, id: &PackageId) -> Result<()> {
+    fn restore_state(&self, id: &PackageId) -> Result<()> {
         let folder = self.folder(id);
         let state = folder.join(STATE);
-        let before = folder.join(if self.repair_pending(id)? {
-            STATE_REPAIR
-        } else {
-            STATE_BEFORE
-        });
+        let before = folder.join(STATE_BEFORE);
         let restore = || {
             if files::check_dir(&before)? {
                 remove_dir(&state)?;
@@ -556,6 +720,9 @@ impl Store {
     /// active package, which is the previous one now.
     pub fn swap_back(&self, id: &PackageId, replaced: bool) -> Result<()> {
         let folder = self.folder(id);
+        if let Some(pending) = self.pending(id)? {
+            return self.undo_pending(id, &pending);
+        }
         // First: once the old package is back, nothing shows that this is needed.
         self.restore_state(id)?;
         let restore = || {
@@ -600,16 +767,15 @@ impl Store {
     /// a replacement for damaged files.
     pub fn recover(&self, record: &Record) -> Result<bool> {
         let folder = self.folder(&record.id);
+        if self.recover_pending(&record.id, Some(record))? {
+            return Ok(true);
+        }
         if self.is_recorded(record, PACKAGE) {
-            if folder.join(OLDER).exists() {
-                self.finish_swap(&record.id, |_digest| true);
-            }
             // Tried again before the next change.
             if let Err(error) = self.settle_state(record) {
-                if self.repair_pending(&record.id)? {
-                    return Err(error);
-                }
                 log::warn!("Plugin {}: {}", record.id, error.message);
+            } else if folder.join(OLDER).exists() {
+                self.finish_swap(&record.id, |digest| digest != record.digest);
             }
             return Ok(false);
         }

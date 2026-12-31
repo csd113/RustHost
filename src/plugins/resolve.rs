@@ -52,6 +52,20 @@ impl Candidate {
             Origin::Catalogue(listing) => Some(&listing.source),
         }
     }
+
+    /// At the same version precedence, preserve the installed source (and
+    /// callers' grants to it) before using build metadata to break a tie.
+    pub(super) fn compare_update(
+        &self,
+        other: &Self,
+        installed: Option<&Present>,
+    ) -> std::cmp::Ordering {
+        let original = installed.and_then(|present| present.source.as_ref());
+        self.version
+            .cmp_precedence(&other.version)
+            .then_with(|| (self.source() == original).cmp(&(other.source() == original)))
+            .then_with(|| self.version.cmp(&other.version))
+    }
 }
 
 /// A plugin that is installed.
@@ -153,7 +167,7 @@ impl Situation<'_> {
                         }
                 })
             })
-            .max_by_key(|item| &item.version)
+            .max_by(|a, b| a.compare_update(b, installed))
     }
 }
 

@@ -279,6 +279,20 @@ impl Management {
             .unwrap_or_else(|| Err(refuse(code::UNAVAILABLE, "RustHost is stopping")))
     }
 
+    /// The browser watches catalogue changes separately from the folder.
+    pub(crate) async fn plugin_state(&self) -> Result<Response> {
+        let manager = self.manager().await?;
+        blocking(move || {
+            manager
+                .plugins
+                .as_ref()
+                .map_err(Clone::clone)?
+                .scan_plugins(false)
+                .map(Response::Overview)
+        })
+        .await
+    }
+
     pub(crate) async fn catalogue_state(&self) -> Result<impl Serialize + use<>> {
         let manager = self.manager().await?;
         blocking(move || {

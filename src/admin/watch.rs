@@ -242,12 +242,16 @@ impl Watch {
             let ask = move || {
                 let (management, request) = (management.clone(), request.clone());
                 async move {
-                    let quiet = Arc::new(|_, _| {});
-                    management
-                        .handle(request, quiet, CancellationToken::new())
-                        .await
-                        .and_then(describe)
-                        .map_err(|error| error.message)
+                    if topic == Topic::Plugins {
+                        management.plugin_state().await
+                    } else {
+                        let quiet = Arc::new(|_, _| {});
+                        management
+                            .handle(request, quiet, CancellationToken::new())
+                            .await
+                    }
+                    .and_then(describe)
+                    .map_err(|error| error.message)
                 }
             };
             tasks.spawn(Arc::clone(self).follow(topic, interval, in_use(access), ask));

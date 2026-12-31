@@ -9,7 +9,7 @@ use rusthost_package::{id::PackageId, plugin::PluginPackage};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    engine::{Engine, Entry},
+    engine::{Engine, Entry, Inactive},
     failure::{
         CONFLICT, CallError, NOT_FOUND, Result, SETTINGS_INVALID, code, invalid_package, refuse,
     },
@@ -219,7 +219,12 @@ impl Manager {
 
     fn plugin(&self, id: &PackageId) -> Result<(Entry, Arc<Plugin>)> {
         let entry = self.checked_entry(id)?;
-        let plugin = entry.plugin.clone()?;
+        let plugin = if let Some(Inactive::Settings(plugin)) = &entry.inactive {
+            plugin.generation.check_installed()?;
+            Arc::clone(plugin)
+        } else {
+            entry.plugin.clone()?
+        };
         Ok((entry, plugin))
     }
 
@@ -238,14 +243,18 @@ impl Manager {
     ) -> BTreeMap<PackageId, Dependent> {
         let mut users = BTreeMap::<_, Vec<_>>::new();
         for entry in entries.values().filter(|entry| entry.record.installed) {
-            for need in entry.needs().unwrap_or_default() {
-                if let Some(grant) = entry.record.approved.calls.get(&need.id) {
-                    users.entry(&need.id).or_default().push((
-                        &entry.record,
-                        need.required,
-                        &grant.operations,
-                    ));
-                }
+            for (provider, grant) in &entry.record.approved.calls {
+                // Grants survive a damaged package. Only a verified
+                // declaration can establish that a dependency is optional.
+                let required = entry
+                    .needs()
+                    .and_then(|needs| needs.iter().find(|need| need.id == *provider))
+                    .is_none_or(|need| need.required);
+                users.entry(provider).or_default().push((
+                    &entry.record,
+                    required,
+                    &grant.operations,
+                ));
             }
         }
         let mut pending = VecDeque::from([(id, true)]);
@@ -393,7 +402,9 @@ impl Manager {
             let service = if record.enabled {
                 self.engine.check_ready(&plugin)?;
                 phase(format!("Checking startup health of {name}"), None);
-                self.engine.probe(&plugin, true, true, phase).await?
+                self.engine
+                    .probe(&plugin, true, true, phase, || Ok(()))
+                    .await?
             } else {
                 None
             };
@@ -424,7 +435,15 @@ impl Manager {
                 Ok(())
             }
             Err(error) => {
-                entry.fail(error.clone());
+                if error.code == SETTINGS_INVALID
+                    && let Ok(plugin) = &entry.plugin
+                {
+                    plugin.set_service(None);
+                    entry.inactive = Some(Inactive::Settings(Arc::clone(plugin)));
+                    entry.plugin = Err(error.clone());
+                } else {
+                    entry.fail(error.clone());
+                }
                 self.engine.set_entry(entry);
                 Err(error)
             }
@@ -512,7 +531,7 @@ impl Manager {
             .edit(&plugin.package, changes, &secrets)
             .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
         let values = settings.effective(&plugin.package, &secrets);
-        self.save_values(&entry, &plugin, &file, values, check_only)
+        self.save_values(entry, &plugin, &file, values, check_only)
             .await
     }
 
@@ -530,13 +549,12 @@ impl Manager {
         let file = edit_secret(&plugin.package, &settings, &mut secrets, name, value)
             .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
         let values = settings.effective(&plugin.package, &secrets);
-        self.save_values(&entry, &plugin, &file, values, false)
-            .await
+        self.save_values(entry, &plugin, &file, values, false).await
     }
 
     async fn save_values(
         &self,
-        entry: &Entry,
+        mut entry: Entry,
         plugin: &Arc<Plugin>,
         file: &SettingsText,
         values: Effective,
@@ -552,6 +570,17 @@ impl Manager {
         self.engine.store.save_settings(&plugin.id, file)?;
         let restart_needed = plugin.set_values(values);
         drop(guard);
+        if entry.plugin.is_err() {
+            // The rejected values are gone. Keep calls unavailable until
+            // an explicit restart has checked the replacement settings.
+            let enabled = entry.record.enabled;
+            entry.plugin = Err(refuse(
+                code::UNAVAILABLE,
+                "Settings saved. Restart the plugin to check startup health",
+            ));
+            self.engine.set_entry(entry);
+            return Ok(enabled);
+        }
         if entry.record.enabled {
             // Also starts a persistent plugin that waited for a value.
             self.engine.start(plugin);
@@ -747,37 +776,61 @@ impl Manager {
     pub(crate) fn catalogue_state(&self) -> impl serde::Serialize + use<> {
         // A CLI refresh can replace a cache while it is being verified.
         // Never report that intermediate result under the old revision.
-        let (revision, usable) = loop {
+        let (sources, offers) = loop {
             let sources = self.sources().clone();
-            let usable = sources.usable_catalogues();
+            let offers = sources.current_offers();
             if sources.catalogue_revision == self.sources().catalogue_revision {
-                break (sources.catalogue_revision, usable);
+                break (sources, offers);
             }
         };
-        let installed: Vec<_> = self
-            .engine
-            .entries()
+        let usable = offers.as_ref().map(|offers| {
+            offers
+                .iter()
+                .map(|offer| offer.source.name.clone())
+                .collect::<Vec<_>>()
+        });
+        // Resolve badges from the same verified bytes as the usable list.
+        // The separate folder watcher never needs to open the catalogues.
+        let offers = candidates(offers.as_deref().unwrap_or_default());
+        let plugins: Vec<_> = installed(&self.engine.entries())
             .into_iter()
-            .filter(|(_, entry)| entry.record.installed)
-            .map(|(id, entry)| (id, entry.record.version))
+            .map(|(id, present)| {
+                let update = newest(&id, None, None, Some(&present), &offers, &sources)
+                    .ok()
+                    .flatten();
+                (
+                    id,
+                    present.version,
+                    update.map(|item| item.version.clone()),
+                    update
+                        .and_then(|item| item.source())
+                        .map(|source| source.name.clone()),
+                )
+            })
             .collect();
-        (revision, usable, installed)
+        (sources.catalogue_revision, usable, plugins)
     }
 
     /// Installed plugins and packages that wait in the plugins folder.
     /// Blocking.
     pub fn overview(&self) -> Result<Overview> {
+        self.scan_plugins(true)
+    }
+
+    pub(crate) fn scan_plugins(&self, include_updates: bool) -> Result<Overview> {
         let entries = self.engine.entries();
-        let present = installed(&entries);
         let sources = self.sources().clone();
-        let offers = candidates(&sources.offers());
+        let updates = include_updates.then(|| (installed(&entries), candidates(&sources.offers())));
         let plugins = entries
             .values()
             .filter(|entry| entry.record.installed)
             .map(|entry| {
                 let id = &entry.record.id;
-                let update = newest(id, None, None, present.get(id), &offers, &sources);
-                let update = update.ok().flatten();
+                let update = updates.as_ref().and_then(|(present, offers)| {
+                    newest(id, None, None, present.get(id), offers, &sources)
+                        .ok()
+                        .flatten()
+                });
                 self.view(entry, &sources, update)
             })
             .collect();
