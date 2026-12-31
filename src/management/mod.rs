@@ -464,10 +464,15 @@ async fn handle_app(
             app.discard(&plan);
             Ok(Response::Done)
         }
-        Request::ApproveApp { plan, without } => app
-            .approve(&plan, &without, progress, &cancel)
-            .await
-            .map(Response::AppChanged),
+        Request::ApproveApp { plan, without } => {
+            let _reserved = match &manager.plugins {
+                Ok(plugins) => Some(plugins.reserve_approval(&plan).await?),
+                Err(_) => None,
+            };
+            app.approve(&plan, &without, progress, &cancel)
+                .await
+                .map(Response::AppChanged)
+        }
         Request::RemoveApp { id, approval: _ } => app.remove(&id).await.map(Response::AppChanged),
         Request::KeptAppData => blocking(move || host.kept_data())
             .await

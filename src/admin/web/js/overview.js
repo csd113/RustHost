@@ -95,8 +95,10 @@ class Chart {
     this.samples = [];
   }
 
-  update({ interval, samples }) {
+  update({ interval, samples, failed }) {
     this.gap = interval * 3;
+    this.failed = failed;
+    this.started = samples.length > 0;
     this.samples = samples.filter(([age]) => age <= WINDOW);
     this.render();
     if (this.details.open) this.fillTable();
@@ -125,10 +127,11 @@ class Chart {
       svg("line", { class: "grid", x1: EDGE.left, x2: right, y1: y(top * part), y2: y(top * part) }),
       svg("text", { x: EDGE.left - 6, y: y(top * part) + 4, "text-anchor": "end" }, this.format(top * part, ""))));
     const sample = this.samples.at(-1);
-    const latest = sample && sample[0] <= this.gap ? sample[this.index] : null;
+    const latest = !this.failed && sample && sample[0] <= this.gap ? sample[this.index] : null;
     const peak = values.length ? Math.max(...values) : null;
+    const waiting = !this.failed && (!this.started || (this.samples.length === 1 && sample[0] <= this.gap));
     const current = latest !== null ? `Latest ${this.format(latest)}`
-      : !sample || (this.samples.length === 1 && sample[0] <= this.gap) ? "Measuring…" : "Current reading unavailable";
+      : waiting ? "Measuring…" : "Current reading unavailable";
     this.now.textContent = peak === null ? current : `${current}, peak ${this.format(peak)}`;
     this.plot.setAttribute("viewBox", `0 0 ${this.width} ${HEIGHT}`);
     this.plot.setAttribute("aria-label", `${this.title} during the last five minutes. ${this.now.textContent}. Use the left and right arrow keys to read each value.`);

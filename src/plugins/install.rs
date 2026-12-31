@@ -37,7 +37,7 @@ use super::{
     },
     github,
     grant::PluginGrant,
-    manage::Manager,
+    manage::{Manager, Reservation},
     platform,
     plugin::{Plugin, lock},
     resolve::{Candidate, Listing, Origin, Present, Situation, resolve},
@@ -49,7 +49,7 @@ use super::{
     },
 };
 use crate::{
-    app::record::Approved,
+    app::{activate::Host, record::Approved},
     storage::{files, layout, private_dir::restrict_to_owner},
 };
 
@@ -170,6 +170,8 @@ pub struct Prepared {
     staged: Vec<Staged>,
     /// The installed packages it was made for.
     basis: BTreeMap<PackageId, Record>,
+    /// The application and grants used for the impact warnings.
+    application: Result<Option<Approved>>,
     /// Trusted from now on, once this is confirmed.
     trust_key: Option<PublisherKey>,
     _folder: StagingFolder,
@@ -711,6 +713,7 @@ impl Manager {
             trust_key: trust_key.filter(is_used),
             staged,
             basis: basis(&entries),
+            application,
             _folder: staging,
         });
         Ok(plan)
@@ -959,7 +962,7 @@ impl Manager {
                 "Another publisher’s plugin used this ID and left saved data".to_owned()
             });
         }
-        warnings.extend(self.application_impact(staged, application, active));
+        warnings.extend(self.application_impact(staged, application, entries));
         let mut affected = affected_by(staged, plan, entries, &self.sources())?;
         if let Change::Downgrade { from } = &change {
             warnings.extend(self.downgrade_warnings(&staged.package, from)?);
@@ -1024,7 +1027,7 @@ impl Manager {
         &self,
         staged: &Staged,
         application: &Result<Option<Approved>>,
-        active: Option<&Record>,
+        entries: &BTreeMap<PackageId, Entry>,
     ) -> Option<String> {
         let candidate = &staged.candidate;
         let problem = app_dependencies::impact(
@@ -1033,17 +1036,16 @@ impl Manager {
             candidate,
             &self.sources(),
         );
+        let id = &candidate.id;
         if problem.is_some()
-            || !matches!(application, Ok(Some(_)))
-            || active.is_none_or(|record| !record.enabled)
+            || !entries
+                .get(id)
+                .is_some_and(|entry| entry.record.installed && entry.record.enabled)
         {
             return problem;
         }
-        let id = &candidate.id;
-        let user = self
-            .dependents(id)
-            .into_iter()
-            .find(|user| user.application)?;
+        let approved = application.as_ref().ok()?.as_ref()?;
+        let user = Host::reviewed_dependency(approved, id, &Self::dependent_plugins(id, entries))?;
         let effect = if user.required {
             "may return 503"
         } else {
@@ -1119,32 +1121,37 @@ impl Manager {
 
     /// Take a plan if the confirmation covers everything in it. Otherwise it
     /// keeps waiting.
-    fn take(&self, request: &CommitRequest) -> Result<Prepared> {
+    fn take(&self, request: &CommitRequest) -> Result<(Prepared, Reservation<'_>)> {
         self.discard_old();
         let mut waiting = lock(&self.prepared);
-        let place = waiting
-            .iter()
-            .position(|prepared| prepared.plan.id == request.plan)
+        let (place, prepared) = waiting
+            .iter_mut()
+            .enumerate()
+            .find(|(_, prepared)| prepared.plan.id == request.plan)
             .ok_or_else(|| {
                 refuse(
                     NOT_FOUND,
                     "this installation review expired. Start a new review",
                 )
             })?;
-        if let Some(prepared) = waiting.get_mut(place) {
-            // Another installation or removal may have left data since.
-            for (item, staged) in prepared.plan.items.iter_mut().zip(&prepared.staged) {
-                let entry = self.engine.entry(&item.id);
-                self.engine
-                    .store
-                    .check_record(&item.id, entry.as_ref().map(|entry| &entry.record))?;
-                item.foreign_data =
-                    self.has_foreign_data(staged, entry.as_ref().map(|entry| &entry.record));
-                item.rejected_settings = self.rejected_settings(&staged.package)?;
-            }
-            check_confirmation(&prepared.plan, request)?;
+        let mut affected = BTreeSet::new();
+        for staged in &prepared.staged {
+            affected.insert(staged.candidate.id.clone());
+            affected.extend(staged.grants.keys().cloned());
         }
-        Ok(waiting.remove(place))
+        let reserved = self.reserve(affected)?;
+        // Another installation or removal may have left data since.
+        for (item, staged) in prepared.plan.items.iter_mut().zip(&prepared.staged) {
+            let entry = self.engine.entry(&item.id);
+            self.engine
+                .store
+                .check_record(&item.id, entry.as_ref().map(|entry| &entry.record))?;
+            item.foreign_data =
+                self.has_foreign_data(staged, entry.as_ref().map(|entry| &entry.record));
+            item.rejected_settings = self.rejected_settings(&staged.package)?;
+        }
+        check_confirmation(&prepared.plan, request)?;
+        Ok((waiting.remove(place), reserved))
     }
 
     /// Activate a prepared plan, dependencies first.
@@ -1153,10 +1160,16 @@ impl Manager {
         request: CommitRequest,
         phase: Phase,
     ) -> Result<Vec<InstallResult>> {
-        let _changes = self.changes.lock().await;
-        let prepared = self.take(&request)?;
+        let changes = self.changes.lock().await;
+        let (prepared, _reserved) = self.take(&request)?;
         for staged in &prepared.staged {
             super::backup::check_change(&self.engine.environment.data_dir, &staged.candidate.id)?;
+        }
+        if prepared.application != self.app.approved_application() {
+            return Err(refuse(
+                CONFLICT,
+                "the application changed during review. Review the plugin installation again",
+            ));
         }
         if prepared.basis != basis(&self.engine.entries()) {
             return Err(refuse(
@@ -1171,6 +1184,7 @@ impl Manager {
         for staged in &prepared.staged {
             self.recheck(&staged.candidate)?;
         }
+        drop(changes);
         let mut results = Vec::new();
         let mut broken: Option<PackageId> = None;
         for staged in &prepared.staged {
@@ -1193,6 +1207,9 @@ impl Manager {
                 Ok((enabled, note)) => {
                     result.enabled = enabled;
                     result.note = note;
+                    if results.len() + 1 < prepared.staged.len() {
+                        self.app.rebind_after_install().await;
+                    }
                 }
                 Err(error) => {
                     log::warn!("Plugin {} was not installed: {}", result.id, error.message);
@@ -1294,13 +1311,7 @@ impl Manager {
                 .store
                 .check_record(id, old.as_ref().map(|entry| &entry.record))?;
             plugin.generation.check_installed()?;
-            if service.as_ref().is_some_and(|process| process.has_ended()) {
-                return Err(refuse(
-                    code::UNAVAILABLE,
-                    "the plugin exited during startup",
-                ));
-            }
-            Ok(())
+            plugin.check_startup(service.as_deref())
         };
         let accepted = accept().and_then(|()| self.engine.store.save_record(&record));
         if let Err(error) = accepted {

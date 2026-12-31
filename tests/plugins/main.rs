@@ -319,6 +319,11 @@ fn an_instance_keeps_serving_whatever_its_plugins_do() -> TestResult {
             .is_some_and(Value::is_i64)
     );
     assert_ne!(shown.text("/data/last_failure"), "");
+    scratch.ok(&["plugin", "restart", "watcher"])?;
+    assert_eq!(
+        scratch.json(&show)?.text("/data/last_failure"),
+        shown.text("/data/last_failure")
+    );
     page("the start page")?;
     scratch.ok(&["plugin", "call", "watcher.bops"])?;
 

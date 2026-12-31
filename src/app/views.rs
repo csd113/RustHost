@@ -1,6 +1,6 @@
 //! What an operator sees of the application.
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use rusthost_package::{
     Version, id::PackageId, manifest::app::AppCapability, signature::PublisherKey,
@@ -71,6 +71,9 @@ pub struct AppSummary {
     pub version: Version,
     pub capabilities: Vec<AppCapability>,
     pub plugins: Vec<PackageId>,
+    /// Reachable providers and any grant errors. The shared plugin list
+    /// supplies current service and settings health.
+    pub plugin_checks: BTreeMap<PackageId, Option<String>>,
     /// Number of the last applied migration.
     pub schema: u32,
     /// Jobs and tasks that wait or run now.

@@ -130,6 +130,8 @@ pub struct Sources {
     revision: Option<String>,
     /// Local to this process. Never write download errors into the trust file.
     refresh_errors: BTreeMap<String, String>,
+    /// Let other consoles notice a check even when no version changed.
+    pub(super) catalogue_revision: u64,
 }
 
 /// `owner/repo` on GitHub, or the full address of a `catalogue.json`.
@@ -215,6 +217,7 @@ impl Sources {
             file,
             revision,
             refresh_errors: BTreeMap::new(),
+            catalogue_revision: 0,
         })
     }
 
@@ -252,6 +255,7 @@ impl Sources {
         self.save(FILE, text.as_bytes())?;
         self.revision = Some(sha256(text.as_bytes()));
         self.file = file;
+        self.catalogue_revision = self.catalogue_revision.wrapping_add(1);
         Ok(())
     }
 
@@ -289,6 +293,7 @@ impl Sources {
 
     pub(super) fn refresh_failed(&mut self, source: &SourceId, message: &str) {
         if self.identity(&source.name).as_ref() == Ok(source) {
+            self.catalogue_revision = self.catalogue_revision.wrapping_add(1);
             self.refresh_errors
                 .insert(source.name.clone(), super::process::clean(message));
         }

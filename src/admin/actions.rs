@@ -470,6 +470,7 @@ impl EngineAction {
             } => {
                 let Response::Overview(Overview {
                     plugins: _,
+                    catalogue_revision: _,
                     found,
                     kept: _,
                 }) = ask(Request::Plugins).await?
@@ -536,6 +537,7 @@ pub fn describe(response: Response) -> Result<Value> {
     let value = match response {
         Response::Overview(Overview {
             plugins,
+            catalogue_revision,
             found,
             kept,
         }) => {
@@ -549,7 +551,7 @@ pub fn describe(response: Response) -> Result<Value> {
                     }
                 })
                 .collect();
-            json!({ "plugins": plugins, "found": found, "kept": kept })
+            json!({ "plugins": plugins, "catalogue_revision": catalogue_revision, "found": found, "kept": kept })
         }
         Response::Plan(plan) => {
             let consents: Vec<_> = plan.items.iter().map(PlanItem::consents).collect();

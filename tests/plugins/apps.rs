@@ -384,6 +384,11 @@ fn an_application_uses_and_can_recover_its_indirect_dependency() -> TestResult {
             if required { 503 } else { 200 }
         );
         assert_ne!(visitor.get(call)?.status, 200);
+        let status = scratch.json(&["app", "status"])?;
+        assert!(
+            status.pointer("/data/app/plugin_checks/leaf").is_some(),
+            "{status}"
+        );
         scratch.ok(&["plugin", "enable", "leaf"])?;
         wait_for_page(&mut visitor, call, "\"bops\":2")?;
     }

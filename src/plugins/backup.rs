@@ -139,12 +139,7 @@ pub async fn call(
     {
         return Err(refuse(CONFLICT, "Stop RustHost first"));
     }
-    let _plugins = manager.changes.try_lock().map_err(|_busy| {
-        refuse(
-            CONFLICT,
-            "A plugin change or Backup operation is in progress",
-        )
-    })?;
+    let _plugins = manager.exclusive()?;
     let plugin = engine.usable(request.operation.plugin())?;
     let checked = plugin.callable(operation, &request.args)?;
     check_caller(&checked, CallerKind::Operator)?;

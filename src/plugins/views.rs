@@ -253,6 +253,7 @@ pub struct FoundPackage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Overview {
     pub plugins: Vec<PluginView>,
+    pub catalogue_revision: u64,
     pub found: Vec<FoundPackage>,
     /// Removed plugins whose settings, secrets or state are still there.
     pub kept: Vec<PackageId>,

@@ -20,7 +20,7 @@ use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    failure::{Result, code, refuse},
+    failure::{CallError, Result, code, refuse},
     generation::Generation,
     process::{Process, clean},
     scheduler::Capacity,
@@ -363,10 +363,9 @@ impl Plugin {
             .is_some_and(|process| !process.has_ended());
         let health = lock(&self.health);
         live && health.state == PluginState::Running
-            && health
-                .status
-                .as_ref()
-                .is_none_or(|status| status.state != ServiceState::Failed)
+            && health.status.as_ref().is_none_or(|status| {
+                !matches!(status.state, ServiceState::Starting | ServiceState::Failed)
+            })
     }
 
     pub fn health(&self) -> Health {
@@ -392,8 +391,46 @@ impl Plugin {
         health.last_failure = Some(clean(reason));
     }
 
-    pub(super) fn record_restart(&self) {
-        lock(&self.health).last_restart = Some(time::OffsetDateTime::now_utc().unix_timestamp());
+    pub(super) fn record_restart(&self, previous: Option<Result<&Self, &CallError>>) {
+        let failure = previous.and_then(|old| {
+            let old = match old {
+                Ok(plugin) => plugin,
+                Err(error) => return Some((clean(&error.message), 0)),
+            };
+            let health = lock(&old.health);
+            Some((health.last_failure.clone()?, health.restarts))
+        });
+        let mut health = lock(&self.health);
+        health.last_restart = Some(time::OffsetDateTime::now_utc().unix_timestamp());
+        if health.last_failure.is_none()
+            && let Some((reason, retries)) = failure
+        {
+            health.last_failure = Some(reason);
+            health.restarts = retries;
+        }
+    }
+
+    pub(super) fn startup_complete(&self) -> bool {
+        !matches!(
+            self.read_status(|status| status.state),
+            Some(ServiceState::Starting | ServiceState::Failed)
+        )
+    }
+
+    /// Recheck after any filesystem work between the ping and publication.
+    pub(super) fn check_startup(&self, service: Option<&Process>) -> Result<()> {
+        if let Some(process) = service {
+            if process.has_ended() {
+                return Err(refuse(
+                    code::UNAVAILABLE,
+                    "the plugin exited during startup",
+                ));
+            }
+            if !self.startup_complete() {
+                return Err(refuse(code::UNAVAILABLE, "the service is no longer ready"));
+            }
+        }
+        Ok(())
     }
 
     /// Keep a status report of a persistent plugin.

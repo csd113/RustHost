@@ -3,7 +3,7 @@
 
 use std::{io::Write as _, process::Stdio};
 
-use rusthost::management::{AppPlan, Protected, Request, Response};
+use rusthost::management::{AppPlan, PrepareRequest, Protected, Request, Response, Wanted};
 
 use super::{
     TestResult, Visitor, fs, install_all, install_thing,
@@ -298,7 +298,24 @@ fn optional_plugin_and_capability_have_separate_grants() -> TestResult {
     )?;
     check(false, false)?;
     scratch.ok(&["app", "approve", "--with", "plugin:files", "--yes"])?;
-    check(false, true)
+    check(false, true)?;
+    // The plugin works on its own, but the application grant no longer fits.
+    let newer = scratch.build(&Package::new("files", "0.2.0", &["bops"]))?;
+    scratch.ok(&install_over(&newer))?;
+    let status = scratch.json(&["app", "status"])?;
+    assert_eq!(
+        status
+            .pointer("/data/state")
+            .and_then(serde_json::Value::as_str),
+        Some("active")
+    );
+    assert!(
+        status
+            .pointer("/data/app/plugin_checks/files")
+            .is_some_and(serde_json::Value::is_string),
+        "{status}"
+    );
+    Ok(())
 }
 
 /// Detects rights for a plugin that is not the one the operator was shown.
@@ -353,16 +370,27 @@ fn an_approval_is_for_the_plugins_that_were_shown() -> TestResult {
     scratch.ok(&install_all(&[&extra]))?;
     let last = preview(&operator)?;
     operator.remove("extra")?;
+    // The reverse race also requires a new review. This replacement removes
+    // an operation the application is just about to require.
+    let changed = scratch.build(&Package::new("thing", "0.1.2", &["work"]))?;
+    let Response::Plan(stale) = operator.ask(Request::Prepare(PrepareRequest {
+        wanted: vec![Wanted::File((&changed).into())],
+        ..PrepareRequest::default()
+    }))?
+    else {
+        return Err("no plugin plan".into());
+    };
     operator.ask(Request::ApproveApp {
         plan: last.plan,
         without: vec!["extra".to_owned()],
     })?;
+    let refused = refusal(operator.commit(&stale).map(drop))?;
+    assert!(refused.contains("application changed"), "{refused}");
     assert_eq!(instance.get("/")?, "it runs");
     let status = scratch.ok(&["app", "status"])?;
     assert!(status.contains("Plugins: thing\n"), "{status}");
 
     // Keeping the version range does not help when an operation disappears.
-    let changed = scratch.build(&Package::new("thing", "0.1.2", &["work"]))?;
     let warning = scratch.refused(
         &[
             "plugin",

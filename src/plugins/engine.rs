@@ -683,7 +683,16 @@ impl Engine {
                             }
                             sleep(Duration::from_millis(100)).await;
                         }
-                        _ => return !process.has_ended() && process.ping(STOP_GRACE).await,
+                        _ => {
+                            if process.has_ended() || !process.ping(STOP_GRACE).await {
+                                return false;
+                            }
+                            // Status and Pong share the same stream. A service can
+                            // report failure or begin startup while answering us.
+                            if plugin.startup_complete() {
+                                return true;
+                            }
+                        }
                     }
                 }
             };

@@ -773,6 +773,16 @@ fn damaged_plugin_records_leave_recovery_available() -> TestResult {
     check_app_controls(&scratch)?;
     scratch.write(current, &good)?;
     scratch.ok(&["plugin", "call", "healthy.bops"])?;
+    // Disabling loads a fresh activation, which cannot read these settings.
+    // Repairing them must suffice to enable it without restarting the host.
+    let settings = "data/plugins/healthy/settings.toml";
+    let saved = scratch.read(settings)?;
+    scratch.write(settings, "invalid = [")?;
+    scratch.ok(&["plugin", "disable", "healthy"])?;
+    scratch.refused(&["plugin", "enable", "healthy"], "settings.toml")?;
+    scratch.write(settings, &saved)?;
+    scratch.ok(&["plugin", "enable", "healthy"])?;
+    scratch.ok(&["plugin", "call", "healthy.bops"])?;
     instance.stop()?;
 
     let damaged = "data/runtime/plugins/sources.toml";
@@ -961,6 +971,12 @@ fn live_service_update_and_restart_keep_admin_available() -> TestResult {
             .is_ok_and(|text| text.ends_with("0.2.0\n"))
     })?;
     assert_eq!(browser.get("/api/status")?.status, 200);
+    // Recovery writes to an unrelated plugin must complete before we let
+    // the replacement finish. A competing write to the same one must fail.
+    scratch.refused(&["plugin", "restart", id], "change in progress")?;
+    scratch.ok(&["plugin", "disable", "other"])?;
+    let restored = browser.act(&json!({"type":"enable","data":"other"}))?;
+    assert!(restored.text("/error/message").is_empty(), "{restored}");
     scratch.ok(&["plugin", "call", "other.bops"])?;
     assert_eq!(instance.get("/")?, "a page");
     fs::remove_file(hold)?;

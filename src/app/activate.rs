@@ -890,6 +890,19 @@ impl Host {
         }
     }
 
+    /// A later package in the batch can spend minutes starting. Reconnect
+    /// retired handles as soon as the full required graph works again. Leave
+    /// any failure or reload to the normal refresh at the end of the plan.
+    pub(crate) async fn rebind_after_install(&self) {
+        let _changes = self.changes.lock().await;
+        if let Some(app) = self.active()
+            && app.check_required().is_err()
+            && let Ok(required) = self.check_approval(&app.folder, &app.approved)
+        {
+            app.set_site(app.site(), required);
+        }
+    }
+
     async fn reload_locked(self: &Arc<Self>) -> Result<()> {
         if !self.engine.environment.run_services
             || (self.active().is_none() && self.records.is_static())
@@ -1077,6 +1090,7 @@ impl Host {
             app: deployment
                 .and_then(|deployment| deployment.app)
                 .map(|app| AppSummary {
+                    plugin_checks: self.engine.app_plugin_checks(&app),
                     release: self.offer_for(&app).map(Box::new),
                     update_source: app
                         .package
@@ -1101,6 +1115,21 @@ impl Host {
         }
     }
 
+    /// Reserve only the dependencies of the matching review. Approval itself
+    /// still checks the plan and every grant against the live installation.
+    pub(crate) fn reviewed_plugins(&self, plan: &str) -> Result<BTreeSet<PackageId>> {
+        lock(&self.shown)
+            .as_ref()
+            .filter(|shown| shown.plan.plan == plan)
+            .map(|shown| shown.plugins.keys().cloned().collect())
+            .ok_or_else(|| {
+                refuse(
+                    CONFLICT,
+                    "this review is out of date. Review the application again",
+                )
+            })
+    }
+
     /// Read the application's approved grants for a plugin change. Blocking.
     pub(crate) fn approved_application(&self) -> Result<Option<Approved>> {
         Ok(self.current_record()?.and_then(|deployment| deployment.app))
@@ -1121,6 +1150,14 @@ impl Host {
             saved = self.approved_application().ok()??;
             &saved
         };
+        Self::reviewed_dependency(approved, id, affected)
+    }
+
+    pub(crate) fn reviewed_dependency(
+        approved: &Approved,
+        id: &PackageId,
+        affected: &BTreeMap<PackageId, Dependent>,
+    ) -> Option<Dependent> {
         approved
             .plugins
             .iter()

@@ -109,7 +109,7 @@ impl Supervisor {
                 () = self.stop.cancelled() => return,
                 () = sleep(delay) => {}
             }
-            self.plugin.record_restart();
+            self.plugin.record_restart(None);
         }
     }
 

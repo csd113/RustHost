@@ -33,7 +33,7 @@ export function pluginStatus(view) {
 const OWN_WORDS = ["idle", "starting", "running"];
 const MAX_REPORTED = 12;
 
-const latest = { app: null, available: null, sources: null, installed: null };
+const latest = { app: null, available: null, sources: null, installed: null, error: null };
 
 const list = (items) => h("ul", { class: "items" }, items);
 const point = (text, sub) => h("li", {}, text, sub && h("span", { class: "sub" }, sub));
@@ -43,7 +43,7 @@ const dependentName = (other) => {
   return `${other.application ? "Application " : ""}${other.id}${via}${calls}`;
 };
 const offerOf = (id, source) => latest.available?.find((offer) => offer.id === id && (!source || offer.source === source));
-const isStale = (name) => latest.sources?.sources.some((source) => source.name === name && source.refresh_error);
+const isStale = (name) => Boolean(latest.error) || latest.sources?.sources.some((source) => source.name === name && source.refresh_error);
 
 // Installed
 
@@ -80,7 +80,7 @@ export async function interrupt(activity, id, name, type, note) {
 }
 
 class Row {
-  constructor(view) {
+  constructor(view, sequence) {
     this.id = view.id;
     this.title = h("span", { class: "name" });
     this.sub = h("span", { class: "sub" });
@@ -97,16 +97,18 @@ class Row {
     this.message = h("div", {});
     this.node = h("div", { class: "row" },
       h("div", { class: "row-head" }, h("div", { class: "row-main" }, this.head), this.side), this.message, this.line, this.body);
-    this.update(view);
+    this.update(view, sequence);
   }
 
   // `isNews` says that something it works with has changed.
-  update(view, isNews) {
-    const key = JSON.stringify(view);
-    if (key === this.key && !isNews) return;
-    this.key = key;
-    this.header(view);
-    if (!this.body.hidden) this.load();
+  update(view, sequence, isNews) {
+    // A repeated snapshot mustn't undo a newer detail read. Compare the next
+    // fresh snapshot with what is actually displayed, including switch edits.
+    const previous = this.sequence;
+    this.sequence = sequence;
+    const fresh = previous == null || (previous !== sequence && JSON.stringify(view) !== JSON.stringify(this.view));
+    if (fresh) this.header(view);
+    if ((fresh || isNews) && !this.body.hidden) this.load();
   }
 
   // A detail read can be newer than the shared list during a restart.
@@ -135,14 +137,17 @@ class Row {
   toggle() {
     this.body.hidden = !this.body.hidden;
     this.head.setAttribute("aria-expanded", String(!this.body.hidden));
-    if (this.body.hidden) return;
+    if (this.body.hidden) {
+      this.request = null;
+      return;
+    }
     this.load();
     if (this.details && this.usage?.open) this.showUsage();
   }
 
   // Somebody signed in again. What is shown can have changed since.
   renew() {
-    this.key = null;
+    this.sequence = null;
     if (this.form?.isLoaded) this.form.load();
     if (this.details && this.usage?.open && !this.body.hidden) this.showUsage();
   }
@@ -169,11 +174,12 @@ class Row {
       if (this.request !== request || error.code === "signed-out") return;
       this.details = null;
       this.panels.hidden = true;
-      const explanation = this.failure === sentence(error.message)
-        ? h("p", { class: "quiet" }, this.view.enabled ? "Correct the problem and restart, or switch the plugin off to check its settings." : "Check the installed package and try again.")
+      const failedActivation = this.failure === sentence(error.message);
+      const explanation = failedActivation
+        ? h("p", { class: "quiet" }, this.view.enabled ? "Correct the problem, then restart the plugin." : "Correct the problem, then switch the plugin on to reload its files.")
         : notice("error", error.message);
       replace(this.problem, explanation, buttons(
-        button("Retry details", () => this.load(), null, this.view.name),
+        !failedActivation && button("Retry details", () => this.load(), null, this.view.name),
         this.controls()));
     }
   }
@@ -191,14 +197,14 @@ class Row {
       : interrupt(this.activity, this.id, this.view.name, "disable")));
     // Enabling answers with `null`. The next status shows what really happened.
     if (isDone === undefined || isDone === false) this.box.checked = this.view.enabled;
-    this.key = null;
+    this.sequence = null;
     changed();
   }
 
   restart() {
     return this.activity.only(async () => {
       const done = await interrupt(this.activity, this.id, this.view.name, "restart");
-      this.key = null;
+      this.sequence = null;
       changed();
       return done;
     });
@@ -394,8 +400,12 @@ function safeLink(address) {
 }
 
 function issueLink(address) {
-  const link = safeLink(address)?.replace(/\/$/, "");
-  return /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues(?:\/new)?$/.test(link) ? link : null;
+  const link = safeLink(address);
+  if (!link) return null;
+  const url = new URL(link);
+  if (url.origin !== "https://github.com" || url.username || url.password) return null;
+  url.pathname = url.pathname.replace(/\/$/, "");
+  return /^\/[\w.-]+\/[\w.-]+\/issues(?:\/new)?$/.test(url.pathname) ? url.href : null;
 }
 
 function prefilled(address, id, body) {
@@ -432,8 +442,8 @@ function drawInstalled(reading) {
     for (const id of rows.keys()) if (!ids.includes(id)) rows.delete(id);
     const isNews = isNew(plugins);
     for (const plugin of plugins) {
-      if (rows.has(plugin.id)) rows.get(plugin.id).update(plugin, isNews);
-      else rows.set(plugin.id, new Row(plugin));
+      if (rows.has(plugin.id)) rows.get(plugin.id).update(plugin, reading.sequence, isNews);
+      else rows.set(plugin.id, new Row(plugin, reading.sequence));
     }
     draw(target, ids, () => ids.map((id) => rows.get(id).node));
   }
@@ -468,11 +478,12 @@ function drawAvailable() {
   byId("last-check").textContent = checks.length
     ? `Oldest catalogue check: ${date(Math.min(...checks))}.`
     : "No catalogues checked yet.";
-  draw(byId("available"), [available, problems], () => {
+  draw(byId("available"), [available, problems, latest.error], () => {
     const warnings = problems.map((source) => {
       const cached = source.checked && !source.problem ? " Showing a stale catalogue." : "";
       return notice("warning", `${source.name}: ${sentence(source.refresh_error || source.problem)}${cached}`);
     });
+    if (latest.error) warnings.unshift(notice("warning", `Showing stale catalogues. ${latest.error}`));
     if (!available.length) {
       return [...warnings, h("p", { class: "quiet" }, "No plugins listed. Check for updates to refresh the catalogues or install a file below.")];
     }
@@ -642,27 +653,33 @@ function addSource() {
   return form;
 }
 
-let refreshes = 0;
+let pendingRefresh = null;
 
 async function refresh() {
-  refreshes += 1;
-  const mine = refreshes;
+  const request = Promise.all([run("available"), run("sources")]);
+  pendingRefresh = request;
   try {
-    const [available, sources] = await Promise.all([run("available"), run("sources")]);
+    const [available, sources] = await request;
     // A later one knows more.
-    if (mine !== refreshes) return;
-    Object.assign(latest, { available, sources });
-    drawAvailable();
-    drawSources();
-    for (const row of rows.values()) if (row.details && !row.body.hidden) row.show(row.details);
+    if (pendingRefresh !== request) return;
+    Object.assign(latest, { available, sources, error: null });
   } catch (error) {
-    if (error.code === "signed-out" || latest.available) return;
-    for (const id of ["available", "sources-list"]) draw(byId(id), error.message, () => h("p", { class: "quiet" }, error.message));
+    if (pendingRefresh !== request || error.code === "signed-out") return;
+    latest.error = error.message;
+    if (!latest.available) {
+      for (const id of ["available", "sources-list"]) draw(byId(id), error.message, () => h("p", { class: "quiet" }, error.message));
+      return;
+    }
+  } finally {
+    if (pendingRefresh === request) pendingRefresh = null;
   }
+  drawAvailable();
+  drawSources();
+  for (const row of rows.values()) if (row.details && !row.body.hidden) row.show(row.details);
 }
 
 export function renew() {
-  Object.assign(latest, { app: null, available: null, sources: null, installed: null });
+  Object.assign(latest, { app: null, available: null, sources: null, installed: null, error: null });
   for (const row of rows.values()) row.renew();
   refresh();
 }
@@ -670,11 +687,11 @@ export function renew() {
 export function update(status) {
   latest.app = status.app?.value;
   drawInstalled(status.plugins);
-  // The command line can install and remove as well.
+  // Other clients can install, remove or refresh a catalogue without changing versions.
   const plugins = status.plugins?.value?.plugins;
   if (!plugins) return;
-  const installed = plugins.map((plugin) => `${plugin.id} ${plugin.version}`).join();
-  if (latest.installed !== null && latest.installed !== installed) refresh();
+  const installed = JSON.stringify([status.plugins.value.catalogue_revision, plugins.map(({ id, version }) => [id, version])]);
+  if ((latest.installed !== null && latest.installed !== installed) || (latest.error && !pendingRefresh)) refresh();
   latest.installed = installed;
 }
 

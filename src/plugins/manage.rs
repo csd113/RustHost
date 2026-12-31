@@ -41,12 +41,37 @@ use crate::{
 pub struct Manager {
     pub engine: Arc<Engine>,
     pub app: Arc<Host>,
-    /// Held by every action that changes what is installed or enabled.
-    pub changes: tokio::sync::Mutex<()>,
+    /// Serializes short writes and admission of longer changes. Backup needs
+    /// exclusive access to the entire store.
+    pub(super) changes: tokio::sync::Mutex<()>,
+    reserved: Mutex<BTreeSet<PackageId>>,
     pub prepared: Mutex<Vec<Prepared>>,
     sources: Arc<Mutex<Sources>>,
     fetcher: OnceLock<Fetcher>,
     found: Found,
+}
+
+/// Keep a plugin and its callers and providers stable through startup and
+/// rollback. Dropping the operation releases its reservation on every exit.
+pub struct Reservation<'a> {
+    reserved: &'a Mutex<BTreeSet<PackageId>>,
+    ids: BTreeSet<PackageId>,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut reserved = lock(self.reserved);
+        for id in &self.ids {
+            reserved.remove(id);
+        }
+    }
+}
+
+fn busy(id: &PackageId) -> CallError {
+    refuse(
+        CONFLICT,
+        format!("{id} is part of a change in progress. Try again when it finishes"),
+    )
 }
 
 impl Manager {
@@ -58,6 +83,7 @@ impl Manager {
             engine,
             app,
             changes: tokio::sync::Mutex::new(()),
+            reserved: Mutex::default(),
             prepared: Mutex::default(),
             fetcher: OnceLock::new(),
             found: Found::default(),
@@ -66,6 +92,65 @@ impl Manager {
 
     pub fn sources(&self) -> MutexGuard<'_, Sources> {
         lock(&self.sources)
+    }
+
+    pub(super) fn exclusive(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        self.changes
+            .try_lock()
+            .ok()
+            .filter(|_| lock(&self.reserved).is_empty())
+            .ok_or_else(|| {
+                refuse(
+                    CONFLICT,
+                    "A plugin change or Backup operation is in progress",
+                )
+            })
+    }
+
+    async fn change(&self, id: &PackageId) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.changes.lock().await;
+        if lock(&self.reserved).contains(id) {
+            return Err(busy(id));
+        }
+        Ok(guard)
+    }
+
+    /// Caller holds `changes` until admission. Include both ends of existing
+    /// grants, even for a damaged package. A plan also supplies its new edges.
+    pub(super) fn reserve(&self, mut ids: BTreeSet<PackageId>) -> Result<Reservation<'_>> {
+        if !ids.is_empty() {
+            let entries = self.engine.entries();
+            let mut links = BTreeMap::<_, Vec<_>>::new();
+            for (id, entry) in &entries {
+                for provider in entry.record.approved.calls.keys() {
+                    links.entry(id).or_default().push(provider);
+                    links.entry(provider).or_default().push(id);
+                }
+            }
+            let mut pending: Vec<_> = ids.iter().cloned().collect();
+            while let Some(id) = pending.pop() {
+                for &next in links.get(&id).into_iter().flatten() {
+                    if ids.insert(next.clone()) {
+                        pending.push(next.clone());
+                    }
+                }
+            }
+        }
+        let mut reserved = lock(&self.reserved);
+        if let Some(id) = ids.intersection(&reserved).next() {
+            return Err(busy(id));
+        }
+        reserved.extend(ids.iter().cloned());
+        drop(reserved);
+        Ok(Reservation {
+            reserved: &self.reserved,
+            ids,
+        })
+    }
+
+    pub(crate) async fn reserve_approval(&self, plan: &str) -> Result<Reservation<'_>> {
+        let _changes = self.changes.lock().await;
+        self.reserve(self.app.reviewed_plugins(plan)?)
     }
 
     /// Created when something is downloaded for the first time.
@@ -93,11 +178,19 @@ impl Manager {
         Ok((entry, plugin))
     }
 
+    pub fn dependents(&self, id: &PackageId) -> Vec<Dependent> {
+        let affected = Self::dependent_plugins(id, &self.engine.entries());
+        let application = self.app.dependent_on(id, &affected);
+        affected.into_values().chain(application).collect()
+    }
+
     /// Trace approved calls back to their users. A path is required only
     /// when every edge is required. A second, stronger path supersedes the
     /// first, so even damaged cycles cannot make the walk unbounded.
-    pub fn dependents(&self, id: &PackageId) -> Vec<Dependent> {
-        let entries = self.engine.entries();
+    pub(super) fn dependent_plugins(
+        id: &PackageId,
+        entries: &BTreeMap<PackageId, Entry>,
+    ) -> BTreeMap<PackageId, Dependent> {
         let mut users = BTreeMap::<_, Vec<_>>::new();
         for entry in entries.values().filter(|entry| entry.record.installed) {
             let Ok(plugin) = &entry.plugin else { continue };
@@ -139,8 +232,7 @@ impl Manager {
                 }
             }
         }
-        let application = self.app.dependent_on(id, &affected);
-        affected.into_values().chain(application).collect()
+        affected
     }
 
     /// # Errors
@@ -187,11 +279,17 @@ impl Manager {
     }
 
     pub async fn enable(&self, id: &PackageId) -> Result<()> {
-        let _changes = self.changes.lock().await;
-        let (mut entry, plugin) = self.plugin(id)?;
+        let _changes = self.change(id).await?;
+        let mut entry = self.checked_entry(id)?;
         if entry.record.enabled {
-            return Ok(());
+            return entry.plugin.map(|_| ());
         }
+        // A disabled plugin has no restart action. Retry a failed activation
+        // from the checked files so an operator can repair it in place.
+        if entry.plugin.is_err() {
+            entry = self.reload(entry).await?;
+        }
+        let plugin = entry.plugin.clone()?;
         self.engine.check_ready(&plugin)?;
         entry.record.enabled = true;
         self.engine.store.save_record(&entry.record)?;
@@ -201,7 +299,7 @@ impl Manager {
     }
 
     pub async fn disable(self: &Arc<Self>, id: &PackageId, confirmed: bool) -> Result<()> {
-        let _changes = self.changes.lock().await;
+        let _changes = self.change(id).await?;
         let mut entry = self.checked_entry(id)?;
         if !entry.record.enabled {
             return Ok(());
@@ -215,12 +313,14 @@ impl Manager {
     }
 
     pub async fn restart(&self, id: &PackageId, phase: &Phase) -> Result<()> {
-        let _changes = self.changes.lock().await;
+        let changes = self.change(id).await?;
         let entry = self.checked_entry(id)?;
         if !entry.record.enabled {
             return Err(refuse(code::DISABLED, format!("{id} is disabled")));
         }
         super::backup::check_change(&self.engine.environment.data_dir, id)?;
+        let _reserved = self.reserve(BTreeSet::from([id.clone()]))?;
+        drop(changes);
         phase(format!("Draining {id} {}", entry.record.version), None);
         if let Ok(plugin) = &entry.plugin {
             self.engine.stop(plugin).await;
@@ -247,7 +347,12 @@ impl Manager {
             } else {
                 None
             };
-            if let Err(error) = self.engine.store.check_record(&record.id, Some(&record)) {
+            if let Err(error) = self
+                .engine
+                .store
+                .check_record(&record.id, Some(&record))
+                .and_then(|()| plugin.check_startup(service.as_deref()))
+            {
                 plugin
                     .stop_processes(std::time::Duration::from_secs(5))
                     .await;
@@ -259,7 +364,8 @@ impl Manager {
         match ready {
             Ok((plugin, service)) => {
                 if service.is_some() {
-                    plugin.record_restart();
+                    let previous = self.engine.entry(&record.id);
+                    plugin.record_restart(previous.as_ref().map(|entry| entry.plugin.as_deref()));
                 }
                 self.engine.publish(record, &plugin, service);
                 phase(format!("{name} restored"), Some(1.0));
@@ -277,7 +383,7 @@ impl Manager {
 
     /// Remove the package. Settings, secrets and state stay.
     pub async fn remove(self: &Arc<Self>, id: &PackageId, confirmed: bool) -> Result<()> {
-        let _changes = self.changes.lock().await;
+        let _changes = self.change(id).await?;
         super::backup::check_change(&self.engine.environment.data_dir, id)?;
         let mut entry = self.checked_entry(id)?;
         self.check_dependents(id, confirmed).await?;
@@ -304,7 +410,7 @@ impl Manager {
 
     /// Delete the settings, secrets and state of a removed plugin.
     pub async fn delete_data(&self, id: &PackageId) -> Result<()> {
-        let _changes = self.changes.lock().await;
+        let _changes = self.change(id).await?;
         super::backup::check_change(&self.engine.environment.data_dir, id)?;
         let entry = self.engine.entry(id);
         self.engine
@@ -343,7 +449,7 @@ impl Manager {
         changes: &[SettingChange],
         check_only: bool,
     ) -> Result<bool> {
-        let _changes = self.changes.lock().await;
+        let _changes = self.change(id).await?;
         let (entry, plugin) = self.plugin(id)?;
         // A damaged file can still be reset as a whole.
         let resets = matches!(changes.first(), Some(SettingChange::ResetAll));
@@ -370,7 +476,7 @@ impl Manager {
         name: &str,
         value: Option<String>,
     ) -> Result<bool> {
-        let _changes = self.changes.lock().await;
+        let _changes = self.change(id).await?;
         let (entry, plugin) = self.plugin(id)?;
         let settings = self.engine.settings(&plugin)?;
         let mut secrets = self.engine.store.secrets(id)?;
@@ -398,7 +504,7 @@ impl Manager {
     }
 
     pub async fn set_monitor(&self, id: &PackageId, enabled: bool) -> Result<()> {
-        let _changes = self.changes.lock().await;
+        let _changes = self.change(id).await?;
         let mut entry = self.checked_entry(id)?;
         entry.record.monitor = enabled;
         self.engine.store.save_record(&entry.record)?;
@@ -598,6 +704,7 @@ impl Manager {
                 self.view(entry, &sources, update)
             })
             .collect();
+        let catalogue_revision = sources.catalogue_revision;
         drop(sources);
         let limits = self.engine.store.limits();
         let (paths, mut damaged) = self.engine.store.found()?;
@@ -614,6 +721,7 @@ impl Manager {
             .collect();
         Ok(Overview {
             plugins,
+            catalogue_revision,
             found,
             kept,
         })

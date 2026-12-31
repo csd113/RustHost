@@ -45,6 +45,8 @@ export async function proceed(activity, type, data) {
       extra = { ...extra, trust_key: key };
       continue;
     } finally {
+      // Preparation can change the catalogue even if it fails or review is cancelled.
+      if (type === "prepare-tor" || data?.refresh) changed();
       // Not before: an uploaded file goes with its last plan.
       if (replaced) discard(replaced);
       replaced = null;

@@ -57,6 +57,8 @@ struct Sample {
 
 struct Reading {
     at: Instant,
+    /// Identify repeated deliveries of the same snapshot, even as its age changes.
+    sequence: u64,
     /// The last good answer stays while newer ones fail.
     value: Option<Value>,
     problem: Option<String>,
@@ -102,6 +104,7 @@ struct Bell {
 
 pub struct Watch {
     samples: Mutex<VecDeque<Sample>>,
+    sampler_failed: AtomicBool,
     readings: Mutex<BTreeMap<Topic, Reading>>,
     bells: BTreeMap<Topic, Bell>,
 }
@@ -110,6 +113,7 @@ impl Watch {
     pub fn new() -> Self {
         Self {
             samples: Mutex::default(),
+            sampler_failed: AtomicBool::new(false),
             readings: Mutex::default(),
             bells: Topic::ALL
                 .into_iter()
@@ -142,7 +146,11 @@ impl Watch {
                 json!([(age * 10.0).round() / 10.0, sample.cpu, sample.memory])
             })
             .collect();
-        json!({ "interval": SAMPLE_INTERVAL.as_secs(), "samples": samples })
+        json!({
+            "interval": SAMPLE_INTERVAL.as_secs(),
+            "samples": samples,
+            "failed": self.sampler_failed.load(Ordering::Relaxed),
+        })
     }
 
     /// The last answer with its age, or `null` before the first one.
@@ -152,6 +160,7 @@ impl Watch {
             .map_or(Value::Null, |reading| {
                 json!({
                     "age": reading.at.elapsed().as_secs(),
+                    "sequence": reading.sequence,
                     "value": reading.value,
                     "problem": reading.problem,
                 })
@@ -165,13 +174,16 @@ impl Watch {
     fn keep(&self, topic: Topic, outcome: Result<Value, String>) {
         let mut readings = lock(&self.readings);
         let old = readings.remove(&topic);
+        let sequence = old.as_ref().map_or(0, |reading| reading.sequence);
         let reading = match outcome {
             Ok(value) => Reading {
                 at: Instant::now(),
+                sequence: sequence.wrapping_add(1),
                 value: Some(value),
                 problem: None,
             },
             Err(problem) => Reading {
+                sequence,
                 at: old.as_ref().map_or_else(Instant::now, |old| old.at),
                 value: old.and_then(|old| old.value),
                 problem: Some(problem),
@@ -280,6 +292,7 @@ impl Watch {
         let mut system = match System::new() {
             Ok(system) => system,
             Err(error) => {
+                self.sampler_failed.store(true, Ordering::Relaxed);
                 log::warn!("Resource use cannot be measured on this system: {error}");
                 return;
             }
@@ -302,6 +315,7 @@ impl Watch {
                 system
             });
             let Ok(returned) = measured.await else {
+                self.sampler_failed.store(true, Ordering::Relaxed);
                 log::warn!("Resource sampling stopped after an internal failure");
                 return;
             };

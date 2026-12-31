@@ -68,11 +68,15 @@ const checkUpdates = () => activity.only(async () => {
 
 function drawApplication(reading, plugins) {
   const installed = plugins?.value?.plugins;
-  const dependencies = reading?.value?.app?.plugins.map((id) => {
+  const approved = reading?.value?.app;
+  const direct = new Set(approved?.plugins);
+  const dependencies = Object.entries(approved?.plugin_checks ?? {}).flatMap(([id, problem]) => {
     const plugin = installed?.find((item) => item.id === id);
-    const [kind, label] = plugin ? pluginStatus(plugin) : installed ? ["error", "Missing"] : ["", "Status unknown"];
-    return { id, kind, label, href: plugin ? `#plugin-switch-${id}` : "#plugins-title" };
-  }) ?? [];
+    const status = plugin ? pluginStatus(plugin) : installed ? ["error", "Missing"] : ["", "Status unknown"];
+    if (!direct.has(id) && !problem && status[0] === "good") return [];
+    const [kind, label] = problem && status[0] === "good" ? ["error", "Unavailable to this app"] : status;
+    return [{ id, kind, label, problem, indirect: !direct.has(id), href: plugin ? `#plugin-switch-${id}` : "#plugins-title" }];
+  });
   const stale = dependencies.length && age(plugins, 60);
   draw(byId("application-body"), [reading?.value, age(reading), dependencies, stale], () => {
     const view = reading?.value;
@@ -93,9 +97,9 @@ function drawApplication(reading, plugins) {
           h("details", { class: "plain" }, h("summary", {}, "Release notes"), h("p", { class: "notes" }, app.release.notes || "No release notes provided."))],
         app && ["Runtime", packages.runtime(app), h("span", { class: "quiet" }, `${app.schema ? `Database schema ${app.schema}` : "No database migrations"}. Queued or running jobs and tasks: ${app.jobs}`)],
         app && ["Permissions", app.capabilities.join(", ") || "No additional permissions"],
-        app && ["Approved plugins", dependencies.length ? dependencies.map(({ id, kind, label, href }) =>
-          h("div", {}, h("a", { href }, id), " ", state(kind, label))) : "None",
-          view.state === "active" && dependencies.some((item) => item.kind === "error" || item.kind === "warning" || item.label === "Off")
+        app && ["Approved plugins", dependencies.length ? dependencies.map(({ id, kind, label, problem, indirect, href }) =>
+          h("div", {}, h("a", { href }, id), indirect ? " (indirect) " : " ", state(kind, label), problem && h("span", { class: "quiet" }, sentence(problem)))) : "None",
+          view.state === "active" && dependencies.some((item) => item.problem || item.kind === "error" || item.kind === "warning" || item.label === "Off")
             && h("span", { class: "quiet" }, "Some features may be unavailable. Open the affected plugin to restore them."),
           stale ? h("span", { class: "quiet" }, stale) : null],
       ], true),
