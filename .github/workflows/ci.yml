@@ -92,13 +92,13 @@ jobs:
       # Not in the workspace: they only build for WebAssembly.
       - name: Check guest formatting
         run: |
-          for app in demos/playground tests/fixtures/notes tests/fixtures/media-workshop tests/fixtures/rustpost-demo tests/fixtures/test_app; do
+          for app in tests/fixtures/notes tests/fixtures/media-workshop tests/fixtures/rustpost-demo tests/fixtures/test_app; do
             cargo fmt --manifest-path "$app/Cargo.toml" --check
           done
-      - name: Build Playground and the application fixtures
+      - name: Build the application fixtures
         run: &guests |
           rustup target add wasm32-wasip2
-          for app in demos/playground tests/fixtures/notes tests/fixtures/media-workshop tests/fixtures/rustpost-demo tests/fixtures/test_app; do
+          for app in tests/fixtures/notes tests/fixtures/media-workshop tests/fixtures/rustpost-demo tests/fixtures/test_app; do
             cargo build --locked --release --target wasm32-wasip2 \
               --manifest-path "$app/Cargo.toml" --target-dir target/apps
           done

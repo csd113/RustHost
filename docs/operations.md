@@ -76,7 +76,7 @@ RustHost's HTTP/HTTPS access log preserves the conventional field order, but sto
 
 ## Applications
 
-An application is a site with code on the server. Its author compiles it to WebAssembly, and RustHost runs it in a sandbox: it gets no files, network, environment or programs of this computer, only what the [host API](../wit/app.wit) offers. One RustHost runs at most one application. The [Playground](../demos/playground/README.md) starts without plugins and lets you test approved operations. It comes as one package, an `.rha` file, or as a folder that you unpack in `site/` yourself.
+An application is a site with code on the server. Its author compiles it to WebAssembly, and RustHost runs it in a sandbox: it gets no files, network, environment or programs of this computer, only what the [host API](../wit/app.wit) offers. One RustHost runs at most one application. The [Playground](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/README.md) starts without plugins and lets you test approved operations. It comes as one package, an `.rha` file, or as a folder that you unpack in `site/` yourself.
 
 **The site is static until you activate an application.** An `app.toml` in `site/` changes nothing by itself, and is then served like every other file.
 
@@ -352,7 +352,7 @@ RustHost itself has no database. Each application has one, `app-data/<app-id>/da
 ## Known limitations
 
 - **Filesystem and OS stalls:** cancellation cannot force a blocked synchronous syscall or filesystem worker to finish. Power-cut, disk-full, ACL, symlink-race, and platform-specific recovery behavior require deployment-specific testing.
-- **Media plugins.** The [Playground](../demos/playground/README.md) and [integration fixtures](../tests/fixtures/README.md) use separately installed native Image and Transcode packages. Development acceptance used unsigned builds on Apple Silicon. Official distribution, other native targets and codec licensing review remain separate. The portable application contains no codecs. A missing required Image plugin closes the Media Workshop fixture, including its assets. Missing optional Transcode blocks only new video conversions. [Recovery and settings](../tests/fixtures/media-workshop/README.md#settings-jobs-and-recovery)
+- **Media plugins.** The [Playground](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/README.md) and [Media Workshop](https://github.com/csd113/RustHost-Apps/blob/main/apps/media-workshop/README.md) use separately installed native Image and Transcode packages. Development acceptance used unsigned builds on Apple Silicon. Official distribution, other native targets and codec licensing review remain separate. The portable application contains no codecs. A missing required Image plugin closes Media Workshop, including its assets. Missing optional Transcode blocks only new video conversions. [Recovery and settings](https://github.com/csd113/RustHost-Apps/blob/main/apps/media-workshop/README.md#settings-jobs-and-recovery)
 - **Validation scope:** compiler/build checks and isolated release probes do not establish public reachability or production throughput. See [Contributing](../CONTRIBUTING.md) for current checks and dependency exceptions.
 
 Superseded migration plans and audit narratives were removed from the working tree. Their historical evidence remains in Git history; [CHANGELOG.md](../CHANGELOG.md) retains release history. This page describes current operational constraints without treating old test runs as current coverage.

@@ -42,7 +42,6 @@ cargo doc --locked --workspace --all-features --no-deps --document-private-items
 cargo build --locked --release --workspace --all-features
 cargo deny --locked check advisories bans licenses sources
 cargo audit --deny unsound --file Cargo.lock
-cargo audit --deny unsound --file demos/playground/Cargo.lock
 cargo audit --deny unsound --file tests/fixtures/notes/Cargo.lock
 cargo audit --deny unsound --file tests/fixtures/media-workshop/Cargo.lock
 cargo audit --deny unsound --file tests/fixtures/rustpost-demo/Cargo.lock
@@ -59,7 +58,6 @@ The tests in `src/tests/plugins/apps.rs` and `src/tests/plugins/apps/` that run 
 
 ```sh
 rustup target add wasm32-wasip2
-cargo build --locked --release --target wasm32-wasip2 --manifest-path demos/playground/Cargo.toml --target-dir target/apps
 cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/notes/Cargo.toml --target-dir target/apps
 cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/media-workshop/Cargo.toml --target-dir target/apps
 cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/rustpost-demo/Cargo.toml --target-dir target/apps
@@ -67,7 +65,7 @@ cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixt
 cargo test --locked --workspace --all-features --test plugins -- --ignored apps::
 ```
 
-CI builds and runs them on Linux and Windows. The hosted Mac does not, so run them on a Mac yourself. Playground, Notes, Media Workshop, Postboard and the test guest each have a standalone manifest. Check each with `cargo fmt --manifest-path <path>/Cargo.toml --check`. The [Media Workshop test](src/tests/plugins/apps/media.rs) uses synthetic stored records to check ownership and cleanup after a restart. The [Postboard test](src/tests/plugins/apps/postboard.rs) checks public reads, owner-only changes and that stale pages and unavailable converters cannot publish drafts. Run [real media conversions](demos/playground/README.md) locally with compatible native packages. Hosted tests need no media plugins.
+CI builds and runs them on Linux and Windows. The hosted Mac does not, so run them on a Mac yourself. Notes, Media Workshop, Postboard and the test guest each have a standalone manifest. Check each with `cargo fmt --manifest-path <path>/Cargo.toml --check`. The [Media Workshop test](src/tests/plugins/apps/media.rs) uses synthetic stored records to check ownership and cleanup after a restart. The [Postboard test](src/tests/plugins/apps/postboard.rs) checks public reads, owner-only changes and that stale pages and unavailable converters cannot publish drafts. Run [real media conversions](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/README.md) locally with compatible native packages. Hosted tests need no media plugins.
 
 The guests build for WebAssembly outside the workspace. The code that `wit-bindgen` generates into them contains `unsafe`. The workspace Clippy groups flag `same_length_and_capacity` and `too_many_arguments` in `wit_bindgen::generate!`. The selected restriction lints also flag `mem_forget` in that expansion. The guest code written by hand follows the workspace policy.
 
@@ -150,7 +148,7 @@ There are no advisory exceptions. The `Active dependencies (cargo-deny)` job che
 | `src/platform/` | Browser launch, local time and Windows integration |
 | `src/tests/unit/` | Tests, in the same folders as the code they cover |
 | `src/tests/plugins/`, `tests/fixtures/` | Plugins and applications end to end, the program inside the test plugins, and a misbehaving application |
-| [`demos/`](demos/README.md) | Interactive plugin Playground. [Integration fixtures](tests/fixtures/README.md) live under tests |
+| [RustHost-Apps](https://github.com/csd113/RustHost-Apps) | Standalone applications and build guides, including the plugin Playground |
 | `.github/` | Smoke check, quality, audit and release automation |
 
 Core never knows an operation of a plugin. Everything the broker checks comes from the manifest and schemas of the installed package. The [platform specification](docs/architecture/application-and-plugin-platform.md) is the contract for packages, the protocol and management.

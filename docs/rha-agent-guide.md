@@ -22,7 +22,7 @@ For each user action, write down the method and path, who may perform it, the in
 | --- | --- | --- |
 | Browse Shelf | Public `GET /`, static file | A link to a book |
 | Look up a book | Public `GET /books/{id}`, one bound SQLite lookup | Title as plain text, 400 for malformed IDs, 404 for absent books |
-| Download a private attachment in [Notes](../tests/fixtures/notes/README.md) | `GET /notes/{id}/file`, session subject and matching owner row, files grant | Only the owner receives the file |
+| Download a private attachment in [Notes](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/README.md) | `GET /notes/{id}/file`, session subject and matching owner row, files grant | Only the owner receives the file |
 
 For a coding agent, use a brief like this and fill in the brackets.
 
@@ -34,7 +34,7 @@ For a coding agent, use a brief like this and fill in the brackets.
 
 Use a macOS or Linux shell at the RustHost checkout root. Keep the same working directory and shell variables throughout. You need a native engine for this revision, [native build tools](../CONTRIBUTING.md#build-from-source) if building it, rustup, the [pinned Rust toolchain](../rust-toolchain.toml) and its `wasm32-wasip2` target. The operator running the finished archive needs only a compatible engine and any required providers.
 
-The demonstrated guest is a Rust 2024 `cdylib` with [wit-bindgen as used in Notes](../tests/fixtures/notes/Cargo.toml). Wasmtime loads a **WebAssembly component** implementing package `rusthost:app@1.0.0`, world `app` or `app-with-tasks`. A core Wasm module, native program or source script cannot serve as the handler. C/C++, TinyGo and TypeScript via JavaScript componentization are candidates for tooling, as are Go, JavaScript, Python, C# and Blood. Verify generated bindings, allowed imports, validation and execution before choosing another toolchain. There is no guest JavaScript interpreter here.
+The demonstrated guest is a Rust 2024 `cdylib` with [wit-bindgen as used in Notes](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/Cargo.toml). Wasmtime loads a **WebAssembly component** implementing package `rusthost:app@1.0.0`, world `app` or `app-with-tasks`. A core Wasm module, native program or source script cannot serve as the handler. C/C++, TinyGo and TypeScript via JavaScript componentization are candidates for tooling, as are Go, JavaScript, Python, C# and Blood. Verify generated bindings, allowed imports, validation and execution before choosing another toolchain. There is no guest JavaScript interpreter here.
 
 If you need a debug binary, run `cargo build --locked --bin rusthost-engine`. For a release build, adjust `engine` below to point at `target/release/rusthost-engine`. If needed, run `rustup target add wasm32-wasip2`. Compare the binary's commit with the checkout. Choose a **new private directory** outside the checkout for `TRIAL`.
 
@@ -303,7 +303,7 @@ Below, names use the generated Rust spelling under `bindings::rusthost::app`. WI
 | `http::Upload` | String fields `field`, `file_name`, `media_type`, `file` and `size: u64`. Only `file` identifies the host object. Treat names and claimed types as untrusted. |
 | `http::Response` | `status: u16`, `headers: Vec<Field>`, and `content` as `Content::Empty`, `Content::Bytes(Vec<u8>)` or `Content::File(String)`. Set an appropriate content type. Let RustHost handle connection headers, lengths and file ranges. |
 
-See [request handling](../src/app/requests.rs) and [Playground's form and output checks](../demos/playground/src/playground.rs). Escape untrusted HTML and serialize structured data. Only return a file after checking the caller's access to the associated record.
+See [request handling](../src/app/requests.rs) and [Playground's form and output checks](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/src/playground.rs). Escape untrusted HTML and serialize structured data. Only return a file after checking the caller's access to the associated record.
 
 ### Private state and SQLite
 
@@ -323,7 +323,7 @@ Bind `Value::Null`, `Integer(i64)`, `Real(f64)`, `Text(String)` or `Blob(Vec<u8>
 
 ### Accounts, sessions and uploads
 
-The following are **extensions**, separate from Shelf. Declare each capability you use. The [Notes manifest](../tests/fixtures/notes/app/app.toml) has the matching routes and [migration](../tests/fixtures/notes/app/migrations/0001_init.sql).
+The following are **extensions**, separate from Shelf. Declare each capability you use. The [Notes manifest](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/app/app.toml) has the matching routes and [migration](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/app/migrations/0001_init.sql).
 
 ```toml
 [[routes]]
@@ -343,7 +343,7 @@ required = true
 reason = "Store private attachments"
 ```
 
-Use `sessions` from the generated bindings. [Notes](../tests/fixtures/notes/src/lib.rs) shows registration, login, sign-out and owner-scoped queries.
+Use `sessions` from the generated bindings. [Notes](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/src/lib.rs) shows registration, login, sign-out and owner-scoped queries.
 
 | Call | Success value and use |
 | --- | --- |
@@ -374,12 +374,12 @@ tx.execute(
 tx.commit()?;
 ```
 
-Read the body before opening a transaction. Finish the transaction before starting a job or another writer. Temporary uploads disappear unless kept or accepted as queued job inputs. Files are immutable. Store the opaque ID with its owner and arrange cleanup for abandoned inputs and outputs. See [Notes' retirement and retry logic](../tests/fixtures/notes/src/copies.rs).
+Read the body before opening a transaction. Finish the transaction before starting a job or another writer. Temporary uploads disappear unless kept or accepted as queued job inputs. Files are immutable. Store the opaque ID with its owner and arrange cleanup for abandoned inputs and outputs. See [Notes' retirement and retry logic](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/src/copies.rs).
 
 ### Assets, settings and logging
 
-- `assets::read("page.html")?` returns bytes from `assets/page.html`. See [Notes' template](../tests/fixtures/notes/app/assets/page.html).
-- Set top-level `settings = "schemas/settings.json"` and supply a [settings schema](../tests/fixtures/notes/app/schemas/settings.json). `settings::get("open_registration")?` returns JSON text. `settings::secret(name)?` returns a declared secret string. Only the operator supplies secrets. Never package, display or log them.
+- `assets::read("page.html")?` returns bytes from `assets/page.html`. See [Notes' template](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/app/assets/page.html).
+- Set top-level `settings = "schemas/settings.json"` and supply a [settings schema](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/app/schemas/settings.json). `settings::get("open_registration")?` returns JSON text. `settings::secret(name)?` returns a declared secret string. Only the operator supplies secrets. Never package, display or log them.
 - `log::write(log::Level::Info, "Cleanup complete")` returns directly. Levels are `Debug`, `Info`, `Warn` and `Error`. Output is bounded and goes to `runtime/logs/app.log`.
 
 ## Optional plugins and jobs
@@ -388,7 +388,7 @@ Read the body before opening a transaction. Finish the transaction before starti
 
 Start with the provider's `plugin.toml` and argument and result schemas for the target version. Check that `callers` includes `"app"`, the operation kind, and the file slots and media types. Each `[[plugins]]` entry needs a unique provider ID, compatible version range, nonempty list of its operations, `required` and a reason. An optional `publisher` can pin the provider. Use the [plugin repository](https://github.com/csd113/RustHost-Plugins) for provider details.
 
-Here is a subset of [Playground's manifest](../demos/playground/app/app.toml) for a video feature. It also needs the `files` grant above for input and output. Use the sessions grant for owner checks. The app's database can track each submission.
+Here is a subset of [Playground's manifest](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/app/app.toml) for a video feature. It also needs the `files` grant above for input and output. Use the sessions grant for owner checks. The app's database can track each submission.
 
 ```toml
 [[routes]]
@@ -418,9 +418,9 @@ To decline, use `--without plugin:rusthost-transcode` on installation or approva
 
 ### Call from a guest
 
-Use `bindings::rusthost::app::jobs`. For an immediate request, [Notes](../tests/fixtures/notes/app/app.toml) declares the [test provider](../tests/fixtures/thing/plugin.toml) and calls `jobs::call("thing.bops", r#"{"count":3}"#)?`. This returns JSON text. Parse it and expose only expected values. The fixture is for local development.
+Use `bindings::rusthost::app::jobs`. For an immediate request, [Notes](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/app/app.toml) declares the [test provider](../tests/fixtures/thing/plugin.toml) and calls `jobs::call("thing.bops", r#"{"count":3}"#)?`. This returns JSON text. Parse it and expose only expected values. The fixture is for local development.
 
-For a queued job, adapt the [Playground presets](../demos/playground/src/operations.json) and [submission flow](../demos/playground/src/storage.rs). The following helper returns the opaque job ID. Call it only after checking the submitting user's rights, form field, file count and size. Use a fixed operation and preset. Do not forward arbitrary browser-supplied operation IDs or paths.
+For a queued job, adapt the [Playground presets](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/src/operations.json) and [submission flow](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/src/storage.rs). The following helper returns the opaque job ID. Call it only after checking the submitting user's rights, form field, file count and size. Use a fixed operation and preset. Do not forward arbitrary browser-supplied operation IDs or paths.
 
 ```rust
 use bindings::rusthost::app::{http::Upload, jobs};
@@ -439,14 +439,14 @@ fn start_webm(upload: &Upload) -> Result<String, Error> {
 }
 ```
 
-1. Reserve an application row for the owner and commit before calling `start_webm`. Handle admission errors immediately. Record the returned job ID against that row and return an application reference, for example with HTTP 202. Reconcile registration failures and jobs that finish before registration. [Notes](../tests/fixtures/notes/src/copies.rs) handles this race.
+1. Reserve an application row for the owner and commit before calling `start_webm`. Handle admission errors immediately. Record the returned job ID against that row and return an application reference, for example with HTTP 202. Reconcile registration failures and jobs that finish before registration. [Notes](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/src/copies.rs) handles this race.
 2. Look up the caller's row before polling, cancelling, retrying or downloading. `jobs::status(&job)?` returns `JobStatus` with `state`, optional `progress`, optional `result_json`, `outputs` and optional `error`. `State` is `Queued`, `Running`, `Succeeded`, `Failed` or `Cancelled`. Poll at modest intervals. Show the stage when available. `fraction: Option<f64>` can be absent.
 3. On success, validate the result against the selected operation. For this preset expect one `media` output of type `video/webm`. Each `Output` holds string `slot`, `file`, `media_type` and `size: u64`. Associate the file with its owner before offering `Content::File(output.file.clone())`. Publish no partial output.
 4. `jobs::cancel(&job)?` returns `()`. Check the terminal state. `jobs::retry(&job)?` returns a new job ID for an ended job. Keep separate attempts and durable application history. The host retains a bounded job history. Waiting work can resume after restart and interrupted running jobs can fail with `host-restarted`.
 
 ### Handle missing providers and other failures
 
-Check both immediate `Err(error)` and the terminal `JobStatus.error`. [The host checks the grant first](../src/plugins/app_calls.rs). A plugin absent at initial approval can therefore yield `not-approved`. Map [error codes](../crates/rusthost-plugin/src/protocol.rs) to safe explanations for the affected feature, as in [Notes](../tests/fixtures/notes/src/lib.rs).
+Check both immediate `Err(error)` and the terminal `JobStatus.error`. [The host checks the grant first](../src/plugins/app_calls.rs). A plugin absent at initial approval can therefore yield `not-approved`. Map [error codes](../crates/rusthost-plugin/src/protocol.rs) to safe explanations for the affected feature, as in [Notes](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/src/lib.rs).
 
 | Observed code or state | App response |
 | --- | --- |
@@ -455,11 +455,11 @@ Check both immediate `Err(error)` and the terminal `JobStatus.error`. [The host 
 | `queue-full`, `limit-exceeded` | Explain capacity or size limits. Avoid automatic resubmission. Consider `retryable` and whether repeating the action is safe. |
 | `timed-out`, `plugin-crashed`, cancellation, missing or malformed result | Record the outcome, reconcile files and offer only appropriate recovery actions. Do not disclose host messages or treat an unknown outcome as success. |
 
-[Playground](../demos/playground/README.md) is a private loopback debugger for Image, Transcode and the **development contracts** for Documents and Search. These examples establish no release availability. Arti and Backup are operator concerns with no guest API. Check the actual provider before promising any integration. For a fuller app see [Media Workshop](../tests/fixtures/media-workshop/README.md) or [Postboard](../tests/fixtures/rustpost-demo/README.md).
+[Playground](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/README.md) is a private loopback debugger for Image, Transcode and the **development contracts** for Documents and Search. These examples establish no release availability. Arti and Backup are operator concerns with no guest API. Check the actual provider before promising any integration. For a fuller app see [Media Workshop](https://github.com/csd113/RustHost-Apps/blob/main/apps/media-workshop/README.md) or [Postboard](https://github.com/csd113/RustHost-Apps/blob/main/apps/rustpost-demo/README.md).
 
 ### Background tasks
 
-Use world `app-with-tasks` when declaring tasks. That adds `fn run_task(name: String, payload_json: String) -> Result<(), Error>` to the same `Guest` implementation as `handle`. See the [Playground entry point](../demos/playground/src/lib.rs), [exports](../demos/playground/src/playground.rs) and [task handling](../demos/playground/src/storage.rs).
+Use world `app-with-tasks` when declaring tasks. That adds `fn run_task(name: String, payload_json: String) -> Result<(), Error>` to the same `Guest` implementation as `handle`. See the [Playground entry point](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/src/lib.rs), [exports](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/src/playground.rs) and [task handling](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/src/storage.rs).
 
 ```toml
 [[tasks]]
@@ -483,7 +483,7 @@ next="$TRIAL/dist/shelf-0.1.1.rha"
 "$engine" --data-dir "$data" app status --json
 ```
 
-Review changed grants, migrations, settings and local edits. Previous optional declines persist on update unless granted explicitly. RustHost drains work, applies pending SQL and checks startup before committing. A brief 503 is possible. Confirm the new version serves real routes with existing data. For a concrete walkthrough see [Notes package replacement](../tests/fixtures/notes/README.md#4-replace-the-package-without-replacing-its-data).
+Review changed grants, migrations, settings and local edits. Previous optional declines persist on update unless granted explicitly. RustHost drains work, applies pending SQL and checks startup before committing. A brief 503 is possible. Confirm the new version serves real routes with existing data. For a concrete walkthrough see [Notes package replacement](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/README.md#4-replace-the-package-without-replacing-its-data).
 
 | Symptom | What to do |
 | --- | --- |
