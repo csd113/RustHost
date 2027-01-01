@@ -25,8 +25,10 @@ use super::{
 };
 use crate::app::{
     App,
-    forms::Body,
-    requests::{Content, Matched, Refusal},
+    web::{
+        forms::Body,
+        requests::{Content, Matched, Refusal},
+    },
 };
 
 /// What a visitor can do after `503` when all places are taken.

@@ -30,7 +30,8 @@ pub use call::{
 
 use super::limits::AppLimit;
 use crate::{
-    config::package::Effective,
+    host::config::package::Effective,
+    platform::storage,
     plugins::failure::{Result, code, failed, refuse},
 };
 
@@ -186,9 +187,9 @@ fn config(cache: Option<&Path>) -> wasmtime::Result<Config> {
     let mut config = Config::new();
     config.epoch_interruption(true);
     if let Some(cache) = cache {
-        crate::storage::files::check_dirs(cache, 3)?;
-        crate::storage::files::create_dir_all(cache)?;
-        crate::storage::private_dir::restrict_to_owner(cache)?;
+        storage::files::check_dirs(cache, 3)?;
+        storage::files::create_dir_all(cache)?;
+        storage::private_dir::restrict_to_owner(cache)?;
         let mut settings = CacheConfig::new();
         settings.with_directory(std::path::absolute(cache)?);
         config.cache(Some(Cache::new(settings)?));

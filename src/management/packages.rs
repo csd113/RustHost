@@ -17,15 +17,16 @@ use rusthost_package::{
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-pub use crate::config::PackagesConfig;
+pub use crate::host::config::PackagesConfig;
 use crate::{
     app::{
-        install::{package_error, watch},
+        lifecycle::install::{package_error, watch},
         runtime::Program,
     },
+    platform::storage::files,
     plugins::{
         failure::{Result, failed},
-        install::Phase,
+        installation::install::Phase,
         manage,
         views::{PackageView, plain_text, signature_text},
     },
@@ -173,7 +174,7 @@ pub fn source_folders(limits: &PackagesConfig) -> Vec<SourceFolder> {
     let has_manifest = |path: &Path| {
         path.join(APP_MANIFEST)
             .symlink_metadata()
-            .is_ok_and(|file| file.is_file() && !crate::storage::files::is_link(&file))
+            .is_ok_and(|file| file.is_file() && !files::is_link(&file))
     };
     let name = |path: &Path| {
         path.file_name()
@@ -181,7 +182,7 @@ pub fn source_folders(limits: &PackagesConfig) -> Vec<SourceFolder> {
     };
     let mut found: Vec<SourceFolder> = Vec::new();
     for allowed in &limits.build_folders {
-        if !matches!(crate::storage::files::check_dir(allowed), Ok(true)) {
+        if !matches!(files::check_dir(allowed), Ok(true)) {
             continue;
         }
         if has_manifest(allowed) {
@@ -192,7 +193,7 @@ pub fn source_folders(limits: &PackagesConfig) -> Vec<SourceFolder> {
         }
         for entry in std::fs::read_dir(allowed).into_iter().flatten().flatten() {
             let path = entry.path();
-            if matches!(crate::storage::files::check_dir(&path), Ok(true)) && has_manifest(&path) {
+            if matches!(files::check_dir(&path), Ok(true)) && has_manifest(&path) {
                 found.push(SourceFolder {
                     name: format!("{}/{}", name(allowed), name(&path)),
                     path,

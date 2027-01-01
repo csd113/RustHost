@@ -40,7 +40,7 @@ Start with the generated `settings.toml`. The required top-level sections are `[
 | `plugins` | `max_active_jobs`, `max_queued_jobs`, `max_call_depth`, `max_nested_per_tree`, `max_calls_per_tree`, `max_nested_calls` |
 | `packages` | `max_app_size`, `max_plugin_size`, `max_unpacked_size`, `max_files`, `max_expansion`, `build_folders` |
 
-The [types and defaults](../src/config/mod.rs), [validation](../src/config/loader.rs), and [generated settings](../src/config/defaults.rs) define exact accepted values. Unknown fields are rejected. Restart for all settings changes.
+The [types and defaults](../src/host/config/mod.rs), [validation](../src/host/config/loader.rs), and [generated settings](../src/host/config/defaults.rs) define exact accepted values. Unknown fields are rejected. Restart for all settings changes.
 
 Under `[site]`, use one folder name such as `site` or `pages` for `directory`. Keep it separate from `app-data`, `backups`, `plugins`, `runtime`, settings, log files and the TLS private key. RustHost checks the resolved paths before startup and rescan. If two missing paths have names that the filesystem might treat as identical, create the intended site directory first and keep private files elsewhere. Run `doctor` to diagnose a rejected location. A failed static rescan keeps the last valid snapshot.
 

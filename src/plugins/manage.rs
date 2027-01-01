@@ -13,27 +13,33 @@ use super::{
     failure::{
         CONFLICT, CallError, NOT_FOUND, Result, SETTINGS_INVALID, code, invalid_package, refuse,
     },
-    fetch::Fetcher,
-    found::Found,
-    github,
-    install::{
-        Phase, Prepared, Wanted, blocking, candidates, compatible, dependency_views, installed,
-        newest, unless_cancelled,
+    installation::{
+        compatibility,
+        fetch::Fetcher,
+        found::Found,
+        github,
+        install::{
+            Phase, Prepared, Wanted, blocking, candidates, compatible, dependency_views, installed,
+            newest, unless_cancelled,
+        },
+        resolve::Candidate,
+        sources::{self, SourceView, Sources},
+        store::{Approvals, Record},
     },
-    monitor::{self, Usage},
-    platform,
+    integrations::{
+        backup,
+        tor::{self, TorView},
+    },
     plugin::{Plugin, PluginState, lock},
-    sources::{self, SourceView, Sources},
-    store::{Approvals, Record},
-    tor::{self, TorView},
+    supervision::monitor::{self, Usage},
     views::{
         AvailablePlugin, Dependent, OperationView, Overview, PackageView, PluginDetails,
         PluginView, SourceCheck, plain_text, signature_text, trust_label,
     },
 };
 use crate::{
-    app::activate::Host,
-    config::package::{
+    app::lifecycle::activate::Host,
+    host::config::package::{
         Effective, SettingChange, SettingView, SettingsFile, SettingsText, edit_secret,
     },
 };
@@ -376,7 +382,7 @@ impl Manager {
         if !entry.record.enabled {
             return Err(refuse(code::DISABLED, format!("{id} is disabled")));
         }
-        super::backup::check_change(&self.engine.environment.data_dir, id)?;
+        backup::check_change(&self.engine.environment.data_dir, id)?;
         let _reserved = self.reserve(Scope::for_change(
             &self.engine.entries(),
             &BTreeSet::from([id.clone()]),
@@ -453,7 +459,7 @@ impl Manager {
     /// Remove the package. Settings, secrets and state stay.
     pub async fn remove(self: &Arc<Self>, id: &PackageId, confirmed: bool) -> Result<()> {
         let _changes = self.change(id).await?;
-        super::backup::check_change(&self.engine.environment.data_dir, id)?;
+        backup::check_change(&self.engine.environment.data_dir, id)?;
         let mut entry = self.checked_entry(id)?;
         self.check_dependents(id, confirmed).await?;
         if let Ok(plugin) = &entry.plugin {
@@ -480,7 +486,7 @@ impl Manager {
     /// Delete the settings, secrets and state of a removed plugin.
     pub async fn delete_data(&self, id: &PackageId) -> Result<()> {
         let _changes = self.change(id).await?;
-        super::backup::check_change(&self.engine.environment.data_dir, id)?;
+        backup::check_change(&self.engine.environment.data_dir, id)?;
         let entry = self.engine.entry(id);
         self.engine
             .store
@@ -857,12 +863,7 @@ impl Manager {
         })
     }
 
-    fn view(
-        &self,
-        entry: &Entry,
-        sources: &Sources,
-        update: Option<&super::resolve::Candidate>,
-    ) -> PluginView {
+    fn view(&self, entry: &Entry, sources: &Sources, update: Option<&Candidate>) -> PluginView {
         let record = &entry.record;
         let (state, problem) = self.engine.state(entry);
         let plugin = entry.plugin.as_deref().ok();
@@ -983,6 +984,6 @@ pub fn inspect(package: &PluginPackage) -> PackageView {
             })
             .collect(),
         limits: serde_json::Value::Object(limits),
-        incompatible: platform::problem(&manifest.target, &manifest.protocol),
+        incompatible: compatibility::problem(&manifest.target, &manifest.protocol),
     }
 }

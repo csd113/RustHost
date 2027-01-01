@@ -23,7 +23,7 @@ pub(super) async fn open_precompressed_variant(
     };
     let variant_path = abs_path.with_added_extension(suffix);
     let canonical_variant = match tokio::fs::canonicalize(&variant_path).await {
-        Ok(path) if crate::site::is_public_path(&path, request.canonical_root) => path,
+        Ok(path) if crate::server::site::is_public_path(&path, request.canonical_root) => path,
         Ok(_) => {
             log::warn!("Ignoring a private or out-of-site precompressed sidecar");
             return None;

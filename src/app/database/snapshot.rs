@@ -9,7 +9,7 @@ use std::{
 use rusthost_package::container::sums::Hashing;
 
 use super::{FILE, file};
-use crate::{app::record::DatabaseStep, storage::files};
+use crate::{app::record::DatabaseStep, platform::storage::files};
 
 const UNFINISHED: &str = "database.unfinished";
 

@@ -23,30 +23,38 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    calls::{PluginHost, cancelled},
+    calls::{
+        dispatch::{PluginHost, cancelled},
+        grant::PluginGrant,
+    },
     endpoint::{Endpoint, LocalStream, admit, is_authorized, is_passing},
     failure::{CallError, Result, code, failed, refuse},
-    generation::{self, Generation},
-    grant::PluginGrant,
-    install::{Phase, blocking},
-    jobs::Jobs,
-    monitor::Monitor,
+    installation::{
+        compatibility,
+        generation::{self, Generation},
+        install::{Phase, blocking},
+        resolve::check_graph,
+        sources::Sources,
+        store::{Record, Store, remove_dir},
+    },
+    integrations::{backup, tor},
+    jobs::{execution::Jobs, scheduler::Scheduler},
     plugin::{Activation, Plugin, PluginState, lock},
-    process::{Launch, Process},
-    resolve::check_graph,
-    scheduler::Scheduler,
-    service,
-    sources::Sources,
-    store::{Record, Store, remove_dir},
-    tor,
+    supervision::{
+        monitor::Monitor,
+        process::{Launch, Process},
+        service,
+    },
 };
 use crate::{
-    config::{
+    host::config::{
         Config,
         package::{Effective, Secrets, SettingsFile},
     },
-    logging::PluginLog,
-    storage::{files, layout},
+    platform::{
+        logging::PluginLog,
+        storage::{files, layout},
+    },
 };
 
 /// How long running calls may finish when their plugin is stopped, before they
@@ -241,7 +249,7 @@ impl Engine {
     fn checked_package(&self, record: &Record) -> Result<PluginPackage> {
         let id = &record.id;
         let package = self.store.open_package(id)?;
-        if id.as_str() == super::backup::ID
+        if id.as_str() == backup::ID
             && matches!(
                 package.manifest.process.lifecycle,
                 rusthost_package::manifest::Lifecycle::Persistent
@@ -252,7 +260,7 @@ impl Engine {
                 "Backup requires an on-demand worker",
             ));
         }
-        super::platform::check(&package.manifest)?;
+        compatibility::check(&package.manifest)?;
         if package.manifest.id != *id
             || package.manifest.version != record.version
             || package.digest() != record.digest
@@ -782,7 +790,7 @@ impl Engine {
                 ));
             }
         }
-        if reuse_worker && !plugin.is_persistent() && plugin.id.as_str() != super::backup::ID {
+        if reuse_worker && !plugin.is_persistent() && plugin.id.as_str() != backup::ID {
             if let Some(unused) = plugin.keep_idle(process, &values) {
                 unused.stop(STOP_GRACE).await;
             }
@@ -845,8 +853,8 @@ impl Engine {
         };
         check()?;
         let run = layout::plugin_cache(&self.environment.data_dir).join("run");
-        let backup = if expected.is_some() && plugin.id.as_str() == super::backup::ID {
-            Some(super::backup::context(&self.environment)?)
+        let backup = if expected.is_some() && plugin.id.as_str() == backup::ID {
+            Some(backup::context(&self.environment)?)
         } else {
             None
         };

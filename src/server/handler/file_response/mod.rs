@@ -221,10 +221,11 @@ async fn open_regular_file(
     managed: bool,
 ) -> std::io::Result<(tokio::fs::File, std::fs::Metadata)> {
     let path = path.to_owned();
-    let (file, metadata) =
-        tokio::task::spawn_blocking(move || crate::storage::files::open_regular(&path, managed))
-            .await
-            .map_err(std::io::Error::other)??;
+    let (file, metadata) = tokio::task::spawn_blocking(move || {
+        crate::platform::storage::files::open_regular(&path, managed)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
     Ok((tokio::fs::File::from_std(file), metadata))
 }
 

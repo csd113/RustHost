@@ -5,9 +5,11 @@ use std::{path::PathBuf, sync::Arc};
 use super::pages::Page;
 use crate::{
     admin::access::Access,
-    config::Config,
-    diagnostics::{doctor, network, report::DoctorReport, site},
-    runtime::{single_flight::SingleFlight, status::RuntimeState},
+    host::{
+        config::Config,
+        runtime::{single_flight::SingleFlight, status::RuntimeState},
+    },
+    management::diagnostics::{doctor, network, report::DoctorReport, site},
     server::listeners::ListenerContext,
 };
 

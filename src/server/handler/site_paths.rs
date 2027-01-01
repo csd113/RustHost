@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::CustomErrorPage;
-use crate::{app::site_folder::is_package, site::SiteSnapshot};
+use crate::{app::lifecycle::site_folder::is_package, server::site::SiteSnapshot};
 
 const MAX_DIRECTORY_LISTING_ENTRIES: usize = 512;
 
@@ -41,7 +41,7 @@ fn has_dotfile(path: &Path) -> bool {
 }
 
 fn public_file(site: &SiteSnapshot, path: &Path) -> bool {
-    crate::site::is_public_path(path, &site.canonical_root)
+    crate::server::site::is_public_path(path, &site.canonical_root)
         && (site.routing.expose_dotfiles || !resolved_path_has_dotfile(path, &site.canonical_root))
 }
 

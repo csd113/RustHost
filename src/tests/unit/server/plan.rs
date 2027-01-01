@@ -1,7 +1,7 @@
 use std::net::{Ipv4Addr, TcpListener};
 
 use super::{ListenerPlan, ListenerRole};
-use crate::config::Config;
+use crate::host::config::Config;
 
 /// Detects a fallback that takes the HTTPS port, or a fixed port that silently
 /// moves. The server and Doctor both rely on this one decision.

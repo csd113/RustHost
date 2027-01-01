@@ -21,8 +21,8 @@ use rusthost_package::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    platform::storage::{files, layout, private_dir::restrict_to_owner},
     plugins::failure::{Result, code, failed, refuse},
-    storage::{files, layout, private_dir::restrict_to_owner},
 };
 
 const RECORD: &str = "deployment.toml";
@@ -44,7 +44,7 @@ pub enum State {
     Unavailable,
 }
 
-pub use crate::plugins::grant::PluginGrant;
+pub use crate::plugins::calls::grant::PluginGrant;
 
 /// What the manifest asked for when the operator approved it. A manifest that
 /// asks for more needs a new approval.
@@ -329,7 +329,7 @@ impl SiteStep {
         }
         self.dropped.as_ref().is_none_or(|drop| {
             before.is_none()
-                && super::site_folder::drop_name(&drop.name)
+                && super::lifecycle::site_folder::drop_name(&drop.name)
                 && drop.kept_as == format!("{}-{}", self.aside, drop.name)
         })
     }

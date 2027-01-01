@@ -12,24 +12,31 @@ disallowed-methods = [
     { path = "tokio::sync::RwLock::blocking_write", reason = "Use write().await on runtime workers." },
 ]
 
-# TLS and derive-macro dependencies require incompatible semver lines. This
-# per-crate inventory keeps multiple_crate_versions enabled for unexpected
-# duplicates. Remove entries when upstream dependencies converge; see
-# CONTRIBUTING.md for the current dependency policy and rationale.
+# Keep multiple_crate_versions enabled. Remove names as upstream requirements
+# converge. See CONTRIBUTING.md for the dependency paths and approvals.
 allowed-duplicate-crates = [
-    # dashmap and indexmap use different lines. cargo-deny does not see both on
-    # the supported targets, so deny.toml does not skip this name.
     "hashbrown",
     "syn",
     "windows-sys",
-    # Wasmtime 48.0.12 brings an older line of each of these. The other line is
-    # used by RustHost or by a dependency it had before. CONTRIBUTING.md lists the
-    # versions and paths.
     "base64",
+    # Clippy includes both optional embedded-io versions from postcard.
     "embedded-io",
-    "thiserror",
-    "thiserror-impl",
-    "toml",
-    "toml_datetime",
-    "winnow",
+    # Wasmtime's SHA-2 and Argon2's BLAKE2 require different digest versions.
+    "block-buffer",
+    "cpufeatures",
+    "crypto-common",
+    "digest",
+    # sysinfo uses windows 0.62 and process-wrap uses 0.101. Tokio also needs
+    # windows-link 0.101 alongside the 0.2 version used by parking_lot_core.
+    "windows",
+    "windows-collections",
+    "windows-core",
+    "windows-future",
+    "windows-implement",
+    "windows-interface",
+    "windows-link",
+    "windows-numerics",
+    "windows-result",
+    "windows-strings",
+    "windows-threading",
 ]

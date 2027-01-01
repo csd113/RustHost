@@ -24,8 +24,10 @@ use crate::{
         App,
         database::Transaction,
         files::NewFile,
-        forms::{BodyReader, Form, FormKind},
-        sessions::Visitor,
+        web::{
+            forms::{BodyReader, Form, FormKind},
+            sessions::Visitor,
+        },
     },
     plugins::plugin::lock,
 };

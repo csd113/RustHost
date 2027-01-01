@@ -15,13 +15,13 @@ use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 
 use crate::{
+    platform::storage::{files, layout, private_dir::restrict_to_owner},
     plugins::{
         endpoint::random_name,
         failure::{CONFLICT, CallError, NOT_FOUND, PACKAGE_INVALID, Result, failed, refuse},
-        install::blocking,
+        installation::install::blocking,
         plugin::lock,
     },
-    storage::{files, layout, private_dir::restrict_to_owner},
 };
 
 /// As long as a prepared installation waits for its confirmation.

@@ -28,6 +28,6 @@ streams = ["async", "tokio/net", "tokio/time"]
 rusthost-package = { path = "../rusthost-package", optional = true }
 semver           = { version = "1.0.28", features = ["serde"] }
 serde            = { version = "1.0.230", features = ["derive"] }
-serde_json       = "1.0.157"
-thiserror        = "2.0.21"
-tokio            = { version = "1.54.2", optional = true, features = ["io-util"] }
+serde_json       = "1.0.158"
+thiserror        = "2.0.31"
+tokio            = { version = "1.55.1", optional = true, features = ["io-util"] }

@@ -2,10 +2,9 @@ use std::fmt::Write as _;
 
 use crate::{
     console::{ui, viewport::Viewport},
-    diagnostics::site::{FileState, SiteReport},
-    platform::local_time,
-    runtime::metrics::format_bytes,
-    storage::display::display_path,
+    host::runtime::metrics::format_bytes,
+    management::diagnostics::site::{FileState, SiteReport},
+    platform::{os::local_time, storage::display::display_path},
 };
 
 #[derive(Default)]

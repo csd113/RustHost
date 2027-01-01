@@ -303,7 +303,7 @@ Below, names use the generated Rust spelling under `bindings::rusthost::app`. WI
 | `http::Upload` | String fields `field`, `file_name`, `media_type`, `file` and `size: u64`. Only `file` identifies the host object. Treat names and claimed types as untrusted. |
 | `http::Response` | `status: u16`, `headers: Vec<Field>`, and `content` as `Content::Empty`, `Content::Bytes(Vec<u8>)` or `Content::File(String)`. Set an appropriate content type. Let RustHost handle connection headers, lengths and file ranges. |
 
-See [request handling](../src/app/requests.rs) and [Playground's form and output checks](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/src/playground.rs). Escape untrusted HTML and serialize structured data. Only return a file after checking the caller's access to the associated record.
+See [request handling](../src/app/web/requests.rs) and [Playground's form and output checks](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/src/playground.rs). Escape untrusted HTML and serialize structured data. Only return a file after checking the caller's access to the associated record.
 
 ### Private state and SQLite
 
@@ -355,7 +355,7 @@ Use `sessions` from the generated bindings. [Notes](https://github.com/csd113/Ru
 | `sessions::revoke()`, `sessions::revoke_all(subject)` | `()`. Sign out this session or end all sessions of an authorized subject. |
 | `sessions::form_token()` | Token string for a hidden `_token` form field or `X-CSRF-Token` request header. Can create an anonymous session. |
 
-Include the token on mutations, including login. The host [checks origin and token](../src/app/sessions.rs) and strips the reserved form field before returning the form. The app owns account policy, role checks and password recovery. Operator accounts are separate.
+Include the token on mutations, including login. The host [checks origin and token](../src/app/web/sessions.rs) and strips the reserved form field before returning the form. The app owns account policy, role checks and password recovery. Operator accounts are separate.
 
 For example, inside a handler returning `Result<Response, Error>`, after authenticating `owner: i64` and validating `text: &str` and one `upload: &Upload` from `request.body.form()?`, the Notes schema supports this write.
 
@@ -446,7 +446,7 @@ fn start_webm(upload: &Upload) -> Result<String, Error> {
 
 ### Handle missing providers and other failures
 
-Check both immediate `Err(error)` and the terminal `JobStatus.error`. [The host checks the grant first](../src/plugins/app_calls.rs). A plugin absent at initial approval can therefore yield `not-approved`. Map [error codes](../crates/rusthost-plugin/src/protocol.rs) to safe explanations for the affected feature, as in [Notes](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/src/lib.rs).
+Check both immediate `Err(error)` and the terminal `JobStatus.error`. [The host checks the grant first](../src/plugins/calls/application.rs). A plugin absent at initial approval can therefore yield `not-approved`. Map [error codes](../crates/rusthost-plugin/src/protocol.rs) to safe explanations for the affected feature, as in [Notes](https://github.com/csd113/RustHost-Apps/blob/main/apps/notes/src/lib.rs).
 
 | Observed code or state | App response |
 | --- | --- |
@@ -490,7 +490,7 @@ Review changed grants, migrations, settings and local edits. Previous optional d
 | Folder rejected or `handler-unusable` | Check that the input root contains `app.toml`, the module path matches the copied component, WIT matches the engine, the world matches the tasks and imports are supported. |
 | Installation needs settings | With a running host, a first install can wait ten minutes. Check `app settings`, supply the requested values using the [operator workflow](operations.md#packages), then `app approve`. A new required setting without a default on update must be provided before retrying. |
 | Static files visible unexpectedly or app returns 503 | Check `app status`, the selected data directory, activation, required plugins and `runtime/logs/app.log`. Stop serving an unapproved source tree. Repair and review grants before retrying. |
-| Activation failed or was interrupted | Keep the entire instance, including `runtime/app/rollback/` and the deployment record, together. Restart with the same data directory. [Recovery](../src/app/switch.rs) restores an uncommitted change or finishes a committed one. Inspect status and logs if blocked. Preserve files set aside under `runtime/app/removed/`. |
+| Activation failed or was interrupted | Keep the entire instance, including `runtime/app/rollback/` and the deployment record, together. Restart with the same data directory. [Recovery](../src/app/lifecycle/switch.rs) restores an uncommitted change or finishes a committed one. Inspect status and logs if blocked. Preserve files set aside under `runtime/app/removed/`. |
 | Need the earlier code after a successful update | The temporary snapshot is gone. Only for the same database schema, use a separately confirmed `"$engine" --data-dir "$data" app downgrade "$archive"` with the older archive. RustHost never reverses application SQL. |
 | Retiring an app | `app remove shelf` requires operator authorization and keeps private data. Check `app kept-data`. Permanent deletion is separate and irreversible. |
 
@@ -504,7 +504,7 @@ Review changed grants, migrations, settings and local edits. Previous optional d
 
 ### Optional release catalogue
 
-For a new app that offers [operator-initiated update checks](../src/app/updates.rs), put `update_source` at the top level of `app.toml` before the first table. Omit it for an offline-only package. Choose the source before the first installation.
+For a new app that offers [operator-initiated update checks](../src/app/lifecycle/updates.rs), put `update_source` at the top level of `app.toml` before the first table. Omit it for an offline-only package. Choose the source before the first installation.
 
 ```toml
 update_source = "example/notes"

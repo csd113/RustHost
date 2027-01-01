@@ -21,13 +21,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     failure::{CallError, Result, code, refuse},
-    generation::Generation,
-    process::{Process, clean},
-    scheduler::Capacity,
-    sources::SourceId,
-    store::Approvals,
+    installation::{generation::Generation, sources::SourceId, store::Approvals},
+    jobs::scheduler::Capacity,
+    supervision::process::{Process, clean},
 };
-use crate::{config::package::Effective, logging::PluginLog};
+use crate::{host::config::package::Effective, platform::logging::PluginLog};
 
 /// How long an idle on-demand process waits for the next call. Provisional.
 const IDLE_REUSE: Duration = Duration::from_secs(10);
@@ -299,7 +297,7 @@ impl Plugin {
                 )]),
             });
         }
-        super::process::greeting_frame(hello, None)?;
+        super::supervision::process::greeting_frame(hello, None)?;
         if self.is_persistent() {
             let pool = lock(&self.pool);
             // A supervisor waiting for a retry (or stopped after its last

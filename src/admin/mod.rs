@@ -8,8 +8,6 @@
 
 pub mod access;
 mod actions;
-mod app_actions;
-mod backup;
 mod connection;
 mod folders;
 mod operations;
@@ -40,19 +38,21 @@ use self::{
     watch::Watch,
 };
 use crate::{
-    config::{Config, loader::Origins},
+    host::{
+        config::{Config, loader::Origins},
+        runtime::{
+            metrics::SharedMetrics,
+            shutdown::{Shutdown, deadline, drain_tasks},
+            status::{ListenerStatus, RuntimeState},
+        },
+    },
     management::{Management, maintenance::Maintenance},
     plugins::failure::Result,
-    runtime::{
-        metrics::SharedMetrics,
-        shutdown::{Shutdown, deadline, drain_tasks},
-        status::{ListenerStatus, RuntimeState},
-    },
     server::{
         admission::admit_connection,
         listeners::{ConnectionBudget, ListenerContext, accept_connections},
+        tls::{self, CertificateSource},
     },
-    tls::{self, CertificateSource},
 };
 
 const LABEL: &str = "Administration page";

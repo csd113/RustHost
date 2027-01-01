@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::diagnostics::report::CheckStatus;
+use crate::management::diagnostics::report::CheckStatus;
 
 pub const RULE: &str = "──────────────────────────────────────────────────────────";
 

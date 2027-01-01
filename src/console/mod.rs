@@ -35,10 +35,12 @@ use tokio::{
 
 use crate::{
     AppError, Result,
-    config::Config,
-    logging,
+    host::{
+        config::Config,
+        runtime::{metrics::SharedMetrics, shutdown::Shutdown, status::RuntimeState},
+    },
     management::Management,
-    runtime::{metrics::SharedMetrics, shutdown::Shutdown, status::RuntimeState},
+    platform::logging,
     server::listeners::ListenerContext,
 };
 use keys::KeyEvent;

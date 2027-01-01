@@ -14,9 +14,11 @@ use serde_json::Value;
 
 use super::{
     failure::CallError,
-    install::Consent,
+    installation::{
+        install::Consent,
+        sources::{SourceId, Sources},
+    },
     plugin::{CallCounts, PluginState},
-    sources::{SourceId, Sources},
 };
 
 /// IDs with this prefix look official.

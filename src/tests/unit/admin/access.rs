@@ -5,8 +5,8 @@ use std::{
 
 use super::{Access, Check, FACTORY, FILE, LOCAL_ONLY, TOO_MANY_ATTEMPTS, WRONG_LOGIN, now};
 use crate::{
+    platform::storage::layout,
     plugins::{failure::code, plugin::lock},
-    storage::layout,
     test_support::TestSite,
 };
 

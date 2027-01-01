@@ -8,11 +8,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::{CallRequest, Management, ProgressSink, Request, Response, Running, handle, open};
 use crate::{
-    app::activate::{self, Gate},
+    app::lifecycle::activate::{self, Gate},
     plugins::{
-        backup,
         engine::Environment,
         failure::{CONFLICT, CallError, Result, code, refuse},
+        integrations::backup,
     },
 };
 

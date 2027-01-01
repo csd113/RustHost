@@ -18,10 +18,12 @@ use super::{
     routes::{RouteConfig, route},
 };
 use crate::{
-    app::{Mode, forms::Body},
-    config::Config,
-    runtime::{metrics::Metrics, status::RuntimeState},
-    site::SiteSnapshot,
+    app::{Mode, web::forms::Body},
+    host::{
+        config::Config,
+        runtime::{metrics::Metrics, status::RuntimeState},
+    },
+    server::site::SiteSnapshot,
     test_support::TestSite,
 };
 

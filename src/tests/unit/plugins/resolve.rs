@@ -158,7 +158,7 @@ fn a_shared_subtree_is_checked_once() -> TestResult {
         let position = nodes
             .iter()
             .position(|item| item == id)
-            .ok_or_else(|| super::super::failure::refuse("unknown", "unexpected dependency"))?;
+            .ok_or_else(|| crate::plugins::failure::refuse("unknown", "unexpected dependency"))?;
         Ok(nodes.iter().skip(position / 2 * 2 + 2).take(2).collect())
     })?;
     assert_eq!(seen.len(), nodes.len());

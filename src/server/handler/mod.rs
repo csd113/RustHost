@@ -10,8 +10,8 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use crate::{
     app::ModeWatch,
-    runtime::status::RuntimeState,
-    site::{CustomErrorPage, SiteSnapshot},
+    host::runtime::status::RuntimeState,
+    server::site::{CustomErrorPage, SiteSnapshot},
 };
 pub use connection::handle;
 
@@ -24,7 +24,7 @@ pub struct HandlerConfig {
     pub state: RuntimeState,
     pub readiness: ReadinessConfig,
     pub csp: &'static str,
-    pub redirects: Arc<Vec<crate::config::RedirectRule>>,
+    pub redirects: Arc<Vec<crate::host::config::RedirectRule>>,
     /// How long a visitor may take nothing of a response.
     pub response_idle: Duration,
     /// Stands for the visitor's address on this connection.

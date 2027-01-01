@@ -5,26 +5,20 @@
 
 mod admin;
 mod app;
-mod config;
 mod console;
-mod diagnostics;
 mod error;
-pub mod lifecycle;
-mod logging;
+mod host;
 pub mod management;
 mod platform;
 mod plugins;
-mod runtime;
 mod server;
-mod site;
-mod storage;
-mod tls;
 pub mod version;
 
 pub use console::cleanup as restore_terminal;
-pub use diagnostics::doctor::run_offline as run_doctor;
-pub use diagnostics::report::DoctorReport;
 pub use error::AppError;
+pub use host::lifecycle;
+pub use management::diagnostics::doctor::run_offline as run_doctor;
+pub use management::diagnostics::report::DoctorReport;
 
 /// Result alias carrying [`AppError`].
 pub type Result<T, E = AppError> = std::result::Result<T, E>;

@@ -20,24 +20,21 @@ allow = [
     "BSD-2-Clause",
 ]
 confidence-threshold = 0.8
+# Wasmtime's cache uses directories -> dirs-sys -> option-ext (decision A18).
+exceptions = [
+    { crate = "option-ext@0.2.0", allow = ["MPL-2.0"] },
+]
 
 # ─── Bans ─────────────────────────────────────────────────────────────────────
 [bans]
 multiple-versions = "warn"
 deny = []
-# TLS and derive-macro dependencies require these incompatible semver lines.
-# This is the active-graph subset of clippy.toml.
+# Existing skips for derive macros, Windows bindings and Wasmtime's cache.
+# Keep other duplicates visible in the dependency report.
 skip = [
     { name = "syn" },
     { name = "windows-sys" },
-    # Wasmtime 48.0.12; see clippy.toml.
     { name = "base64" },
-    { name = "embedded-io" },
-    { name = "thiserror" },
-    { name = "thiserror-impl" },
-    { name = "toml" },
-    { name = "toml_datetime" },
-    { name = "winnow" },
 ]
 
 # ─── Advisories ───────────────────────────────────────────────────────────────

@@ -6,7 +6,7 @@ use rusthost_package::{
     schema::Schema,
 };
 
-use crate::config::package::{Configurable, LimitName};
+use crate::host::config::package::{Configurable, LimitName};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AppLimit {

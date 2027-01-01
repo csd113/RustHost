@@ -1,8 +1,7 @@
 use super::{settings, site};
 use crate::{
-    config::Config,
-    diagnostics::site::{collect, favicon_label},
-    runtime::status::RuntimeState,
+    host::{config::Config, runtime::status::RuntimeState},
+    management::diagnostics::site::{collect, favicon_label},
     test_support::TestSite,
 };
 

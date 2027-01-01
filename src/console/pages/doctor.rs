@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use crate::{
     console::{state::Selection, ui},
-    diagnostics::report::{CheckStatus, DoctorReport},
+    management::diagnostics::report::{CheckStatus, DoctorReport},
 };
 
 #[derive(Default)]

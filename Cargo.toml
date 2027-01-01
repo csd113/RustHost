@@ -66,14 +66,12 @@ allow_attributes_without_reason = "deny"
 x509-cert      = "0.3.2"      # certificate expiry and names
 time           = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
 
-# TLS / HTTPS support.
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging", "tls12"] }
-# 0.23.48 deprecated ring's default provider, which src/tls uses. Revisit this
-# pin with a verified provider migration.
-rustls       = { version = "=0.23.47", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# src/server/tls and plugin HTTPS downloads both select AWS-LC explicitly.
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
+rustls       = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rcgen        = "0.14.12"                                      # self-signed dev cert generation
 
-tokio = { version = "1.54.2", features = [
+tokio = { version = "1.55.1", features = [
     "rt-multi-thread",
     "net",
     "io-util",
@@ -86,7 +84,7 @@ tokio = { version = "1.54.2", features = [
 
 futures       = "0.3.34"
 
-thiserror     = "2.0.21"
+thiserror     = "2.0.31"
 serde         = { version = "1.0.230",   features = ["derive"] }
 toml          = "1.2.3"
 log           = "0.4.35"
@@ -94,7 +92,7 @@ crossterm     = "0.29.0"
 
 # OS error codes used in the accept-loop backoff to distinguish EMFILE/ENFILE
 # (resource exhaustion → log error) from transient errors (log debug).
-libc = "0.2.191"
+libc = "0.2.192"
 
 # Per-IP connection tracking for rate limiting.
 # DashMap is a concurrent hash map with fine-grained shard locking; it avoids
@@ -111,32 +109,30 @@ tokio-util = { version = "0.7.20", features = ["io", "rt"] } # file bodies as st
 # HTTP/1.1 keep-alive, ETag, Range, and compression support.
 # hyper provides a correct HTTP/1.1 connection loop with keep-alive.
 hyper      = { version = "1.13.1",   features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1.22", features = ["tokio"] }
+hyper-util = { version = "0.1.23", features = ["tokio"] }
 http-body-util = "0.1.5"
 bytes          = "1.12.2"
 httpdate       = "1.0.4"
 
 # async-compression provides Brotli and Gzip stream encoders. Brotli gives
 # significantly better compression ratios than Gzip.
-async-compression = { version = "0.4.54", features = ["tokio", "brotli", "gzip"] }
+async-compression = { version = "0.4.59", features = ["tokio", "brotli", "gzip"] }
 
 # Plugins: package files, protocol messages, processes and resource use.
 rusthost-package   = { path = "crates/rusthost-package", features = ["container"] }
 rusthost-plugin    = { path = "crates/rusthost-plugin", default-features = false, features = ["streams"] }
-# 11.1.0 differs only by other Windows bindings than sysinfo uses.
-process-wrap       = { version = "=11.0.0", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
+process-wrap       = { version = "=11.1.0", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
 ring               = "0.17.14"
 rustls-native-certs = "0.8.5" # the operating system's certificate authorities
-serde_json         = "1.0.157"
+serde_json         = "1.0.158"
 sysinfo            = { version = "0.40.5", default-features = false, features = ["system", "disk"] }
 
 # Applications: the WebAssembly runtime, their database and password hashing.
-# Wasmtime follows its long-term releases. Only what section 2.1 of the platform
-# specification lists is enabled.
-wasmtime = { version = "=48.0.12", default-features = false, features = ["runtime", "cranelift", "component-model", "async", "cache", "std", "pooling-allocator"] }
+# Use the stable Wasmtime release with only the features listed in section 2.1
+# of the platform specification.
+wasmtime = { version = "=52.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "async", "cache", "std", "pooling-allocator"] }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "hooks", "limits"] }
-# 0.6 needs a second line of the digest crates that Wasmtime uses.
-argon2   = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }
+argon2   = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
 
 [target.'cfg(windows)'.dependencies]
 # Read hard-link counts from open file handles on stable Rust.
@@ -144,7 +140,7 @@ winapi-util = "0.1.11"
 
 [dev-dependencies]
 # A controllable clock, so rescan schedule tests do not wait.
-tokio = { version = "1.54.2", features = ["test-util"] }
+tokio = { version = "1.55.1", features = ["test-util"] }
 # The end-to-end tests of plugins: throwaway keys, and the SDK for the fixture.
 minisign         = "0.11.0"
 rusthost-plugin  = { path = "crates/rusthost-plugin", features = ["sdk"] }

@@ -1,11 +1,10 @@
 use std::{fmt::Write as _, path::Path};
 
 use crate::{
-    config::Config,
     console::{ui, viewport::Viewport},
-    runtime::status::RuntimeStatus,
+    host::{config::Config, runtime::status::RuntimeStatus},
+    platform::storage::{display::display_path, layout},
     server::plan::ListenerPlan,
-    storage::{display::display_path, layout},
 };
 
 #[derive(Default)]

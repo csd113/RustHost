@@ -103,11 +103,11 @@ The word "migration" covers three different things:
 
 ## 2. Technology choices
 
-Versions were checked on 2026-12-24. Exact pins are chosen when each checkpoint adds the dependency.
+The initial versions were checked on 2026-12-24. The Cargo dependencies were updated on 2027-01-01 (A15–A18). Exact pins are chosen when each checkpoint adds the dependency.
 
 | Concern | Recommendation | Why |
 | --- | --- | --- |
-| WASM engine | **Wasmtime**, current LTS line (48.x) | See 2.1 |
+| WASM engine | **Wasmtime**, latest stable release (A15) | See 2.1 |
 | Application ABI | **WebAssembly Component Model**, with a RustHost-owned WIT package | Typed, language-neutral, no hand-written pointer ABI |
 | Handler target for Rust authors | `wasm32-wasip2` | Stock `cargo build` emits a component; no extra packaging tool |
 | Container | ZIP. One strict reader and deterministic writer in `rusthost-package`, shared by the engine and `rusthost-pack`. The `zip` crate remains a test dependency only (A11) | Standard; opens in ordinary ZIP tools. Both builders follow the same strict subset in 4.1 without adding a runtime ZIP dependency |
@@ -118,7 +118,7 @@ Versions were checked on 2026-12-24. Exact pins are chosen when each checkpoint 
 | Process trees | `process-wrap` (process groups, Windows job objects) | Core forbids `unsafe`; `std` cannot stop a tree |
 | SQLite | `rusqlite`, bundled | One private database, no service |
 | Schemas | A fixed subset of JSON Schema 2020-12 with one small in-core validator | Standard to read; the full `jsonschema` crate is more than this needs |
-| Catalogue downloads | Hyper's client feature with the existing `tokio-rustls`, plus `rustls-native-certs` | Avoids a second HTTP and TLS stack |
+| Catalogue downloads | Hyper’s client feature with `tokio-rustls` and `rustls-native-certs`. The server and client both select AWS-LC (A16) | Avoids a second HTTP and TLS stack |
 | Password hashing | `argon2` (Argon2id) | Used by application accounts and the administrator |
 | Resource sampling | `sysinfo`, minimal features | Safe, cross-platform, optional at run time |
 
@@ -133,9 +133,11 @@ Versions were checked on 2026-12-24. Exact pins are chosen when each checkpoint 
 | RustHost targets | x86-64 Linux, macOS and Windows are Tier 1. ARM64 Linux and macOS are Tier 2, missing only continuous fuzzing | Portable Rust |
 | Footprint | Larger. Compiles on the host, so the Cranelift compiler is linked in | Much smaller |
 | Speed | Native code | Interpreted; slow for template rendering or computation |
-| Maintenance | LTS every 12 releases, security fixes for 24 months | Regular releases |
+| Maintenance | RustHost follows the latest stable release (A15) | Regular releases |
 
-Wasmtime costs binary size and saves RustHost from inventing and maintaining an ABI. That trade is right for a contract meant to outlive one guest language. Follow LTS releases only: 48.x now, then 60.x. This choice is approved subject to measuring binary size and performance at [checkpoint 3](#checkpoint-3-dynamic-runtime). Both were measured there on an Apple Silicon Mac, and Connor accepted the results (A6). With the engine the release binary grew from 7.9 to 16.6 MiB, a linked but unused engine cost 0.2 MiB of memory, and a small handler took about 0.05 ms per request. The Raspberry Pi was not measured.
+Wasmtime costs binary size and saves RustHost from inventing and maintaining an ABI. That trade is right for a contract meant to outlive one guest language. Follow the latest stable release (A15).
+
+The [checkpoint 3](#checkpoint-3-dynamic-runtime) measurements that Connor accepted in A6 were for Wasmtime 48.0.12 on an Apple Silicon Mac. With the engine the release binary grew from 7.9 to 16.6 MiB, a linked but unused engine cost 0.2 MiB of memory, and a small handler took about 0.05 ms per request. The Raspberry Pi was not measured.
 
 Constraints that follow from this repository's rules:
 
@@ -143,7 +145,7 @@ Constraints that follow from this repository's rules:
 - **Generated bindings.** Wasmtime's `bindgen!` macro passes the lint, so core uses it for the typed interface. Had it tripped `unsafe_code = "forbid"`, the dynamic API (`func_new_async` with `Val`) would have been the way, which needs no generated code. The lint must not be relaxed.
 - **Features.** Disable default features. Enable only the runtime, Cranelift, component model, async, cache, `std` and `pooling-allocator`.
 - **Allocation.** A static site starts no engine. Package validation allocates on demand. At activation, each dynamic application gets its own pool sized for `max_concurrent_requests` plus `max_active_jobs` if it declares tasks. Each call still gets a fresh store and instance. The pool reserves `handler_memory` per slot plus guards, tables and stacks. When the configured limits or component layout do not fit the pool, or the reservation fails, the application uses on-demand allocation. Both paths enforce the same admission limits, memory accounting and deadlines.
-- **Licence.** Wasmtime is `Apache-2.0 WITH LLVM-exception`. That exact expression is approved for `deny.toml`. It is added together with the dependency, and no other licence is implied.
+- **Licence.** Wasmtime is `Apache-2.0 WITH LLVM-exception`. That exact expression is approved for `deny.toml`. Its approval implies no other licence. A18 separately allows `MPL-2.0` for the cache dependency `option-ext` at exactly 0.2.0.
 
 ### 2.2 WASI
 
@@ -611,7 +613,7 @@ An `app.toml` in a static site causes a note in the console and in `status`: the
 
 Cancelling a request, or removing an application, returns to static hosting. Both are explicit. An application that was installed from a package is not cancelled, only removed (7.5). If `site/` still holds an unpacked application, RustHost warns that its handlers, migrations and assets become ordinary public files, and asks again.
 
-The placeholder check compares against `PLACEHOLDER_HTML` in [`first_run.rs`](../../src/lifecycle/first_run.rs). Operating-system clutter such as `.DS_Store` does not count as content.
+The placeholder check compares against `PLACEHOLDER_HTML` in [`first_run.rs`](../../src/host/lifecycle/first_run.rs). Operating-system clutter such as `.DS_Store` does not count as content.
 
 ### 7.2 Initial installation
 
@@ -1479,6 +1481,10 @@ Approved by Connor on 2027-01-01.
 | # | Topic | Decision | Replaces | Section | State |
 | --- | --- | --- | --- | --- | --- |
 | A14 | Operator interfaces | The authenticated web admin panel is the required operator interface for plugin management. The TUI remains a lightweight status display; plugin-specific TUI menus and parity are not acceptance requirements. Preserve relevant headless CLI support and the shared management service. | Mandatory duplicate TUI integration and validation requirements, including RustHost-Plugins #2 | 14.2, management interfaces | In force |
+| A15 | WASM engine | Follow the latest stable Wasmtime release, starting with 52.0.1. Keep the approved feature set and allocation policy | LTS-only selection in 14.1 and 2.1 | 2.1 | Implemented |
+| A16 | TLS | Update Rustls and explicitly select its AWS-LC provider for server TLS and plugin downloads. Retain the operating system’s trust roots for downloads | The ring provider and implicit client builder | 2 | Implemented |
+| A17 | Duplicate dependencies | Retain the latest dependencies and allow only the [15 additional names](../../CONTRIBUTING.md#code-and-dependency-policy) required by the two digest families and Windows bindings. Keep `multiple_crate_versions` enabled and remove obsolete exceptions | Extends A7 | 2 | Implemented |
+| A18 | Cache dependency | Allow `MPL-2.0` only for `option-ext 0.2.0`, required by Wasmtime’s compilation cache via `directories` and `dirs-sys` | — | 2.1 | Implemented |
 
 ### 14.3 Edits after the approval
 

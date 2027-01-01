@@ -17,17 +17,17 @@ use rusthost_package::{container::sums::sha256, id::PackageId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::policy::is_local;
+use super::{actions::Review, policy::is_local};
 use crate::{
-    app::sessions::{Passwords, RateLimits, VisitorKeys},
+    app::web::sessions::{Passwords, RateLimits, VisitorKeys},
+    host::runtime::{address, status::ListenerStatus},
+    platform::storage::{files, layout, private_dir::restrict_to_owner},
     plugins::{
         endpoint::random_name,
         failure::{Result, SETTINGS_INVALID, code, failed, refuse},
-        install::blocking,
+        installation::install::blocking,
         plugin::lock,
     },
-    runtime::{address, status::ListenerStatus},
-    storage::{files, layout, private_dir::restrict_to_owner},
 };
 
 /// Name and password of the account before anybody chose others.
@@ -115,7 +115,7 @@ impl Login {
 struct Session {
     /// The page sends it with every request that changes something.
     form_token: String,
-    review: Option<super::backup::Review>,
+    review: Option<Review>,
     created: u64,
     used: u64,
 }
@@ -563,11 +563,7 @@ impl Access {
             .retain(|approval| !matches!(approval.action, Permission::Restore { restore: _ }));
     }
 
-    pub(super) fn review(
-        &self,
-        session: &str,
-        next: Option<super::backup::Review>,
-    ) -> Result<Option<super::backup::Review>> {
+    pub(super) fn review(&self, session: &str, next: Option<Review>) -> Result<Option<Review>> {
         let mut state = lock(&self.state);
         let browser = state
             .sessions

@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use hyper::{Response, StatusCode, header};
 
-use crate::site::CustomErrorPage;
+use crate::server::site::CustomErrorPage;
 
 use super::headers::{cache_control_for, security_headers};
 use super::{BoxBody, empty_body, full_body};

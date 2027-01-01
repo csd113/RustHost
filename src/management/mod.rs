@@ -8,6 +8,7 @@
 pub mod app_text;
 pub mod client;
 mod control;
+pub(crate) mod diagnostics;
 pub(crate) mod history;
 pub(crate) mod maintenance;
 pub mod packages;
@@ -26,22 +27,24 @@ use tokio_util::sync::CancellationToken;
 
 pub use crate::admin::access::{AdminState, AdminView, Protected};
 pub use crate::app::{
-    install::AppPackageRequest,
+    lifecycle::install::AppPackageRequest,
     views::{
         AppPlan, AppSummary, AppView, ChangeKind, KeptData, PlannedCapability, PlannedPackage,
         PlannedPlugin, PlannedRoute, SetAside, SiteState,
     },
 };
-pub use crate::config::package::{Input, SettingChange, SettingView};
+pub use crate::host::config::package::{Input, SettingChange, SettingView};
 pub use crate::plugins::{
     CallAnswer, ProgressSink,
     failure::{CONFLICT, CallError},
-    install::{CommitRequest, Consent, PrepareRequest, Wanted},
-    jobs::{CallRequest, InputFile, JobState, JobView},
-    monitor::{Usage, show_cpu, show_memory},
+    installation::{
+        install::{CommitRequest, Consent, PrepareRequest, Wanted},
+        sources::{SourceView, show_key},
+    },
+    integrations::tor::{TorState, TorView, install_request as tor_install_request},
+    jobs::execution::{CallRequest, InputFile, JobState, JobView},
     plugin::PluginState,
-    sources::{SourceView, show_key},
-    tor::{TorState, TorView, install_request as tor_install_request},
+    supervision::monitor::{Usage, show_cpu, show_memory},
     views::{
         AffectedPlugin, AvailablePlugin, Change, DependencyView, Dependent, FoundPackage,
         InstallResult, Overview, PackageView, Plan, PlanItem, PluginDetails, PluginView,
@@ -50,14 +53,16 @@ pub use crate::plugins::{
 };
 use crate::{
     admin::access::Access,
-    app::activate::{Gate, Host},
-    config::Config,
+    app::lifecycle::activate::{Gate, Host},
+    host::config::Config,
+    platform::storage::instance_lock::InstanceLock,
     plugins::{
         engine::{Engine, Environment, SiteIngress},
         failure::{Result, code, failed, refuse},
-        install::{blocking, unless_cancelled},
+        installation::install::{blocking, unless_cancelled},
+        integrations::backup,
         manage::Manager,
-        monitor,
+        supervision::monitor,
     },
 };
 
@@ -253,7 +258,7 @@ struct Phase {
 /// storage cannot be opened. Only the plugin manager requires both.
 struct Services {
     // A direct operation can outlive the client waiting for its answer.
-    _lock: Option<crate::storage::instance_lock::InstanceLock>,
+    _lock: Option<InstanceLock>,
     engine: Arc<Engine>,
     app: Arc<Host>,
     plugins: Result<Arc<Manager>>,
@@ -556,8 +561,8 @@ async fn call(
     progress: ProgressSink,
     cancel: CancellationToken,
 ) -> Result<Response> {
-    let answer = if request.operation.plugin().as_str() == crate::plugins::backup::ID {
-        crate::plugins::backup::call(manager, request, progress, cancel).await
+    let answer = if request.operation.plugin().as_str() == backup::ID {
+        backup::call(manager, request, progress, cancel).await
     } else {
         manager.engine.call(request, progress, cancel).await
     };
@@ -743,7 +748,7 @@ impl Running {
 async fn open(
     environment: Environment,
     gate: Gate,
-    lock: Option<crate::storage::instance_lock::InstanceLock>,
+    lock: Option<InstanceLock>,
 ) -> Result<Arc<Services>> {
     let engine = spawn_blocking(move || Engine::open(environment))
         .await

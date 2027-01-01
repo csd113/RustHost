@@ -5,15 +5,19 @@ use std::{fmt::Write as _, path::Path};
 use super::ui;
 use crate::{
     app::views::MISSING_FOLDER,
-    config::Config,
-    logging,
-    management::{AdminView, AppView, SiteState, TorState, TorView, text},
-    runtime::{
-        address,
-        metrics::{MetricsSnapshot, format_bytes, format_uptime},
-        status::{CertStatus, ListenerStatus, RuntimeStatus},
+    host::{
+        config::Config,
+        runtime::{
+            address,
+            metrics::{MetricsSnapshot, format_bytes, format_uptime},
+            status::{CertStatus, ListenerStatus, RuntimeStatus},
+        },
     },
-    storage::{display::display_path, layout},
+    management::{AdminView, AppView, SiteState, TorState, TorView, text},
+    platform::{
+        logging,
+        storage::{display::display_path, layout},
+    },
 };
 
 /// What the management service last answered, if it did.

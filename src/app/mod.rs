@@ -3,35 +3,24 @@
 //! | Module | Responsibility |
 //! | --- | --- |
 //! | [`record`] | Whether an application was activated, and what was approved |
-//! | [`activate`] | Previewing, approving, resuming and cancelling, and settings |
-//! | [`install`] | Installing, updating and downgrading from a package |
-//! | [`switch`] | Replacing what runs, and undoing that after a failure or a crash |
-//! | [`removal`] | Removing the application, and deleting data it left behind |
-//! | [`site_folder`] | What is in `site/`, and moving code in and out |
+//! | [`lifecycle`] | Approval, installation, updates, removal and recovery |
 //! | [`runtime`] | Running its handler in a sandbox |
-//! | [`requests`] | One visitor request from its route to the answer |
-//! | [`database`], [`files`], [`sessions`], [`jobs`] | What the handler can use |
+//! | [`web`] | Visitor requests, forms and sessions |
+//! | [`database`], [`files`], [`jobs`] | What the handler can use |
 //! | [`limits`] | What the operator lets it consume |
 //!
 //! Without an activated application only [`record`] is ever used.
 
-pub mod activate;
 pub mod data;
 pub mod database;
 pub mod files;
-pub mod forms;
-pub mod install;
 pub mod jobs;
+pub mod lifecycle;
 pub mod limits;
 pub mod record;
-pub mod removal;
-pub mod requests;
 pub mod runtime;
-pub mod sessions;
-pub mod site_folder;
-pub mod switch;
-pub mod updates;
 pub mod views;
+pub mod web;
 
 use std::{
     path::Path,
@@ -47,22 +36,22 @@ use tokio::sync::{Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    config::package::Effective,
-    logging::PluginLog,
+    host::config::package::Effective,
+    platform::{logging::PluginLog, storage::layout},
     plugins::{
         engine::Engine,
         failure::{Result, code, refuse},
+        jobs::scheduler::AppShare,
         plugin::{Plugin, lock},
-        scheduler::AppShare,
     },
-    site::SiteSnapshot,
-    storage::layout,
+    server::site::SiteSnapshot,
 };
 use database::{Database, Link};
 use files::FileStore;
 use limits::AppLimit;
 use record::Approved;
 use runtime::{Budget, Program};
+use web::sessions;
 
 /// How long calls may take to end after they were cancelled.
 const CANCEL_GRACE: Duration = runtime::CLEAN_UP.saturating_add(Duration::from_secs(2));

@@ -12,8 +12,10 @@ use super::{
     handle, preflight_initial_headers_inner,
 };
 use crate::{
-    config::Config,
-    runtime::{metrics::Metrics, shutdown::Shutdown},
+    host::{
+        config::Config,
+        runtime::{metrics::Metrics, shutdown::Shutdown},
+    },
     test_support::TestSite,
 };
 

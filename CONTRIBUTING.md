@@ -85,7 +85,7 @@ CI runs on pull requests to `main` and `rusthost-engine-alpha-1` and on pushes t
 
 The source has no architecture-specific code. Routine CI runs full strict Clippy once on Linux; native builds enforce compiler diagnostics and exercise operating-system-specific code through tests. Run the same strict Clippy command locally on platforms affected by platform-specific changes. The release workflow builds the Intel binary on the ARM64 `macos-26` runner with the macOS SDK, checks its architecture and does not execute it. Release verification also checks the minimum macOS version that the linker recorded, 10.12 for Intel and 11.0 for Apple Silicon. That number is a property of the file, not a promise: RustHost runs in CI on the systems in the table only.
 
-The native Linux ARM64 runner covers that platform. Checkpoint 3’s [accepted Mac measurements](docs/architecture/application-and-plugin-platform.md#142-amendments) supersede the earlier Raspberry Pi wording, including the historical checklist in [#64](https://github.com/csd113/RustHost/issues/64). No Raspberry Pi test is required. Pooling remains a separate [evaluation](https://github.com/csd113/RustHost/issues/71).
+The native Linux ARM64 runner covers that platform. Checkpoint 3’s [accepted Mac measurements](docs/architecture/application-and-plugin-platform.md#142-amendments) supersede the earlier Raspberry Pi wording, including the historical checklist in [#64](https://github.com/csd113/RustHost/issues/64). No Raspberry Pi test is required. Following the [pooling evaluation](https://github.com/csd113/RustHost/issues/71), eligible dynamic applications use pooled allocation with an on-demand fallback (A13).
 
 A build or local smoke check does not establish power-loss recovery or production-load behavior.
 
@@ -104,56 +104,60 @@ The manifest denies compiler warnings and Clippy's `all`, `pedantic`, `nursery` 
 
 [clippy.toml](clippy.toml) guards against blocking Tokio lock calls, holding watch or per-IP map borrows across an await, and argument parsing that panics on invalid Unicode. Review filesystem calls, task ownership and shutdown paths manually. Check individual restriction rules with the pinned `cargo clippy --explain clippy::LINT_NAME` before enabling them. Some conflict or prescribe unrelated module and formatting choices.
 
-[clippy.toml](clippy.toml) lists known duplicate crate names required by incompatible dependency lines. Unexpected duplicate names still fail the lint. [deny.toml](deny.toml) records the dependency-policy subset. Remove exceptions as upstream versions converge; do not force incompatible libraries onto one version merely to silence a warning.
+[clippy.toml](clippy.toml) lists the names that need incompatible dependency versions. New duplicate names in the production graph still fail Clippy. [deny.toml](deny.toml) skips only `syn`, `windows-sys` and `base64` in its duplicate report. The last two rows list the 15 names approved on 2027-01-01 in [decision A17](docs/architecture/application-and-plugin-platform.md#142-amendments).
 
-These duplicates came with Wasmtime and SQLite and were approved on 2026-12-24. All are older versions beside the one RustHost uses:
+| Crates | Why the versions differ |
+| --- | --- |
+| `hashbrown`, `syn` | DashMap, gimli and indexmap use different hashbrown versions. Derive macros use syn 2 and 3. |
+| `windows-sys` | On Windows x86-64, mio and Wasmtime use 0.61. Wasmtime’s cache resolves 0.101 through `directories` and `dirs-sys`. The signing tools also require 0.101 through `rtoolbox`. |
+| `base64` | Wasmtime’s cache needs 0.22 and pem needs 0.23. |
+| `embedded-io` | Clippy sees both optional postcard dependencies (0.4 and 0.6) in the lockfile. Neither is built. |
+| `digest`, `block-buffer`, `crypto-common`, `cpufeatures` | Wasmtime 52 uses sha2 0.10, which requires digest 0.10. Argon2 0.6 uses blake2 0.11 with digest 0.11. The digest families require different buffer and crypto crates. On x86, sha2 and Argon2 require cpufeatures 0.2 and 0.3 respectively. |
+| `windows`, `windows-collections`, `windows-core`, `windows-future`, `windows-implement`, `windows-interface`, `windows-link`, `windows-numerics`, `windows-result`, `windows-strings`, `windows-threading` | sysinfo 0.40 requires windows 0.62 for resource monitoring. process-wrap 11.1 requires 0.101 for job objects. Tokio 1.55 also requires windows-link 0.101 while parking_lot_core uses 0.2. |
 
-| Crates | Versions | Needed by |
-| --- | --- | --- |
-| `base64` | 0.22.1, 0.23.1 | `wasmtime-internal-cache` |
-| `toml`, with `toml_datetime` and `winnow` | 0.9.12 (0.7.5, 0.7.15), 1.2.3 (1.1.3, 1.0.5) | `wasmtime-internal-cache` |
-| `thiserror`, `thiserror-impl` | 1.0.69, 2.0.21 | `redox_users`, through `directories-next` of `wasmtime-internal-cache`. Compiled on Redox only |
-| `embedded-io` | 0.4.0, 0.6.1 | Optional features of `postcard` and `cobs`. In the lockfile only, never compiled |
+Cargo cannot unify these requirements. Downgrading or dropping cache support, resource monitoring or job control would defeat the upgrade or remove required functionality. Use `cargo tree --locked --target all --duplicates` to check the dependency paths. Remove exceptions as upstream requirements converge.
 
-Wasmtime is used without its default features. Follow its long-term releases, 48.x now, and do not add a feature without approval: each one adds code to every binary.
+Follow the latest stable Wasmtime release with default features disabled. Each additional feature adds code to every binary and requires approval. The compilation cache depends on `option-ext` through `directories` and `dirs-sys`. The MPL-2.0 exception applies only to `option-ext 0.2.0`.
 
 There are no advisory exceptions. The `Active dependencies (cargo-deny)` job checks what RustHost builds. Five `Full lockfile` jobs identify the lockfile they audit and include optional crates that are never compiled.
 
-`process-wrap` is pinned to 11.0.0 because 11.1.0 uses other Windows bindings than `sysinfo`, which would build both. The `zip` crate only makes archives for tests. `rusthost-package` writes and reads packages with its own strict code, so that the bytes the server checks are the bytes it unpacks.
+The `zip` crate only makes archives for tests. `rusthost-package` writes and reads packages with its own strict code, so that the bytes the server checks are the bytes it unpacks.
 
-`rustls` is pinned to 0.23.47 because later releases deprecate the ring provider that `src/tls/` selects.
+Both [server TLS](src/server/tls/mod.rs) and [plugin HTTPS downloads](src/plugins/installation/fetch.rs) explicitly select the AWS-LC provider in Rustls. Downloads use the operating system’s certificate authorities. The build can use a compatible local AWS-LC installation or compile the bundled native sources. No AWS account or service is required.
 
 ## Find the code
 
 | Location | Responsibility |
 | --- | --- |
 | `src/main.rs`, `src/cli/` | Process entry, arguments, help and exit handling |
-| `src/lifecycle/` | First run, startup, supervising services, reloads, signals and shutdown |
-| `src/runtime/` | What services share: live status, metrics, shutdown signal, transfer deadlines, single-job queue |
-| `src/config/` | Settings types, validation and the generated file |
-| `src/storage/` | Data directory layout, safe file publication and private directories |
-| `src/site/` | Preparing one complete site generation: scan, favicon and error pages |
+| `src/host/config/` | Settings types, validation and the generated file |
+| `src/host/lifecycle/` | First run, startup, service supervision, maintenance, reloads and shutdown |
+| `src/host/runtime/` | Shared status, metrics, shutdown signal, transfer deadlines and single-job queue |
+| `src/platform/os/` | Browser launch, local time and Windows integration |
+| `src/platform/storage/` | Data directory layout, safe file publication and private directories |
+| `src/platform/logging/` | Application and access logs, rotation and recovery |
 | `src/server/` | Listener plan, admission, HTTP handling, files and redirects |
-| `src/tls/` | Manual and self-signed certificates |
-| `src/logging/` | Application and access logs, rotation and recovery |
-| `src/diagnostics/` | Doctor and the reports the console shows |
+| `src/server/site/` | Site scans, favicon and error pages for each site generation |
+| `src/server/tls/` | Manual and self-signed certificates |
+| `src/app/` | WebAssembly runtime, database, files, jobs and tasks. `lifecycle/` handles activation and package changes. `web/` handles requests, forms and sessions |
+| `src/plugins/` | Plugin engine and management. `installation/` handles packages and sources, `calls/` brokers requests, `jobs/` schedules work and `supervision/` manages processes |
+| `src/plugins/integrations/` | Core coordination for Tor and Backup & Restore |
+| `src/management/` | Shared requests, control socket and client. `diagnostics/` contains Doctor and the console reports |
+| `src/admin/` | Separate administration listener, account and router. `actions/` handles requests from the embedded page in `web/` |
 | `src/console/` | Dashboard, pages, keys and scrolling |
-| `src/admin/` | The administration page: listener, account, requests, and the page itself in `web/`, plain files that are built into the program |
-| `src/app/` | Applications: activation, the WebAssembly runtime, database, files, sessions, jobs and tasks |
-| `src/plugins/` | Installed packages, sources, dependencies, processes, and the broker for calls and jobs |
-| `src/management/` | The one service behind every interface, its control socket and client |
 | `crates/rusthost-package/` | Package container, manifests, schemas, signatures and `rusthost-pack` |
 | `crates/rusthost-plugin/` | Plugin protocol and SDK |
 | `wit/` | The host API of applications |
-| `src/platform/` | Browser launch, local time and Windows integration |
-| `src/tests/unit/` | Tests, in the same folders as the code they cover |
+| `src/tests/unit/` | Unit tests grouped by subsystem and linked from the modules they cover |
 | `src/tests/plugins/`, `tests/fixtures/` | Plugins and applications end to end, the program inside the test plugins, and a misbehaving application |
 | [RustHost-Apps](https://github.com/csd113/RustHost-Apps) | Standalone applications and build guides, including the plugin Playground |
 | `.github/` | Smoke check, quality, audit and release automation |
 
 Core never knows an operation of a plugin. Everything the broker checks comes from the manifest and schemas of the installed package. The [platform specification](docs/architecture/application-and-plugin-platform.md) is the contract for packages, the protocol and management.
 
-Dependencies point one way. `lifecycle` starts services; services publish to `runtime`; `diagnostics` and `console` read it. `storage::layout` names the paths RustHost manages itself, and `server::plan` is the only place that decides which addresses to try. `console`, `cli` and `admin` change things only through `management`. The library exists for `rusthost-engine` and is not a stable API.
+`host::lifecycle` starts and stops services. Services publish status to `host::runtime` for `management::diagnostics`, `console` and `admin` to read. `platform::storage::layout` names the paths RustHost manages. Startup and diagnostics share the listener plan in `server::plan`.
+
+The CLI, console and web admin use `management` for application and plugin changes. The binary owns `cli` and starts the host through the library’s `rusthost::lifecycle` export. The library exists for `rusthost-engine` and is not a stable API.
 
 ### Data formats and migrations
 

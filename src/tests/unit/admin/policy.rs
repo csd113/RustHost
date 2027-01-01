@@ -1,7 +1,7 @@
 use hyper::{HeaderMap, header, http::HeaderValue};
 
 use super::Entrance;
-use crate::config::{Config, ManualCertConfig};
+use crate::host::config::{Config, ManualCertConfig};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 

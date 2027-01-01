@@ -5,15 +5,17 @@ use rusthost_package::container::sums::{SIGNATURE, SUMS, Sums};
 
 use super::*;
 use crate::{
-    app::activate::{Host, gate},
-    config::Config,
+    app::lifecycle::activate::{Host, gate},
+    host::config::Config,
     plugins::{
+        calls::grant::PluginGrant,
         engine::{Engine, Environment},
-        grant::PluginGrant,
+        installation::{
+            compatibility::main_target,
+            store::{Approvals, Record},
+        },
         manage::Manager,
-        platform::main_target,
         plugin::{PluginState, lock},
-        store::{Approvals, Record},
     },
     test_support::TestSite,
 };

@@ -5,10 +5,12 @@ use serde_json::json;
 use super::{CATALOGUE, REPOSITORY, Release, sha256, url, verify};
 use crate::{
     plugins::{
-        install::{Wanted, candidates, newest},
-        platform::main_target,
-        sources::{OFFICIAL, SourceId, Sources},
-        tor::install_request,
+        installation::{
+            compatibility::main_target,
+            install::{Wanted, candidates, newest},
+            sources::{OFFICIAL, SourceId, Sources},
+        },
+        integrations::tor::install_request,
     },
     test_support::TestSite,
 };

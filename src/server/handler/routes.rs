@@ -25,9 +25,10 @@ use super::{
     HandlerConfig, ReadinessConfig,
     application::{route_app, unavailable},
 };
-use crate::app::{Mode, forms::Body};
-use crate::runtime::metrics::SharedMetrics;
-use crate::site::{
+use crate::app::{Mode, web::forms::Body};
+use crate::host::runtime::metrics::SharedMetrics;
+use crate::platform::logging;
+use crate::server::site::{
     SiteSnapshot,
     favicon::{FaviconKind, FaviconResolution},
 };
@@ -86,7 +87,7 @@ pub(super) async fn route(
     } else {
         metrics.add_request();
     }
-    crate::logging::log_access(&crate::logging::AccessRecord {
+    logging::log_access(&logging::AccessRecord {
         status: status.as_u16(),
         bytes_sent: response_size(&response),
     });

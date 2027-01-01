@@ -10,12 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{limits::AppLimit, record::Approved};
 use crate::{
-    config::package::{
+    host::config::package::{
         Effective, MAX_FILE_BYTES, SECRETS_FILE as SECRETS, SETTINGS_FILE as SETTINGS, Secrets,
         SettingsFile, SettingsText, parse_secrets,
     },
+    platform::storage::{files, layout, private_dir::restrict_to_owner},
     plugins::failure::{CONFLICT, Result, SETTINGS_INVALID, failed, refuse},
-    storage::{files, layout, private_dir::restrict_to_owner},
 };
 
 const OWNER: &str = "owner.toml";

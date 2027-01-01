@@ -2,9 +2,11 @@ use std::{net::TcpListener, num::NonZeroU16};
 
 use super::{Live, run_live};
 use crate::{
-    config::Config,
-    diagnostics::report::{CheckStatus, Section},
-    runtime::status::{ListenerStatus, RuntimeStatus},
+    host::{
+        config::Config,
+        runtime::status::{ListenerStatus, RuntimeStatus},
+    },
+    management::diagnostics::report::{CheckStatus, Section},
     test_support::TestSite,
 };
 
@@ -47,7 +49,7 @@ fn another_program_at_the_port_is_not_the_administration_page() -> TestResult {
 #[cfg(unix)]
 #[test]
 fn managed_paths_agree_before_startup_and_reload() -> TestResult {
-    use crate::{config::ManualCertConfig, site::SiteSnapshot};
+    use crate::{host::config::ManualCertConfig, server::site::SiteSnapshot};
     use std::{fs, os::unix::fs::symlink};
 
     let site = TestSite::new()?;
@@ -87,7 +89,7 @@ fn managed_paths_agree_before_startup_and_reload() -> TestResult {
     config.site.directory = "DÁTA".into();
     for log in ["dáta/log", "da\u{301}ta/log"] {
         log.clone_into(&mut config.logging.file);
-        assert!(crate::storage::managed::site(data, &config, &settings).is_err());
+        assert!(crate::platform::storage::managed::site(data, &config, &settings).is_err());
         assert!(!data.join("DÁTA").exists());
     }
     config.logging = Config::default().logging;

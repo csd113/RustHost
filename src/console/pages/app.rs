@@ -25,7 +25,7 @@ use crate::{
         packages::{self, Inspected, PackagesConfig},
         text,
     },
-    plugins::install::blocking,
+    plugins::installation::install::blocking,
 };
 
 #[derive(Default)]

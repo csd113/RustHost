@@ -14,12 +14,13 @@ use super::{
 };
 use crate::{
     admin::access::Access,
-    config::{self, Config},
+    app::lifecycle::activate,
+    host::config::{self, Config},
+    platform::storage::{instance_lock, managed},
     plugins::{
         engine::Environment,
         failure::{Result, code, failed, refuse},
     },
-    storage::instance_lock,
 };
 
 /// How often to look for the control socket of an instance that just started.
@@ -57,7 +58,7 @@ impl Client {
     /// Fails if neither is possible.
     pub async fn connect(data_dir: &Path, settings_path: &Path) -> Result<Self> {
         let config = load_config(settings_path)?;
-        crate::storage::managed::site(data_dir, &config, settings_path)
+        managed::site(data_dir, &config, settings_path)
             .map_err(failed("The managed site is unsafe"))?;
         for _ in 0..ATTEMPTS {
             let lock = instance_lock::acquire(data_dir)
@@ -65,7 +66,7 @@ impl Client {
             if let Some(lock) = lock {
                 // A restore can have finished while we waited for the lock.
                 let config = load_config(settings_path)?;
-                crate::storage::managed::site(data_dir, &config, settings_path)
+                managed::site(data_dir, &config, settings_path)
                     .map_err(failed("The managed site is unsafe"))?;
                 let environment = Environment {
                     data_dir: data_dir.to_owned(),
@@ -74,7 +75,7 @@ impl Client {
                     ingress: None,
                     run_services: false,
                 };
-                let gate = crate::app::activate::gate(data_dir);
+                let gate = activate::gate(data_dir);
                 let access = Arc::new(Access::open(data_dir)?);
                 // An error is the answer to every action that needs plugins.
                 let opened = open(environment, gate, Some(lock)).await;

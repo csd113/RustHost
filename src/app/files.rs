@@ -23,11 +23,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::database::{Database, Link};
 use crate::{
+    platform::storage::{files, private_dir::restrict_to_owner},
     plugins::{
         endpoint::random_name,
         failure::{NOT_FOUND, Result, code, failed, refuse},
     },
-    storage::{files, private_dir::restrict_to_owner},
 };
 
 pub const FOLDER: &str = "files";

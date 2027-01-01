@@ -16,7 +16,7 @@ use rusthost_plugin::{
     protocol::{StreamOpen, StreamOpened},
 };
 
-use crate::storage::{files, private_dir::restrict_to_owner};
+use crate::platform::storage::{files, private_dir::restrict_to_owner};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Socket addresses hold about 104 bytes on macOS and 108 on Linux.

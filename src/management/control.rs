@@ -18,12 +18,12 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Event, Management, Phase, Request};
 use crate::{
+    platform::storage::{files, layout},
     plugins::{
         ProgressSink,
         endpoint::{Endpoint, LocalStream, admit, is_authorized},
         failure::{code, refuse},
     },
-    storage::{files, layout},
 };
 
 pub const KIND: &str = "control";

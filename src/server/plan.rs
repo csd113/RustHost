@@ -2,14 +2,17 @@
 //!
 //! The running server, Doctor and the Network page all read this one plan, so
 //! a reported candidate is the address startup would try. A plan is a request:
-//! only [`crate::runtime::status`] knows what is bound.
+//! only [`crate::host::runtime::status`] knows what is bound.
 
 use std::{
     io,
     net::{SocketAddr, TcpListener},
 };
 
-use crate::{AppError, Result, config::Config, runtime::status::ListenerRole};
+use crate::{
+    AppError, Result,
+    host::{config::Config, runtime::status::ListenerRole},
+};
 
 /// Ports tried when `[server] auto_port_fallback` is on, the first included.
 const FALLBACK_PORTS: u16 = 10;

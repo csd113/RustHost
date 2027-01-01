@@ -30,6 +30,7 @@ use rusqlite::{
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use crate::platform::storage::files;
 use crate::plugins::{
     failure::{CONFLICT, CallError, Result, code, failed, refuse},
     plugin::lock,
@@ -402,15 +403,14 @@ impl Queue {
 pub fn open_writer(folder: &Path, max_bytes: u64) -> Result<Link> {
     let path = file(folder);
     let safe = || {
-        crate::storage::files::check_dir(folder)?;
+        files::check_dir(folder)?;
         for suffix in ["", "-wal", "-shm", "-journal"] {
-            crate::storage::files::check_private_file(&folder.join(format!("{FILE}{suffix}")))?;
+            files::check_private_file(&folder.join(format!("{FILE}{suffix}")))?;
         }
         Ok::<_, std::io::Error>(())
     };
     safe().map_err(failed("Unsafe database file"))?;
-    crate::storage::files::create_private(&path)
-        .map_err(failed("The database file could not be created"))?;
+    files::create_private(&path).map_err(failed("The database file could not be created"))?;
     let unusable = |problem: String| refuse(code::UNAVAILABLE, problem);
     let link = Link::open(&path, true, max_bytes)
         .map_err(|error| unusable(format!("the database cannot be opened: {error}")))?;

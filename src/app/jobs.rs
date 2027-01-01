@@ -22,13 +22,11 @@ use super::{
     files::{NewFile, no_file},
 };
 use crate::plugins::{
-    calls::Finished,
+    calls::dispatch::Finished,
     endpoint::random_name,
     failure::{CallError, NOT_FOUND, Result, code, failed, refuse},
-    job_files::Source,
-    jobs::JobState,
+    jobs::{execution::JobState, files::Source, scheduler::Waiting},
     plugin::lock,
-    scheduler::Waiting,
 };
 
 const MAX_ARGS_BYTES: usize = 1024 * 1024;

@@ -150,8 +150,8 @@ async fn a_broken_endpoint_ends_the_process_with_a_reason() -> TestResult {
     };
 
     use crate::plugins::{
-        process::{HostSide, Outcome, ProgressSink},
-        tree::{CallContext, NestedGuard},
+        calls::tree::{CallContext, NestedGuard},
+        supervision::process::{HostSide, Outcome, ProgressSink},
     };
 
     struct NoHost;

@@ -10,9 +10,9 @@ use super::{
     mpsc, serve_until, watch,
 };
 use crate::{
-    app::{Mode, sessions::VisitorKeys},
-    config::PackagesConfig,
+    app::{Mode, web::sessions::VisitorKeys},
     console::state::Screen,
+    host::config::PackagesConfig,
     test_support::TestSite,
 };
 
@@ -41,7 +41,7 @@ fn launch(
         config: Arc::new(config),
         data_dir: site.data_dir().to_path_buf(),
         settings_path: None,
-        origins: crate::config::loader::Origins::default(),
+        origins: crate::host::config::loader::Origins::default(),
         offer_tor: false,
     })
 }

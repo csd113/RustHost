@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use crate::{
     console::ui,
-    diagnostics::{
+    management::diagnostics::{
         network::{ListenerRow, NetworkReport},
         report::CheckStatus,
     },

@@ -9,7 +9,7 @@ use super::{
     },
     reports::Report,
 };
-use crate::diagnostics::network::NetworkReport;
+use crate::management::diagnostics::network::NetworkReport;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Screen {

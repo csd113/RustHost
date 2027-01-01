@@ -22,16 +22,18 @@ use super::{
 };
 use crate::{
     AppError, Result,
-    app::{activate::Gate, sessions::VisitorKeys},
-    config::Config,
-    plugins::engine::SiteIngress,
-    runtime::{
-        metrics::SharedMetrics,
-        shutdown::{ServiceOutcome, Shutdown, deadline, drain_tasks},
-        status::{ListenerRole, ListenerStatus, RuntimeState},
+    app::{lifecycle::activate::Gate, web::sessions::VisitorKeys},
+    host::{
+        config::Config,
+        runtime::{
+            metrics::SharedMetrics,
+            shutdown::{ServiceOutcome, Shutdown, deadline, drain_tasks},
+            status::{ListenerRole, ListenerStatus, RuntimeState},
+        },
     },
-    site::SiteSnapshot,
-    storage::layout,
+    platform::storage::layout,
+    plugins::engine::SiteIngress,
+    server::site::SiteSnapshot,
 };
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);

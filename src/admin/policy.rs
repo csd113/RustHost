@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use hyper::{HeaderMap, header, http::uri::Authority};
 
-use crate::config::Config;
+use crate::host::config::Config;
 
 /// Where to listen, and the names by which a browser reaches it.
 #[derive(Debug, Clone, PartialEq, Eq)]

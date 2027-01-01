@@ -30,8 +30,8 @@ use tokio_util::sync::CancellationToken;
 use super::{access::Access, actions::describe};
 use crate::{
     management::{Management, Request},
-    plugins::{install::blocking, plugin::lock, tor},
-    storage::{files, free_space, layout},
+    platform::storage::{files, free_space, layout},
+    plugins::{installation::install::blocking, integrations::tor, plugin::lock},
 };
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
