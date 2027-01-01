@@ -1474,6 +1474,12 @@ On 2026-12-31 Connor requested adoption of pooling if a matched application tria
 | --- | --- | --- | --- | --- | --- |
 | A13 | WASM allocation | Enable Wasmtime pooling for eligible dynamic applications with on-demand fallback. Static hosting remains independent | Deferral in A6 | 2.1, checkpoint 3 | Implemented, measured on Apple Silicon |
 
+Approved by Connor on 2027-01-01.
+
+| # | Topic | Decision | Replaces | Section | State |
+| --- | --- | --- | --- | --- | --- |
+| A14 | Operator interfaces | The authenticated web admin panel is the required operator interface for plugin management. The TUI remains a lightweight status display; plugin-specific TUI menus and parity are not acceptance requirements. Preserve relevant headless CLI support and the shared management service. | Mandatory duplicate TUI integration and validation requirements, including RustHost-Plugins #2 | 14.2, management interfaces | In force |
+
 ### 14.3 Edits after the approval
 
 Reviewed on 2026-12-24: every change to this document since 14.1, and the behaviour behind it. Being listed here approves nothing.
