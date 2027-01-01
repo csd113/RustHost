@@ -48,14 +48,14 @@ impl Engine {
     }
 
     /// Check a call before it waits for anything. `files` are the slots and
-    /// media types of its inputs.
+    /// media types of its inputs together with their app-scoped file IDs.
     pub fn check_app_call<'a>(
         &self,
         grants: &std::collections::BTreeMap<PackageId, PluginGrant>,
         operation: &str,
         args: Value,
         kind: OperationKind,
-        files: impl Iterator<Item = (&'a str, &'a str)>,
+        files: impl Iterator<Item = (&'a str, &'a str, &'a str)> + Clone,
     ) -> Result<AppCall> {
         let id: OperationId = operation
             .parse()
@@ -82,7 +82,16 @@ impl Engine {
                 },
             ));
         }
-        check_inputs(&operation, files)?;
+        if plugin.is_component() {
+            let mut seen = std::collections::BTreeSet::new();
+            if files.clone().any(|(_, _, id)| !seen.insert(id)) {
+                return Err(refuse(
+                    code::INVALID_ARGUMENTS,
+                    "a component input file was granted twice",
+                ));
+            }
+        }
+        check_inputs(&operation, files.map(|(slot, media, _)| (slot, media)))?;
         Ok(AppCall {
             plugin,
             operation,

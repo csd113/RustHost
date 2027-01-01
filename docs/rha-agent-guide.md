@@ -12,7 +12,7 @@ Build **Shelf**, a book lookup with a static home page and a SQLite-backed route
 | Server routes, private state or host operations during development | An unpacked application with `app.toml`, `public/` and a compiled handler | Put its contents in an empty, stopped instance's `site/` and [approve before starting](#unpacked-development). |
 | A portable install, review and managed updates | Package that same compiled folder as one `.rha`. For a static package, use just `public/` and an `app.toml` with `format`, `id`, `name` and `version`. | Inspect and install into a dedicated instance. One instance hosts at most one application. |
 
-**An unactivated site is public.** Merely adding `app.toml` leaves the site in static mode. Never use `--serve` on the project or compiled app directory. Once activated, the host exposes routes and `public/` only. A native plugin (`.rhp`) is a separately installed provider for the host OS and CPU.
+**An unactivated site is public.** Merely adding `app.toml` leaves the site in static mode. Never use `--serve` on the project or compiled app directory. Once activated, the host exposes routes and `public/` only. Plugins (`.rhp`) are separately installed providers. An app uses the same approved operations for native and [portable providers](rhp-agent-guide.md).
 
 ### From a description to a design
 

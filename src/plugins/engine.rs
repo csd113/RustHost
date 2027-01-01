@@ -253,10 +253,11 @@ impl Engine {
         let id = &record.id;
         let package = self.store.open_package(id)?;
         if id.as_str() == backup::ID
-            && matches!(
-                package.manifest.process.lifecycle,
-                rusthost_package::manifest::Lifecycle::Persistent
-            )
+            && (package.manifest.entry.is_component()
+                || matches!(
+                    package.manifest.entry.lifecycle(),
+                    rusthost_package::manifest::Lifecycle::Persistent
+                ))
         {
             return Err(refuse(
                 code::INCOMPATIBLE,
@@ -272,6 +273,23 @@ impl Engine {
                 code::INCOMPATIBLE,
                 "the package is not the one that was installed",
             ));
+        }
+        if package.manifest.entry.is_component() {
+            let declared = &package.manifest.host;
+            if declared
+                .iter()
+                .any(|need| need.required && !record.approved.host.contains(&need.capability))
+                || record
+                    .approved
+                    .host
+                    .iter()
+                    .any(|cap| !declared.iter().any(|need| need.capability == *cap))
+            {
+                return Err(refuse(
+                    code::NOT_APPROVED,
+                    "component grants do not match the installed manifest",
+                ));
+            }
         }
         match &record.publisher {
             Some(key) => package
@@ -742,6 +760,10 @@ impl Engine {
         phase: &Phase,
         before_spawn: Option<Arc<SpawnApproval>>,
     ) -> Result<Option<Arc<Process>>> {
+        if plugin.is_component() {
+            self.probe_component(plugin, before_spawn).await?;
+            return Ok(None);
+        }
         let live = enabled && self.environment.run_services && plugin.is_persistent();
         let values = if live {
             plugin.begin_service().await

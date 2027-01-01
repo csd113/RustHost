@@ -5,20 +5,11 @@
 
 mod call;
 mod host;
-mod wasi;
 
-use std::{
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-    thread::JoinHandle,
-    time::Duration,
-};
+use std::path::Path;
 
 use wasmtime::{
-    Cache, CacheConfig, Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig,
+    Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig,
     component::{Component, HasSelf, InstancePre, Linker},
 };
 
@@ -31,7 +22,7 @@ pub use call::{
 use super::limits::AppLimit;
 use crate::{
     host::config::package::Effective,
-    platform::storage,
+    platform::wasm::{Ticker, Ticking, config, wasi},
     plugins::failure::{Result, code, failed, refuse},
 };
 
@@ -67,77 +58,6 @@ mod bindings {
                 "rusthost:app/log": super::rusthost::app::log,
             },
         });
-    }
-}
-
-/// How often running guests are looked at. Provisional.
-const TICK: Duration = Duration::from_millis(10);
-
-#[derive(Default)]
-struct ClockState {
-    stop: AtomicBool,
-    active: AtomicUsize,
-}
-
-/// Each store keeps the clock running until its call ends, including
-/// cancellation, startup checks and scheduled tasks.
-struct Ticking<'a>(&'a AtomicUsize);
-
-impl Drop for Ticking<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-/// The thread that lets time pass for guests. It is not a Tokio task: busy
-/// guests could keep one from running, and then nothing would stop them.
-struct Ticker {
-    state: Arc<ClockState>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Ticker {
-    fn start(engine: Engine) -> std::io::Result<Self> {
-        let state = Arc::new(ClockState::default());
-        let clock = Arc::clone(&state);
-        let thread = std::thread::Builder::new()
-            .name("app-clock".to_owned())
-            .spawn(move || {
-                while !clock.stop.load(Ordering::SeqCst) {
-                    if clock.active.load(Ordering::SeqCst) == 0 {
-                        std::thread::park();
-                        continue;
-                    }
-                    std::thread::park_timeout(TICK);
-                    engine.increment_epoch();
-                }
-            })?;
-        Ok(Self {
-            state,
-            thread: Some(thread),
-        })
-    }
-
-    fn enter(&self) -> Ticking<'_> {
-        // unpark leaves a token if the clock is between its check and park.
-        if self.state.active.fetch_add(1, Ordering::SeqCst) == 0
-            && let Some(thread) = &self.thread
-        {
-            thread.thread().unpark();
-        }
-        Ticking(&self.state.active)
-    }
-}
-
-impl Drop for Ticker {
-    fn drop(&mut self) {
-        self.state.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            thread.thread().unpark();
-            if thread.join().is_err() {
-                log::error!("The clock of the application failed");
-            }
-        }
     }
 }
 
@@ -213,20 +133,6 @@ impl Entry {
     }
 }
 
-fn config(cache: Option<&Path>) -> wasmtime::Result<Config> {
-    let mut config = Config::new();
-    config.epoch_interruption(true);
-    if let Some(cache) = cache {
-        storage::files::check_dirs(cache, 3)?;
-        storage::files::create_dir_all(cache)?;
-        storage::private_dir::restrict_to_owner(cache)?;
-        let mut settings = CacheConfig::new();
-        settings.with_directory(std::path::absolute(cache)?);
-        config.cache(Some(Cache::new(settings)?));
-    }
-    Ok(config)
-}
-
 fn pooled(config: &Config, values: &Effective<AppLimit>, has_tasks: bool) -> Option<Config> {
     const TABLES_PER_CALL: u32 = 2;
     let mut pool = PoolingAllocationConfig::new();
@@ -262,6 +168,15 @@ fn pooled(config: &Config, values: &Effective<AppLimit>, has_tasks: bool) -> Opt
         .memory_reservation(memory)
         .allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
     Some(config)
+}
+
+impl wasi::Guest for Call {
+    fn charge(&mut self) -> wasmtime::Result<()> {
+        Ok(())
+    }
+    fn output(&mut self, bytes: &[u8]) {
+        self.log_output(bytes);
+    }
 }
 
 fn add_host(linker: &mut Linker<Call>) -> wasmtime::Result<()> {

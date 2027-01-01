@@ -11,6 +11,7 @@
 //! | [`integrations`] | Tor hosting and backup coordination |
 
 pub mod calls;
+mod component;
 pub mod endpoint;
 pub mod engine;
 pub mod failure;

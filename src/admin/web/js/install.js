@@ -18,6 +18,14 @@ const change = (item) => {
 const list = (items) => h("ul", { class: "items" }, items);
 const point = (text, sub) => h("li", {}, text, sub && h("span", { class: "sub" }, sub));
 
+export function operationInfo(operation) {
+  return [
+    quoted(operation.summary),
+    ...operation.inputs.map((slot) => `Input · ${slot}`),
+    ...operation.outputs.map((slot) => `Output · ${slot}`),
+  ].join(" · ");
+}
+
 export const install = (activity, type, data) => activity.only(() => proceed(activity, type, data));
 
 const discard = (plan) => run("discard", { plan }).catch(() => {});
@@ -124,7 +132,7 @@ function review({ plan, consents }, canAdd, chosen) {
     h("p", { class: "quiet" }, `${item.source} · ${bytes(item.size)} on disk · ${item.target} · ${item.lifecycle === "persistent" ? "Runs continuously" : "Runs on demand"}`),
     (item.operations.length > 0 || item.host.length > 0 || item.calls.length > 0) && h("h4", {}, "Permissions and operations"),
     list([
-      ...item.operations.map((operation) => point([`${operation.permission} [${operation.id}]`, operation.new && item.change !== "install" && [" ", h("span", { class: "badge accent" }, "New")]], quoted(operation.summary))),
+      ...item.operations.map((operation) => point([`${operation.permission} [${operation.id}]`, operation.new && item.change !== "install" && [" ", h("span", { class: "badge accent" }, "New")]], operationInfo(operation))),
       ...item.host.filter((host) => host.required).map((host) => point(quoted(host.reason), `Required RustHost service: ${host.capability}`)),
       ...item.calls.map((call) => point(`Call ${call} on another plugin`)),
     ]),

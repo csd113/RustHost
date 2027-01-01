@@ -32,6 +32,10 @@ pub fn targets() -> Vec<String> {
     environments
         .iter()
         .map(|environment| format!("{}-{environment}", std::env::consts::ARCH))
+        .chain(
+            (!environments.is_empty())
+                .then(|| rusthost_package::manifest::COMPONENT_TARGET.to_owned()),
+        )
         .collect()
 }
 

@@ -135,7 +135,7 @@ pub fn build_plugin(build: &PluginBuild<'_>) -> Result<(PathBuf, String), Error>
     let manifest = PluginManifest::parse(&text)?;
     let mut files = all_files(&tree)?;
     files.insert(
-        manifest.process.executable.clone(),
+        manifest.entry.path().to_owned(),
         binary_input(build.binary)?,
     );
     files.insert(PLUGIN_MANIFEST.to_owned(), Input::Bytes(text.into_bytes()));
@@ -204,6 +204,17 @@ fn manifest_for_target(text: &str, target: &str) -> Result<String, Error> {
         Problems::one("manifest-syntax", PLUGIN_MANIFEST, error.to_string())
     })?;
     if let Some(Value::Table(compatibility)) = table.get_mut("compatibility") {
+        if let Some(Value::String(declared)) = compatibility.get("target")
+            && declared != target
+            && [declared.as_str(), target].contains(&crate::manifest::COMPONENT_TARGET)
+        {
+            return Err(Problems::one(
+                "target-mismatch",
+                "compatibility.target",
+                "cannot change between native and portable targets",
+            )
+            .into());
+        }
         compatibility.insert("target".to_owned(), Value::String(target.to_owned()));
     }
     if target.contains("-windows-")
@@ -462,15 +473,15 @@ fn add_release(
             )
             .into());
         }
-        if release
-            .artifacts
-            .iter()
-            .any(|other| other.target == artifact.target)
-        {
+        if release.artifacts.iter().any(|other| {
+            other.target == artifact.target
+                || [other.target.as_str(), artifact.target.as_str()]
+                    .contains(&crate::manifest::COMPONENT_TARGET)
+        }) {
             return Err(Problems::one(
                 "catalogue-source",
                 file,
-                "duplicate build for this version and target",
+                "duplicate build for this version and target or mixed native and portable builds",
             )
             .into());
         }

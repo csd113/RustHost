@@ -1,7 +1,7 @@
 // Installed plugins, what the sources offer, files and the sources themselves.
 
 import { Activity, button, buttons, busy, byId, bytes, changed, confirm, count, date, draw, duration, facts, h, icon, notice, openDialog, quoted, replace, run, sentence, state, UNCHECKED, upload } from "./core.js";
-import { install, proceed } from "./install.js";
+import { install, operationInfo, proceed } from "./install.js";
 import { age } from "./overview.js";
 import { SettingsForm } from "./settings.js";
 
@@ -288,6 +288,8 @@ class Row {
         update && button(`Download ${update} for review`, () => get(update), "primary", plugin.name),
         this.controls()),
       facts([
+        ["Target", details.target],
+        details.component_interface && ["Component interface", details.component_interface],
         ["Runs", details.lifecycle === "persistent" ? "Continuously" : "On demand"],
         plugin.last_restart && ["Last restart", date(plugin.last_restart)],
         details.last_failure && ["Last failure", details.last_failure,
@@ -302,7 +304,8 @@ class Row {
       ], true),
       h("details", { class: "plain" }, h("summary", {}, "Permissions and operations"),
         list([
-          ...details.operations.map((operation) => point([operation.permission, operation.new && [" ", h("span", { class: "badge accent" }, "Not approved")]], quoted(operation.summary))),
+          ...details.operations.map((operation) => point([`${operation.permission} [${operation.id}]`, operation.new && [" ", h("span", { class: "badge accent" }, "Not approved")]], operationInfo(operation))),
+          ...details.withheld.map((capability) => point(`Not approved · ${capability}`)),
           ...details.host.map((capability) => point(`Use RustHost service ${capability}`)),
         ])),
       (details.dependencies.length > 0 || details.dependents.length > 0) && h("details", { class: "plain" }, h("summary", {}, "Dependencies"),

@@ -2,7 +2,9 @@
 
 The plugin protocol of RustHost, and the SDK for writing plugins in Rust.
 
-A plugin is an ordinary program. RustHost starts it, sends it calls over standard input and reads its answers from standard output. It is not sandboxed: it can do whatever the account that runs RustHost can do, and operators are told so before they install it.
+For a portable `wasm32-wasip2` provider, use the [component author guide](../../docs/rhp-agent-guide.md) and the `rusthost_plugin::component` bindings. The examples below cover native plugins.
+
+A native plugin is an ordinary program. RustHost starts it, sends it calls over standard input and reads its answers from standard output. It is not sandboxed: it can do whatever the account that runs RustHost can do, and operators are told so before they install it.
 
 The [platform specification](https://github.com/csd113/RustHost/blob/rusthost-engine-alpha-1/docs/architecture/application-and-plugin-platform.md) is the contract: section 8 for the manifest, section 9 for the protocol.
 

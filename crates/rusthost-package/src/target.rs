@@ -36,7 +36,7 @@ fn expected(target: &str) -> Option<(&'static str, &'static str)> {
 
 #[cfg(feature = "pack")]
 pub fn supported(target: &str) -> bool {
-    expected(target).is_some()
+    target == crate::manifest::COMPONENT_TARGET || expected(target).is_some()
 }
 
 /// Why `header` cannot be a program for `target`, if so.

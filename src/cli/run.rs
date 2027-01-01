@@ -52,7 +52,8 @@ pub async fn run(args: CliArgs, parsed: Parsed) -> ExitCode {
             Ok(limits) => build_app(folder, out, &limits, parsed.json).await,
             Err(error) => Err(error),
         },
-        _ => manage(&args, parsed).await,
+        // Keep the installation and component activation futures off the CLI stack.
+        _ => Box::pin(manage(&args, parsed)).await,
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,

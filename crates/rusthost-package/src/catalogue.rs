@@ -165,7 +165,12 @@ fn read_entry(raw: RawEntry, skipped: &mut Problems) -> Entry {
                     && artifact.url.starts_with("https://")
                     && is_sha256(&artifact.sha256)
             });
-        if !usable {
+        if !usable
+            || (targets.len() > 1
+                && targets
+                    .iter()
+                    .any(|t| t.as_str() == crate::manifest::COMPONENT_TARGET))
+        {
             skipped.push(
                 "catalogue-entry",
                 place,

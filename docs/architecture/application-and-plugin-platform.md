@@ -2,7 +2,7 @@
 
 > **Status: approved design. Checkpoint 1 ([#62](https://github.com/csd113/RustHost/issues/62)), the core part of checkpoint 2 ([#68](https://github.com/csd113/RustHost/issues/68)), checkpoint 3 ([#58](https://github.com/csd113/RustHost/issues/58)), the administration page ([#39](https://github.com/csd113/RustHost/issues/39)) and the application packages of checkpoint 7 ([#64](https://github.com/csd113/RustHost/issues/64)) are implemented**: plugins and their packages, applications as a package or an unpacked folder, the management of both from the command line, the terminal console and the browser, and Tor hosting through the Arti plugin. The [Media Workshop integration checks](https://github.com/csd113/RustHost-Apps/blob/main/media-workshop/README.md) document the reference applications of checkpoints 4–7. Development integration used unsigned native packages. Official publication remains separate. Connor approved this specification for the engine alpha on 2026-12-24 as the outcome of [RustHost #66](https://github.com/csd113/RustHost/issues/66). The decisions, and what was amended or added since, are listed in [section 14](#14-approved-decisions).
 
-This document defines how RustHost packages and runs web applications (`.rha`), how it installs and supervises native plugins (`.rhp`), and the one contract that connects them. It covers [#58](https://github.com/csd113/RustHost/issues/58) (runtime), [#62](https://github.com/csd113/RustHost/issues/62) (plugins), [#64](https://github.com/csd113/RustHost/issues/64) (application packages), [#39](https://github.com/csd113/RustHost/issues/39) (administration) and [#68](https://github.com/csd113/RustHost/issues/68) (Arti).
+This document defines how RustHost packages and runs web applications (`.rha`), how it manages native and [portable plugins](https://github.com/csd113/RustHost/issues/82) (`.rhp`), and the one contract that connects them. It covers [#58](https://github.com/csd113/RustHost/issues/58) (runtime), [#62](https://github.com/csd113/RustHost/issues/62) (plugins), [#64](https://github.com/csd113/RustHost/issues/64) (application packages), [#39](https://github.com/csd113/RustHost/issues/39) (administration) and [#68](https://github.com/csd113/RustHost/issues/68) (Arti).
 
 **Must**, **must not** and **may** are requirements. Examples are illustrative, but field names, paths and message shapes in them are the contract. Values marked *provisional* are alpha defaults to be tuned at the checkpoints in [section 12](#12-implementation-checkpoints); they are not part of the public contract. Text that was added after the approval is not approved because it stands here: [14.3](#143-edits-after-the-approval) lists it.
 
@@ -72,7 +72,7 @@ Four rules hold everywhere:
 | SQLite, stored files, sessions, scheduled tasks | No | Yes | Yes |
 | Tor onion hosting | With `rusthost-arti` | With `rusthost-arti` | Yes |
 | Image or video conversion, email, search | No | No | Yes |
-| Native code, shell commands, host file paths, raw sockets | No | Never available to applications | Only inside a plugin the operator trusts |
+| Native code, shell commands, host file paths, raw sockets | No | Never available to applications | Only inside a native plugin the operator trusts |
 | Server-side GPU | No | No | Only if a plugin provides it |
 | WebSockets, server-sent events, streaming generated responses | No | Planned after the basic runtime ([checkpoint 8](#checkpoint-8-real-time-applications)). Not available yet; poll until then | Same |
 
@@ -707,7 +707,7 @@ There is no factory reset. A clean start means a new data directory.
 
 ### 8.1 Package layout
 
-One `.rhp` targets one platform.
+A native `.rhp` targets one OS and CPU. The layout and manifest below show that case. A portable `.rhp` targets `wasm32-wasip2` and replaces the native `[process]` with `[component]`, declaring one module under `bin/` and the separate [plugin interface](../../wit/plugin/plugin.wit). See the [component author guide](../rhp-agent-guide.md) for an example and the current limits. Both use the same approval, operation and package lifecycle rules.
 
 ```text
 plugin.toml                    required
@@ -801,7 +801,9 @@ reason = "Turn video preview frames into WebP"
 | Field | Rule |
 | --- | --- |
 | `format`, `id`, `name`, `version`, `description`, `license` | Required |
-| `[compatibility]`, `[process]` | Required. `helpers` defaults to none, `lifecycle` to `on-demand` |
+| `[compatibility]` | Required. Declare exactly one of `[process]` and `[component]` |
+| `[process]` | Native executable. `helpers` defaults to none, `lifecycle` to `on-demand` |
+| `[component]` | Portable on-demand provider. Requires `module`, `interface` and packaged target `wasm32-wasip2` |
 | `operations[]` | At least one. `id`, `summary`, `permission`, `since`, `kind` and `callers` are always required |
 | ↳ `params`, `result` | Required for `request` and `job`; not allowed for `service` |
 | ↳ `inputs`, `outputs` | `job` only. `slot` and `media` required; `min` and `max` count files and default to 1 |
@@ -892,6 +894,8 @@ Applications use the same schema format, files and controls under `app-data/<app
 | `unhealthy` | The restart budget is used up. Waits for the operator |
 | `unusable` | Wrong platform or protocol, changed files, or a missing required dependency |
 
+**Portable components** run on demand. Each call uses a fresh Wasmtime store under the broker’s concurrency limits. Disabling drains and cancels work through the same manager. Guest failure ends that invocation. The following process rules cover native plugins.
+
 **On-demand** (default). One process runs **at most one call at a time**. Core starts up to `max_concurrent_jobs` processes for jobs, and separately up to `max_concurrent_requests` for immediate requests, so a long job never blocks a quick question. It may reuse an idle one for a short period (*provisional:* 10 s). Cancelling or crashing one job therefore cannot harm another. Several processes can share `state/`, so a plugin that writes there must lock it.
 
 **Persistent.** One process runs while the plugin is enabled and may handle several calls at once.
@@ -906,17 +910,21 @@ Every stop ends with killing the whole process tree. A failure never affects cor
 
 ### 8.7 Isolation limits
 
-Plugins are native programs that the operator chooses to trust. RustHost reduces accidents; it does not sandbox them:
+Portable components receive a restricted host interface, job-scoped file handles and optional approved OS randomness. They have no ambient access to the host filesystem or network.
+
+Native plugins run with the operator’s OS privileges. RustHost takes the following precautions for these programs.
 
 - a cleared environment, no inherited files, a working directory of `state/`, no shell;
 - only its own settings and secrets, and only the files of its current job;
 - calls limited to its declared and approved operations.
 
-A malicious plugin running as the same user could still read other files. The installation screen must say so.
+A malicious native plugin running as the same user could still read other files. The installation screen must say so.
 
 ---
 
 ## 9. Plugin protocol
+
+This section describes native IPC. Portable components use [typed imports and exports](../rhp-agent-guide.md#dispatch-and-permissions) for the same broker operations.
 
 ### 9.1 Framing
 
@@ -1268,7 +1276,7 @@ An application cannot raise its own limits. A full queue returns `queue-full` at
 
 ### 11.4 Monitoring and reports
 
-Monitoring is off by default and local. When enabled for a plugin, core samples CPU and memory of its process tree at a fixed interval and keeps a short history in memory. CPU is shown as a percentage of one core, so 250% means two and a half cores. Values the platform cannot supply are labelled unavailable, not zero.
+Monitoring is off by default and local. When enabled for a native plugin, core samples CPU and memory of its process tree at a fixed interval and keeps a short history in memory. CPU is shown as a percentage of one core, so 250% means two and a half cores. Values the platform cannot supply are labelled unavailable, not zero.
 
 **Generate anonymous resource report** produces text for one plugin: its ID and version, OS and architecture, sample length, current and peak CPU and memory, configured limits, job counts and operation names. It contains no addresses, host names, paths, file names, account details, logs or content. The operator reads and edits it, then copies it or opens a prefilled issue at the `issues` address from the manifest. RustHost never submits it.
 
@@ -1487,6 +1495,7 @@ Approved by Connor on 2027-01-01.
 | A16 | TLS | Update Rustls and explicitly select its AWS-LC provider for server TLS and plugin downloads. Retain the operating system’s trust roots for downloads | The ring provider and implicit client builder | 2 | Implemented |
 | A17 | Duplicate dependencies | Retain the latest dependencies and allow only the [15 additional names](../../CONTRIBUTING.md#code-and-dependency-policy) required by the two digest families and Windows bindings. Keep `multiple_crate_versions` enabled and remove obsolete exceptions | Extends A7 | 2 | Implemented |
 | A18 | Cache dependency | Allow `MPL-2.0` only for `option-ext 0.2.0`, required by Wasmtime’s compilation cache via `directories` and `dirs-sys` | — | 2.1 | Implemented |
+| A19 | Portable plugins | Connor requested implementation of [#82](https://github.com/csd113/RustHost/issues/82) on 2027-01-01. Support a separate versioned component interface, immediate calls, bounded file jobs and approved OS randomness through the existing broker and package lifecycle. Retain native plugins and existing version numbers. | Native-only packaging in 8.1 | 8, 9 | Alpha implementation. Numerical resource limits remain provisional. |
 
 ### 14.3 Edits after the approval
 

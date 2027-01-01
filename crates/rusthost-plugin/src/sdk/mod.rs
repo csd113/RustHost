@@ -70,8 +70,17 @@ impl Plugin {
     /// # Errors
     /// Lists every problem in the manifest.
     pub fn from_manifest(text: &str) -> Result<Self> {
+        let manifest = PluginManifest::parse_source(text)?;
+        if !matches!(
+            manifest.entry,
+            rusthost_package::manifest::EntryPoint::Native(_)
+        ) {
+            return Err(Error::Setup(
+                "the native SDK requires a [process] entry".to_owned(),
+            ));
+        }
         Ok(Self {
-            manifest: PluginManifest::parse_source(text)?,
+            manifest,
             handlers: BTreeMap::new(),
             service: None,
             setup_error: None,
@@ -264,7 +273,7 @@ impl Plugin {
                 )));
             }
         }
-        if self.service.is_some() && self.manifest.process.lifecycle != Lifecycle::Persistent {
+        if self.service.is_some() && self.manifest.entry.lifecycle() != Lifecycle::Persistent {
             return Err(Error::Setup(
                 "a service needs lifecycle = \"persistent\"".to_owned(),
             ));

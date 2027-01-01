@@ -130,7 +130,7 @@ Use an output directory outside the input tree. The same input gives the same ar
 
 ### Reviewing plugin access
 
-A local `.rha` carries declarations, never the native plugins themselves. To stay offline, install trusted local `.rhp` files under Plugins, including any required dependencies, and enable them. A missing required part blocks approval.
+A local `.rha` carries declarations, never the plugins themselves. To stay offline, install trusted local `.rhp` files under Plugins, including any required dependencies, and enable them. A missing required part blocks approval.
 
 Decline an optional part by name with `--without`. If an optional plugin and a permission share a name, use `--without plugin:files` or `--without capability:files` to decline just one. A plain `--without files` declines both. To grant a previously declined part on an update, use `--with` and qualify the name if both are optional.
 
@@ -174,9 +174,11 @@ The first start of an application compiles it, which can take a second and tens 
 
 ## Plugins
 
-Plugins are optional programs that add operations to RustHost. A website needs none, and none is installed or updated without your confirmation. To write one, see the [plugin author guide](../crates/rusthost-plugin/README.md).
+Plugins are optional programs that add operations to RustHost. A website needs none, and none is installed or updated without your confirmation. See the [native SDK](../crates/rusthost-plugin/README.md) and [component author guide](rhp-agent-guide.md).
 
-**A plugin is not sandboxed.** It can do anything the account that runs RustHost can do. The installation shows how RustHost verified the publisher, what it declares and what it asks for. Install only what you trust.
+**A native plugin is not sandboxed.** It can do anything the account that runs RustHost can do. The installation shows how RustHost verified the publisher, what it declares and what it asks for. Install only what you trust.
+
+A **portable component** shows `wasm32-wasip2` and its interface in the review. Check the declared operations, input and output slots and any request for `secure-random`. You can withhold an optional service. Calls that need it will fail. RustHost runs each invocation in Wasmtime with bounded memory, a deadline, no ambient file or network access and no inherited standard streams. Cancellation can interrupt even a busy guest. The compilation cache is private to `runtime/plugins/wasm/`. Process logs, child monitoring, worker threads and process restart rules below are specific to native plugins.
 
 Every command works while RustHost runs, which then does the work itself, and also while it is stopped. `rusthost-engine --help` lists all of them. The console's Plugins page covers installing, updating, settings, switching and removing; sources, jobs and optional dependencies are managed on the command line.
 

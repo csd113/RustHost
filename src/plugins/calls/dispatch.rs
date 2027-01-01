@@ -412,6 +412,12 @@ impl Engine {
         let plugin = Arc::clone(&work.plugin);
         let operation = work.operation.id.clone();
         let outcome = self.execute_counted(work, place).await;
+        if plugin.is_component()
+            && let Err(error) = &outcome
+            && error.code != code::CANCELLED
+        {
+            plugin.record_failure(&format!("{operation}: {}", error.code), 0);
+        }
         plugin.count_call(operation.as_str(), &outcome);
         drop(running);
         outcome
@@ -422,7 +428,7 @@ impl Engine {
             plugin,
             operation,
             args,
-            sources,
+            mut sources,
             permit,
             progress,
         } = work;
@@ -432,8 +438,14 @@ impl Engine {
             let root = layout::jobs(&self.environment.data_dir);
             let max_output_bytes = place.tree.output_left();
             let cleanup = place.tree.cleanup.as_ref().map(TaskTracker::token);
+            let native_inputs = if plugin.is_component() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut sources)
+            };
             let (folder, job) =
-                on_disk(move || prepare_folder(&root, &sources, max_output_bytes, cleanup)).await?;
+                on_disk(move || prepare_folder(&root, &native_inputs, max_output_bytes, cleanup))
+                    .await?;
             (Some(folder), Some(job))
         } else {
             (None, None)
@@ -458,7 +470,20 @@ impl Engine {
             timeout_ms: 0,
             job,
         };
-        let outcome = if plugin.is_persistent() {
+        let outcome = if plugin.is_component() {
+            let outcome = self
+                .run_component(
+                    &plugin,
+                    &context,
+                    &operation,
+                    &message.args,
+                    sources,
+                    progress,
+                )
+                .await;
+            drop(permit);
+            outcome
+        } else if plugin.is_persistent() {
             self.run_persistent(
                 &plugin,
                 &context,
@@ -489,6 +514,9 @@ impl Engine {
         };
         if let Some(folder) = &context.folder {
             context.tree.forget_output(&folder.id);
+        }
+        if plugin.is_component() {
+            remaining(&plugin, context.deadline, &place.cancel)?;
         }
         checked
     }
@@ -698,6 +726,12 @@ async fn check_answer(
         .as_deref()
         .and_then(|file| plugin.package.schema(file));
     if let Some(Err(problems)) = schema.map(|schema| schema.check(result)) {
+        if plugin.is_component() {
+            return Err(refuse(
+                code::INTERNAL,
+                "component result does not match its schema",
+            ));
+        }
         return Err(refuse(
             code::INTERNAL,
             format!(

@@ -21,7 +21,7 @@ Builds plugin packages, and signs packages of plugins and applications. The
 RustHost server builds application packages itself: rusthost-engine package build.
 
 USAGE:
-    rusthost-pack plugin --manifest <plugin.toml> --binary <file> --target <triple> --out <dir>
+    rusthost-pack plugin --manifest <plugin.toml> --binary <file> --target <triple|wasm32-wasip2> --out <dir>
     rusthost-pack inspect <package.rhp|package.rha>
     rusthost-pack sign <package.rhp|package.rha> --key <publisher.key>
     rusthost-pack catalogue <dir> --serial <n> --key <publisher.key>
@@ -190,6 +190,18 @@ fn inspect_plugin(package: &PluginPackage, signature: &str) -> Result<(), Failur
         package.digest(),
         signature,
     ))?;
+    if manifest.entry.is_component() {
+        print(&format!(
+            "  Component interface: {}",
+            rusthost_package::manifest::COMPONENT_INTERFACE
+        ))?;
+        for service in &manifest.host {
+            print(&format!(
+                "  Host capability: {} ({})",
+                service.capability, service.reason
+            ))?;
+        }
+    }
     for operation in &manifest.operations {
         print(&format!(
             "  {} ({}): {}",

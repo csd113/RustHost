@@ -389,7 +389,10 @@ impl App {
                 OperationKind::Job,
                 media
                     .iter()
-                    .map(|(slot, media)| (slot.as_str(), media.as_str())),
+                    .zip(&request.inputs)
+                    .map(|((slot, media), input)| {
+                        (slot.as_str(), media.as_str(), input.file.as_str())
+                    }),
             )?;
             Some(call.plugin().clone())
         };
@@ -542,7 +545,8 @@ impl App {
             OperationKind::Job,
             media
                 .iter()
-                .map(|(slot, media)| (slot.as_str(), media.as_str())),
+                .zip(&request.inputs)
+                .map(|((slot, media), input)| (slot.as_str(), media.as_str(), input.file.as_str())),
         )?;
         let mut sources = Vec::new();
         for (input, (slot, media)) in request.inputs.iter().zip(media) {

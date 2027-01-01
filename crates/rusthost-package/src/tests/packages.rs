@@ -206,6 +206,16 @@ fn unsafe_and_inconsistent_archives_are_refused() -> TestResult {
             manifest("x86_64-unknown", "aarch64-unknown"),
             "target-mismatch",
         ),
+        // A portable package must never select an executable, even if the
+        // host could run it. Presence of both tables is itself ambiguous.
+        (manifest(TARGET, "wasm32-wasip2"), "target-mismatch"),
+        (
+            manifest(
+                "[process]",
+                "[component]\nmodule = 'bin/thing.wasm'\ninterface = 'rusthost:plugin@1.0.0'\n[process]",
+            ),
+            "manifest-unknown-key",
+        ),
         (manifest("license =", "licence ="), "manifest-unknown-key"),
         (manifest("format = 1", "format = 2"), "format-unknown"),
     ];

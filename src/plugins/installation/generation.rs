@@ -214,13 +214,17 @@ pub(in crate::plugins) struct Image {
 
 impl Image {
     fn create(run: &Path, package: &PluginPackage, limits: &ContainerLimits) -> Result<Self> {
+        let rusthost_package::manifest::EntryPoint::Native(process) = &package.manifest.entry
+        else {
+            return Err(changed());
+        };
         let folder =
             Folder::create(run).map_err(failed("Could not reserve a private launch directory"))?;
         let root = folder.path.join("package");
         package
             .unpack(&root)
             .map_err(crate::plugins::failure::invalid_package)?;
-        let path = root.join(&package.manifest.process.executable);
+        let path = root.join(&process.executable);
         let tree = Inventory::record(root, package)?;
         #[cfg(unix)]
         let tree = {

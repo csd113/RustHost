@@ -1042,11 +1042,18 @@ impl Manager {
             },
         };
         let foreign_data = self.has_foreign_data(staged, record, sources);
-        let mut warnings = vec![
-            "Plugins are native programs with the same privileges as the account running \
+        let mut warnings = if manifest.entry.is_component() {
+            vec![format!(
+                "Portable WebAssembly component ({}). RustHost checks startup in an isolated instance during installation. Only approved host services and job files are available",
+                rusthost_package::manifest::COMPONENT_INTERFACE
+            )]
+        } else {
+            vec![
+                "Plugins are native programs with the same privileges as the account running \
              RustHost. Each plugin runs during installation, even if you leave it disabled"
-                .to_owned(),
-        ];
+                    .to_owned(),
+            ]
+        };
         let unverified =
             candidate.publisher.is_none() && !candidate.source().is_some_and(SourceId::is_official);
         if unverified {
@@ -1094,7 +1101,7 @@ impl Manager {
             source: source_name(&candidate.origin).to_owned(),
             target: manifest.target.clone(),
             size: staged.package.size(),
-            lifecycle: manifest.process.lifecycle,
+            lifecycle: manifest.entry.lifecycle(),
             operations: manifest
                 .operations
                 .iter()

@@ -33,11 +33,28 @@ pub struct OperationView {
     pub permission: String,
     /// Not approved for the installed version.
     pub new: bool,
+    pub inputs: Vec<String>,
+    pub outputs: Vec<String>,
 }
 
 impl OperationView {
     pub fn new(operation: &Operation, approved: &BTreeSet<OperationId>) -> Self {
+        let slots = |list: &[rusthost_package::manifest::Slot]| {
+            list.iter()
+                .map(|slot| {
+                    format!(
+                        "{} ({}–{}, {})",
+                        slot.name,
+                        slot.min,
+                        slot.max,
+                        slot.media.join(", ")
+                    )
+                })
+                .collect()
+        };
         Self {
+            inputs: slots(&operation.inputs),
+            outputs: slots(&operation.outputs),
             id: operation.id.clone(),
             kind: operation.kind,
             summary: operation.summary.clone(),
@@ -202,7 +219,10 @@ pub struct PluginView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginDetails {
+    pub component_interface: Option<String>,
     pub plugin: PluginView,
+    pub target: String,
+    pub withheld: Vec<HostCapability>,
     pub description: String,
     pub license: String,
     pub homepage: Option<String>,

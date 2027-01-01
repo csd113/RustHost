@@ -26,3 +26,13 @@ pub use sdk::{
     nested::{NestedCall, NestedReply},
     service::Service,
 };
+
+/// Guest bindings for on-demand WebAssembly component plugins.
+#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+pub mod component {
+    wit_bindgen::generate!({
+        path: "../../wit/plugin",
+        world: "plugin",
+        pub_export_macro: true,
+    });
+}

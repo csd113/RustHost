@@ -94,6 +94,7 @@ named_values! {
     HostCapability {
         /// Forward visitors to the public site over a private stream.
         SiteIngress = "site-ingress",
+        SecureRandom = "secure-random",
     }
 }
 
@@ -103,6 +104,39 @@ pub struct Process {
     pub executable: String,
     pub helpers: Vec<String>,
     pub lifecycle: Lifecycle,
+}
+
+pub const COMPONENT_TARGET: &str = "wasm32-wasip2";
+pub const MAX_COMPONENT_FILES: u32 = 64;
+pub const COMPONENT_INTERFACE: &str = "rusthost:plugin@1.0.0";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryPoint {
+    Native(Process),
+    Component { module: String },
+}
+
+impl EntryPoint {
+    #[must_use]
+    pub const fn is_component(&self) -> bool {
+        matches!(self, Self::Component { module: _ })
+    }
+
+    #[must_use]
+    pub const fn lifecycle(&self) -> Lifecycle {
+        match self {
+            Self::Native(process) => process.lifecycle,
+            Self::Component { module: _ } => Lifecycle::OnDemand,
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Native(process) => &process.executable,
+            Self::Component { module } => module,
+        }
+    }
 }
 
 /// Files an operation reads or writes.
@@ -176,7 +210,7 @@ pub struct PluginManifest {
     pub protocol: Vec<u32>,
     /// Rust target triple. Empty only in a source manifest.
     pub target: String,
-    pub process: Process,
+    pub entry: EntryPoint,
     pub limits: Limits,
     pub operations: Vec<Operation>,
     pub host: Vec<HostRequest>,
@@ -240,16 +274,53 @@ impl PluginManifest {
         let issues = web_address(&mut top, "issues", &mut problems);
         let settings = package_path(&mut top, "settings", "schemas/", &mut problems);
         let (protocol, target) = read_compatibility(&mut top, packaged, &mut problems);
-        let process = read_process(&mut top, &mut problems);
+        let entry = read_entry(&mut top, &target, &mut problems);
         let limits = top
             .table("limits", &mut problems)
             .map_or_else(Limits::default, |fields| {
                 Limits::read(fields, &mut problems)
             });
-        let operations = read_operations(&mut top, id.as_ref(), process.lifecycle, &mut problems);
+        let operations = read_operations(&mut top, id.as_ref(), entry.lifecycle(), &mut problems);
         let host = read_host(&mut top, &mut problems);
         let plugins = read_plugins(&mut top, id.as_ref(), &mut problems);
         top.finish(&mut problems);
+        let component = entry.is_component();
+        if component && (!plugins.is_empty() || settings.is_some()) {
+            problems.push(
+                "manifest-not-allowed",
+                "component",
+                "components cannot request settings, secrets or nested plugin calls",
+            );
+        }
+        if component {
+            for operation in &operations {
+                for slots in [&operation.inputs, &operation.outputs] {
+                    let minimum: u64 = slots.iter().map(|s| u64::from(s.min)).sum();
+                    if minimum > u64::from(MAX_COMPONENT_FILES)
+                        || slots.iter().any(|s| {
+                            s.max > MAX_COMPONENT_FILES
+                                || s.name.len() > 128
+                                || s.media.iter().any(|m| m.len() > 255)
+                        })
+                    {
+                        problems.push(
+                            "manifest-value",
+                            operation.id.as_str(),
+                            "components allow 64 files per direction, 128-byte slots and 255-byte media types",
+                        );
+                    }
+                }
+            }
+        }
+        for need in &host {
+            if component != (need.capability == HostCapability::SecureRandom) {
+                problems.push(
+                    "manifest-not-allowed",
+                    "host",
+                    format!("{} is not available to this entry point", need.capability),
+                );
+            }
+        }
         match (id, version) {
             (Some(id), Some(version)) => problems.into_result(Self {
                 id,
@@ -262,7 +333,7 @@ impl PluginManifest {
                 settings,
                 protocol,
                 target,
-                process,
+                entry,
                 limits,
                 operations,
                 host,
@@ -351,6 +422,49 @@ fn read_compatibility(
     };
     fields.finish(problems);
     (protocol, target)
+}
+
+fn read_entry(top: &mut Fields<'_>, target: &str, problems: &mut Problems) -> EntryPoint {
+    if let Some(mut fields) = top.table("component", problems) {
+        // Leave [process] unknown so even an empty native fallback fails.
+        let module = fields.required_text("module", problems);
+        if !module.starts_with("bin/")
+            || std::path::Path::new(&module)
+                .extension()
+                .is_none_or(|extension| extension != "wasm")
+        {
+            problems.push(
+                "manifest-value",
+                "component.module",
+                "expected a .wasm file under bin/",
+            );
+        }
+        if fields.required_text("interface", problems) != COMPONENT_INTERFACE {
+            problems.push(
+                "manifest-value",
+                "component.interface",
+                format!("expected {COMPONENT_INTERFACE}"),
+            );
+        }
+        if !target.is_empty() && target != COMPONENT_TARGET {
+            problems.push(
+                "target-mismatch",
+                "compatibility.target",
+                format!("expected {COMPONENT_TARGET}"),
+            );
+        }
+        fields.finish(problems);
+        EntryPoint::Component { module }
+    } else {
+        if target == COMPONENT_TARGET {
+            problems.push(
+                "target-mismatch",
+                "compatibility.target",
+                "a portable package requires [component]",
+            );
+        }
+        EntryPoint::Native(read_process(top, problems))
+    }
 }
 
 fn read_process(top: &mut Fields<'_>, problems: &mut Problems) -> Process {

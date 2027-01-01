@@ -291,6 +291,13 @@ pub fn inspect(
     drop(work);
     let package = match package {
         Ok(Package::Plugin(package)) => {
+            if let Err(error) = manage::check_interface(&package) {
+                return Ok(Err(Problems::one(
+                    "component-unusable",
+                    package.manifest.entry.path(),
+                    error.message,
+                )));
+            }
             return Ok(Ok(Inspected::Plugin(Box::new(manage::inspect(&package)))));
         }
         Ok(Package::App(package)) => Ok(package),

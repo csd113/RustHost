@@ -57,6 +57,10 @@ fn only_an_immutable_official_release_can_supply_the_recommendation() -> Result<
             "version":"0.2.0","protocol":[2],"artifacts":[{"target":target,
             "url":url("rusthost-arti-v0.2.0",&file.replace("0.1.0","0.2.0")),
             "size":package.len(),"sha256":sha256(package)}]
+        }]},{"id":"rusthost-tools","name":"Portable","summary":"Fixture","releases":[{
+            "version":"0.1.0","protocol":[1],"artifacts":[{"target":"wasm32-wasip2",
+            "url":url("rusthost-tools-v0.1.0","rusthost-tools-0.1.0-wasm32-wasip2.rhp"),
+            "size":package.len(),"sha256":sha256(package)}]
         }]}]
     }))?;
     let release: Release = serde_json::from_value(json!({
@@ -69,6 +73,16 @@ fn only_an_immutable_official_release_can_supply_the_recommendation() -> Result<
     sources.accept_official(&verify(&release, bytes.clone())?)?;
     let reopened = Sources::load(folder)?;
     let offers = candidates(&reopened.offers());
+    let portable = newest(
+        &"rusthost-tools".parse()?,
+        Some(OFFICIAL),
+        None,
+        None,
+        &offers,
+        &reopened,
+    )?
+    .ok_or("portable release missed by native catalogue selection")?;
+    assert_eq!(portable.source(), Some(&SourceId::official()));
     let chosen = newest(
         id,
         source.as_deref(),

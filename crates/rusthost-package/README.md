@@ -9,7 +9,7 @@ cargo install --locked --git https://github.com/csd113/RustHost --rev <commit> \
     rusthost-package --features pack
 ```
 
-It packages plugins that are already compiled, one package for each platform. Application packages (`.rha`) are built with `rusthost-engine package build` instead; `inspect` and `sign` take both kinds.
+It packages compiled plugins. Build one native package per platform or one [portable component package](../../docs/rhp-agent-guide.md) with `--target wasm32-wasip2` for all compatible hosts. Keep a single delivery model per plugin version in a catalogue. Application packages (`.rha`) are built with `rusthost-engine package build` instead; `inspect` and `sign` take both kinds.
 
 ```sh
 rusthost-pack plugin --manifest plugin.toml --binary target/release/thing \

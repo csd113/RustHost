@@ -1,9 +1,9 @@
 //! The part of WASI that the Rust standard library imports by itself.
 //!
-//! Clocks and random seeds are real, and output goes to the application's log.
-//! Everything else is empty: no environment, arguments, input, terminal or
-//! directory. Sockets, HTTP and all other interfaces are missing on purpose,
-//! so a component that imports one is refused before it runs.
+//! Outputs are limited by the caller (discarded for plugins). No inherited
+//! environment, arguments, input, terminal or directory. Sockets, HTTP
+//! and all other interfaces are missing on purpose, so a component that
+//! imports one is refused before it runs.
 
 use std::{
     hash::{BuildHasher as _, RandomState},
@@ -15,7 +15,10 @@ use wasmtime::{
     component::{ComponentType, Linker, Lower, Resource, ResourceType, Val},
 };
 
-use super::Call;
+pub trait Guest {
+    fn charge(&mut self) -> Result<()>;
+    fn output(&mut self, bytes: &[u8]);
+}
 
 /// Stands for every stream, pollable and descriptor. None exists for real.
 struct Inert;
@@ -38,7 +41,7 @@ enum StreamError {
     Closed,
 }
 
-pub(super) fn add_to_linker(linker: &mut Linker<Call>) -> Result<()> {
+pub fn add_to_linker<T: Guest + 'static>(linker: &mut Linker<T>) -> Result<()> {
     for (interface, resources) in [
         ("wasi:io/poll@0.2.12", ["pollable"].as_slice()),
         ("wasi:io/error@0.2.12", &["error"]),
@@ -61,14 +64,16 @@ pub(super) fn add_to_linker(linker: &mut Linker<Call>) -> Result<()> {
     add_refused(linker)
 }
 
-fn add_clocks(linker: &mut Linker<Call>) -> Result<()> {
+fn add_clocks<T: Guest + 'static>(linker: &mut Linker<T>) -> Result<()> {
     let origin = Instant::now();
     let mut clock = linker.instance("wasi:clocks/monotonic-clock@0.2.12")?;
-    clock.func_wrap("now", move |_, (): ()| {
+    clock.func_wrap("now", move |mut store, (): ()| {
+        store.data_mut().charge()?;
         Ok((u64::try_from(origin.elapsed().as_nanos())?,))
     })?;
     let mut clock = linker.instance("wasi:clocks/wall-clock@0.2.12")?;
-    clock.func_new("now", |_, _, _, results| {
+    clock.func_new("now", |mut store, _, _, results| {
+        store.data_mut().charge()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
         give(
             results,
@@ -80,13 +85,14 @@ fn add_clocks(linker: &mut Linker<Call>) -> Result<()> {
     })?;
     // It seeds hash maps. Secrets come from the host interface.
     let mut random = linker.instance("wasi:random/insecure-seed@0.2.12")?;
-    random.func_wrap("insecure-seed", |_, (): ()| {
+    random.func_wrap("insecure-seed", |mut store, (): ()| {
+        store.data_mut().charge()?;
         let seed = || RandomState::new().hash_one(0_u8);
         Ok(((seed(), seed()),))
     })
 }
 
-fn add_output(linker: &mut Linker<Call>) -> Result<()> {
+fn add_output<T: Guest + 'static>(linker: &mut Linker<T>) -> Result<()> {
     for (interface, name) in [
         ("wasi:cli/stdin@0.2.12", "get-stdin"),
         ("wasi:cli/stdout@0.2.12", "get-stdout"),
@@ -94,60 +100,79 @@ fn add_output(linker: &mut Linker<Call>) -> Result<()> {
     ] {
         linker
             .instance(interface)?
-            .func_wrap(name, |_, (): ()| Ok((Resource::<Inert>::new_own(STREAM),)))?;
+            .func_wrap(name, |mut store, (): ()| {
+                store.data_mut().charge()?;
+                Ok((Resource::<Inert>::new_own(STREAM),))
+            })?;
     }
     let mut streams = linker.instance("wasi:io/streams@0.2.12")?;
     streams.func_wrap(
         "[method]output-stream.check-write",
-        |_, (_this,): (Resource<Inert>,)| Ok((Ok::<u64, StreamError>(u64::try_from(MAX_WRITE)?),)),
+        |mut store, (_this,): (Resource<Inert>,)| {
+            store.data_mut().charge()?;
+            Ok((Ok::<u64, StreamError>(u64::try_from(MAX_WRITE)?),))
+        },
     )?;
     streams.func_wrap(
         "[method]output-stream.write",
-        |mut store: StoreContextMut<'_, Call>, (_this, bytes): (Resource<Inert>, Vec<u8>)| {
+        |mut store: StoreContextMut<'_, T>, (_this, bytes): (Resource<Inert>, Vec<u8>)| {
+            store.data_mut().charge()?;
             if bytes.len() > MAX_WRITE {
                 let error = StreamError::Failed(Resource::new_own(TOO_LONG));
                 return Ok((Err::<(), _>(error),));
             }
-            store.data_mut().log_output(&bytes);
+            store.data_mut().output(&bytes);
             Ok((Ok(()),))
         },
     )?;
     streams.func_wrap(
         "[method]output-stream.blocking-flush",
-        |_, (_this,): (Resource<Inert>,)| Ok((Ok::<(), StreamError>(()),)),
+        |mut store, (_this,): (Resource<Inert>,)| {
+            store.data_mut().charge()?;
+            Ok((Ok::<(), StreamError>(()),))
+        },
     )?;
     // Standard input is empty, which is how its end looks.
     streams.func_wrap(
         "[method]input-stream.read",
-        |_, (_this, _max): (Resource<Inert>, u64)| Ok((Err::<Vec<u8>, _>(StreamError::Closed),)),
+        |mut store, (_this, _max): (Resource<Inert>, u64)| {
+            store.data_mut().charge()?;
+            Ok((Err::<Vec<u8>, _>(StreamError::Closed),))
+        },
     )
 }
 
 /// Lists without entries and terminals that are not there.
-fn add_empty(linker: &mut Linker<Call>) -> Result<()> {
+fn add_empty<T: Guest + 'static>(linker: &mut Linker<T>) -> Result<()> {
     let mut environment = linker.instance("wasi:cli/environment@0.2.12")?;
     for name in ["get-environment", "get-arguments"] {
-        environment.func_new(name, |_, _, _, results| {
+        environment.func_new(name, |mut store, _, _, results| {
+            store.data_mut().charge()?;
             give(results, Val::List(Vec::new()))
         })?;
     }
     for stream in ["stdin", "stdout", "stderr"] {
         linker
             .instance(&format!("wasi:cli/terminal-{stream}@0.2.12"))?
-            .func_new(&format!("get-terminal-{stream}"), |_, _, _, results| {
-                give(results, Val::Option(None))
-            })?;
+            .func_new(
+                &format!("get-terminal-{stream}"),
+                |mut store, _, _, results| {
+                    store.data_mut().charge()?;
+                    give(results, Val::Option(None))
+                },
+            )?;
     }
     linker
         .instance("wasi:filesystem/preopens@0.2.12")?
-        .func_new("get-directories", |_, _, _, results| {
+        .func_new("get-directories", |mut store, _, _, results| {
+            store.data_mut().charge()?;
             give(results, Val::List(Vec::new()))
         })
 }
 
 /// Functions that need a directory, an input or a wait, none of which exists.
 /// Calling one ends the call.
-fn add_refused(linker: &mut Linker<Call>) -> Result<()> {
+fn add_refused<T: Guest + 'static>(linker: &mut Linker<T>) -> Result<()> {
     for (interface, names) in [
         (
             "wasi:io/streams@0.2.12",
@@ -179,7 +204,7 @@ fn add_refused(linker: &mut Linker<Call>) -> Result<()> {
     ] {
         let mut instance = linker.instance(interface)?;
         for name in names {
-            let text = format!("{interface} {name} is not available to applications");
+            let text = format!("{interface} {name} is not available to guests");
             instance.func_new(name, move |_, _, _, _| bail!("{text}"))?;
         }
     }

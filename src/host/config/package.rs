@@ -120,13 +120,13 @@ impl Configurable for PluginPackage {
 
     /// A service sets up its threads once.
     fn read_at_start(&self, limit: LimitKey) -> bool {
-        limit == LimitKey::WorkerThreads && self.manifest.process.lifecycle == Lifecycle::Persistent
+        limit == LimitKey::WorkerThreads && self.manifest.entry.lifecycle() == Lifecycle::Persistent
     }
 
     fn setting_at_start(&self, schema: &Schema) -> bool {
         // Secrets travel only in the initial hello. On-demand processes
         // are replaced automatically when any setting changes.
-        self.manifest.process.lifecycle == Lifecycle::Persistent
+        self.manifest.entry.lifecycle() == Lifecycle::Persistent
             && (schema.hints.secret || schema.hints.apply == Apply::Restart)
     }
 }

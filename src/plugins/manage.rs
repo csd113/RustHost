@@ -387,6 +387,9 @@ impl Manager {
         // attempt. Launch with exactly the files validated by this attempt.
         plugin.check_frames(&configuration.values)?;
         plugin.set_values(configuration);
+        if plugin.is_component() {
+            self.engine.probe_component(&plugin, None).await?;
+        }
         entry.record.enabled = true;
         self.engine.store.save_record(&entry.record)?;
         self.engine.set_entry(entry);
@@ -1000,11 +1003,21 @@ impl Manager {
         let health = plugin.health();
         Ok(PluginDetails {
             plugin: view,
+            component_interface: plugin
+                .is_component()
+                .then(|| rusthost_package::manifest::COMPONENT_INTERFACE.to_owned()),
+            target: manifest.target.clone(),
+            withheld: manifest
+                .host
+                .iter()
+                .map(|need| need.capability)
+                .filter(|capability| !plugin.approved.host.contains(capability))
+                .collect(),
             description: manifest.description.clone(),
             license: manifest.license.clone(),
             homepage: manifest.homepage.clone(),
             issues: manifest.issues.clone(),
-            lifecycle: manifest.process.lifecycle,
+            lifecycle: manifest.entry.lifecycle(),
             operations: manifest
                 .operations
                 .iter()
@@ -1028,6 +1041,14 @@ impl Manager {
     }
 }
 
+/// Check the exact WIT signatures for package inspection without executing the guest.
+pub fn check_interface(package: &PluginPackage) -> Result<()> {
+    if package.manifest.entry.is_component() {
+        super::component::compile(package, None)?;
+    }
+    Ok(())
+}
+
 /// Describe the already validated package without reopening its path.
 pub fn inspect(package: &PluginPackage) -> PackageView {
     let manifest = &package.manifest;
@@ -1048,7 +1069,7 @@ pub fn inspect(package: &PluginPackage) -> PackageView {
         digest: package.digest(),
         size: package.size(),
         signature: signature_text(package.is_signed(), package.claimed_key_id()),
-        lifecycle: manifest.process.lifecycle,
+        lifecycle: manifest.entry.lifecycle(),
         operations: manifest
             .operations
             .iter()

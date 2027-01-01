@@ -156,6 +156,7 @@ pub struct Plugin {
     pub publisher: Option<PublisherKey>,
     pub source: Option<SourceId>,
     pub(super) generation: Generation,
+    pub(super) component: std::sync::OnceLock<Result<Arc<super::component::Program>>>,
     pub(super) launches: Arc<tokio::sync::RwLock<()>>,
     pub(super) retiring: CancellationToken,
     pub state_dir: PathBuf,
@@ -206,6 +207,7 @@ impl Plugin {
             publisher,
             source,
             generation,
+            component: std::sync::OnceLock::new(),
             launches: Arc::default(),
             retiring: CancellationToken::new(),
             state_dir,
@@ -234,9 +236,13 @@ impl Plugin {
         })
     }
 
+    pub const fn is_component(&self) -> bool {
+        self.package.manifest.entry.is_component()
+    }
+
     pub const fn is_persistent(&self) -> bool {
         matches!(
-            self.package.manifest.process.lifecycle,
+            self.package.manifest.entry.lifecycle(),
             Lifecycle::Persistent
         )
     }
@@ -330,6 +336,9 @@ impl Plugin {
     /// Always check the next greeting. Only a live service can retain
     /// restart-only values from an earlier settings file.
     pub(super) fn check_frames(&self, values: &Effective) -> Result<()> {
+        if self.is_component() {
+            return Ok(());
+        }
         let mut hello = self.hello(values);
         if self.approved.host.contains(&HostCapability::SiteIngress) {
             // Reserve the largest escaped local socket path and the hex token.

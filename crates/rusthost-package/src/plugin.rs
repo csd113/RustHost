@@ -5,12 +5,14 @@ use std::{collections::BTreeMap, path::Path};
 use crate::{
     MAX_MANIFEST_BYTES,
     container::{ContainerLimits, Contents, Work, path, sums::SUMS},
-    manifest::{PLUGIN_MANIFEST, PluginManifest},
+    manifest::{EntryPoint, PLUGIN_MANIFEST, PluginManifest},
     problem::{Error, Problems},
     schema::Schema,
     signature::{PublisherKey, claimed_key_id},
     target,
 };
+
+mod component;
 
 /// File extension of a plugin package.
 pub const EXTENSION: &str = "rhp";
@@ -89,6 +91,19 @@ impl PluginPackage {
             manifest,
             schemas,
         })?)
+    }
+
+    /// Read the integrity-checked component for this activation.
+    ///
+    /// # Errors
+    /// Refuses native packages or a changed payload.
+    pub fn component_bytes(&self) -> Result<Vec<u8>, Error> {
+        let EntryPoint::Component { module } = &self.manifest.entry else {
+            return Err(
+                Problems::one("target-mismatch", PLUGIN_MANIFEST, "expected a component").into(),
+            );
+        };
+        self.contents.read(module, component::MAX_BYTES)
     }
 
     /// Identifies the content; see [`Contents::digest`].
@@ -173,9 +188,8 @@ impl PluginPackage {
         work.expect(self.contents.payload_size());
         self.contents.unpack(folder, work)?;
         #[cfg(unix)]
-        {
+        if let EntryPoint::Native(process) = &self.manifest.entry {
             use std::os::unix::fs::PermissionsExt as _;
-            let process = &self.manifest.process;
             for program in std::iter::once(&process.executable).chain(&process.helpers) {
                 std::fs::set_permissions(
                     folder.join(program),
@@ -226,7 +240,10 @@ fn check_programs(
     manifest: &PluginManifest,
     problems: &mut Problems,
 ) -> Result<(), Error> {
-    for helper in &manifest.process.helpers {
+    let EntryPoint::Native(process) = &manifest.entry else {
+        return component::check(contents, manifest, problems);
+    };
+    for helper in &process.helpers {
         if !contents.contains(helper) {
             problems.push(
                 "file-missing",
@@ -235,7 +252,7 @@ fn check_programs(
             );
         }
     }
-    let executable = manifest.process.executable.as_str();
+    let executable = process.executable.as_str();
     if !contents.contains(executable) {
         problems.push(
             "file-missing",

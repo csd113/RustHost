@@ -1,0 +1,40 @@
+/// On-demand providers. Each invocation gets a fresh instance.
+package rusthost:plugin@1.0.0;
+
+interface types {
+    enum failure {
+        invalid-arguments,
+        limit-exceeded,
+        unavailable,
+        internal,
+    }
+
+    record input {
+        slot: string,
+        media: string,
+        size: u64,
+        handle: u64,
+    }
+}
+
+interface host {
+    /// Handles belong to this invocation only. A read or write consumes one.
+    read: func(handle: u64) -> list<u8>;
+    open-output: func(slot: string, media: string) -> u64;
+    write: func(handle: u64, bytes: list<u8>);
+    progress: func(stage: string, fraction: option<f64>);
+    cancelled: func() -> bool;
+}
+
+interface operations {
+    use types.{input, failure};
+    /// Startup probe without files or caller data.
+    check: func() -> result<_, failure>;
+    /// Requests have no files. Jobs receive ordered, approved input slots.
+    run: func(operation: string, args-json: string, inputs: list<input>) -> result<string, failure>;
+}
+
+world plugin {
+    import host;
+    export operations;
+}

@@ -256,6 +256,15 @@ fn one_line(text: &str) -> String {
     line
 }
 
+fn file_grants(out: &mut String, operation: &crate::plugins::views::OperationView) {
+    for input in &operation.inputs {
+        line!(out, "        Input: {input}");
+    }
+    for output in &operation.outputs {
+        line!(out, "        Output: {output}");
+    }
+}
+
 #[must_use]
 pub fn plugin(details: &PluginDetails) -> String {
     let view = &details.plugin;
@@ -271,6 +280,13 @@ pub fn plugin(details: &PluginDetails) -> String {
     }
     if let Some(status) = &details.status {
         reported(&mut out, view, status, message);
+    }
+    line!(out, "Target:     {}", details.target);
+    if let Some(interface) = &details.component_interface {
+        line!(out, "Interface:  {interface}");
+    }
+    if let Some(error) = &details.last_failure {
+        line!(out, "Last failure: {error}");
     }
     line!(out, "Lifecycle:  {}", details.lifecycle);
     line!(out, "Publisher:  {}", view.trust);
@@ -301,6 +317,10 @@ pub fn plugin(details: &PluginDetails) -> String {
     for operation in &details.operations {
         line!(out, "    {} ({})", operation.id, operation.kind);
         line!(out, "        {}", operation.summary);
+        file_grants(&mut out, operation);
+    }
+    for host in &details.withheld {
+        line!(out, "\nHost service {host} was not approved");
     }
     for host in &details.host {
         line!(out, "\nMay use the host service {host}");
@@ -478,6 +498,7 @@ pub fn plan(plan: &Plan) -> String {
                 operation.permission,
                 operation.id
             );
+            file_grants(&mut out, operation);
         }
         for host in &item.host {
             let kind = if host.required {
@@ -723,6 +744,13 @@ pub fn package(package: &PackageView) -> String {
     line!(out, "{}", package.description);
     line!(out, "Licence:    {}", package.license);
     line!(out, "Target:     {}", package.target);
+    if package.target == rusthost_package::manifest::COMPONENT_TARGET {
+        line!(
+            out,
+            "Interface:  {}",
+            rusthost_package::manifest::COMPONENT_INTERFACE
+        );
+    }
     line!(out, "Size:       {}", size_text(package.size));
     line!(out, "Digest:     {}", package.digest);
     line!(out, "Signature:  {}", package.signature);
@@ -731,6 +759,7 @@ pub fn package(package: &PackageView) -> String {
     for operation in &package.operations {
         line!(out, "    {} ({})", operation.id, operation.kind);
         line!(out, "        {}", operation.permission);
+        file_grants(&mut out, operation);
     }
     for host in &package.host {
         line!(out, "Host service {}: {}", host.capability, host.reason);
