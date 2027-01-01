@@ -200,6 +200,10 @@ fn only_its_own_page_with_a_session_gets_answers() -> TestResult {
         json!({ "type": "prepare", "data": { "file": secret } }),
         json!({ "type": "prepare-plugins", "data": { "wanted": [{ "file": secret }] } }),
         json!({ "type": "call", "data": {} }),
+        json!({ "type": "backup-inspect", "data": { "archive": "../private.tar" } }),
+        json!({ "type": "backup-create", "data": { "include": ["settings"] } }),
+        json!({ "type": "backup-preview", "data": { "archive": "site.tar", "confirm": "skip" } }),
+        json!({ "type": "backup-restore", "data": { "review": "old", "approval": "", "archive": "other.tar" } }),
     ] {
         assert_eq!(
             browser.post("/api/actions", &action)?.status,
@@ -211,7 +215,7 @@ fn only_its_own_page_with_a_session_gets_answers() -> TestResult {
     assert!(browser.act(&found)?.pointer("/error/code").is_some());
 
     // The public site knows nothing of it.
-    for path in ["/api/status", "/js/main.js"] {
+    for path in ["/api/status", "/js/main.js", "/js/backup.js"] {
         assert!(instance.get(path).is_err(), "{path}");
     }
 

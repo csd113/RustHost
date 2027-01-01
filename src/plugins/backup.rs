@@ -26,7 +26,7 @@ const CREATE: &str = "rusthost-backup.create";
 const RESTORE: &str = "rusthost-backup.restore";
 const RECOVER: &str = "rusthost-backup.recover";
 
-pub(super) fn context(env: &Environment) -> Result<BackupContext> {
+pub fn context(env: &Environment) -> Result<BackupContext> {
     let paths = |error| failed("Cannot resolve the Backup paths")(error);
     let data_dir = env.data_dir.canonicalize().map_err(paths)?;
     let settings_path = managed::resolve(&env.settings_path).map_err(paths)?;
@@ -70,7 +70,7 @@ pub(super) fn check_worker(env: &Environment) -> Result<()> {
     }
 }
 
-fn exchanging(data: &Path) -> Result<bool> {
+pub fn exchanging(data: &Path) -> Result<bool> {
     let state = layout::plugins(data).join(ID).join("state");
     let journal = state.join("journal.json");
     let check = || {
@@ -120,6 +120,16 @@ fn check_restore(env: &Environment, restore: &Restore, digest: Option<&str>) -> 
     Ok(())
 }
 
+pub fn needs_stop(request: &CallRequest) -> bool {
+    let operation = request.operation.as_str();
+    let onion = request
+        .args
+        .get("include")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| items.iter().any(|item| item == "onion-identity"));
+    matches!(operation, RESTORE | RECOVER) || (operation == CREATE && onion)
+}
+
 pub async fn call(
     manager: &Manager,
     request: CallRequest,
@@ -129,14 +139,7 @@ pub async fn call(
     let engine = &manager.engine;
     let env = &engine.environment;
     let operation = request.operation.as_str();
-    let onion = request
-        .args
-        .get("include")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|items| items.iter().any(|item| item == "onion-identity"));
-    if env.run_services
-        && (matches!(operation, RESTORE | RECOVER) || (operation == CREATE && onion))
-    {
+    if env.run_services && needs_stop(&request) {
         return Err(refuse(CONFLICT, "Stop RustHost first"));
     }
     let _plugins = manager.exclusive()?;

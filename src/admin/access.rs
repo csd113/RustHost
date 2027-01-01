@@ -60,11 +60,18 @@ pub enum Protected {
     DeleteAppData(PackageId),
 }
 
+#[derive(PartialEq, Eq, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Permission {
+    Application(Protected),
+    Restore { restore: String },
+}
+
 /// The password was given for one action, once.
 struct Approval {
     /// Hash of the token.
     key: String,
-    action: Protected,
+    action: Permission,
     /// The session that asked. `None` on this computer itself.
     session: Option<String>,
     created: Instant,
@@ -108,6 +115,7 @@ impl Login {
 struct Session {
     /// The page sends it with every request that changes something.
     form_token: String,
+    review: Option<super::backup::Review>,
     created: u64,
     used: u64,
 }
@@ -181,7 +189,7 @@ fn now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-fn session_key(cookie: &str) -> String {
+pub(super) fn session_key(cookie: &str) -> String {
     sha256(format!("admin:{cookie}").as_bytes())
 }
 
@@ -479,6 +487,16 @@ impl Access {
         password: String,
         action: Protected,
     ) -> Result<String> {
+        self.approve(session, password, Permission::Application(action))
+            .await
+    }
+
+    pub(super) async fn approve(
+        &self,
+        session: Option<(IpAddr, &str)>,
+        password: String,
+        action: Permission,
+    ) -> Result<String> {
         let peer = session.map(|(peer, _)| peer);
         self.count_attempt(peer)?;
         let (login, generation) = {
@@ -531,6 +549,36 @@ impl Access {
     /// # Errors
     /// Refuses one that is old, was used, or is for something else.
     pub fn redeem(&self, token: &str, action: &Protected) -> Result<()> {
+        self.consume(token, &Permission::Application(action.clone()))
+    }
+
+    /// A stopped operation can replace the deployment another tab reviewed.
+    pub(crate) fn invalidate_reviews(&self) {
+        let mut state = lock(&self.state);
+        for session in state.sessions.values_mut() {
+            session.review = None;
+        }
+        state
+            .approvals
+            .retain(|approval| !matches!(approval.action, Permission::Restore { restore: _ }));
+    }
+
+    pub(super) fn review(
+        &self,
+        session: &str,
+        next: Option<super::backup::Review>,
+    ) -> Result<Option<super::backup::Review>> {
+        let mut state = lock(&self.state);
+        let browser = state
+            .sessions
+            .get_mut(session)
+            .ok_or_else(|| refuse(SIGNED_OUT, "Sign in again"))?;
+        let previous = std::mem::replace(&mut browser.review, next);
+        drop(state);
+        Ok(previous)
+    }
+
+    pub(super) fn consume(&self, token: &str, action: &Permission) -> Result<()> {
         let key = approval_key(token);
         let mut state = lock(&self.state);
         state.forget_old_approvals();
@@ -692,6 +740,7 @@ impl State {
             session_key(&cookie),
             Session {
                 form_token: form_token.clone(),
+                review: None,
                 created: now,
                 used: now,
             },

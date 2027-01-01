@@ -1,6 +1,7 @@
 // Actions that run although no section of this page waits for them: after a
 // reload, after a lost connection, or because another tab started them.
 
+import { backupOutcome } from "./backup.js";
 import { Activity, byId, changed, follow, h, operations, quoted, sentence } from "./core.js";
 
 const lines = new Map();
@@ -8,7 +9,8 @@ const lines = new Map();
 const point = (text) => h("li", {}, text);
 
 // An action can succeed as a whole and fail for some of its parts.
-function outcome(title, result) {
+function outcome(title, result, operation) {
+  if (operation.lane === "job" && operation.subject === "rusthost-backup") return backupOutcome(result);
   const parts = Array.isArray(result) ? result.filter((part) => part?.error) : [];
   if (parts.length) {
     return ["error", h("div", {}, h("p", {}, `${title} — some items failed.`),
@@ -28,7 +30,8 @@ async function adopt(operation) {
   try {
     // Even a finished status has no result. Fetch it without offering Cancel.
     const pending = { ...operation, is_finished: false, can_cancel: !operation.is_finished && operation.can_cancel };
-    shown = outcome(title, await follow(pending, (state) => activity.progress(title, state)));
+    const result = await follow(pending, (state) => activity.progress(title, state));
+    shown = outcome(title, result, operation);
   } catch (error) {
     if (error.code === "signed-out") return;
     // The next status brings it back.

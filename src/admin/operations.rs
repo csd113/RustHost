@@ -137,6 +137,17 @@ impl Operation {
         progress.fraction = fraction;
     }
 
+    pub fn request_cancel(&self) -> Result<()> {
+        if !self.about.can_cancel || !self.is_running() {
+            return Err(refuse(
+                CONFLICT,
+                "This operation can no longer be cancelled",
+            ));
+        }
+        self.cancel.cancel();
+        Ok(())
+    }
+
     pub fn finish(&self, outcome: Result<Value>) {
         lock(&self.progress).outcome = Some((Instant::now(), outcome));
         self.finished.cancel();
@@ -205,7 +216,7 @@ impl Operations {
         {
             return Err(refuse(
                 CONFLICT,
-                format!("a retry is already running for {subject}"),
+                format!("an operation is already running for {subject}"),
             ));
         }
         while known.of(lane).count() >= lane.max_kept() {

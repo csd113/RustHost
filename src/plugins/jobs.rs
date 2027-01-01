@@ -216,6 +216,12 @@ impl Jobs {
     /// What to call again.
     pub fn request(&self, id: u64) -> Result<CallRequest> {
         let job = self.find(id)?;
+        if job.request.operation.plugin().as_str() == super::backup::ID {
+            return Err(refuse(
+                super::failure::CONFLICT,
+                "Start a new Backup operation after reviewing its options",
+            ));
+        }
         if job.is_finished() {
             Ok(job.request.clone())
         } else {

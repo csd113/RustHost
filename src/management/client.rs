@@ -83,7 +83,11 @@ impl Client {
                 }
                 let (_, manager) = watch::channel(Some(opened));
                 return Ok(Self {
-                    mode: Mode::Direct(Management { access, manager }),
+                    mode: Mode::Direct(Management {
+                        access,
+                        manager,
+                        activity: Arc::default(),
+                    }),
                 });
             }
             if let Ok(access) = control::read_access(data_dir) {

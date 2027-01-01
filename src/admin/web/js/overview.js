@@ -272,7 +272,7 @@ class JobRow {
     this.error.textContent = job.error?.message ?? "";
     this.state.replaceChildren(state(...(JOB_STATES[job.state] ?? ["", job.state])));
     this.cancel.hidden = !isOpen;
-    this.again.hidden = job.state !== "failed" && job.state !== "cancelled";
+    this.again.hidden = job.operation.startsWith("rusthost-backup.") || job.state !== "failed" && job.state !== "cancelled";
     this.bar.hidden = !isOpen;
     if (isMeasured) this.bar.value = job.fraction;
     else this.bar.removeAttribute("value");

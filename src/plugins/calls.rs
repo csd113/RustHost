@@ -614,8 +614,17 @@ async fn drive(
     // Also ends the calls it made to other plugins.
     context.cancel.cancel();
     process.cancel(id);
-    let answered = matches!(timeout(CANCEL_GRACE, &mut answer).await, Ok(Ok(_)));
-    (Err(reason), (!answered).then_some(id))
+    match timeout(CANCEL_GRACE, &mut answer).await {
+        // Backup stops accepting cancellation before exchange. A completed
+        // publication must still be checked and reported as such.
+        Ok(Ok(outcome))
+            if plugin.id.as_str() == super::backup::ID && reason.code == code::CANCELLED =>
+        {
+            (outcome, None)
+        }
+        Ok(Ok(_)) => (Err(reason), None),
+        _ => (Err(reason), Some(id)),
+    }
 }
 
 /// Return once the files of the whole tree exceed their budget.

@@ -9,6 +9,7 @@
 pub mod access;
 mod actions;
 mod app_actions;
+mod backup;
 mod connection;
 mod folders;
 mod operations;
@@ -40,7 +41,7 @@ use self::{
 };
 use crate::{
     config::{Config, loader::Origins},
-    management::Management,
+    management::{Management, maintenance::Maintenance},
     plugins::failure::Result,
     runtime::{
         metrics::SharedMetrics,
@@ -69,7 +70,8 @@ struct Admin {
     access: Arc<Access>,
     management: Management,
     config: Arc<Config>,
-    origins: Origins,
+    hosting: tokio::sync::watch::Receiver<(Arc<Config>, Origins)>,
+    maintenance: tokio::sync::mpsc::Sender<Maintenance>,
     state: RuntimeState,
     metrics: SharedMetrics,
     uploads: Uploads,
@@ -80,7 +82,7 @@ struct Admin {
 
 impl Admin {
     /// Begin an action. It goes on whether or not anybody waits for it.
-    async fn start(self: &Arc<Self>, action: Action) -> Result<Arc<Operation>> {
+    async fn start(self: &Arc<Self>, action: Action, session: String) -> Result<Arc<Operation>> {
         let (about, affected) = action.about();
         let shows_settings = action.shows_settings();
         let replacing = matches!(
@@ -90,13 +92,17 @@ impl Admin {
         let operation = self.operations.start(about)?;
         let (admin, running) = (Arc::clone(self), Arc::clone(&operation));
         tokio::spawn(async move {
-            let context = Context {
-                management: &admin.management,
-                uploads: &admin.uploads,
-                limits: &admin.config.packages,
-                operation: &running,
-            };
-            let mut outcome = action.run(context).await;
+            let config = Arc::clone(&admin.hosting.borrow().0);
+            let mut outcome = action
+                .run(Context {
+                    session: &session,
+                    maintenance: &admin.maintenance,
+                    management: &admin.management,
+                    uploads: &admin.uploads,
+                    limits: &config.packages,
+                    operation: &running,
+                })
+                .await;
             if let Ok(value) = &mut outcome {
                 if shows_settings {
                     admin.folders.hide_in_settings(value);
@@ -119,24 +125,33 @@ impl Admin {
 /// The running page. Whoever holds it stops it.
 pub struct Running {
     task: JoinHandle<()>,
+    hosting: tokio::sync::watch::Sender<(Arc<Config>, Origins)>,
     access: Arc<Access>,
 }
 
 impl Running {
+    pub(crate) fn hosting_settings(&self, config: Arc<Config>, origins: Origins) {
+        self.hosting.send_replace((config, origins));
+    }
+
     /// Start in the background. Nothing here can fail the start of `RustHost`.
-    pub fn start(
+    pub(crate) fn start(
         context: &ListenerContext,
         origins: Origins,
         management: Management,
         access: Arc<Access>,
+        maintenance: tokio::sync::mpsc::Sender<Maintenance>,
     ) -> Self {
+        let (hosting, settings) =
+            tokio::sync::watch::channel((Arc::clone(&context.config), origins));
         let data_dir = context.data_dir.clone();
         let home = std::env::home_dir().filter(|home| home.parent().is_some());
         let admin = Arc::new(Admin {
             access: Arc::clone(&access),
             management,
             config: Arc::clone(&context.config),
-            origins,
+            hosting: settings,
+            maintenance,
             state: context.state.clone(),
             metrics: Arc::clone(&context.metrics),
             uploads: Uploads::new(&data_dir),
@@ -146,6 +161,7 @@ impl Running {
         });
         access.set_listener(ListenerStatus::Starting, false);
         Self {
+            hosting,
             task: tokio::spawn(run(admin, data_dir, context.shutdown.clone())),
             access,
         }
@@ -154,7 +170,11 @@ impl Running {
     /// Wait a moment for open requests, never longer than `grace`, and end every
     /// task.
     pub async fn stop(self, started: Instant, grace: Duration) {
-        let Self { mut task, access } = self;
+        let Self {
+            mut task,
+            access,
+            hosting: _,
+        } = self;
         // The task itself drains until the same deadline.
         let end = deadline(
             started,

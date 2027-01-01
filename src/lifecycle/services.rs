@@ -30,12 +30,32 @@ pub(super) struct Services {
     tasks: JoinSet<ServiceOutcome>,
     pub(super) console: Option<Console>,
     task_roles: HashMap<Id, ListenerRole>,
-    plugins: Option<management::Running>,
+    pub(super) plugins: Option<management::Running>,
+    hosting: Option<watch::Sender<bool>>,
+    pub(super) drain_failed: bool,
     /// Not one of `tasks`: hosting goes on without the administration page.
-    admin: Option<admin::Running>,
+    pub(super) admin: Option<admin::Running>,
 }
 
 impl Services {
+    pub(super) fn hosting_signal(&mut self) -> Shutdown {
+        let (trigger, signal) = watch::channel(false);
+        self.hosting = Some(trigger);
+        Shutdown::from_receiver(signal)
+    }
+
+    fn stop_listeners(&mut self) {
+        if let Some(trigger) = self.hosting.take() {
+            trigger.send_replace(true);
+        }
+    }
+
+    pub(super) async fn pause(&mut self, state: &RuntimeState) -> Result<()> {
+        state.set_ready(false);
+        self.stop_listeners();
+        self.drain(state).await
+    }
+
     pub(super) async fn start(&mut self, context: &ListenerContext) -> Result<()> {
         let config = &context.config;
         if !config.tls.enabled || !config.tls.redirect_http {
@@ -87,9 +107,16 @@ impl Services {
         origins: Origins,
         management: Management,
         access: std::sync::Arc<Access>,
+        maintenance: tokio::sync::mpsc::Sender<management::maintenance::Maintenance>,
     ) {
         if context.config.admin.enabled {
-            self.admin = Some(admin::Running::start(context, origins, management, access));
+            self.admin = Some(admin::Running::start(
+                context,
+                origins,
+                management,
+                access,
+                maintenance,
+            ));
         }
     }
 
@@ -192,6 +219,7 @@ impl Services {
             }
             ServiceOutcome::Drained => Some(format!("{label} stopped unexpectedly")),
             ServiceOutcome::Aborted if stopping => {
+                self.drain_failed = true;
                 log::warn!("{label} aborted at its shutdown deadline");
                 state.set_listener(role, ListenerStatus::Stopped);
                 None
@@ -241,6 +269,7 @@ impl Services {
         trigger: &watch::Sender<bool>,
     ) -> Result<()> {
         let started = shutdown.begin(trigger);
+        self.stop_listeners();
         runtime.set_ready(false);
         log::info!("Shutdown requested — stopping web server and background services...");
         console.show_shutdown();

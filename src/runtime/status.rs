@@ -150,6 +150,10 @@ impl RuntimeState {
         }
     }
 
+    pub(crate) fn reset_hosting(&self) {
+        *self.write() = RuntimeStatus::default();
+    }
+
     pub fn set_ready(&self, ready: bool) {
         self.write().ready = ready;
     }

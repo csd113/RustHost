@@ -321,15 +321,29 @@ To switch the page off, set `enabled = false` under `[admin]` and restart.
 
 ## Persistence and backup
 
-The managed site cannot use `backups` as its directory. Keep external destinations private and outside every served folder. The standalone `--serve` command has no plugin manager and cannot discover another server's external destinations.
+### Backup & Restore in web administration
 
-Coordinated calls require a separate [Backup build using the operator SDK](../crates/rusthost-plugin/README.md#operator-backup). The plugin at `eb286c72` predates this handshake. The engine refuses an uncoordinated worker before dispatch. No plugin is installed automatically.
+Backup is optional. Static hosting and application update rollback work without it. Sign in to the separate administration page and open **Backup & Restore**. Use **Plugins → Install from a file** for a trusted [Backup package using the operator SDK](../crates/rusthost-plugin/README.md#operator-backup). Review the permissions and enable it. RustHost refuses workers without the coordinated handshake.
 
-When creating a backup of a running application, plan for downtime during the job. Requests receive 503 while RustHost drains work, closes SQLite and waits for Backup. RustHost then starts the approved application again, including after cancellation or an archive error. Avoid manual edits during the job.
+1. Choose **Open backups**. Check the site, application data, destination and recovery status. The default private destination is `rusthost-data/backups/`. To use an existing private folder outside the data directory, open **Plugin settings → Settings and limits** and set the destination. Refresh the backup list after changing it.
+2. Choose **Create backup** for the current site and its data, or select one application's data alone. Static hosting can continue. A selected running application returns 503 while RustHost drains work, closes SQLite and waits for Backup. RustHost attempts to resume the application even after cancellation or failure. Avoid manual edits during the job.
+3. **Inspect** reads the archive description. **Verify** checks the contents and digests. Review the scope, publisher, plugin versions and sensitive contents. The archive does not record the original engine version. Checksums detect damage but cannot establish trust in the source.
+4. To move a site, install and enable Backup on the destination RustHost, open backups there, privately copy the trusted `.tar` into its destination and choose **Refresh**. Install any required plugins separately. For a data-only restore, check the application and publisher on the destination.
+5. Choose **Restore…** and select any settings or identities you want to replace. **Verify and preview** shows what will be set aside, which secrets will be used and which plugins are missing. Check the server address, ports and site directory before restoring settings. Re-enter the administrator password to approve this specific preview once. Changing the archive or options requires a new preview. A page reload can reconnect to progress but never submits a restore.
 
-Preview the archive and confirm any overwrite with Backup. Stop the server before restoring, recovering or including onion identity. Use the same `--data-dir` and `--config` for the command and restart. An exchange can finish while the application is still unavailable. Check the startup message and `rusthost-engine app status` after restart.
+**Archives are unencrypted.** They can contain private records, uploads and configuration. Application secrets, TLS keys and Tor onion identity are separate, unchecked creation options. Anyone with the onion identity can impersonate the service. Protect the destination, copies and retained previous data with owner-only access. Keep them outside every served folder. The managed site cannot use `backups` as its directory. Standalone `--serve` cannot discover another server's external destinations.
 
-If interrupted, keep `runtime/app/restore.toml`, the Backup state and all staged and replaced files together. Before serving, RustHost asks the same approved, enabled Backup package to settle an outstanding exchange. If that fails, correct the reported problem with the server stopped and run `rusthost-engine plugin call rusthost-backup.recover`. Never delete the journal to reopen the site.
+Restoring server and plugin settings, TLS or onion identity requires selecting each on restore. An archive containing application secrets supplies them on restore. Without them, Backup keeps current application secrets where available. Keep the old onion service offline before starting its identity on another host.
+
+### Downtime and recovery
+
+Restore, recovery and creation with onion identity pause all hosting, including Tor. The administration listener, session and instance lock stay in place. RustHost drains hosting and application work, stops plugin services, runs Backup and checks recovery before restarting hosting. Cancellation is a request. The plugin can stop staging before exchange. Once exchange begins, wait for the final outcome.
+
+Check both **File exchange complete** and the hosting result. The source archive remains available. Previous data stays under the displayed `backups/replaced-…` folder in the data directory. Restored hosting settings apply on resumption. The current admin listener, console, logging and allowed build folders stay in effect until a full process restart. Check the saved settings before that restart. If the application is unavailable, check **Application** and required plugins before allowing traffic.
+
+If interrupted, preserve `runtime/app/restore.toml`, the Backup state and all staged and replaced files. **Run recovery** asks Backup to settle any exchange and retries hosting. It reports `rolled-back`, `completed` or `nothing-to-do` separately from activation. If a port is busy, free it before retrying. Never delete a journal to reopen the site. Startup also checks for pending recovery with the same approved, enabled package before serving.
+
+For headless use, keep using `rusthost-engine plugin call rusthost-backup.<operation>`. Preview before restoring and supply the reviewed options and confirmation. Stop the server before restore, recovery or creation with onion identity. Use the same `--data-dir` and `--config` for each command and restart. If automatic recovery prevents startup, correct the reported problem while stopped and run `rusthost-engine plugin call rusthost-backup.recover`. Check startup messages and `rusthost-engine app status` after restarting.
 
 ### Manual copies
 

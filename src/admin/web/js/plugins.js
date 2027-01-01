@@ -437,6 +437,14 @@ function prefilled(address, id, body) {
 }
 
 const rows = new Map();
+
+export function showPlugin(id) {
+  const row = rows.get(id);
+  if (!row) return;
+  if (row.body.hidden) row.toggle();
+  row.head.focus();
+  row.node.scrollIntoView({ block: "center" });
+}
 let around = null;
 
 // Whether plugins or the application changed in a way that other plugins show.

@@ -1024,6 +1024,13 @@ impl Host {
         Ok(())
     }
 
+    /// Maintenance cannot proceed after a timed-out drain, even on a later retry.
+    pub(crate) async fn drain_for_maintenance(&self) -> bool {
+        let _changes = self.changes.lock().await;
+        self.is_stopping.store(true, Ordering::SeqCst);
+        self.close(DRAIN).await
+    }
+
     /// Stop the application within about `patience`. The record stays.
     pub async fn stop(&self, patience: Duration) {
         // An activation that is under way ends without starting anything.

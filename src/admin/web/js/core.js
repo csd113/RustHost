@@ -400,7 +400,7 @@ export function findOperations() {
 }
 
 // These change nothing, so nobody has to know whether one had begun.
-const LOOKS = ["plugin", "dependents", "available", "settings", "sources", "usage", "report", "app-settings", "kept-app-data", "build-folders", "inspect-folder", "inspect-upload", "build-app"];
+const LOOKS = ["backup-status", "backup-list", "backup-inspect", "plugin", "dependents", "available", "settings", "sources", "usage", "report", "app-settings", "kept-app-data", "build-folders", "inspect-folder", "inspect-upload", "build-app"];
 const MAX_LOST = 120000;
 const MAX_PAUSE = 10000;
 

@@ -1,5 +1,6 @@
 // Signing in, keeping the page current, the account and the theme.
 
+import * as backup from "./backup.js";
 import * as application from "./application.js";
 import { ask, busy, byId, changeAccount, changed, draw, duration, findOperations, findSession, forgetOperations, h, icon, notice, onChange, onSignedOut, sentence, signIn, signOut } from "./core.js";
 import * as operations from "./operations.js";
@@ -47,6 +48,7 @@ function drawStatus(status) {
   overview.update(status);
   application.update(status);
   plugins.update(status);
+  if (backup.update(status)) known.settings = null;
   drawSettings();
   byId("version").textContent = `RustHost ${status.version}`;
   draw(byId("account-note"), status.account.factory_password, () => (status.account.factory_password
@@ -115,6 +117,7 @@ function open() {
   operations.renew();
   application.renew();
   plugins.renew();
+  backup.renew();
 }
 
 function drawProblem(message) {

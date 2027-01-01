@@ -9,6 +9,7 @@ pub mod app_text;
 pub mod client;
 mod control;
 pub(crate) mod history;
+pub(crate) mod maintenance;
 pub mod packages;
 pub mod text;
 
@@ -258,6 +259,13 @@ struct Services {
     plugins: Result<Arc<Manager>>,
 }
 
+impl Services {
+    fn start_plugins(&self) {
+        self.engine.start_enabled();
+        tokio::spawn(monitor::run(Arc::downgrade(&self.engine)));
+    }
+}
+
 type Opened = Option<Result<Arc<Services>>>;
 
 /// A handle to the service. Cheap to clone.
@@ -266,6 +274,7 @@ pub struct Management {
     /// The account of the administration page. It needs no plugin.
     access: Arc<Access>,
     manager: watch::Receiver<Opened>,
+    activity: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Management {
@@ -281,8 +290,10 @@ impl Management {
 
     /// The browser watches catalogue changes separately from the folder.
     pub(crate) async fn plugin_state(&self) -> Result<Response> {
+        let guard = self.enter()?;
         let manager = self.manager().await?;
         blocking(move || {
+            let _guard = guard;
             manager
                 .plugins
                 .as_ref()
@@ -294,8 +305,10 @@ impl Management {
     }
 
     pub(crate) async fn catalogue_state(&self) -> Result<impl Serialize + use<>> {
+        let guard = self.enter()?;
         let manager = self.manager().await?;
         blocking(move || {
+            let _guard = guard;
             Ok(manager
                 .plugins
                 .as_ref()
@@ -391,8 +404,13 @@ impl Management {
             ControlFlow::Break(answer) => return answer,
             ControlFlow::Continue(request) => request,
         };
+        let guard = self.enter()?;
         let manager = self.manager().await?;
-        finish(async move { handle(&manager, request, progress, cancel).await }).await
+        finish(async move {
+            let _guard = guard;
+            handle(&manager, request, progress, cancel).await
+        })
+        .await
     }
 }
 
@@ -632,7 +650,7 @@ async fn answer(
 /// The service of a running instance, with its plugins and control socket.
 pub struct Running {
     pub management: Management,
-    engine: watch::Receiver<Opened>,
+    opened: watch::Sender<Opened>,
     control: JoinHandle<()>,
     data_dir: PathBuf,
     opening: JoinHandle<()>,
@@ -658,17 +676,15 @@ impl Running {
             ingress: Some(ingress),
             run_services: true,
         };
+        let startup = opened.clone();
         let opening = tokio::spawn(async move {
             let result = open(environment, Arc::clone(&gate), None).await;
             match &result {
-                Ok(manager) => {
-                    manager.engine.start_enabled();
-                    tokio::spawn(monitor::run(Arc::downgrade(&manager.engine)));
-                }
+                Ok(manager) => manager.start_plugins(),
                 Err(error) => log::error!("Plugins are not available: {}", error.message),
             }
             let app = result.as_ref().ok().map(|manager| Arc::clone(&manager.app));
-            opened.send_replace(Some(result));
+            startup.send_replace(Some(result));
             if let Some(app) = app {
                 app.resume().await;
             }
@@ -688,18 +704,17 @@ impl Running {
                     format_args!("Site after restore recovery: {outcome}\n"),
                 );
             }
-            // Kept until the instance stops, so that waiting requests see it.
-            opened.closed().await;
         });
         let management = Management {
             access,
-            manager: manager.clone(),
+            manager,
+            activity: Arc::default(),
         };
         Self {
             control: tokio::spawn(control::serve(data_dir.clone(), management.clone())),
             data_dir,
             management,
-            engine: manager,
+            opened,
             opening,
         }
     }
@@ -712,7 +727,7 @@ impl Running {
         if let Err(error) = control::close(&self.data_dir) {
             log::warn!("The control folder could not be removed: {error}");
         }
-        let opened = self.engine.borrow().clone();
+        let opened = self.opened.borrow().clone();
         self.opening.abort();
         if let Some(Ok(manager)) = opened {
             let started = Instant::now();

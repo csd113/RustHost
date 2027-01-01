@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::{
     Admin,
-    access::{Check, Protected, SIGNED_OUT, SignedIn, TOO_MANY_ATTEMPTS, WRONG_LOGIN},
+    access::{self, Check, Permission, SIGNED_OUT, SignedIn, TOO_MANY_ATTEMPTS, WRONG_LOGIN},
     actions::Action,
     operations::Operation,
     policy::Entrance,
@@ -38,7 +38,8 @@ const FOREIGN: &str = "foreign-request";
 
 const PAGE: &str = include_str!("web/index.html");
 const STYLE: &str = include_str!("web/style.css");
-const SCRIPTS: [(&str, &str); 9] = [
+const SCRIPTS: [(&str, &str); 10] = [
+    ("/js/backup.js", include_str!("web/js/backup.js")),
     ("/js/main.js", include_str!("web/js/main.js")),
     ("/js/core.js", include_str!("web/js/core.js")),
     ("/js/operations.js", include_str!("web/js/operations.js")),
@@ -80,7 +81,7 @@ struct NewLogin {
 #[serde(deny_unknown_fields)]
 struct Confirmation {
     password: String,
-    action: Protected,
+    action: Permission,
 }
 
 /// The name of the session cookie, and whether it needs HTTPS.
@@ -246,18 +247,18 @@ async fn route(
                     "enter the administrator password again to confirm this action",
                 ));
             }
-            let operation = admin.start(action).await?;
+            let operation = admin.start(action, access::session_key(&own)).await?;
             show(admin, &operation)
         }
         "/api/authorize" => {
             let Confirmation { password, action } = read_json(headers, body).await?;
             is_signed_in()?;
             let session = Some((peer, own.as_str()));
-            let approval = admin.access.authorize(session, password, action).await?;
+            let approval = admin.access.approve(session, password, action).await?;
             Ok(json_response(admin, json!({ "approval": approval })))
         }
         "/api/uploads" | "/api/uploads/app" => {
-            let packages = &admin.config.packages;
+            let packages = admin.hosting.borrow().0.packages.clone();
             let limit = if path == "/api/uploads" {
                 Limit {
                     max_bytes: packages.plugin_size,
@@ -277,7 +278,7 @@ async fn route(
                 .strip_prefix("/api/operations/")
                 .and_then(|rest| rest.strip_suffix("/cancel"))
                 .ok_or_else(not_found)?;
-            admin.operations.find(number(id)?)?.cancel.cancel();
+            admin.operations.find(number(id)?)?.request_cancel()?;
             Ok(json_response(admin, Value::Null))
         }
     }
@@ -297,7 +298,9 @@ fn read(admin: &Admin, uri: &hyper::Uri) -> Result<Response<Body>> {
             if uri.query() == Some("resume") {
                 admin.watch.wake();
             }
-            let settings = status::settings(&admin.config, &admin.origins);
+            let hosting = admin.hosting.borrow();
+            let settings = status::settings(&hosting.0, &hosting.1);
+            drop(hosting);
             Ok(json_response(admin, settings))
         }
         path => {

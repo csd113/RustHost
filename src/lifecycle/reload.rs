@@ -39,6 +39,12 @@ impl SiteReloads {
         }
     }
 
+    pub(super) async fn drain(&mut self) {
+        while !self.jobs.is_idle() {
+            drop(self.jobs.next().await);
+        }
+    }
+
     pub(super) fn request(&mut self) {
         self.jobs.request(());
     }

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::{
     app_actions::AppAction,
+    backup::Backup,
     operations::{About, Lane, Operation},
     uploads::{MAX_KEPT, Uploads},
     watch::Topic,
@@ -68,6 +69,7 @@ impl TypedKey {
 #[serde(untagged)]
 pub enum Action {
     App(AppAction),
+    Backup(Backup),
     Engine(EngineAction),
 }
 
@@ -76,6 +78,7 @@ impl Action {
     /// afterwards, whether or not it worked.
     pub fn about(&self) -> (About, &'static [Topic]) {
         match self {
+            Self::Backup(action) => action.about(),
             Self::App(action) => action.about(),
             Self::Engine(action) => action.about(),
         }
@@ -92,6 +95,7 @@ impl Action {
     /// The approval that it needs, which was given to one session.
     pub const fn approval(&self) -> Option<&String> {
         match self {
+            Self::Backup(action) => action.approval(),
             Self::App(action) => action.approval(),
             Self::Engine(_) => None,
         }
@@ -103,6 +107,7 @@ impl Action {
     /// Returns what the management service refused.
     pub async fn run(self, context: Context<'_>) -> Result<Value> {
         match self {
+            Self::Backup(action) => action.run(context).await,
             Self::App(action) => action.run(context).await,
             Self::Engine(action) => action.run(context).await,
         }
@@ -112,6 +117,8 @@ impl Action {
 /// What an action works with.
 #[derive(Clone, Copy)]
 pub struct Context<'a> {
+    pub session: &'a str,
+    pub maintenance: &'a tokio::sync::mpsc::Sender<crate::management::maintenance::Maintenance>,
     pub management: &'a Management,
     pub uploads: &'a Uploads,
     pub limits: &'a PackagesConfig,

@@ -241,7 +241,7 @@ const discardWaiting = () => activity.only(async () => {
 
 // Remove and delete. Both ask for the password, whoever is signed in.
 
-async function withPassword(title, content, text, action, needed) {
+export async function withPassword(title, content, text, action, needed) {
   let problem = null;
   for (;;) {
     const input = h("input", { id: "confirm-password", type: "password", autocomplete: "current-password", "aria-describedby": "confirm-help" });

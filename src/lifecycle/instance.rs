@@ -1,5 +1,7 @@
 //! One running server: prepare, start, serve events, stop.
 
+mod maintenance;
+
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use dashmap::DashMap;
@@ -75,20 +77,15 @@ pub(super) async fn serve_until(
     let console = ConsoleHandle::default();
     let mut services = Services::default();
 
-    let outcome = {
-        let work = operate(
-            launch,
-            &runtime,
-            &console,
-            shutdown.clone(),
-            &mut services,
-            reload_requests,
-        );
-        tokio::select! {
-            biased;
-            () = stop => Ok(()),
-            result = work => result,
-        }
+    let mut stop = std::pin::pin!(stop);
+    let outcome = match tokio::select! {
+        biased;
+        () = &mut stop => Ok(None),
+        result = prepare(launch, &runtime, &console, shutdown.clone(), &mut services) => result.map(Some),
+    } {
+        Ok(Some(mut host)) => host.serve(&mut services, stop, reload_requests).await,
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
     };
     let stopped = services
         .shutdown(&config, &runtime, &console, &shutdown, &trigger)
@@ -110,14 +107,20 @@ fn initial_gate(data: &std::path::Path, managed: bool) -> Result<(activate::Gate
     Ok((activate::gate(data), restore.is_some()))
 }
 
-async fn operate(
+struct Hosting<'a> {
+    context: ListenerContext,
+    events: EventLoop<'a>,
+    requests: mpsc::Receiver<crate::management::maintenance::Maintenance>,
+    settings: Option<PathBuf>,
+}
+
+async fn prepare<'a>(
     launch: Launch,
-    runtime: &RuntimeState,
-    console: &ConsoleHandle,
+    runtime: &'a RuntimeState,
+    console: &'a ConsoleHandle,
     shutdown: Shutdown,
     services: &mut Services,
-    reload_requests: impl Stream<Item = ()> + Unpin,
-) -> Result<()> {
+) -> Result<Hosting<'a>> {
     let Launch {
         config,
         data_dir,
@@ -142,11 +145,11 @@ async fn operate(
         log::warn!("Could not initialise access log: {error}");
     }
     let (site_tx, site_watch) = watch::channel(site);
-    let context = ListenerContext {
+    let mut context = ListenerContext {
         state: runtime.clone(),
         metrics: Arc::new(Metrics::new()),
         data_dir,
-        shutdown,
+        shutdown: services.hosting_signal(),
         site_watch,
         gate: Arc::clone(&gate),
         visitors: VisitorKeys::new().map_err(|error| AppError::ServerStartup(error.message))?,
@@ -157,11 +160,14 @@ async fn operate(
         config,
     };
     services.start(&context).await?;
+    let (sender, requests) = mpsc::channel(1);
     let management = if let Some(path) = &settings_path {
         let access = open_access(context.data_dir.clone()).await?;
         let management =
             services.start_plugins(&context, path.clone(), restored, Arc::clone(&access));
-        services.start_admin(&context, origins, management.clone(), access);
+        // The operator listener and console live for the entire instance.
+        context.shutdown = shutdown;
+        services.start_admin(&context, origins, management.clone(), access, sender);
         Some(management)
     } else {
         None
@@ -200,7 +206,7 @@ async fn operate(
         reloads: site_reloads(&context, settings_path.clone(), management.clone()),
         reports: ReportJobs::new(
             &context,
-            settings_path,
+            settings_path.clone(),
             management.as_ref().map(Management::access),
         ),
         management,
@@ -208,10 +214,12 @@ async fn operate(
         site: site_tx,
         mode,
     };
-    tokio::select! {
-        result = services.wait_for_failure(runtime) => result,
-        () = events.run(reload_requests) => Ok(()),
-    }
+    Ok(Hosting {
+        context,
+        events,
+        requests,
+        settings: settings_path,
+    })
 }
 
 pub(super) fn connection_limit(config: &Config) -> Result<usize> {
@@ -296,7 +304,7 @@ struct EventLoop<'a> {
 
 impl EventLoop<'_> {
     /// Returns when the operator quits.
-    async fn run(mut self, mut reload_requests: impl Stream<Item = ()> + Unpin) {
+    async fn run(&mut self, mut reload_requests: impl Stream<Item = ()> + Unpin) {
         loop {
             tokio::select! {
                 key = next_key(&mut self.keys) => {
