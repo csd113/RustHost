@@ -18,7 +18,38 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-wit-bindgen = "=0.64.1"
+rusthost-fixture-bindings = { path = "../bindings" }
+
+[lints.rust]
+warnings = { level = "deny", priority = -1 }
+unsafe_code = "forbid"
+raw_borrows_via_references = "deny"
+
+[lints.clippy]
+all      = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery  = { level = "deny", priority = -1 }
+cargo    = { level = "deny", priority = -1 }
+# Restrictions are opt-in. Guard input parsing, buffers and size conversions.
+as_conversions = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+# Leave failures visible and give the runtime a chance to drain.
+exit = "deny"
+map_err_ignore = "deny"
+unused_result_ok = "deny"
+dbg_macro = "deny"
+mem_forget = "deny"
+rest_pattern_accessible_field = "deny"
+unnecessary_rest_pattern = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 
 [profile.release]
 opt-level = "s"

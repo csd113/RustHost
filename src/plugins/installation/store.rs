@@ -29,6 +29,7 @@ use rusthost_package::{
     signature::PublisherKey,
 };
 use serde::{Deserialize, Serialize};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use super::sources::SourceId;
 use crate::plugins::{
@@ -402,15 +403,25 @@ impl Store {
 
     /// Whether settings, secrets or state of an earlier installation exist.
     pub fn has_kept_data(&self, id: &PackageId) -> bool {
+        !self.kept_data(id).is_empty()
+    }
+
+    pub(super) fn kept_data(&self, id: &PackageId) -> Vec<&'static str> {
         let folder = self.folder(id);
         // Treat inaccessible data as present for reuse and downgrade consent.
         let present = |name| folder.join(name).try_exists().unwrap_or(true);
-        present(SETTINGS)
-            || present(SECRETS)
-            || match fs::read_dir(folder.join(STATE)) {
-                Ok(mut entries) => entries.next().is_some(),
-                Err(error) => error.kind() != io::ErrorKind::NotFound,
-            }
+        let state = match fs::read_dir(folder.join(STATE)) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        };
+        [
+            (SETTINGS, present(SETTINGS)),
+            (SECRETS, present(SECRETS)),
+            (STATE, state),
+        ]
+        .into_iter()
+        .filter_map(|(name, exists)| exists.then_some(name))
+        .collect()
     }
 
     /// Open the active package and check every file in it.
@@ -808,5 +819,21 @@ pub fn remove_dir(path: &Path) -> io::Result<()> {
     match fs::remove_dir_all(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
+    }
+}
+
+/// Drop may run on a runtime worker, including when a request is cancelled.
+/// These private temporary paths are unique and never used for the next job.
+pub(in crate::plugins) fn retire_folder(path: PathBuf, pending: Option<TaskTrackerToken>) {
+    let cleanup = move || {
+        if let Err(error) = remove_dir(&path) {
+            log::warn!("A temporary folder could not be deleted: {error}");
+        }
+        drop(pending);
+    };
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn_blocking(cleanup);
+    } else {
+        cleanup();
     }
 }

@@ -75,6 +75,16 @@ fn a_completed_removal_is_never_undone() -> TestResult {
     // Once the file can be read, everything goes on by itself.
     let old = "data/runtime/app/rollback/site/public/index.html";
     set_mode(&scratch, old, 0o644)?;
+    // Crash after retiring the rollback folder but before clearing its journal.
+    instance.stop()?;
+    let receipt = scratch.read("data/runtime/app/rollback/journal.sha256")?;
+    let staged = scratch.path("data/runtime/app/staging");
+    fs::create_dir_all(&staged)?;
+    fs::rename(
+        scratch.path(ROLLBACK),
+        std::path::Path::new(&staged).join(format!("retired-{receipt}")),
+    )?;
+    instance = Instance::start(&scratch)?;
     scratch.ok(&["app", "approve", "--yes"])?;
     assert_eq!(instance.get("/")?, "the only copy");
     assert!(is_tidy(&scratch)?);

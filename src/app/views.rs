@@ -109,8 +109,10 @@ pub struct PlannedPackage {
     pub publisher: Option<PublisherKey>,
     /// What the signature proves, in a sentence.
     pub trust: String,
-    /// The installed version.
+    /// The installed version, or the version that last used the kept data
+    /// when returning to an older release after removal.
     pub from: Option<Version>,
+    pub replaces_installed: bool,
     /// Permissions, plugins and features that the installed version lacks.
     pub added: Vec<String>,
     /// What stops working.
@@ -196,7 +198,7 @@ impl AppPlan {
         let is_new = self
             .package
             .as_ref()
-            .is_some_and(|package| package.kind == ChangeKind::Install);
+            .is_some_and(|package| !package.replaces_installed);
         let mut plugins = self.plugins.iter();
         is_new
             && !self.problems.is_empty()

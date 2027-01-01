@@ -23,7 +23,7 @@ fn backup_coordinates_the_active_instance_and_startup_recovery() -> TestResult {
     let package = scratch.build(&super::Package::new(
         "rusthost-backup",
         "0.1.0",
-        &["create", "restore", "recover"],
+        &["create", "preview", "restore", "recover"],
     ))?;
     scratch.ok(&super::install_all(&[&package]))?;
     let custom = scratch
@@ -71,7 +71,30 @@ fn backup_coordinates_the_active_instance_and_startup_recovery() -> TestResult {
     drop(worker);
     scratch.refused(&restore, "Restore incomplete")?;
     scratch.refused(&["--headless"], "same Backup package and --config path")?;
-    let _again = start()?;
+    let mut again = start()?;
+    has_content(&scratch, &mut ann)?;
+    again.stop()?;
+
+    // The worker exchanged the site and removed its journal before replying.
+    // A lost application record must not publish the private site as static.
+    scratch.refused(&restore, "Restore incomplete")?;
+    let deployment = "data/runtime/app/deployment.toml";
+    let record = scratch.read(deployment)?;
+    fs::rename(scratch.path("data/pages"), scratch.path("previous"))?;
+    copy_folder(
+        Path::new(&scratch.path("previous")),
+        Path::new(&scratch.path("data/pages")),
+    )?;
+    fs::remove_file(scratch.path("data/plugins/rusthost-backup/state/journal.json"))?;
+    fs::remove_file(scratch.path(deployment))?;
+    scratch.refused(
+        &["--headless", "--config", "custom.toml"],
+        "Unexpected application change",
+    )?;
+    let published = record.replace("state = \"active\"", "state = \"unavailable\"");
+    assert_ne!(record, published);
+    scratch.write(deployment, &published)?;
+    let _recovered = start()?;
     has_content(&scratch, &mut ann)?;
     assert!(!Path::new(&scratch.path("data/runtime/app/restore.toml")).exists());
     Ok(())
@@ -431,6 +454,16 @@ fn removal_and_deletion_need_the_password_each_time() -> TestResult {
     assert_eq!(scratch.read("data/app-data/pages/files/note.txt")?, "kept");
     assert!(is_tidy(&scratch)?);
 
+    // A generic installation confirmation cannot downgrade retained data.
+    let older = pages(&scratch, "pages", "0.9.0")?;
+    let review = scratch.refused(&install("install", &older), "Use app downgrade")?;
+    assert!(review.contains("DOWNGRADE from 1.0.0"), "{review}");
+    assert_eq!(state(&scratch)?.0, "empty");
+    scratch.ok(&install("downgrade", &older))?;
+    assert_eq!(instance.get("/")?, "page pages 0.9.0");
+    assert_eq!(scratch.read("data/app-data/pages/files/note.txt")?, "kept");
+    remove(&authorize(may_remove(), "admin")?)?;
+
     // It comes back with its data. Its approval was used up.
     scratch.ok(&install("install", &package))?;
     assert!(remove(&approval).is_err());
@@ -557,6 +590,14 @@ fn versions_change_with_their_data() -> TestResult {
 
     let more = "ALTER TABLE notes ADD COLUMN colour TEXT NOT NULL DEFAULT 'red';";
     let third = notes(&scratch, "0.3.0", &[("migrations/0002_more.sql", more)])?;
+    // Another writer keeps the WAL alive after RustHost closes its writer.
+    // Refuse before recording an incomplete migration fingerprint.
+    let outside = Connection::open(scratch.path("data/app-data/notes/database.sqlite"))?;
+    outside.execute_batch("PRAGMA wal_autocheckpoint=0; CREATE TABLE extra(value TEXT);")?;
+    scratch.refused(&install("update", &third), "not closed cleanly")?;
+    assert!(is_tidy(&scratch)?);
+    drop(outside);
+    has_content(&scratch, &mut ann)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

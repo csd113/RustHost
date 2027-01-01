@@ -80,7 +80,7 @@ impl Package {
         let mut manifest = String::new();
         for name in operations {
             let (kind, result) = match *name {
-                "create" | "restore" | "recover" if id == "rusthost-backup" => (
+                "create" | "preview" | "restore" | "recover" if id == "rusthost-backup" => (
                     "job",
                     "params = \"schemas/amount.json\"\nresult = \"schemas/recovery.json\"",
                 ),
@@ -326,7 +326,17 @@ impl Scratch {
     pub fn build_for(&self, package: &Package, target: &str) -> TestResult<String> {
         let manifest = self.write("source/plugin.toml", &package.manifest())?;
         if package.id == "rusthost-backup" {
-            self.write("source/schemas/recovery.json", r#"{"type":"object","additionalProperties":false,"properties":{"outcome":{"type":"string"}}}"#)?;
+            self.write(
+                "source/schemas/recovery.json",
+                r#"{"type":"object","additionalProperties":false,"properties":{
+                "outcome":{"type":"string"},"kind":{"type":"string"},
+                "replaces":{"type":"array","items":{"type":"string"},"maxItems":1},
+                "app":{"type":"object","additionalProperties":false,"properties":{
+                  "id":{"type":"string"},"version":{"type":"string"},
+                  "plugins":{"type":"array","items":{"type":"string"},"maxItems":1}
+                }}
+            }}"#,
+            )?;
         }
         let settings = SETTINGS.replace("LIMIT", &package.longest_greeting.to_string());
         for (name, content) in [

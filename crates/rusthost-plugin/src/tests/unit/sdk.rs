@@ -46,6 +46,11 @@ fn progress_and_shutdown_cannot_strand_nested_calls() -> TestResult {
         secrets: BTreeMap::new(),
         streams: None,
     }));
+    let too_large = crate::sdk::nested::NestedCall::background(&session, "thing.bops")
+        .args(&"x".repeat(framing::MAX_FRAME_BYTES))
+        .send::<Value>();
+    assert!(too_large.is_err_and(|error| error.code == code::LIMIT_EXCEEDED));
+    assert!(lock(&session.nested).is_empty());
     let original = session.begin_call(1)?;
     assert!(session.begin_call(1).is_err());
     session.receive(HostMessage::Cancel(Cancel { call: 1 }))?;

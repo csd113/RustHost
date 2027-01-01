@@ -60,12 +60,33 @@ pub enum CertStatus {
     Manual,
 }
 
+/// Counts from the last bounded scan. Unreadable or unvisited subtrees
+/// do not prevent serving the rest of the site.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SiteCounts {
+    pub files: u32,
+    pub bytes: u64,
+    pub partial: bool,
+}
+
+impl std::fmt::Display for SiteCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let note = if self.partial { " (partial)" } else { "" };
+        let noun = if self.files == 1 { "file" } else { "files" };
+        write!(
+            f,
+            "{} {noun}, {}{note}",
+            self.files,
+            super::metrics::format_bytes(self.bytes)
+        )
+    }
+}
+
 /// The site generation that requests are being served from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveSite {
     pub root: Arc<Path>,
-    pub file_count: u32,
-    pub total_bytes: u64,
+    pub counts: SiteCounts,
 }
 
 #[derive(Debug, Clone)]

@@ -54,20 +54,25 @@ The workspace uses the root lockfile. Each standalone guest has its own. Check f
 
 `src/tests/plugins/` builds, signs, installs and runs packages of a small fixture program through the real binaries. It needs `rusthost-pack` and the fixture, which `cargo test --locked --workspace --all-features` builds first.
 
-The tests in `src/tests/plugins/apps.rs` and `src/tests/plugins/apps/` that run real applications are ignored by default, because they need separately built WebAssembly components. Build these with the extra target of the pinned toolchain and run them whenever you change `src/app/`, `wit/`, the router or the broker:
+The application tests and the [admin release readiness test](src/tests/plugins/admin.rs) need separately built WebAssembly components. Run the whole ignored plugin suite after changes to `src/app/`, `wit/`, the router, the broker or release readiness.
 
 ```sh
 rustup target add wasm32-wasip2
-cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/notes/Cargo.toml --target-dir target/apps
-cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/media-workshop/Cargo.toml --target-dir target/apps
-cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/rustpost-demo/Cargo.toml --target-dir target/apps
-cargo build --locked --release --target wasm32-wasip2 --manifest-path tests/fixtures/test_app/Cargo.toml --target-dir target/apps
-cargo test --locked --workspace --all-features --test plugins -- --ignored apps::
+cargo fmt --manifest-path tests/fixtures/bindings/Cargo.toml --check
+for app in tests/fixtures/notes tests/fixtures/media-workshop tests/fixtures/rustpost-demo tests/fixtures/test_app; do
+  cargo fmt --manifest-path "$app/Cargo.toml" --check
+  cargo clippy --locked --target wasm32-wasip2 --target-dir target/apps \
+    --manifest-path "$app/Cargo.toml" -- \
+    -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
+  cargo build --locked --release --target wasm32-wasip2 \
+    --manifest-path "$app/Cargo.toml" --target-dir target/apps
+done
+cargo test --locked --workspace --all-features --test plugins -- --ignored
 ```
 
-CI builds and runs them on Linux and Windows. The hosted Mac does not, so run them on a Mac yourself. Notes, Media Workshop, Postboard and the test guest each have a standalone manifest. Check each with `cargo fmt --manifest-path <path>/Cargo.toml --check`. The [Media Workshop test](src/tests/plugins/apps/media.rs) uses synthetic stored records to check ownership and cleanup after a restart. The [Postboard test](src/tests/plugins/apps/postboard.rs) checks public reads, owner-only changes and that stale pages and unavailable converters cannot publish drafts. Run [real media conversions](https://github.com/csd113/RustHost-Apps/blob/main/playground/README.md) locally with compatible native packages. Hosted tests need no media plugins.
+CI builds and runs them on Linux and Windows. The hosted Mac does not, so run them on a Mac yourself. The [Media Workshop test](src/tests/plugins/apps/media.rs) uses synthetic stored records to check ownership and cleanup after a restart. The [Postboard test](src/tests/plugins/apps/postboard.rs) checks public reads, owner-only changes and that stale pages and unavailable converters cannot publish drafts. Run [real media conversions](https://github.com/csd113/RustHost-Apps/blob/main/playground/README.md) locally with compatible native packages. Hosted tests need no media plugins.
 
-The guests build for WebAssembly outside the workspace. The code that `wit-bindgen` generates into them contains `unsafe`. The workspace Clippy groups flag `same_length_and_capacity` and `too_many_arguments` in `wit_bindgen::generate!`. The selected restriction lints also flag `mem_forget` in that expansion. The guest code written by hand follows the workspace policy.
+Each guest has a standalone manifest with the workspace lint policy. CI checks each guest with strict Clippy on Linux. All four use the [shared fixture bindings](tests/fixtures/bindings/src/lib.rs), which generate the component ABI from the engine WIT. The generated dependency contains unsafe code from `wit-bindgen`. Each hand-written guest forbids unsafe code.
 
 Keep unit tests in `src/tests/unit/<subsystem>/`. A module that needs access to private items declares its test file with `#[cfg(test)]`, `#[path = "..."]` and `mod tests;`; do not make items public for a test. Add a test only for a regression, security boundary or contract that nothing else covers, and say which failure it detects. Also validate behavior changes against an isolated data directory using the built binary. Cover the affected paths and, for releases, version/help, Doctor, GET/HEAD, health/readiness, TLS, ranges, caching, compression, path rejection, certificate reuse, and graceful shutdown. Do not use an operator's live data for smoke checks.
 

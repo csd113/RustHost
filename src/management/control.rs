@@ -144,7 +144,8 @@ async fn answer(mut stream: LocalStream, token: String, management: Management) 
         }
     };
     let left = async {
-        // Clients send nothing more, so any end of this read means they left.
+        // A cancellation byte or a disconnect requests cancellation. The
+        // client may still be waiting for the actual outcome of a change.
         let mut byte = [0];
         drop(reader.read(&mut byte).await);
         gone.cancel();

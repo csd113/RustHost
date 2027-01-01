@@ -9,7 +9,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, MutexGuard},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use rusthost_package::{
@@ -24,14 +24,14 @@ use rusthost_package::{
 };
 use rusthost_plugin::protocol::PROTOCOL;
 use serde::{Deserialize, Serialize};
-use tokio::task::spawn_blocking;
+use tokio::{task::spawn_blocking, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     app_dependencies, compatibility, github,
     resolve::{Candidate, Listing, Origin, Present, Situation, resolve},
     sources::{Offer, SourceId, Sources, show_key},
-    store::{Approvals, Record, Store, remove_dir},
+    store::{Approvals, Record, Store, remove_dir, retire_folder},
 };
 use crate::plugins::{
     calls::grant::PluginGrant,
@@ -101,7 +101,7 @@ pub struct PrepareRequest {
 pub enum Consent {
     /// Trust packages that nobody signed.
     Unverified,
-    /// Reuse settings and state that another publisher's plugin may have left.
+    /// Reuse saved data whose ownership could not be verified for this package.
     ReuseData,
     /// Go back to older versions than the ones that are installed.
     Downgrade,
@@ -156,12 +156,19 @@ impl StagingFolder {
     pub fn path(&self) -> &Path {
         &self.0
     }
+
+    /// Finish explicit cleanup on a blocking worker before acknowledging it.
+    pub fn remove(mut self) -> io::Result<()> {
+        remove_dir(&self.0)?;
+        self.0.clear();
+        Ok(())
+    }
 }
 
 impl Drop for StagingFolder {
     fn drop(&mut self) {
-        if let Err(error) = remove_dir(&self.0) {
-            log::warn!("A temporary folder of an installation could not be deleted: {error}");
+        if !self.0.as_os_str().is_empty() {
+            retire_folder(std::mem::take(&mut self.0), None);
         }
     }
 }
@@ -179,6 +186,38 @@ pub struct Prepared {
     /// Trusted from now on, once this is confirmed.
     trust_key: Option<PublisherKey>,
     _folder: StagingFolder,
+    _expiry: tokio_util::sync::DropGuard,
+}
+
+/// Recheck the reviewed source at the point of spawning an unpublished
+/// candidate. The same guard serializes source edits and record publication.
+pub(in crate::plugins) struct SpawnApproval {
+    manager: Arc<Manager>,
+    candidate: Candidate,
+    previous: Option<Record>,
+    transitions: Arc<[PublisherChange]>,
+}
+
+impl SpawnApproval {
+    pub(in crate::plugins) fn check(&self) -> Result<MutexGuard<'_, ()>> {
+        self.manager
+            .trusted(&self.candidate, self.previous.as_ref(), &self.transitions)
+    }
+
+    fn before_replacement(&self) -> Result<(bool, bool)> {
+        let manager = &self.manager;
+        let store = &manager.engine.store;
+        let id = &self.candidate.id;
+        store.check_record(id, self.previous.as_ref())?;
+        drop(self.check()?);
+        let downgrade = self
+            .previous
+            .as_ref()
+            .is_some_and(|record| manager.newer_version(record, &self.candidate).is_some());
+        let installed = files::check_dir(&store.package_dir(id))
+            .map_err(failed("Cannot inspect the current package"))?;
+        Ok((downgrade, installed))
+    }
 }
 
 /// Decide who made a local package.
@@ -653,7 +692,6 @@ impl Manager {
         phase: Phase,
         cancel: &CancellationToken,
     ) -> Result<Plan> {
-        self.discard_old();
         if request.refresh {
             self.refresh(&request.wanted, &phase, cancel).await?;
         }
@@ -671,14 +709,15 @@ impl Manager {
         let folder = layout::plugin_cache(&self.engine.environment.data_dir)
             .join("staging")
             .join(&plan_id);
-        let staging = StagingFolder::create(folder)
-            .map_err(failed("The installation could not be prepared"))?;
+        let staging = blocking(move || {
+            StagingFolder::create(folder).map_err(failed("The installation could not be prepared"))
+        })
+        .await?;
         let mut staged = Vec::new();
         for candidate in candidates {
             let opened = files.remove(&candidate.id);
             let download = staging.0.join(format!("{}.{EXTENSION}", candidate.id));
             if opened.is_none() {
-                Self::check_offer(&candidate, &self.sources())?;
                 unless_cancelled(cancel, self.download(&candidate, &download, &phase)).await?;
             }
             phase(
@@ -712,45 +751,68 @@ impl Manager {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let reviewed = basis(&staged, &entries)?;
-        if reviewed != basis(&staged, &self.engine.entries())? {
-            return Err(refuse(
-                CONFLICT,
-                "plugins changed during preparation. Review the installation again",
-            ));
+        let manager = Arc::clone(self);
+        let expiry = CancellationToken::new();
+        let guard = expiry.clone().drop_guard();
+        let prepared = blocking(move || {
+            let reviewed = basis(&staged, &entries)?;
+            if reviewed != basis(&staged, &manager.engine.entries())? {
+                return Err(refuse(
+                    CONFLICT,
+                    "plugins changed during preparation. Review the installation again",
+                ));
+            }
+            let sources = manager.sources().clone();
+            let plan = manager.review_plan(plan_id, &staged, &entries, &application, &sources)?;
+            let is_used = |key: &PublisherKey| {
+                staged
+                    .iter()
+                    .any(|staged| staged.candidate.publisher.as_ref() == Some(key))
+            };
+            let store = &manager.engine.store;
+            Ok(Prepared {
+                created: Instant::now(),
+                plan,
+                trust_key: trust_key.filter(is_used),
+                transitions: reviewed_changes(&staged, &entries, &application, &sources, store)?,
+                staged,
+                basis: reviewed,
+                application,
+                _folder: staging,
+                _expiry: guard,
+            })
+        })
+        .await?;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
         }
-        let sources = self.sources().clone();
-        let offers = verified_offers(&staged, &sources)?;
+        let plan = prepared.plan.clone();
+        self.keep(prepared, expiry);
+        Ok(plan)
+    }
+
+    fn review_plan(
+        &self,
+        id: String,
+        staged: &[Staged],
+        entries: &BTreeMap<PackageId, Entry>,
+        application: &Result<Option<Approved>>,
+        sources: &Sources,
+    ) -> Result<Plan> {
+        let offers = verified_offers(staged, sources)?;
         let needs = staged.iter().flat_map(|staged| {
             let needs = staged.package.manifest.plugins.iter();
             needs.map(|need| (&staged.candidate.id, need))
         });
-        self.check_installed_providers(&staged, &entries)?;
-        let plan = Plan {
-            id: plan_id,
-            dependencies: dependency_views(needs, &entries, &staged, &offers, &sources),
+        self.check_installed_providers(staged, entries)?;
+        Ok(Plan {
+            id,
+            dependencies: dependency_views(needs, entries, staged, &offers, sources),
             items: staged
                 .iter()
-                .map(|item| self.describe(item, &staged, &entries, &application, &sources))
+                .map(|item| self.describe(item, staged, entries, application, sources))
                 .collect::<Result<_>>()?,
-        };
-        let is_used = |key: &PublisherKey| {
-            staged
-                .iter()
-                .any(|staged| staged.candidate.publisher.as_ref() == Some(key))
-        };
-        let store = &self.engine.store;
-        self.keep(Prepared {
-            created: Instant::now(),
-            plan: plan.clone(),
-            trust_key: trust_key.filter(is_used),
-            transitions: reviewed_changes(&staged, &entries, &application, &sources, store)?,
-            staged,
-            basis: reviewed,
-            application,
-            _folder: staging,
-        });
-        Ok(plan)
+        })
     }
 
     /// Required calls to providers outside the plan use their actual grants.
@@ -888,6 +950,9 @@ impl Manager {
     }
 
     async fn download(&self, candidate: &Candidate, path: &Path, phase: &Phase) -> Result<()> {
+        let sources = self.sources().clone();
+        let offered = candidate.clone();
+        blocking(move || Self::check_offer(&offered, &sources)).await?;
         let Origin::Catalogue(listing) = &candidate.origin else {
             return Err(refuse(NOT_FOUND, "a package file is missing"));
         };
@@ -989,13 +1054,7 @@ impl Manager {
                 .push("Unsigned package. Checksums alone cannot verify the publisher".to_owned());
         }
         if foreign_data {
-            warnings.push(if unverified {
-                "Another package used this ID. RustHost can’t verify that this unsigned \
-                 package and the saved data are from the same publisher"
-                    .to_owned()
-            } else {
-                "Another publisher’s plugin used this ID and left saved data".to_owned()
-            });
+            warnings.push(self.reuse_warning(id, record, unverified));
         }
         warnings.extend(Self::application_impact(
             staged,
@@ -1055,7 +1114,8 @@ impl Manager {
             calls: calls(&staged.package).into_iter().collect(),
             notes,
             warnings,
-            rejected_settings: self.rejected_settings(&staged.package)?,
+            rejected_settings: self
+                .rejected_settings(&staged.package, active.is_some_and(|record| record.enabled))?,
             foreign_data,
             affected,
         })
@@ -1112,6 +1172,21 @@ impl Manager {
         Ok(warnings)
     }
 
+    fn reuse_warning(&self, id: &PackageId, record: Option<&Record>, unverified: bool) -> String {
+        if record.is_none() {
+            let kept = self.engine.store.kept_data(id).join(", ");
+            format!(
+                "The owner of the saved data ({kept}) is unknown. An interrupted installation may have left it here. Reuse it only if you trust this package with it"
+            )
+        } else if unverified {
+            "Another package used this ID. RustHost can’t verify that this unsigned \
+             package and the saved data are from the same publisher"
+                .to_owned()
+        } else {
+            "Another publisher’s plugin used this ID and left saved data".to_owned()
+        }
+    }
+
     /// Whether there are settings or state that this package has no claim to.
     ///
     /// An unsigned local file can only reclaim its own exact data.
@@ -1132,52 +1207,94 @@ impl Manager {
     }
 
     /// Saved values that a new version does not accept.
-    fn rejected_settings(&self, package: &PluginPackage) -> Result<Vec<String>> {
+    fn rejected_settings(&self, package: &PluginPackage, enabled: bool) -> Result<Vec<String>> {
         let id = &package.manifest.id;
         let settings = self.engine.store.settings(id)?.unwrap_or_default();
         let secrets = self.engine.store.secrets(id)?;
         Ok(settings
             .problems(package, &secrets)
             .into_iter()
-            .filter(|problem| !problem.missing)
-            .map(|problem| format!("{} {}", problem.key, problem.message))
+            .filter(|problem| enabled || !problem.missing)
+            .map(|problem| {
+                if problem.missing {
+                    format!("{} {}. Disable {id}, update it while disabled, configure the new setting, then enable it again", problem.key, problem.message)
+                } else {
+                    format!("{} {}", problem.key, problem.message)
+                }
+            })
             .collect())
     }
 
-    fn keep(&self, prepared: Prepared) {
-        let mut waiting = lock(&self.prepared);
-        while waiting.len() >= MAX_PREPARED {
-            waiting.remove(0);
-        }
-        waiting.push(prepared);
+    fn keep(self: &Arc<Self>, prepared: Prepared, expiry: CancellationToken) {
+        let deadline = prepared.created + MAX_AGE;
+        let id = prepared.plan.id.clone();
+        let evicted = {
+            let mut waiting = lock(&self.prepared);
+            let oldest = (waiting.len() >= MAX_PREPARED).then(|| waiting.remove(0));
+            waiting.push(Arc::new(prepared));
+            oldest
+        };
+        drop(evicted);
+        // No strong reference to the manager or the files while waiting.
+        let manager = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::select! {
+                () = expiry.cancelled() => {}
+                () = tokio::time::sleep_until(deadline) => {
+                    if let Some(manager) = manager.upgrade() {
+                        manager.discard(&id);
+                    }
+                }
+            }
+        });
     }
 
-    fn discard_old(&self) {
-        lock(&self.prepared).retain(|prepared| prepared.created.elapsed() < MAX_AGE);
+    fn remove_plan(&self, plan: &str) -> Option<Arc<Prepared>> {
+        let mut waiting = lock(&self.prepared);
+        let index = waiting
+            .iter()
+            .position(|prepared| prepared.plan.id == plan)?;
+        Some(waiting.remove(index))
     }
 
     pub fn discard(&self, plan: &str) {
-        lock(&self.prepared).retain(|prepared| prepared.plan.id != plan);
+        drop(self.remove_plan(plan));
     }
 
-    /// Take a plan if the confirmation covers everything in it. Otherwise it
-    /// keeps waiting.
-    fn take(&self, request: &CommitRequest) -> Result<(Prepared, Reservation<'_>)> {
-        self.discard_old();
-        let mut waiting = lock(&self.prepared);
-        let (place, prepared) = waiting
-            .iter_mut()
-            .enumerate()
-            .find(|(_, prepared)| prepared.plan.id == request.plan)
-            .ok_or_else(|| {
-                refuse(
-                    NOT_FOUND,
-                    "this installation review expired. Start a new review",
-                )
-            })?;
+    /// Keep unconfirmed plans available for another answer, without holding the
+    /// registry lock across filesystem checks. A concurrent discard wins.
+    async fn take(
+        self: &Arc<Self>,
+        request: &CommitRequest,
+    ) -> Result<(Arc<Prepared>, Reservation<'_>)> {
+        let expired = || {
+            refuse(
+                NOT_FOUND,
+                "this installation review expired. Start a new review",
+            )
+        };
+        let prepared = lock(&self.prepared)
+            .iter()
+            .find(|prepared| {
+                prepared.plan.id == request.plan && prepared.created.elapsed() < MAX_AGE
+            })
+            .cloned()
+            .ok_or_else(expired)?;
         let reserved = self.reserve(scope(&prepared.staged, &self.engine.entries()))?;
+        let manager = Arc::clone(self);
+        let answer = request.clone();
+        blocking(move || manager.confirm(&prepared, &answer)).await?;
+        let accepted = self
+            .remove_plan(&request.plan)
+            .filter(|plan| plan.created.elapsed() < MAX_AGE)
+            .ok_or_else(expired)?;
+        Ok((accepted, reserved))
+    }
+
+    fn confirm(&self, prepared: &Prepared, request: &CommitRequest) -> Result<()> {
+        let mut plan = prepared.plan.clone();
         // Another installation or removal may have left data since.
-        for (item, staged) in prepared.plan.items.iter_mut().zip(&prepared.staged) {
+        for (item, staged) in plan.items.iter_mut().zip(&prepared.staged) {
             let entry = self.engine.entry(&item.id);
             self.engine
                 .store
@@ -1199,20 +1316,17 @@ impl Manager {
                     ),
                 ));
             }
-            item.rejected_settings = self.rejected_settings(&staged.package)?;
+            item.rejected_settings = self.rejected_settings(
+                &staged.package,
+                entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.record.installed && entry.record.enabled),
+            )?;
         }
-        check_confirmation(&prepared.plan, request)?;
-        Ok((waiting.remove(place), reserved))
+        check_confirmation(&plan, request)
     }
 
-    /// Activate a prepared plan, dependencies first.
-    pub async fn commit(
-        self: &Arc<Self>,
-        request: CommitRequest,
-        phase: Phase,
-    ) -> Result<Vec<InstallResult>> {
-        let changes = self.changes.lock().await;
-        let (prepared, _reserved) = self.take(&request)?;
+    fn check_commit(&self, prepared: &Prepared) -> Result<()> {
         for staged in &prepared.staged {
             backup::check_change(&self.engine.environment.data_dir, &staged.candidate.id)?;
         }
@@ -1229,16 +1343,30 @@ impl Manager {
             ));
         }
         {
-            let sources = self.sources();
+            let sources = self.sources().clone();
             verified_offers(&prepared.staged, &sources)?;
             check_changes(&prepared.transitions, &sources)?;
         }
         if let Some(key) = &prepared.trust_key {
-            self.sources().trust(key.clone())?;
+            self.edit_sources(|sources| sources.trust(key.clone()))?;
         }
         for staged in &prepared.staged {
             self.recheck(&staged.candidate, &prepared.transitions)?;
         }
+        Ok(())
+    }
+
+    /// Activate a prepared plan, dependencies first.
+    pub async fn commit(
+        self: &Arc<Self>,
+        request: CommitRequest,
+        phase: Phase,
+    ) -> Result<Vec<InstallResult>> {
+        let changes = self.changes.lock().await;
+        let (prepared, _reserved) = self.take(&request).await?;
+        let owner = Arc::clone(self);
+        let checked = Arc::clone(&prepared);
+        blocking(move || owner.check_commit(&checked)).await?;
         drop(changes);
         let mut results = Vec::new();
         let mut broken: Option<PackageId> = None;
@@ -1307,10 +1435,11 @@ impl Manager {
         candidate: &Candidate,
         previous: Option<&Record>,
         transitions: &[PublisherChange],
-    ) -> Result<MutexGuard<'_, Sources>> {
-        let sources = self.sources();
+    ) -> Result<MutexGuard<'_, ()>> {
+        let publication = lock(&self.source_changes);
+        let sources = self.sources().clone();
         check_trust(candidate, previous, transitions, &sources)?;
-        Ok(sources)
+        Ok(publication)
     }
 
     /// Returns whether the plugin is enabled, and why not if it should be.
@@ -1323,15 +1452,15 @@ impl Manager {
     ) -> Result<(bool, Option<String>)> {
         let id = &staged.candidate.id;
         let old = self.engine.entry(id);
-        self.engine
-            .store
-            .check_record(id, old.as_ref().map(|entry| &entry.record))?;
         let active = old.as_ref().filter(|entry| entry.record.installed);
-        self.recheck(&staged.candidate, transitions)?;
-        let is_downgrade = old.as_ref().is_some_and(|entry| {
-            let newer = self.newer_version(&entry.record, &staged.candidate);
-            newer.is_some()
+        let approval = Arc::new(SpawnApproval {
+            manager: Arc::clone(self),
+            candidate: staged.candidate.clone(),
+            previous: old.as_ref().map(|entry| entry.record.clone()),
+            transitions: Arc::clone(transitions),
         });
+        let initial = Arc::clone(&approval);
+        let (is_downgrade, had_package) = blocking(move || initial.before_replacement()).await?;
         // Another version may have been here since the plan was made.
         if is_downgrade && !request.accept.contains(&Consent::Downgrade) {
             return Err(unconfirmed_downgrade(id, &staged.candidate.version));
@@ -1340,8 +1469,6 @@ impl Manager {
             format!("Installing {id} {}", staged.candidate.version),
             None,
         );
-        let had_package = files::check_dir(&self.engine.store.package_dir(id))
-            .map_err(failed("Cannot inspect the current package"))?;
         if let Some(plugin) = active.and_then(|entry| entry.plugin.as_ref().ok()) {
             phase(
                 format!(
@@ -1362,9 +1489,7 @@ impl Manager {
             }
         };
         let started = self
-            .try_new_version(&record, phase, || {
-                self.trusted(&staged.candidate, previous, transitions)
-            })
+            .try_new_version(&record, phase, Arc::clone(&approval))
             .await;
         let (plugin, service, note) = match started {
             Ok(started) => started,
@@ -1377,16 +1502,7 @@ impl Manager {
         // A blocked new installation is saved disabled. Never replace an
         // enabled installation with a candidate that cannot run.
         record.enabled &= note.is_none();
-        let checked = self
-            .save_activation(
-                &staged.candidate,
-                transitions,
-                (previous, &record),
-                &plugin,
-                service,
-                !is_new,
-            )
-            .await;
+        let checked = Self::save_activation(approval, &record, &plugin, service, !is_new).await;
         if !matches!(checked, Ok(Ok(()))) {
             plugin.stop_processes(PROBE_STOP).await;
         }
@@ -1469,11 +1585,11 @@ impl Manager {
 
     /// Try the new code against a private copy of the old state. A failed
     /// greeting, settings check or health probe leaves the record unchanged.
-    async fn try_new_version<G>(
+    async fn try_new_version(
         self: &Arc<Self>,
         record: &Record,
         phase: &Phase,
-        before_spawn: impl FnOnce() -> Result<G>,
+        approval: Arc<SpawnApproval>,
     ) -> Result<(Arc<Plugin>, Option<Arc<Process>>, Option<String>)> {
         let (engine, saved) = (Arc::clone(&self.engine), record.clone());
         phase(
@@ -1511,7 +1627,7 @@ impl Manager {
                 record.enabled && note.is_none(),
                 false,
                 phase,
-                before_spawn,
+                Some(approval),
             )
             .await?;
         Ok((plugin, service, note))
@@ -1522,19 +1638,17 @@ impl Manager {
     /// An outer error permits swapping the package and state back. An
     /// inner error means the record is uncertain. Keep both generations.
     async fn save_activation(
-        self: &Arc<Self>,
-        candidate: &Candidate,
-        transitions: &Arc<[PublisherChange]>,
-        (previous, record): (Option<&Record>, &Record),
+        approval: Arc<SpawnApproval>,
+        record: &Record,
         plugin: &Arc<Plugin>,
         service: Option<Arc<Process>>,
         has_swap: bool,
     ) -> Result<Result<()>> {
-        let (manager, candidate) = (Arc::clone(self), candidate.clone());
-        let transitions = Arc::clone(transitions);
-        let (previous, record) = (previous.cloned(), record.clone());
+        let record = record.clone();
         let plugin = Arc::clone(plugin);
         blocking(move || {
+            let manager = &approval.manager;
+            let previous = &approval.previous;
             let store = &manager.engine.store;
             if store.settings(&plugin.id)?.is_none() {
                 let file = SettingsFile::default()
@@ -1546,15 +1660,17 @@ impl Manager {
             plugin.generation.check_installed()?;
             // Keep the very same trust decisions locked through each handoff.
             // A revocation can arrive during either sync, even without callers.
-            let trusted = || manager.trusted(&candidate, previous.as_ref(), &transitions);
             let write = store.save_record_if(&record, || {
                 store.check_record(&plugin.id, previous.as_ref())?;
-                Ok((trusted()?, plugin.begin_publication(service.as_deref())?))
+                Ok((
+                    approval.check()?,
+                    plugin.begin_publication(service.as_deref())?,
+                ))
             });
             let saved = write.is_ok();
             let published = write.and_then(|()| {
                 store.check_record(&plugin.id, Some(&record))?;
-                let _sources = trusted()?;
+                let _sources = approval.check()?;
                 manager
                     .engine
                     .publish(record.clone(), &plugin, service, has_swap)
@@ -1998,8 +2114,8 @@ fn check_confirmation(plan: &Plan, request: &CommitRequest) -> Result<()> {
         }
         if needs(Consent::ReuseData) {
             return explain(
-                "saved settings, secrets or state may come from another publisher. Confirm \
-                 that this plugin may reuse them or delete the data first",
+                "RustHost cannot verify that the saved data belongs to this package. Confirm \
+                 that it may reuse the saved settings, secrets and state",
             );
         }
         if needs(Consent::Downgrade) {

@@ -171,7 +171,8 @@ impl Host {
         phase: &Phase,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let _guard = self.changes.lock().await;
+        let _transfer = self.transfers.lock().await;
+        let guard = self.changes.lock().await;
         *lock(&self.offer) = None;
         let host = Arc::clone(self);
         let (app, source) = blocking(move || {
@@ -190,6 +191,7 @@ impl Host {
             Ok((app, source))
         })
         .await?;
+        drop(guard);
         phase(
             format!(
                 "Resolving compatible releases for {} {}",
@@ -205,6 +207,13 @@ impl Host {
         )
         .await?;
         let offer = select(&bytes, &source, app, self.limits().compressed)?;
+        let _guard = self.changes.lock().await;
+        if self.deployment()?.app.as_ref() != Some(&offer.basis) {
+            return Err(refuse(
+                CONFLICT,
+                "the application changed during the update check. Check again",
+            ));
+        }
         phase(
             format!(
                 "Latest compatible version of {} is {}",
@@ -222,8 +231,12 @@ impl Host {
         phase: Phase,
         cancel: &CancellationToken,
     ) -> Result<AppPlan> {
-        let _guard = self.changes.lock().await;
+        let _transfer = self.transfers.lock().await;
+        let guard = self.changes.lock().await;
         let app = self.deployment()?.app;
+        let reviewed = lock(&self.shown)
+            .as_ref()
+            .map(|shown| shown.plan.plan.clone());
         let (release, url) = lock(&self.offer)
             .as_ref()
             .filter(|offer| {
@@ -244,6 +257,7 @@ impl Host {
         let file = staging.path().join("update.rha");
         let mut output =
             Hashing::new(File::create_new(&file).map_err(failed("Cannot stage the download"))?);
+        drop(guard);
         let label = format!("Downloading application {}", release.version);
         phase(label.clone(), Some(0.0));
         let mut last = 0;
@@ -271,6 +285,19 @@ impl Host {
                 NOT_TRUSTED,
                 "the downloaded package size or SHA-256 differs from the catalogue",
             ));
+        }
+        let _guard = self.changes.lock().await;
+        let still_reviewing = lock(&self.shown)
+            .as_ref()
+            .map(|shown| shown.plan.plan.clone());
+        if self.deployment()?.app != app || reviewed != still_reviewing {
+            return Err(refuse(
+                CONFLICT,
+                "the application or its review changed during the download. Check again",
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(super::install::cancelled());
         }
         let request = AppPackageRequest {
             file,

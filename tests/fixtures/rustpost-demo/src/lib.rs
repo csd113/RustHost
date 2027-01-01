@@ -1,12 +1,6 @@
 //! Postboard uses only the application API supplied by `RustHost`.
 
-mod bindings {
-    wit_bindgen::generate!({
-        world: "app-with-tasks",
-        path: "../../../wit",
-        pub_export_macro: true,
-    });
-}
+use rusthost_fixture_bindings::bindings;
 
 mod application;
 

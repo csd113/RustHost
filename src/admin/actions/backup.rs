@@ -191,6 +191,19 @@ impl Backup {
     }
 
     pub(super) async fn run(self, context: Context<'_>) -> Result<Value> {
+        // Reserve the supervisor before consuming a one-use restore approval.
+        let reserve = || context.management.reserve_maintenance(context.maintenance);
+        let reservation = if matches!(
+            self,
+            Self::Restore {
+                review: _,
+                approval: _
+            }
+        ) {
+            Some(reserve().await?)
+        } else {
+            None
+        };
         let call = self.call(context)?;
         let operation = call.operation.clone();
         let preview = (operation.as_str() == "rusthost-backup.preview").then(|| call.args.clone());
@@ -202,7 +215,10 @@ impl Backup {
             } = context
                 .management
                 .maintenance(
-                    context.maintenance,
+                    match reservation {
+                        Some(slot) => slot,
+                        None => reserve().await?,
+                    },
                     call,
                     context.progress(),
                     context.operation.cancel.clone(),

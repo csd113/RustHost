@@ -14,7 +14,7 @@ use crate::{
     host::{
         config::{Config, loader::Origins},
         runtime::{
-            shutdown::{ServiceOutcome, Shutdown, deadline},
+            shutdown::{ServiceOutcome, Shutdown},
             status::{ListenerRole, ListenerStatus, RuntimeState},
         },
     },
@@ -33,7 +33,7 @@ pub(super) struct Services {
     task_roles: HashMap<Id, ListenerRole>,
     pub(super) plugins: Option<management::Running>,
     hosting: Option<watch::Sender<bool>>,
-    pub(super) drain_failed: bool,
+    pub(super) app_drain_failed: bool,
     /// Not one of `tasks`: hosting goes on without the administration page.
     pub(super) admin: Option<admin::Running>,
 }
@@ -146,7 +146,6 @@ impl Services {
         let (tx, rx) = oneshot::channel();
         self.spawn(
             role,
-            context,
             listeners::serve(role, acceptor, context.clone(), acknowledge_bind(tx, role)),
         );
         wait_for_bind(rx, role).await
@@ -162,7 +161,6 @@ impl Services {
         let (tx, rx) = oneshot::channel();
         self.spawn(
             role,
-            context,
             redirect::serve(
                 context.clone(),
                 tls_port,
@@ -177,24 +175,11 @@ impl Services {
     fn spawn(
         &mut self,
         role: ListenerRole,
-        context: &ListenerContext,
         future: impl Future<Output = ServiceOutcome> + Send + 'static,
     ) {
-        let mut shutdown = context.shutdown.clone();
-        let grace = grace(&context.config);
-        let task = self.tasks.spawn(async move {
-            tokio::pin!(future);
-            let started = tokio::select! {
-                biased;
-                outcome = &mut future => return outcome,
-                started = shutdown.wait() => started,
-            };
-            tokio::select! {
-                biased;
-                outcome = &mut future => outcome,
-                () = tokio::time::sleep_until(deadline(started, grace)) => ServiceOutcome::Aborted,
-            }
-        });
+        // Each listener owns its deadline and joins even aborted connections.
+        // A competing timeout here could drop it halfway through that join.
+        let task = self.tasks.spawn(future);
         self.task_roles.insert(task.id(), role);
     }
 
@@ -220,7 +205,6 @@ impl Services {
             }
             ServiceOutcome::Drained => Some(format!("{label} stopped unexpectedly")),
             ServiceOutcome::Aborted if stopping => {
-                self.drain_failed = true;
                 log::warn!("{label} aborted at its shutdown deadline");
                 state.set_listener(role, ListenerStatus::Stopped);
                 None

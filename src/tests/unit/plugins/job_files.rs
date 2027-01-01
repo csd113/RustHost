@@ -7,7 +7,7 @@ struct Root(PathBuf);
 
 impl Drop for Root {
     fn drop(&mut self) {
-        let _ = remove_dir(&self.0);
+        let _ = crate::plugins::remove_dir(&self.0);
     }
 }
 
@@ -38,7 +38,7 @@ fn only_stored_inputs_are_shared_between_jobs() -> Result<(), Box<dyn Error>> {
     let original = root.0.join("original");
     fs::write(&original, "original")?;
 
-    let caller = JobFolder::create(&root.0.join("jobs"))?;
+    let caller = JobFolder::create(&root.0.join("jobs"), None)?;
     caller.add_inputs(&[Source {
         slot: "source".to_owned(),
         path: original.clone(),
@@ -57,7 +57,7 @@ fn only_stored_inputs_are_shared_between_jobs() -> Result<(), Box<dyn Error>> {
         .map(|path| identity(&caller.path.join(path)))
         .collect::<Result<_, _>>()?;
 
-    let other = JobFolder::create(&root.0.join("jobs"))?;
+    let other = JobFolder::create(&root.0.join("jobs"), None)?;
     let inputs = other.add_inputs(&caller.sources(&passed.map(given))?)?;
     let sizes: Vec<u64> = inputs.iter().map(|input| input.size).collect();
     assert_eq!(sizes, [8, 5, 5, 5, 5]);
@@ -108,6 +108,13 @@ fn only_stored_inputs_are_shared_between_jobs() -> Result<(), Box<dyn Error>> {
     drop(other);
     assert_eq!(fs::read(caller.path.join("in/1"))?, b"original");
     assert_eq!(fs::read(caller.path.join("work/draft"))?, b"draft, changed");
+    #[cfg(unix)]
+    {
+        let out = caller.path.join("out");
+        fs::rename(&out, caller.path.join("previous"))?;
+        std::os::unix::fs::symlink(&root.0, out)?;
+        assert!(caller.sources(&[given("out/original")]).is_err());
+    }
     let folder = caller.path.clone();
     drop(caller);
     assert!(!folder.exists());

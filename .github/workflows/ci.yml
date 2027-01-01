@@ -58,7 +58,7 @@ jobs:
           echo "rust-toolchain.toml: $pin"
           grep -Fx "rust-version = \"$pin\"" Cargo.toml
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Check formatting (Rust 2024 style)
@@ -84,16 +84,21 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Run regression tests and doctests
         run: cargo test --locked --workspace --all-features
       # Not in the workspace: they only build for WebAssembly.
-      - name: Check guest formatting
+      - name: Check guest formatting and run strict Clippy on each guest
         run: |
+          rustup target add wasm32-wasip2
+          cargo fmt --manifest-path tests/fixtures/bindings/Cargo.toml --check
           for app in tests/fixtures/notes tests/fixtures/media-workshop tests/fixtures/rustpost-demo tests/fixtures/test_app; do
             cargo fmt --manifest-path "$app/Cargo.toml" --check
+            cargo clippy --locked --target wasm32-wasip2 --target-dir target/apps \
+              --manifest-path "$app/Cargo.toml" -- \
+              -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
           done
       - name: Build the application fixtures
         run: &guests |
@@ -105,7 +110,7 @@ jobs:
       - name: Run Wasm guests end to end
         run: &apps |
           set -euo pipefail
-          cargo test --locked --workspace --all-features --test plugins -- --ignored apps:: --color never |
+          cargo test --locked --workspace --all-features --test plugins -- --ignored --color never |
             tee "$RUNNER_TEMP/guest-tests.txt"
           passed=$(sed -nE 's/^test result: ok\. ([1-9][0-9]*) passed; 0 failed; 0 ignored;.*/\1/p' "$RUNNER_TEMP/guest-tests.txt")
           if ! [[ $passed =~ ^[1-9][0-9]*$ ]]; then
@@ -132,7 +137,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Build
@@ -165,7 +170,7 @@ jobs:
           xcrun --show-sdk-version
           test "$(uname -m)" = arm64
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Build for Apple Silicon

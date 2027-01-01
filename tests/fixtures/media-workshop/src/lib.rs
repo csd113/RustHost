@@ -1,12 +1,6 @@
 //! Portable component for the media integration fixture.
 
-mod bindings {
-    wit_bindgen::generate!({
-        world: "app-with-tasks",
-        path: "../../../wit",
-        pub_export_macro: true,
-    });
-}
+use rusthost_fixture_bindings::bindings;
 
 mod workshop;
 

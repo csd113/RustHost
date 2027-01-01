@@ -17,7 +17,7 @@ impl Viewport {
     }
 
     /// Scroll as little as possible to show `row` in a window of `rows`.
-    pub const fn reveal(&mut self, row: usize, rows: usize) {
+    const fn reveal(&mut self, row: usize, rows: usize) {
         let first = row.saturating_add(1).saturating_sub(rows);
         if self.offset > row {
             self.offset = row;
@@ -30,16 +30,34 @@ impl Viewport {
     /// window. The result never ends in a line break, which would scroll a
     /// full window.
     pub fn compose(&mut self, body: &str, footer: &str, size: (u16, u16)) -> String {
+        self.compose_selected(body, footer, size, None)
+    }
+
+    /// Scroll to the selected logical line after wrapping both parts. Keep
+    /// its marker visible even when the line itself is taller than the page.
+    pub fn compose_selected(
+        &mut self,
+        body: &str,
+        footer: &str,
+        size: (u16, u16),
+        selected: Option<usize>,
+    ) -> String {
         let columns = usize::from(size.0).max(1);
         let rows = usize::from(size.1).max(1);
-        let footer = wrap(footer, columns);
-        let body = wrap(body, columns);
-        let space = rows.saturating_sub(footer.len());
+        let (footer, _) = wrap(footer, columns, None);
+        let (body, selection) = wrap(body, columns, selected);
+        let space = rows
+            .saturating_sub(footer.len())
+            .max(usize::from(selection.is_some()));
+        if let Some((first, last)) = selection {
+            self.reveal(last, space);
+            self.reveal(first, space);
+        }
         self.offset = self.offset.min(body.len().saturating_sub(space));
         body.into_iter()
             .skip(self.offset)
             .take(space)
-            .chain(footer.into_iter().take(rows))
+            .chain(footer.into_iter().take(rows.saturating_sub(space)))
             .collect::<Vec<_>>()
             .join("\r\n")
     }
@@ -47,11 +65,17 @@ impl Viewport {
 
 /// Split text into terminal rows, counting only visible characters. A row that
 /// starts inside a style repeats it, so scrolling cannot lose or leak color.
-fn wrap(text: &str, columns: usize) -> Vec<String> {
+fn wrap(
+    text: &str,
+    columns: usize,
+    selected: Option<usize>,
+) -> (Vec<String>, Option<(usize, usize)>) {
     const RESET: &str = "\x1b[0m";
     let mut rows = Vec::new();
     let mut style = String::new();
-    for line in text.lines() {
+    let mut selection = None;
+    for (index, line) in text.lines().enumerate() {
+        let first = rows.len();
         let mut row = style.clone();
         let mut width = 0usize;
         let mut chars = line.chars();
@@ -89,9 +113,12 @@ fn wrap(text: &str, columns: usize) -> Vec<String> {
         if !style.is_empty() {
             row.push_str(RESET);
         }
+        if selected == Some(index) {
+            selection = Some((first, rows.len()));
+        }
         rows.push(row);
     }
-    rows
+    (rows, selection)
 }
 
 /// Approximate cell width: East Asian wide blocks and emoji take two cells and

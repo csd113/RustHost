@@ -17,7 +17,7 @@ use crate::plugins::{
     manage::Manager,
 };
 use crate::{
-    app::record::{Records, Restore},
+    app::record::{Records, Restore, RestoreTarget},
     host::config::{Config, loader},
     platform::storage::{files, instance_lock, layout, managed},
 };
@@ -134,6 +134,53 @@ pub fn needs_stop(request: &CallRequest) -> bool {
     matches!(operation, RESTORE | RECOVER) || (operation == CREATE && onion)
 }
 
+/// Capture the identity verified by the same plugin before letting it swap
+/// directories. Core does not parse the archive or issue confirmations.
+async fn restore_target(
+    engine: &Arc<Engine>,
+    request: &CallRequest,
+    progress: ProgressSink,
+    cancel: CancellationToken,
+) -> Result<RestoreTarget> {
+    let mut preview = request.clone();
+    preview.operation = "rusthost-backup.preview"
+        .parse()
+        .map_err(failed("Invalid Backup operation"))?;
+    let supplied = preview
+        .args
+        .as_object_mut()
+        .and_then(|args| args.remove("confirm"));
+    let answer = engine.call(preview, progress, cancel).await?;
+    if let Some(confirm) = supplied {
+        if confirm.as_str().is_none_or(str::is_empty)
+            || answer.result.get("confirmation") != Some(&confirm)
+        {
+            return Err(refuse(
+                code::NOT_APPROVED,
+                "The restore changed. Preview again",
+            ));
+        }
+    } else if !answer
+        .result
+        .get("replaces")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        return Err(refuse(
+            code::NOT_APPROVED,
+            "Preview and confirm before replacing data",
+        ));
+    }
+    serde_json::from_value(answer.result).map_err(failed("Invalid Backup preview"))
+}
+
+fn settle(records: &Records, restore: Restore, data: &Path) -> Result<()> {
+    let settings = &restore.settings_path;
+    let config = loader::load(settings).map_err(failed("Cannot reload restored settings"))?;
+    let site = managed::site(data, &config, settings).map_err(failed("Unsafe restored site"))?;
+    records.published(restore, &site)
+}
+
 pub async fn call(
     manager: &Manager,
     request: CallRequest,
@@ -180,10 +227,14 @@ pub async fn call(
         if interrupted {
             return Err(refuse(CONFLICT, "Recover the interrupted restore first"));
         }
+        let target =
+            restore_target(engine, &request, Arc::clone(&progress), cancel.clone()).await?;
+        let paths = context(env)?;
         records.begin_restore(
             entry.record.digest,
-            managed::resolve(&env.settings_path)
-                .map_err(failed("Cannot resolve the settings path"))?,
+            paths.settings_path,
+            &paths.site_root,
+            target,
         )?;
     } else if let Some(restore) = records.restore()? {
         check_restore(env, &restore, Some(&entry.record.digest))?;
@@ -197,13 +248,15 @@ pub async fn call(
         ));
     }
     if let Some(restore) = intent {
+        if interrupted && let Ok(answer) = &answer {
+            check_outcome(answer)?;
+        }
         if restoring && answer.is_err() {
-            records.finish_restore(&restore)?;
-        } else if answer.is_ok() && (restoring || interrupted) {
-            if interrupted && let Ok(answer) = &answer {
-                check_outcome(answer)?;
-            }
-            records.published(restore)?;
+            let site = managed::site(&env.data_dir, &env.config, &env.settings_path)
+                .map_err(failed("Cannot check the original site"))?;
+            records.discard_unchanged(restore, &site)?;
+        } else if answer.is_ok() {
+            settle(&records, restore, &env.data_dir)?;
             progress(
                 "Exchange finished. Start RustHost and check app status for activation".to_owned(),
                 None,
@@ -252,7 +305,8 @@ pub async fn recover(data: &Path, settings: &Path, config: Config) -> Result<boo
                 "Backup did not settle the restore journal",
             ));
         }
-        records.published(restore)?;
     }
+    // The worker may have committed and removed its journal before its reply was lost.
+    settle(&records, restore, data)?;
     Ok(true)
 }

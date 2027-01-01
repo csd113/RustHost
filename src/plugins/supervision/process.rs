@@ -41,6 +41,7 @@ use crate::plugins::{
         tree::{CallContext, NestedGuard},
     },
     failure::{CallError, Result, code, failed, refuse},
+    installation::install::{SpawnApproval, blocking},
     jobs::scheduler::Permit,
 };
 
@@ -116,10 +117,10 @@ impl Process {
     /// # Errors
     /// Fails if it cannot start or does not accept the protocol in time. It is
     /// then no longer running.
-    pub(in crate::plugins) async fn start<G>(
+    pub(in crate::plugins) async fn start(
         launch: Launch,
         cancel: &CancellationToken,
-        before_spawn: impl FnOnce() -> Result<G>,
+        before_spawn: Option<Arc<SpawnApproval>>,
         before_greeting: impl FnOnce() -> Result<()>,
     ) -> Result<Arc<Self>> {
         let Launch {
@@ -135,13 +136,25 @@ impl Process {
         let frame = greeting_frame(hello, backup)?;
         // A candidate can lose approval while the old service drains or
         // its launch image is copied. Keep the decision through spawn only.
-        let child = {
-            let _approval = before_spawn()?;
-            spawn(&executable, &state_dir)?
+        let verifying = before_spawn.is_some();
+        let stopping = cancel.clone();
+        let start = move || {
+            let _approval = before_spawn
+                .as_deref()
+                .map(SpawnApproval::check)
+                .transpose()?;
+            if stopping.is_cancelled() {
+                return Err(cancelled());
+            }
+            Ok(ChildTree {
+                child: spawn(&executable, &state_dir)?,
+                signalled: false,
+            })
         };
-        let mut tree = ChildTree {
-            child,
-            signalled: false,
+        let mut tree = if verifying {
+            blocking(start).await?
+        } else {
+            start()?
         };
         if let Err(error) = before_greeting() {
             tree.terminate().await;

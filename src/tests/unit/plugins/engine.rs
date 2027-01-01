@@ -203,7 +203,7 @@ async fn a_broken_endpoint_ends_the_process_with_a_reason() -> TestResult {
             host: Arc::new(NoHost),
         },
         &CancellationToken::new(),
-        || Ok(()),
+        None,
         || Ok(()),
     )
     .await?;

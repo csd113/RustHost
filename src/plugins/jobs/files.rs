@@ -8,12 +8,13 @@ use std::{
 
 use rusthost_package::manifest::Slot;
 use rusthost_plugin::protocol::{FileRef, JobInput};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::platform::storage::{files, private_dir::restrict_to_owner};
 use crate::plugins::{
     endpoint::random_name,
     failure::{CallError, Result, code, failed, refuse},
-    installation::store::remove_dir,
+    installation::store::retire_folder,
 };
 
 const IN: &str = "in";
@@ -27,6 +28,7 @@ const READ_ONLY: u32 = 0o400;
 pub struct JobFolder {
     pub id: String,
     pub path: PathBuf,
+    cleanup: Option<TaskTrackerToken>,
 }
 
 /// A file to hand to a job.
@@ -57,12 +59,12 @@ impl Output {
 }
 
 impl JobFolder {
-    pub fn create(root: &Path) -> io::Result<Self> {
+    pub fn create(root: &Path, cleanup: Option<TaskTrackerToken>) -> io::Result<Self> {
         let id = format!("j_{}", random_name(6)?);
         let path = root.join(&id);
         files::create_dir_all(root)?;
         fs::create_dir(&path)?;
-        let folder = Self { id, path };
+        let folder = Self { id, path, cleanup };
         restrict_to_owner(&folder.path)?;
         for name in [IN, OUT, WORK] {
             fs::create_dir(folder.path.join(name))?;
@@ -120,7 +122,13 @@ impl JobFolder {
             return Err(refused());
         }
         let path = self.path.join(relative);
-        let is_file = fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file());
+        let parent = path.parent().ok_or_else(refused)?;
+        // Comparing two canonical paths alone would also approve a replaced
+        // output root. Require real directories all the way back to the job.
+        files::check_dirs(parent, Path::new(relative).components().count())
+            .map_err(|_invalid_directory| refused())?;
+        let is_file = fs::symlink_metadata(&path)
+            .is_ok_and(|metadata| metadata.is_file() && !files::is_link(&metadata));
         let inside = match (path.canonicalize(), self.path.join(folder).canonicalize()) {
             (Ok(path), Ok(folder)) => path.starts_with(folder),
             _ => false,
@@ -210,9 +218,7 @@ impl JobFolder {
 
 impl Drop for JobFolder {
     fn drop(&mut self) {
-        if let Err(error) = remove_dir(&self.path) {
-            log::warn!("A job folder could not be deleted: {error}");
-        }
+        retire_folder(std::mem::take(&mut self.path), self.cleanup.take());
     }
 }
 

@@ -1,28 +1,3 @@
-//! Only the generated component bindings live outside this module.
-#![forbid(unsafe_code)]
-#![deny(warnings, raw_borrows_via_references)]
-#![deny(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
-#![deny(
-    clippy::as_conversions,
-    clippy::indexing_slicing,
-    clippy::string_slice,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::unreachable,
-    clippy::todo,
-    clippy::unimplemented,
-    clippy::exit,
-    clippy::map_err_ignore,
-    clippy::unused_result_ok,
-    clippy::dbg_macro,
-    clippy::mem_forget,
-    clippy::rest_pattern_accessible_field,
-    clippy::unnecessary_rest_pattern,
-    clippy::allow_attributes,
-    clippy::allow_attributes_without_reason
-)]
-
 //! Requests use fresh instances. Only the database and host file store persist.
 
 mod accounts;

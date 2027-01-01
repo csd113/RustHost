@@ -113,6 +113,14 @@ impl Stage {
     /// to work around a failed atomic replacement.
     pub fn publish(&self, destination: &Path) -> io::Result<()> {
         self.verify()?;
+        // Packages, catalogues and their detached signatures are distributed
+        // files. Keep the staging directory private through the atomic rename.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            self.output
+                .set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
         fs::rename(&self.path, destination)
     }
 

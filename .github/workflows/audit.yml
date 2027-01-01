@@ -12,6 +12,7 @@ on:
       - Cargo.lock
       - "crates/*/Cargo.toml"
       - "crates/*/Cargo.lock"
+      - tests/fixtures/bindings/Cargo.toml
       - tests/fixtures/notes/Cargo.toml
       - tests/fixtures/notes/Cargo.lock
       - tests/fixtures/media-workshop/Cargo.toml

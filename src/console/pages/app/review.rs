@@ -3,7 +3,7 @@
 
 use crate::{
     console::{keys::KeyEvent, state::Selection},
-    management::{AppPlan, Request, app_text, text},
+    management::{AppPlan, ChangeKind, Request, app_text, text},
 };
 
 struct Choice {
@@ -13,12 +13,13 @@ struct Choice {
 
 pub(super) struct Review {
     pub plan: Box<AppPlan>,
+    pub submitted: bool,
     choices: Vec<Choice>,
     selected: Selection,
 }
 
 impl Review {
-    pub fn new(plan: Box<AppPlan>) -> Self {
+    pub fn new(plan: Box<AppPlan>, submitted: bool) -> Self {
         let capabilities = plan
             .capabilities
             .iter()
@@ -39,6 +40,7 @@ impl Review {
         let choices = capabilities.chain(plugins).collect();
         Self {
             plan,
+            submitted,
             choices,
             selected: Selection::default(),
         }
@@ -74,7 +76,16 @@ impl Review {
         if !self.plan.problems.is_empty() {
             return "[N] Back  [↑↓/jk] Scroll".to_owned();
         }
-        let controls = "[Y] Allow this and start it  [N] Not now  [↑↓/jk] Scroll";
+        let controls = if self
+            .plan
+            .package
+            .as_ref()
+            .is_some_and(|package| package.kind == ChangeKind::Downgrade)
+        {
+            "[Y] Accept the risk and downgrade  [N] Not now  [↑↓/jk] Scroll"
+        } else {
+            "[Y] Allow this and start it  [N] Not now  [↑↓/jk] Scroll"
+        };
         let Some(choice) = self.choices.get(self.selected.index()) else {
             return controls.to_owned();
         };

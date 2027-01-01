@@ -25,7 +25,7 @@ const OWNER: &str = "owner.toml";
 #[serde(deny_unknown_fields)]
 pub(super) struct Owner {
     id: PackageId,
-    version: Version,
+    pub(super) version: Version,
     /// `None` for an unpacked folder or an unsigned package.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publisher: Option<PublisherKey>,
@@ -151,6 +151,28 @@ impl AppData {
         self.read(OWNER)
     }
 
+    // Undo of a first installation can be interrupted after removing the
+    // owner. Only the empty upload directories are safe to encounter here.
+    fn empty_uploads(&self) -> io::Result<bool> {
+        let uploads = self.folder.join(super::files::FOLDER);
+        let incoming = uploads.join(super::files::INCOMING);
+        for (dir, child) in [
+            (&self.folder, Some(&uploads)),
+            (&uploads, Some(&incoming)),
+            (&incoming, None),
+        ] {
+            if !files::check_dir(dir)? {
+                break;
+            }
+            for entry in std::fs::read_dir(dir)? {
+                if Some(&entry?.path()) != child {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn check_restore(
         &self,
         text: Option<&str>,
@@ -161,6 +183,14 @@ impl AppData {
             .map(toml::from_str)
             .transpose()
             .map_err(failed("The journal owner is damaged"))?;
+        if previous.is_none()
+            && self.owner()?.is_none()
+            && self
+                .empty_uploads()
+                .map_err(failed("Cannot inspect the upload folders"))?
+        {
+            return Ok(());
+        }
         let current = self.retained()?;
         if previous
             .as_ref()
@@ -183,11 +213,27 @@ impl AppData {
         if let Some(text) = text {
             return self.write(OWNER, text);
         }
-        files::remove(&self.folder.join(OWNER))
-            .map_err(failed("owner.toml could not be deleted"))?;
-        // Fails if settings or files are there, which stay.
-        drop(std::fs::remove_dir(&self.folder));
-        Ok(())
+        let clean = || {
+            let uploads = self.folder.join(super::files::FOLDER);
+            if files::check_dir(&uploads)? {
+                let incoming = uploads.join(super::files::INCOMING);
+                if files::check_dir(&incoming)? {
+                    std::fs::remove_dir(incoming)?;
+                }
+                std::fs::remove_dir(uploads)?;
+            }
+            // Keep ownership if anything else remains. No recursive deletion.
+            for entry in std::fs::read_dir(&self.folder)? {
+                if entry?.file_name() != OWNER {
+                    return Err(io::Error::other(
+                        "unexpected data remains after installation",
+                    ));
+                }
+            }
+            files::remove(&self.folder.join(OWNER))?;
+            std::fs::remove_dir(&self.folder)
+        };
+        clean().map_err(failed("The empty application folders could not be removed"))
     }
 
     /// Create the folder, or take over the one that is there.

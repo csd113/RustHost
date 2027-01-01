@@ -480,6 +480,43 @@ impl<L: LimitName> SettingsFile<L> {
         self.render(package)
     }
 
+    fn reset(&mut self, change: &SettingChange) -> Result<(), String> {
+        match change {
+            SettingChange::ResetAll => *self = Self::default(),
+            SettingChange::Reset { key } => {
+                if let Some(name) = key.strip_prefix(LIMIT_PREFIX) {
+                    let limit =
+                        L::from_name(name).ok_or_else(|| format!("'{name}' is not a limit"))?;
+                    self.limits.remove(&limit);
+                } else {
+                    self.settings.remove(setting_name(key));
+                }
+            }
+            SettingChange::Set { key: _, value: _ } => {
+                return Err("Only resets are possible without a working package".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// An unreadable package cannot supply defaults or authorize new values.
+    /// Preserve all other overrides. The installation review checks the result
+    /// against the staged schema, even for an offline CLI repair.
+    pub(crate) fn repair(mut self, changes: &[SettingChange]) -> Result<SettingsText, String> {
+        for change in changes {
+            self.reset(change)?;
+        }
+        let mut text = "[limits]\n".to_owned();
+        for (key, amount) in self.limits {
+            push_entry(&mut text, key.name(), &key.unit().write(amount), true);
+        }
+        text.push_str("\n[settings]\n");
+        for (key, value) in &self.settings {
+            push_entry(&mut text, key, value, true);
+        }
+        SettingsText::new(SETTINGS_FILE, text)
+    }
+
     /// Apply one change to this copy. Nothing is saved.
     ///
     /// # Errors
@@ -489,33 +526,19 @@ impl<L: LimitName> SettingsFile<L> {
         package: &impl Configurable<Limit = L>,
         change: &SettingChange,
     ) -> Result<(), String> {
-        let (key, value) = match change {
-            SettingChange::ResetAll => {
-                *self = Self::default();
-                return Ok(());
-            }
-            SettingChange::Set { key, value } => (key, Some(value)),
-            SettingChange::Reset { key } => (key, None),
+        let SettingChange::Set { key, value } = change else {
+            return self.reset(change);
         };
         if let Some(name) = key.strip_prefix(LIMIT_PREFIX) {
             let limit = L::from_name(name).ok_or_else(|| format!("'{name}' is not a limit"))?;
-            match value {
-                Some(value) => {
-                    let amount = limit
-                        .unit()
-                        .read_text(value)
-                        .map_err(|error| format!("{key} {error}"))?;
-                    self.limits.insert(limit, amount);
-                }
-                None => drop(self.limits.remove(&limit)),
-            }
+            let amount = limit
+                .unit()
+                .read_text(value)
+                .map_err(|error| format!("{key} {error}"))?;
+            self.limits.insert(limit, amount);
             return Ok(());
         }
         let key = setting_name(key);
-        let Some(value) = value else {
-            self.settings.remove(key);
-            return Ok(());
-        };
         let schema = package
             .schema()
             .and_then(|schema| schema.properties.get(key))
@@ -698,8 +721,19 @@ pub fn edit_secret<L: LimitName>(
     {
         return Err(format!("{} {}", problem.key, problem.message));
     }
+    render_secrets(secrets)
+}
+
+pub fn clear_saved_secret(mut secrets: Secrets, name: &str) -> Result<SettingsText, String> {
+    if secrets.remove(setting_name(name)).is_none() {
+        return Err("No such saved secret".to_owned());
+    }
+    render_secrets(&secrets)
+}
+
+fn render_secrets(secrets: &Secrets) -> Result<SettingsText, String> {
     let mut text = "# Secrets. Keep this file private.\n".to_owned();
-    for (name, value) in &*secrets {
+    for (name, value) in secrets {
         push_entry(&mut text, name, &Value::String(value.clone()), true);
     }
     SettingsText::new(SECRETS_FILE, text)

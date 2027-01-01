@@ -247,7 +247,7 @@ pub struct Ended<T> {
 }
 
 impl Program {
-    fn store(&self, mut call: Call, budget: Budget) -> Store<Call> {
+    fn store(&self, mut call: Call, budget: Budget) -> (Store<Call>, super::Ticking<'_>) {
         call.memory.max = budget.memory;
         let mut store = Store::new(&self.engine, call);
         store.limiter(|call| &mut call.memory);
@@ -263,7 +263,7 @@ impl Program {
             }
             Ok(UpdateDeadline::Yield(1))
         });
-        store
+        (store, self.ticker.enter())
     }
 
     /// Run the private startup selector without an application, visitor or
@@ -310,7 +310,7 @@ impl Program {
     async fn try_out(&self, budget: Budget) -> Result<(), Failure> {
         let call = Call::new(None, None, CancellationToken::new());
         let (cancel, clock) = (call.cancel.clone(), call.clock.clone());
-        let mut store = self.store(call, budget);
+        let (mut store, _tick) = self.store(call, budget);
         let work = async {
             match &self.entry {
                 Entry::Requests(entry) => entry.instantiate_async(&mut store).await.map(drop),
@@ -340,7 +340,7 @@ impl Program {
         };
         let request = request(body);
         let (cancel, clock) = (call.cancel.clone(), call.clock.clone());
-        let mut store = self.store(call, budget);
+        let (mut store, _tick) = self.store(call, budget);
         let work = async {
             match &self.entry {
                 Entry::Requests(entry) => {
@@ -362,7 +362,7 @@ impl Program {
 
     pub async fn task(&self, call: Call, budget: Budget, name: &str, payload: &str) -> Ended<()> {
         let (cancel, clock) = (call.cancel.clone(), call.clock.clone());
-        let mut store = self.store(call, budget);
+        let (mut store, _tick) = self.store(call, budget);
         let work = async {
             let Entry::RequestsAndTasks(entry) = &self.entry else {
                 return Err(wasmtime::Error::msg("the application has no tasks"));

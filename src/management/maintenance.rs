@@ -22,6 +22,11 @@ pub struct Outcome {
     pub ready: bool,
 }
 
+pub struct Reservation<'a> {
+    slot: mpsc::Permit<'a, Maintenance>,
+    exclusive: OwnedRwLockWriteGuard<()>,
+}
+
 pub struct Maintenance {
     request: CallRequest,
     progress: ProgressSink,
@@ -45,9 +50,29 @@ impl Management {
             .map_err(|_busy| busy())
     }
 
+    pub(crate) async fn reserve_maintenance<'a>(
+        &self,
+        supervisor: &'a mpsc::Sender<Maintenance>,
+    ) -> Result<Reservation<'a>> {
+        // Let short status reads finish. Do not queue behind another long job.
+        let exclusive = tokio::time::timeout(
+            Duration::from_millis(500),
+            Arc::clone(&self.activity).write_owned(),
+        )
+        .await
+        .map_err(|_busy| {
+            refuse(
+                "maintenance-busy",
+                "Another operation is running. Wait for it to finish",
+            )
+        })?;
+        let slot = supervisor.try_reserve().map_err(|_error| busy())?;
+        Ok(Reservation { slot, exclusive })
+    }
+
     pub(crate) async fn maintenance(
         &self,
-        supervisor: &mpsc::Sender<Maintenance>,
+        reservation: Reservation<'_>,
         request: CallRequest,
         progress: ProgressSink,
         cancel: CancellationToken,
@@ -58,18 +83,6 @@ impl Management {
                 "Invalid maintenance request",
             ));
         }
-        // Let short status reads finish. Do not queue behind another long job.
-        let exclusive = tokio::time::timeout(
-            Duration::from_millis(500),
-            Arc::clone(&self.activity).write_owned(),
-        )
-        .await
-        .map_err(|_busy| {
-            refuse(
-                CONFLICT,
-                "Another operation is running. Wait for it to finish",
-            )
-        })?;
         match self.manager().await {
             Ok(manager) => {
                 let plugin = manager.engine.usable(request.operation.plugin())?;
@@ -85,15 +98,13 @@ impl Management {
         }
         self.access.invalidate_reviews();
         let (reply, answer) = oneshot::channel();
-        supervisor
-            .try_send(Maintenance {
-                request,
-                progress,
-                cancel,
-                reply,
-                _exclusive: exclusive,
-            })
-            .map_err(|_error| busy())?;
+        reservation.slot.send(Maintenance {
+            request,
+            progress,
+            cancel,
+            reply,
+            _exclusive: reservation.exclusive,
+        });
         answer.await.map_err(|_closed| {
             refuse(
                 code::UNAVAILABLE,

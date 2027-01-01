@@ -9,6 +9,7 @@ use std::{
 };
 
 use super::CustomErrorPage;
+use crate::platform::storage::managed::standalone_directory;
 use crate::{app::lifecycle::site_folder::is_package, server::site::SiteSnapshot};
 
 const MAX_DIRECTORY_LISTING_ENTRIES: usize = 512;
@@ -72,6 +73,7 @@ pub(super) fn resolve_path(site: &SiteSnapshot, url_path: &str) -> std::io::Resu
             return Ok(Resolved::Fallback);
         };
         if !canonical_dir.starts_with(canonical_root)
+            || (!site.managed && !standalone_directory(canonical_root, &canonical_dir))
             || (!expose_dotfiles && resolved_path_has_dotfile(&canonical_dir, canonical_root))
         {
             return Ok(Resolved::Forbidden);
@@ -86,10 +88,17 @@ pub(super) fn resolve_path(site: &SiteSnapshot, url_path: &str) -> std::io::Resu
         if idx.exists() {
             idx
         } else if site.routing.dir_listing {
-            return build_directory_listing(&canonical_dir, url_path, expose_dotfiles)
-                .map(Resolved::DirectoryListing);
-        } else {
+            return build_directory_listing(
+                &canonical_dir,
+                url_path,
+                expose_dotfiles,
+                (!site.managed).then_some(canonical_root),
+            )
+            .map(Resolved::DirectoryListing);
+        } else if relative.is_empty() {
             return Ok(Resolved::Fallback);
+        } else {
+            return Ok(resolve_not_found(site));
         }
     } else {
         candidate
@@ -142,6 +151,7 @@ fn build_directory_listing(
     dir: &Path,
     url_path: &str,
     expose_dotfiles: bool,
+    standalone: Option<&Path>,
 ) -> std::io::Result<String> {
     let mut items = String::new();
     let mut truncated = false;
@@ -149,10 +159,25 @@ fn build_directory_listing(
     {
         let mut names = BTreeSet::new();
         for entry in std::fs::read_dir(dir)? {
-            let Ok(name) = entry?.file_name().into_string() else {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
             if (!expose_dotfiles && name.starts_with('.')) || (url_path == "/" && is_package(&name))
+            {
+                continue;
+            }
+
+            if let Some(root) = standalone
+                && !entry.file_type().is_ok_and(|kind| kind.is_file())
+                && !entry.path().canonicalize().is_ok_and(|path| {
+                    let dir = if path.is_dir() {
+                        Some(path.as_path())
+                    } else {
+                        path.parent()
+                    };
+                    dir.is_some_and(|dir| standalone_directory(root, dir))
+                })
             {
                 continue;
             }

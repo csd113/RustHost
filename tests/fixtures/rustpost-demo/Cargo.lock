@@ -123,12 +123,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusthost-fixture-bindings"
+version = "0.0.0"
+dependencies = [
+ "wit-bindgen",
+]
+
+[[package]]
 name = "rustpost-demo"
 version = "0.1.0"
 dependencies = [
+ "rusthost-fixture-bindings",
  "serde",
  "serde_json",
- "wit-bindgen",
 ]
 
 [[package]]

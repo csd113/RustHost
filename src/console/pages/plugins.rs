@@ -223,7 +223,14 @@ impl PluginsPage {
                     let request = request.clone();
                     self.start("Working", request)
                 }
-                KeyEvent::Cancel | KeyEvent::Back => Action::None,
+                KeyEvent::Cancel | KeyEvent::Back => {
+                    if let Request::Commit(answer) = request {
+                        let plan = answer.plan.clone();
+                        self.start("Cancelling", Request::Discard { plan })
+                    } else {
+                        Action::None
+                    }
+                }
                 _ => return Some(Action::None),
             },
         };
@@ -323,7 +330,15 @@ impl PluginsPage {
                 self.entry = setting.map(|setting| edit(id, setting));
                 return Some(Action::None);
             }
-            KeyEvent::Char('d') => ("Saving", reset(id, setting?)),
+            KeyEvent::Char('d') => {
+                let setting = setting?;
+                let request = reset(id.clone(), setting);
+                if setting.secret {
+                    let question = format!("Clear the secret {} for {id}?", setting.key);
+                    return Some(self.ask(question, request));
+                }
+                ("Saving", request)
+            }
             KeyEvent::Char('e') if view.enabled && needed => {
                 let question = format!(
                     "Disable {id}?\n\n{}",
@@ -453,8 +468,8 @@ const fn doubt(consent: Consent) -> &'static str {
     match consent {
         Consent::Unverified => "Nobody signed a package in this installation.",
         Consent::ReuseData => {
-            "A plugin would use settings and state that another publisher's plugin may\n\
-             have left."
+            "A plugin would reuse saved settings, secrets and state. RustHost can’t\n\
+             verify that this data belongs to the package."
         }
         Consent::Downgrade => {
             "A plugin would go back to an older version. That may damage its state, such as\n\
@@ -653,7 +668,7 @@ pub fn render(page: &mut PluginsPage, size: (u16, u16)) -> String {
                 let is_selected = number == details.cursor.index();
                 push_row(&mut body, &line, is_selected, &mut row);
             }
-            "[Enter] Change setting  [D] Default  [E] Enable/disable  [S] Restart\n\
+            "[Enter] Edit  [D] Reset or confirm clearing secret  [E] Enable/disable  [S] Restart\n\
              [U] Download update  [W] Watch usage  [X] Remove  [R] Refresh  [Esc] Back"
         }
         View::Plan(plan) => {
@@ -668,11 +683,7 @@ pub fn render(page: &mut PluginsPage, size: (u16, u16)) -> String {
     };
 
     let footer = page.footer(controls);
-    if let Some(row) = row {
-        let space = usize::from(size.1).saturating_sub(footer.lines().count());
-        page.viewport.reveal(row, space);
-    }
-    page.viewport.compose(&body, &footer, size)
+    page.viewport.compose_selected(&body, &footer, size, row)
 }
 
 /// Add a line that can be selected, and remember where the selected one is.

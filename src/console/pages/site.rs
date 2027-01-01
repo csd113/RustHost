@@ -40,12 +40,7 @@ fn render_report(out: &mut String, report: &SiteReport) {
     let _ = writeln!(out, "{}\n", ui::bold("Active site (being served)"));
     if let Some(active) = &report.active {
         let _ = writeln!(out, "Root:  {}", display_path(&active.root));
-        let _ = writeln!(
-            out,
-            "Files: {} ({})",
-            active.file_count,
-            format_bytes(active.total_bytes)
-        );
+        let _ = writeln!(out, "Site size: {}", active.counts);
     } else {
         let _ = writeln!(out, "No site has been published yet.");
     }

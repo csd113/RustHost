@@ -103,8 +103,12 @@ impl Session {
             }
             (encoded, _) => encoded?,
         };
+        self.write_frame(&frame)
+    }
+
+    fn write_frame(&self, frame: &[u8]) -> io::Result<()> {
         let mut output = lock(&self.output);
-        output.write_all(&frame)?;
+        output.write_all(frame)?;
         output.flush()
     }
 
@@ -180,17 +184,25 @@ impl Session {
     pub fn begin_nested(
         &self,
         mut call: PluginCall,
-    ) -> io::Result<(u64, mpsc::Receiver<NestedEvent>)> {
+    ) -> Result<(u64, mpsc::Receiver<NestedEvent>), CallError> {
         let mut next = lock(&self.next_call);
         let id = *next;
-        *next = id.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
         call.id = id;
-        let received = self.register_nested(id)?;
-        let result = self.send(&PluginMessage::Call(call));
+        // Validate the complete frame before registering a waiter. No
+        // transport failure has occurred if the call cannot be encoded.
+        let frame = framing::encode(&PluginMessage::Call(call)).map_err(|_too_large| {
+            CallError::new(code::LIMIT_EXCEEDED, "the nested call is larger than 1 MiB")
+        })?;
+        *next = id
+            .checked_add(1)
+            .ok_or_else(|| CallError::new(code::LIMIT_EXCEEDED, "nested call IDs exhausted"))?;
+        let unavailable = |_error: io::Error| CallError::new(code::UNAVAILABLE, "RustHost is gone");
+        let received = self.register_nested(id).map_err(unavailable)?;
+        let result = self.write_frame(&frame);
         drop(next);
         if let Err(error) = result {
             lock(&self.nested).remove(&id);
-            return Err(error);
+            return Err(unavailable(error));
         }
         Ok((id, received))
     }

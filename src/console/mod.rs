@@ -255,7 +255,10 @@ impl Renderer {
 
     fn render(&mut self) -> io::Result<()> {
         // Fall back to the classic window when the size is unknown.
-        let size = terminal::size().unwrap_or((80, 24));
+        let size = match terminal::size() {
+            Ok((0, _) | (_, 0)) | Err(_) => (80, 24),
+            Ok(size) => size,
+        };
         let frame = self.frame(size);
         // A cleanup racing this tick must not be overwritten.
         if !RAW_MODE_ACTIVE.load(Ordering::SeqCst) {
@@ -290,6 +293,7 @@ impl Renderer {
                     app: state.app.view.as_ref(),
                     admin: state.admin.view.as_ref(),
                 },
+                size,
             ),
             Screen::Menu => pages::render_menu(state.selected_page()),
             Screen::Logs | Screen::Page(Page::Logs) => {

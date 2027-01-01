@@ -166,6 +166,9 @@ async fn route_favicon(
     let Some(kind) = FaviconKind::from_route(decoded) else {
         return Ok(None);
     };
+    if FaviconKind::from_extension(&cfg.site.favicon.path) != Some(kind) {
+        return Ok(None);
+    }
     // Filesystem resolution only needs the blocking pool for favicon requests.
     let favicon = Arc::clone(&cfg.site.favicon);
     let resolution = tokio::task::spawn_blocking(move || favicon.resolve(kind))

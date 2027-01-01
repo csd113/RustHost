@@ -27,7 +27,7 @@ use crate::{
         logging,
         storage::{
             instance_lock::{self, InstanceLock},
-            layout, managed,
+            managed,
         },
     },
     plugins::integrations::{backup, tor},
@@ -182,14 +182,10 @@ fn one_shot_paths(dir: &Path) -> Result<(PathBuf, String)> {
             dir.display()
         )));
     }
-    // Standalone serving has no plugin manager. Never point it at a
-    // recognized instance's private archives, including through a link.
-    for data in canonical_dir.ancestors() {
-        if (data == canonical_dir || canonical_dir.starts_with(data.join("backups")))
-            && layout::instance_lock(data).try_exists()?
-        {
-            return Err(AppError::ConfigLoad("Backup folders are private".into()));
-        }
+    if !managed::standalone_directory(&canonical_dir, &canonical_dir) {
+        return Err(AppError::ConfigLoad(
+            "RustHost data folders are private. Serve the public site folder instead".into(),
+        ));
     }
     let site_dir = match canonical_dir.file_name() {
         Some(name) => name

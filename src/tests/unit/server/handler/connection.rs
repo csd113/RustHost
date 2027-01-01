@@ -9,7 +9,7 @@ use tokio::{
 
 use super::{
     super::response_tests::handler, HEADER_READ_TIMEOUT, MAX_REQUEST_BUFFER_BYTES, PrefixedStream,
-    handle, preflight_initial_headers_inner,
+    handle, preflight_initial_headers,
 };
 use crate::{
     host::{
@@ -30,7 +30,7 @@ async fn replays_a_split_terminator_and_pipelined_bytes_once() -> io::Result<()>
     let (mut client, mut server) = duplex(request.len());
     client.write_all(&request).await?;
     client.shutdown().await?;
-    let prefix = preflight_initial_headers_inner(&mut server)
+    let prefix = preflight_initial_headers(&mut server)
         .await?
         .ok_or_else(|| io::Error::other("split header was rejected"))?;
     let mut stream = PrefixedStream::new(prefix, server);
@@ -49,7 +49,7 @@ async fn header_limit_includes_the_terminator() -> io::Result<()> {
         request.extend_from_slice(b"\r\n\r\n");
         client.write_all(&request).await?;
         client.shutdown().await?;
-        let prefix = preflight_initial_headers_inner(&mut server).await?;
+        let prefix = preflight_initial_headers(&mut server).await?;
         drop(server);
         if size == MAX_REQUEST_BUFFER_BYTES {
             assert_eq!(prefix, Some(request));
@@ -149,9 +149,13 @@ async fn a_visitor_who_takes_nothing_loses_the_connection() -> TestResult {
 async fn slow_requests_still_end_early() -> TestResult {
     let site = TestSite::new()?;
     site.write("file.txt", "content")?;
+    let (mut idle, mut server) = duplex(1024);
+    assert!(preflight_initial_headers(&mut server).await?.is_none());
+    drop(server);
+    let mut answer = Vec::new();
+    assert_eq!(idle.read_to_end(&mut answer).await?, 0);
     let mut visit = visit(&site, &Config::default())?;
     visit.visitor.write_all(REQUEST).await?;
-    let mut answer = Vec::new();
     while !answer.ends_with(b"content") {
         answer.push(visit.visitor.read_u8().await?);
     }

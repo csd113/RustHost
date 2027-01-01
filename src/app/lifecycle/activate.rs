@@ -136,6 +136,8 @@ pub struct Host {
     pub(super) records: Records,
     pub(super) gate: Gate,
     pub(super) offer: Mutex<Option<super::updates::Offer>>,
+    /// Keep transfers ordered without excluding local application changes.
+    pub(super) transfers: tokio::sync::Mutex<()>,
     pub(super) shown: Mutex<Option<Shown>>,
     pub(super) problem: Mutex<Option<String>>,
     /// Held by everything that changes the state.
@@ -151,6 +153,7 @@ impl Host {
             engine,
             gate,
             offer: Mutex::default(),
+            transfers: tokio::sync::Mutex::default(),
             shown: Mutex::default(),
             problem: Mutex::default(),
             changes: tokio::sync::Mutex::default(),
@@ -966,7 +969,13 @@ impl Host {
         let host = Arc::clone(self);
         blocking(move || host.recover()).await?;
         if self.records.is_static() {
-            return if self.discard_waiting() {
+            let host = Arc::clone(self);
+            return if blocking(move || {
+                host.discard_old();
+                host.discard(None)
+            })
+            .await?
+            {
                 Ok(())
             } else {
                 Err(refuse(NOT_FOUND, "this site already serves static files"))
@@ -984,7 +993,7 @@ impl Host {
                 ),
             ));
         }
-        self.close(DRAIN).await;
+        self.close_for_change().await?;
         let host = Arc::clone(self);
         blocking(move || host.records.clear()).await?;
         *lock(&self.shown) = None;
@@ -1242,11 +1251,15 @@ impl Host {
 
     fn claim_settings(&self, target: &Configured) -> Result<()> {
         let manifest = &target.folder.manifest;
-        let owner = target.data.claim(
-            target.owner.as_ref(),
-            &manifest.version,
-            target.publisher.as_ref(),
-        )?;
+        // A setting entered during review must not change the version
+        // that last ran against retained data, even if review is abandoned.
+        let version = target
+            .owner
+            .as_ref()
+            .map_or(&manifest.version, |owner| &owner.version);
+        let owner = target
+            .data
+            .claim(target.owner.as_ref(), version, target.publisher.as_ref())?;
         // Settings entered in this review are not previously retained data.
         if let Some(shown) = lock(&self.shown).as_mut()
             && shown.plan.id == manifest.id

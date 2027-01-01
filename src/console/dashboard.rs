@@ -2,7 +2,7 @@
 
 use std::{fmt::Write as _, path::Path};
 
-use super::ui;
+use super::{ui, viewport::Viewport};
 use crate::{
     app::views::MISSING_FOLDER,
     host::{
@@ -34,11 +34,18 @@ pub fn render_dashboard(
     config: &Config,
     data_dir: &Path,
     views: &Views<'_>,
+    size: (u16, u16),
 ) -> String {
     let Views { tor, app, admin } = *views;
     let mut out = String::with_capacity(1_024);
-    ui::push_header(&mut out, &config.identity.instance_name);
-    out.push_str("\r\n");
+    let compact = size.1 < 32;
+    let gap = if compact { "" } else { "\r\n" };
+    if compact {
+        let _ = writeln!(out, "{}", ui::bold(&config.identity.instance_name));
+    } else {
+        ui::push_header(&mut out, &config.identity.instance_name);
+    }
+    out.push_str(gap);
     // ── Status ───────────────────────────────────────────────────────────────
     let _ = writeln!(out, "{}\r", ui::bold("Status"));
     render_listener_status(&mut out, status);
@@ -48,7 +55,7 @@ pub fn render_dashboard(
     if let Some(message) = message {
         let _ = writeln!(out, " Status : {}\r", ui::yellow(message));
     }
-    out.push_str("\r\n");
+    out.push_str(gap);
     // ── Endpoints ────────────────────────────────────────────────────────────
     let _ = writeln!(out, "{}\r", ui::bold("Endpoints"));
     if let Some(bound) = status.http.bound_addr() {
@@ -76,7 +83,7 @@ pub fn render_dashboard(
         };
         let _ = writeln!(out, " Admin : {shown}\r");
     }
-    out.push_str("\r\n");
+    out.push_str(gap);
     // ── Site ─────────────────────────────────────────────────────────────────
     let _ = writeln!(out, "{}\r", ui::bold("Site"));
     let _ = writeln!(
@@ -95,28 +102,42 @@ pub fn render_dashboard(
             let _ = writeln!(out, " Served : {}\r", served(app));
         }
         if let Some(site) = &status.site {
-            let _ = writeln!(out, " Files : {}\r", site.file_count);
-            let _ = writeln!(out, " Size : {}\r", format_bytes(site.total_bytes));
+            let counts = site.counts;
+            let note = if counts.partial { " (partial)" } else { "" };
+            let _ = writeln!(
+                out,
+                " Files : {}   Size : {}{note}\r",
+                counts.files,
+                format_bytes(counts.bytes)
+            );
         }
     }
-    out.push_str("\r\n");
+    out.push_str(gap);
     // ── Activity ─────────────────────────────────────────────────────────────
     let _ = writeln!(out, "{}\r", ui::bold("Activity"));
-    let _ = writeln!(out, " Uptime : {}\r", format_uptime(metrics.uptime));
-    let _ = writeln!(out, " Requests : {}\r", metrics.requests);
+    let uptime = format_uptime(metrics.uptime);
     let err_str = if metrics.errors > 0 {
         ui::red(&metrics.errors.to_string())
     } else {
         metrics.errors.to_string()
     };
-    let _ = writeln!(out, " Errors : {err_str}\r");
-    out.push_str("\r\n");
-    // ── Key bar ───────────────────────────────────────────────────────────────
-    ui::push_controls_footer(
-        &mut out,
-        "[H] Help [R] Reload [O] Open [L] Logs [M] Menu [Q] Quit",
-    );
-    out
+    let controls = "[H] Help [R] Reload [O] Open [L] Logs [M] Menu [Q] Quit";
+    let mut footer = String::new();
+    if compact {
+        let _ = writeln!(
+            out,
+            " Uptime {uptime}  Requests {}  Errors {err_str}",
+            metrics.requests
+        );
+        footer.push_str(controls);
+    } else {
+        let _ = writeln!(out, " Uptime : {uptime}\r");
+        let _ = writeln!(out, " Requests : {}\r", metrics.requests);
+        let _ = writeln!(out, " Errors : {err_str}\r");
+        out.push_str(gap);
+        ui::push_controls_footer(&mut footer, controls);
+    }
+    Viewport::default().compose(&out, &footer, size)
 }
 
 fn render_listener_status(out: &mut String, status: &RuntimeStatus) {

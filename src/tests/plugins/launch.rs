@@ -78,6 +78,7 @@ fn a_changed_program_never_receives_a_greeting() -> TestResult {
             .text("/data/last_failure")
             .contains("changed since activation")
     );
+    scratch.write("data/plugins/trace-demand/package/.DS_Store", "metadata")?;
     let answer = scratch.json(&call)?;
     assert_eq!(answer.text("/data/result/greeting"), "kept");
     assert_eq!(scratch.read(&starts)?.lines().count(), 2);

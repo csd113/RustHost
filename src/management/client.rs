@@ -4,7 +4,7 @@
 use std::{io, path::Path, sync::Arc, time::Duration};
 
 use rusthost_plugin::{framing, stream::StreamGrant};
-use tokio::{sync::watch, time::sleep};
+use tokio::{io::AsyncWriteExt as _, sync::watch, time::sleep};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -123,16 +123,7 @@ impl Client {
     ) -> Result<Response> {
         match &self.mode {
             Mode::Direct(management) => management.handle(request, progress, cancel).await,
-            Mode::Remote(grant) => {
-                let ask = ask(grant, &request, &progress);
-                tokio::select! {
-                    answer = ask => answer,
-                    // Dropping the connection tells the instance.
-                    () = cancel.cancelled() => {
-                        Err(CallError::new(code::CANCELLED, "the call was cancelled"))
-                    }
-                }
-            }
+            Mode::Remote(grant) => ask(grant, &request, &progress, &cancel).await,
         }
     }
 
@@ -147,19 +138,41 @@ impl Client {
     }
 }
 
-async fn ask(grant: &StreamGrant, request: &Request, progress: &ProgressSink) -> Result<Response> {
+async fn ask(
+    grant: &StreamGrant,
+    request: &Request,
+    progress: &ProgressSink,
+    cancel: &CancellationToken,
+) -> Result<Response> {
     let lost = failed::<io::Error>;
     let mut stream = grant
         .open()
         .await
         .map_err(lost("RustHost stopped answering"))?;
+    if cancel.is_cancelled() {
+        return Err(CallError::new(code::CANCELLED, "the call was cancelled"));
+    }
     framing::write_async(&mut stream, request)
         .await
         .map_err(lost("The request could not be sent"))?;
+    // After dispatch only the instance knows whether cancellation took
+    // effect. Keep the reader alive, even across a partially received frame.
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut interrupted = false;
     loop {
-        let event = framing::read_async(&mut stream)
-            .await
-            .map_err(lost("The answer could not be read"))?;
+        let event = framing::read_async(&mut reader);
+        tokio::pin!(event);
+        let event = tokio::select! {
+            answer = &mut event => answer,
+            () = cancel.cancelled(), if !interrupted => {
+                interrupted = true;
+                if let Err(error) = writer.write_all(&[0]).await {
+                    log::debug!("The cancellation request could not be sent: {error}");
+                }
+                event.await
+            }
+        }
+        .map_err(lost("The answer could not be read. The outcome is unknown"))?;
         match event {
             Some(Event::Phase(Phase { text, fraction })) => progress(text, fraction),
             Some(Event::Finished(response)) => return Ok(*response),
@@ -167,7 +180,7 @@ async fn ask(grant: &StreamGrant, request: &Request, progress: &ProgressSink) ->
             None => {
                 return Err(refuse(
                     code::UNAVAILABLE,
-                    "RustHost stopped before it answered",
+                    "RustHost stopped before it answered. The outcome is unknown",
                 ));
             }
         }

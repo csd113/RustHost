@@ -34,7 +34,7 @@ pub(super) async fn open_precompressed_variant(
             return None;
         }
     };
-    let (file, metadata) = match open_regular_file(&canonical_variant, request.managed).await {
+    let (file, metadata) = match open_regular_file(&canonical_variant, request).await {
         Ok(pair) => pair,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {

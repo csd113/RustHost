@@ -371,8 +371,10 @@ reason = "Convert videos to WebM"
 | Field | Rule |
 | --- | --- |
 | `format`, `id`, `name`, `version` | Required |
-| `[runtime]` | Required if there are routes, tasks or a database. Without it the application is static |
-| `routes[].path` | Literal segments, `{name}` for one segment, or a final `{name...}` for the rest. A literal beats a parameter. Two routes that can match the same path and method equally well are an error. `/health` and `/ready` are reserved |
+| `[runtime]` | Required if there are routes, tasks, a database or a readiness selector. Without it the application is static |
+| `update_source` | Optional top-level field. The [current parser](../../crates/rusthost-package/src/manifest/app.rs) accepts `owner/repo` or an HTTPS `catalogue.json` URL without credentials, query or fragment. The [operator requests a check](../rha-agent-guide.md#optional-release-catalogue) for an installed package. |
+| `readiness` | Optional top-level handler selector. With a runtime, the [startup check](../rha-agent-guide.md#application-startup-check) calls it privately using method `CHECK` and requires a 2xx response. It creates no public route. |
+| `routes[].path` | Literal segments, `{name}` for one nonempty segment, or a final `{name...}` for one or more nonempty segments. A literal beats a parameter. Two routes that can match the same path and method equally well are an error. `/health` and `/ready` are reserved |
 | `routes[].max_body` | A request, capped by the operator's limit. Default 1 MiB |
 | `routes[].cross_origin` | Default `false`; see 6.5 |
 | `capabilities[].name` | One of the host capabilities in 5.3. `[database]` and `[[tasks]]` imply their own |

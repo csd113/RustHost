@@ -5,7 +5,7 @@ import { bytes, changed, count, h, notice, openDialog, quoted, run, sentence } f
 
 const CONSENTS = {
   unverified: "I trust each unsigned package listed above. RustHost can’t verify who published these files or rule out tampering.",
-  "reuse-data": "I allow each affected plugin to reuse settings, secrets and state that another publisher’s plugin may have saved.",
+  "reuse-data": "I trust the affected plugins to reuse the saved settings, secrets and state described above.",
   downgrade: "I accept the risk of data loss from downgrading.",
 };
 

@@ -115,7 +115,7 @@ impl<'a> NestedCall<'a> {
             parent: self.parent.map(Call::id),
             inputs: self.inputs,
         };
-        let (id, events) = self.session.begin_nested(call).map_err(unavailable)?;
+        let (id, events) = self.session.begin_nested(call)?;
         let mut on_progress = self.on_progress;
         loop {
             let remaining = timeout.saturating_sub(started.elapsed());

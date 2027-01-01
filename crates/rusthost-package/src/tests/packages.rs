@@ -115,6 +115,7 @@ fn a_signed_package_keeps_its_digest_and_names_its_publisher() -> TestResult {
     // An unpacked folder is judged like the archive it came from.
     let folder = scratch.0.join("unpacked");
     package.unpack(&folder)?;
+    fs::write(folder.join(".DS_Store"), "Finder metadata")?;
     assert_eq!(open(&folder)?.digest(), digest);
     fs::write(folder.join("README.md"), "changed")?;
     assert!(open(&folder).is_err());
@@ -245,6 +246,11 @@ fn a_catalogue_needs_its_publishers_signature() -> TestResult {
         "2026-12-24T00:00:00Z".into(),
         &key,
     )?;
+    #[cfg(unix)]
+    for published in [&path, &written, &written.with_extension("json.minisig")] {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(published)?.permissions().mode() & 0o777, 0o644);
+    }
     let bytes = fs::read(&written)?;
     let signature = fs::read_to_string(written.with_extension("json.minisig"))?;
     let (catalogue, skipped) = Catalogue::verify(&bytes, &signature, &key.public()?)?;

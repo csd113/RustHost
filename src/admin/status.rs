@@ -184,8 +184,9 @@ pub fn status(admin: &Admin) -> Value {
             "expires": status.certificate_expires.and_then(unix),
         })),
         "site": status.site.as_ref().map(|site| json!({
-            "files": site.file_count,
-            "bytes": site.total_bytes,
+            "files": site.counts.files,
+            "bytes": site.counts.bytes,
+            "partial": site.counts.partial,
         })),
         "site_url": status.local_url(),
         "process": admin.watch.samples(),

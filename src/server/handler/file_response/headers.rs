@@ -105,8 +105,16 @@ pub(super) fn cache_control_for(content_type: &str, path: &str) -> &'static str 
 }
 
 fn is_hashed_asset(name: &str) -> bool {
-    name.split('.')
-        .any(|seg| (8..=16).contains(&seg.len()) && seg.chars().all(|c| c.is_ascii_hexdigit()))
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !extension.is_empty()
+        && stem.rsplit_once('.').is_some_and(|(base, tag)| {
+            !base.is_empty()
+                && (8..=16).contains(&tag.len())
+                && tag.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && tag.bytes().any(|byte| byte.is_ascii_alphabetic())
+        })
 }
 
 pub(in crate::server::handler) fn sanitize_header_value(s: &str) -> Cow<'_, str> {

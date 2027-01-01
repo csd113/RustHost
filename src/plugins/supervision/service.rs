@@ -8,13 +8,60 @@ use tokio_util::sync::CancellationToken;
 use super::{process::Process, restarts::RestartBudget};
 use crate::plugins::{
     engine::Engine,
-    plugin::{Plugin, PluginState, ServiceTask},
+    plugin::{Plugin, PluginState, ServiceTask, lock},
 };
 
 /// Provisional times.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const PING_PATIENCE: Duration = Duration::from_secs(10);
-const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// One bounded series of launch attempts per failed on-demand activation.
+/// Retirement cancels and joins it just like the persistent supervisor.
+pub fn retry_on_demand(engine: &Arc<Engine>, plugin: &Arc<Plugin>) {
+    let mut task = lock(&plugin.service);
+    if plugin.retiring.is_cancelled()
+        || task
+            .as_ref()
+            .is_some_and(|running| !running.task.is_finished())
+    {
+        return;
+    }
+    let stop = plugin.retiring.child_token();
+    let cancel = stop.clone();
+    let owner = Arc::clone(engine);
+    let worker = Arc::clone(plugin);
+    let retry = async move {
+        let mut budget = RestartBudget::default();
+        while let Some(delay) = budget.failed(Instant::now()) {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = sleep(delay) => {}
+            }
+            if worker.health().state != PluginState::Unusable {
+                return;
+            }
+            worker.record_restart(None);
+            let result = owner.retry_worker(&worker, &cancel).await;
+            if cancel.is_cancelled() || worker.health().state != PluginState::Unusable {
+                return;
+            }
+            match result {
+                Ok(()) => {
+                    worker.set_state(PluginState::Idle, None);
+                    return;
+                }
+                Err(error) => {
+                    worker.record_failure(&error.message, budget.count());
+                    worker.set_state(PluginState::Unusable, Some(error.message));
+                }
+            }
+        }
+    };
+    *task = Some(ServiceTask {
+        stop,
+        task: tokio::spawn(retry),
+    });
+}
 
 pub fn spawn(engine: &Arc<Engine>, plugin: &Arc<Plugin>) -> ServiceTask {
     let stop = CancellationToken::new();
@@ -67,7 +114,8 @@ impl Supervisor {
                     self.plugin.set_service(None);
                     if self.stop.is_cancelled() {
                         self.plugin.set_state(PluginState::Stopping, None);
-                        process.stop(STOP_GRACE).await;
+                        // The engine stops all remembered processes with the
+                        // time left on its single shutdown deadline.
                         return;
                     }
                     let reason = process.failure().map_or_else(

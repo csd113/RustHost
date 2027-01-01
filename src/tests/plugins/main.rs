@@ -166,6 +166,50 @@ fn an_unknown_operation_works_and_only_as_declared() -> TestResult {
     Ok(())
 }
 
+/// The review must catch new requirements before stopping the old worker.
+/// A damaged installation must still allow a rejected override to be removed.
+#[test]
+fn an_update_can_be_configured_before_it_is_enabled() -> TestResult {
+    let scratch = Scratch::new("")?;
+    let initial = scratch.build(&Package::new("thing", "0.1.0", &["bops"]))?;
+    scratch.ok(&install_all(&[&initial]))?;
+    let settings = ["plugin", "settings", "thing"];
+    scratch.ok(&[
+        &settings[..],
+        &["--set", "greeting=too long", "--set", "pace=3"],
+    ]
+    .concat())?;
+    scratch.build(&Package::new("thing", "0.1.1", &["bops"]).longest_greeting(5))?;
+    let schema = "source/schemas/settings.json";
+    scratch.write(
+        schema,
+        &scratch.read(schema)?.replace(
+            r#""properties":{"greeting""#,
+            r#""required":["region"],"properties":{"region":{"type":"string"},"greeting""#,
+        ),
+    )?;
+    let update = scratch.build_manifest(&scratch.path("source/plugin.toml"), &support::target())?;
+    let install = install_over(&update);
+    let review = scratch.refused(&install, "region needs a value. Disable thing")?;
+    assert!(review.contains("greeting"), "{review}");
+    scratch.ok(&["plugin", "call", "thing.bops"])?;
+
+    scratch.write("data/plugins/thing/package/README.md", "damaged")?;
+    scratch.ok(&[&settings[..], &["--reset", "greeting"]].concat())?;
+    assert!(
+        scratch
+            .read("data/plugins/thing/settings.toml")?
+            .contains("pace = 3")
+    );
+    scratch.ok(&["plugin", "disable", "thing"])?;
+    scratch.ok(&install)?;
+    scratch.refused(&["plugin", "enable", "thing"], "region")?;
+    scratch.ok(&[&settings[..], &["--set", "region=local"]].concat())?;
+    scratch.ok(&["plugin", "enable", "thing"])?;
+    scratch.ok(&["plugin", "call", "thing.bops"])?;
+    Ok(())
+}
+
 /// A package setting can have the same name as a host control. Editing it
 /// must preserve the independent limit and validate the effective combination.
 #[test]

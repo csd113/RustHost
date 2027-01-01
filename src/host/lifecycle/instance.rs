@@ -28,10 +28,7 @@ use crate::{
     host::{
         config::{Config, PackagesConfig, loader::Origins},
         runtime::{
-            metrics::{Metrics, format_bytes},
-            shutdown::Shutdown,
-            single_flight::JobLost,
-            status::RuntimeState,
+            metrics::Metrics, shutdown::Shutdown, single_flight::JobLost, status::RuntimeState,
         },
     },
     management::{Management, Request},
@@ -135,14 +132,13 @@ async fn prepare<'a>(
     // Subscribe before starting services so even a fast activation is seen.
     let mode = gate.subscribe();
     let is_static = matches!(*mode.borrow(), Mode::Static);
-    let site =
-        match prepare_site(Arc::clone(&config), data_dir.clone(), settings_path.clone()).await {
-            Err(error) if !is_static => {
-                log::warn!("The site folder cannot be served as it is: {error}");
-                SiteSnapshot::unprepared(&config, &data_dir)
-            }
-            site => site?,
-        };
+    let site = prepare_site(
+        Arc::clone(&config),
+        data_dir.clone(),
+        settings_path.clone(),
+        is_static,
+    )
+    .await?;
     runtime.set_site(site.active());
     if let Err(error) = logging::init_access_log(&config.logging, &data_dir) {
         log::warn!("Could not initialise access log: {error}");
@@ -275,9 +271,16 @@ async fn prepare_site(
     config: Arc<Config>,
     data_dir: PathBuf,
     settings: Option<PathBuf>,
+    is_static: bool,
 ) -> Result<Arc<SiteSnapshot>> {
     tokio::task::spawn_blocking(move || {
-        SiteSnapshot::prepare(&config, &data_dir, settings.as_deref())
+        match SiteSnapshot::prepare(&config, &data_dir, settings.as_deref()) {
+            Err(error) if !is_static => {
+                log::warn!("The site folder cannot be served as it is: {error}");
+                Ok(SiteSnapshot::unprepared(&config, &data_dir))
+            }
+            site => site,
+        }
     })
     .await
     .map_err(|error| AppError::ConfigLoad(format!("site preparation task failed: {error}")))?
@@ -308,6 +311,7 @@ struct EventLoop<'a> {
 impl EventLoop<'_> {
     /// Returns when the operator quits.
     async fn run(&mut self, mut reload_requests: impl Stream<Item = ()> + Unpin) {
+        let running = self.runtime.read().ready;
         loop {
             tokio::select! {
                 key = next_key(&mut self.keys) => {
@@ -321,11 +325,10 @@ impl EventLoop<'_> {
                     }
                 }
                 Some(()) = reload_requests.next() => {
-                    log::info!("SIGHUP received — reloading site state.");
-                    self.reloads.request();
+                    self.request_reload();
                 }
-                Ok(()) = self.mode.changed() => self.follow_mode(),
-                prepared = self.reloads.next() => self.publish(prepared),
+                Ok(()) = self.mode.changed(), if running => self.follow_mode(),
+                prepared = self.reloads.next(), if running => self.publish(prepared),
                 report = self.reports.next() => {
                     if let Some(report) = report {
                         self.console.update(|state| state.apply_report(report));
@@ -335,13 +338,24 @@ impl EventLoop<'_> {
         }
     }
 
+    fn request_reload(&mut self) {
+        if self.runtime.read().ready {
+            self.reloads.request();
+        } else {
+            let message = "Hosting is stopped. Run recovery before reloading.";
+            log::warn!("{message}");
+            self.console
+                .update(|state| state.message = Some(StatusMessage::persistent(message.into())));
+        }
+    }
+
     /// Returns `true` to quit.
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         let action = self.console.update(|state| state.handle_key(key));
         match action {
             Action::None => {}
             Action::Quit => return true,
-            Action::ReloadSite => self.reloads.request(),
+            Action::ReloadSite => self.request_reload(),
             Action::OpenBrowser => open_local_site(self.runtime),
             Action::Collect(request) => self.reports.request(request),
             Action::ManageAdmin(request) => {
@@ -390,11 +404,7 @@ impl EventLoop<'_> {
             }
             Ok(Reload::Static(Ok(site))) => {
                 let active = site.active();
-                let message = format!(
-                    "Reload complete: {} files, {}",
-                    active.file_count,
-                    format_bytes(active.total_bytes)
-                );
+                let message = format!("Reload complete: {}", active.counts);
                 self.site.send_replace(site);
                 self.runtime.set_site(active);
                 log::info!("{message}");

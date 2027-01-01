@@ -153,7 +153,7 @@ export async function review(shown, { plan, permissions, publisher }, uploadData
   if (answer?.wanted) {
     const installed = await proceed(shown, "prepare-plugins", answer);
     changed();
-    const replace = item && item.kind !== "install";
+    const replace = item?.replaces_installed;
     if (installed) {
       for (const [name, box] of boxes) if (!box.disabled) choices.set(name, box.checked);
       // A replacement needs its upload again. First installs can use the
@@ -173,7 +173,7 @@ export async function review(shown, { plan, permissions, publisher }, uploadData
   if (!answer) {
     // A new application can still get the settings that it lacks. A package in
     // the site folder waits there anyway.
-    if (item && isBlocked && item.kind === "install") {
+    if (item && isBlocked && !item.replaces_installed) {
       shown.show("warning", "Installation is on hold. Resolve the issues listed in the review, then select Review package.");
     } else if (item && !plan.waits) {
       await discard(plan.plan);

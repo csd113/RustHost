@@ -25,7 +25,10 @@ use super::{
     jobs::scheduler::Capacity,
     supervision::process::{Process, clean},
 };
-use crate::{host::config::package::Effective, platform::logging::PluginLog};
+use crate::{
+    host::config::package::{Effective, Secrets, SettingsFile},
+    platform::logging::PluginLog,
+};
 
 /// How long an idle on-demand process waits for the next call. Provisional.
 const IDLE_REUSE: Duration = Duration::from_secs(10);
@@ -96,9 +99,43 @@ struct Idle {
     process: Arc<Process>,
 }
 
+/// Settings and their validation result are published together. Visitors
+/// never need to re-read the operator's files to decide if a call may start.
+pub(super) struct Configuration {
+    pub values: Effective,
+    pub ready: Result<()>,
+}
+
+impl Configuration {
+    pub fn new(package: &PluginPackage, settings: &SettingsFile, secrets: &Secrets) -> Self {
+        let problems = settings.problems(package, secrets);
+        let ready = if problems.is_empty() {
+            Ok(())
+        } else {
+            let details = problems
+                .into_iter()
+                .map(|problem| format!("{} {}", problem.key, problem.message))
+                .collect::<Vec<_>>();
+            Err(refuse(
+                super::failure::SETTINGS_INVALID,
+                format!(
+                    "settings of {}: {}",
+                    package.manifest.id,
+                    details.join("; ")
+                ),
+            ))
+        };
+        Self {
+            values: settings.effective(package, secrets),
+            ready,
+        }
+    }
+}
+
 struct Pool {
     /// Settings changes and worker checkout/return share this lock.
     values: Arc<Effective>,
+    ready: Result<()>,
     /// Captured before launching the service, through its last call.
     service_start: Option<Arc<Effective>>,
     idle: Vec<Idle>,
@@ -147,7 +184,7 @@ pub struct Activation {
     pub(super) generation: Generation,
     pub state_dir: PathBuf,
     pub log: Arc<PluginLog>,
-    pub values: Effective,
+    pub(super) configuration: Configuration,
 }
 
 impl Plugin {
@@ -160,7 +197,7 @@ impl Plugin {
             generation,
             state_dir,
             log,
-            values,
+            configuration,
         } = activation;
         Arc::new(Self {
             id: package.manifest.id.clone(),
@@ -183,7 +220,8 @@ impl Plugin {
             }),
             counts: Mutex::default(),
             pool: Mutex::new(Pool {
-                values: Arc::new(values),
+                values: Arc::new(configuration.values),
+                ready: configuration.ready,
                 service_start: None,
                 idle: Vec::new(),
                 all: Vec::new(),
@@ -205,6 +243,10 @@ impl Plugin {
 
     pub fn values(&self) -> Arc<Effective> {
         Arc::clone(&lock(&self.pool).values)
+    }
+
+    pub(super) fn configured(&self) -> Result<()> {
+        lock(&self.pool).ready.clone()
     }
 
     pub fn capacity(&self) -> Capacity {
@@ -232,8 +274,10 @@ impl Plugin {
     }
 
     /// Returns whether the service needs a restart to apply all saved values.
-    pub fn set_values(&self, values: Effective) -> bool {
+    pub(super) fn set_values(&self, configuration: Configuration) -> bool {
+        let Configuration { values, ready } = configuration;
         let mut pool = lock(&self.pool);
+        pool.ready = ready;
         let restart_needed = pool
             .service_start
             .as_ref()
@@ -364,7 +408,7 @@ impl Plugin {
     /// On-demand workers may be idle. A persistent dependency must have a
     /// live ready process, including between supervisor retries.
     pub(crate) fn available(&self) -> bool {
-        if self.retiring.is_cancelled() {
+        if self.retiring.is_cancelled() || lock(&self.pool).ready.is_err() {
             return false;
         }
         if !self.is_persistent() {

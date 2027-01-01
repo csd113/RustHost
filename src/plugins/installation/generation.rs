@@ -67,6 +67,16 @@ impl Stamp {
         })
     }
 
+    #[cfg(unix)]
+    const fn same_directory(&self, other: &Self) -> bool {
+        self.identity.0 == other.identity.0 && self.identity.1 == other.identity.1
+    }
+
+    #[cfg(windows)]
+    fn same_directory(&self, other: &Self) -> bool {
+        self.created == other.created
+    }
+
     fn file(path: &Path) -> Result<Self> {
         let metadata = path.symlink_metadata().map_err(|_error| changed())?;
         if !metadata.is_file() {
@@ -108,11 +118,34 @@ impl Inventory {
         })
     }
 
-    fn check(&self) -> Result<()> {
+    // A Finder visit changes directory timestamps. Only installed folders
+    // may contain this unlisted regular file. Launch images stay exact.
+    fn check_entries(&self, dir: &Path) -> Result<()> {
+        for entry in fs::read_dir(dir).map_err(|_error| changed())? {
+            let entry = entry.map_err(|_error| changed())?;
+            let path = entry.path();
+            if !self.files.contains_key(&path) && !self.directories.contains_key(&path) {
+                if entry.file_name() != ".DS_Store" {
+                    return Err(changed());
+                }
+                Stamp::file(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&self, installed: bool) -> Result<()> {
         for (dir, stamp) in &self.directories {
             let metadata = dir.symlink_metadata().map_err(|_error| changed())?;
-            if !metadata.is_dir() || Stamp::of(&metadata)? != *stamp {
+            let current = Stamp::of(&metadata)?;
+            if !metadata.is_dir() || !stamp.same_directory(&current) {
                 return Err(changed());
+            }
+            if current != *stamp {
+                if !installed {
+                    return Err(changed());
+                }
+                self.check_entries(dir)?;
             }
         }
         for (path, stamp) in &self.files {
@@ -141,7 +174,7 @@ impl Generation {
 
     pub fn check_installed(&self) -> Result<()> {
         files::check_dirs(&self.installed.root, 3).map_err(|_error| changed())?;
-        self.installed.check()
+        self.installed.check(true)
     }
 
     /// Blocking. Subsequent process starts only compare metadata. Calls using
@@ -158,7 +191,7 @@ impl Generation {
             let image = Arc::clone(image);
             drop(current);
             image.folder.verify().map_err(|_error| changed())?;
-            image.contents.check()?;
+            image.contents.check(false)?;
             return Ok(image);
         }
         let image = Arc::new(Image::create(run, package, limits)?);
@@ -218,7 +251,7 @@ impl Image {
         package
             .verify_copy(&tree.root, limits)
             .map_err(|_error| changed())?;
-        tree.check()?;
+        tree.check(false)?;
         Ok(Self {
             executable,
             #[cfg(windows)]

@@ -140,6 +140,18 @@ async fn keys_work_during_a_scan_and_a_late_scan_is_not_published() -> TestResul
         mode: mode.subscribe(),
     };
 
+    // While maintenance has stopped hosting, keep listening to the operator
+    // without starting a scan against files being exchanged.
+    runtime.set_ready(false);
+    keys.send(KeyEvent::Reload).await?;
+    keys.send(KeyEvent::ForceQuit).await?;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        events.run(futures::stream::pending()),
+    )
+    .await?;
+    assert!(scanning.try_recv().is_err());
+    runtime.set_ready(true);
     let operator = async {
         keys.send(KeyEvent::Reload).await?;
         scanning.recv().await.ok_or("the scan did not start")?;

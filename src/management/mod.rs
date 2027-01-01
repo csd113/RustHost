@@ -509,10 +509,7 @@ async fn handle_app(
             .prepare_package(request, progress, &cancel)
             .await
             .map(|plan| Response::AppPlan(Box::new(plan))),
-        Request::DiscardApp { plan } => {
-            app.discard(&plan);
-            Ok(Response::Done)
-        }
+        Request::DiscardApp { plan } => app.discard_review(plan).await.map(done),
         Request::ApproveApp { plan, without } => {
             let without = without.into_iter().collect();
             let _reserved = match &manager.plugins {
@@ -631,12 +628,22 @@ async fn answer(
             name,
             location,
             key,
-        } => manager.sources().add(name, location, key).map(done),
-        Request::RemoveSource(name) => manager.sources().remove(&name).map(done),
-        Request::ChangeSourceKey { name, old, key } => {
-            manager.sources().change_key(&name, &old, key).map(done)
-        }
-        Request::RevokeKey(key) => manager.sources().revoke(key).map(done),
+        } => manager
+            .update_sources(move |file| file.add(name, location, key))
+            .await
+            .map(done),
+        Request::RemoveSource(name) => manager
+            .update_sources(move |file| file.remove(&name))
+            .await
+            .map(done),
+        Request::ChangeSourceKey { name, old, key } => manager
+            .update_sources(move |file| file.change_key(&name, &old, key))
+            .await
+            .map(done),
+        Request::RevokeKey(key) => manager
+            .update_sources(move |file| file.revoke(key))
+            .await
+            .map(done),
         Request::CheckUpdates { source } => {
             unless_cancelled(&cancel, manager.check_sources(source.as_deref()))
                 .await

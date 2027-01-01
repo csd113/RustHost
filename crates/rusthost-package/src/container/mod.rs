@@ -89,7 +89,13 @@ impl Contents {
         if fs::symlink_metadata(path)?.is_dir() {
             Self::from_parts(
                 Source::Folder(path.to_owned()),
-                folder_files(path, limits, |_| false)?,
+                // Finder adds these to unpacked folders. Dotfiles cannot
+                // be payload paths here. Archives and links remain strict.
+                folder_files(path, limits, |name| {
+                    Path::new(name)
+                        .file_name()
+                        .is_some_and(|leaf| leaf == ".DS_Store")
+                })?,
             )
         } else {
             Self::archive(tree::open_regular(path)?, limits)

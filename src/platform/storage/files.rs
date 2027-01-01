@@ -61,11 +61,9 @@ pub struct Directory {
 impl Directory {
     pub fn open(path: &Path) -> io::Result<Self> {
         check_dir(path)?;
+        // Creation syncs each new directory and its immediate parent. A
+        // later rename only needs a flush of the directory it changes.
         create_dir_all(path)?;
-        #[cfg(unix)]
-        for ancestor in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            sync_dir(ancestor)?;
-        }
         let lock_path = path.join(".rusthost-persist.lock");
         reject_special(&lock_path)?;
         let lock = private_options()

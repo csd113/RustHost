@@ -32,14 +32,17 @@ use super::{
     installation::{
         compatibility,
         generation::{self, Generation},
-        install::{Phase, blocking},
+        install::{Phase, SpawnApproval, blocking},
         resolve::check_graph,
         sources::Sources,
         store::{Record, Store, remove_dir},
     },
     integrations::{backup, tor},
-    jobs::{execution::Jobs, scheduler::Scheduler},
-    plugin::{Activation, Plugin, PluginState, lock},
+    jobs::{
+        execution::Jobs,
+        scheduler::{Scheduler, Slot},
+    },
+    plugin::{Activation, Configuration, Plugin, PluginState, lock},
     supervision::{
         monitor::Monitor,
         process::{Launch, Process},
@@ -49,7 +52,7 @@ use super::{
 use crate::{
     host::config::{
         Config,
-        package::{Effective, Secrets, SettingsFile},
+        package::{Effective, SettingsFile},
     },
     platform::{
         logging::PluginLog,
@@ -305,7 +308,7 @@ impl Engine {
                 inactive = Some(Inactive::Needs(package.manifest.plugins.clone().into()));
             })?;
             Ok(Plugin::new(Activation {
-                values: settings.effective(&package, &secrets),
+                configuration: Configuration::new(&package, &settings, &secrets),
                 approved: record.approved.clone(),
                 publisher: record.publisher.clone(),
                 source: record.source.clone(),
@@ -456,19 +459,23 @@ impl Engine {
         }
         check_graph(roots.iter().map(|(id, _)| *id), |id| {
             let plugin = installed(id)?;
-            self.check_settings(plugin)?;
+            plugin.configured()?;
             dependencies.push(Arc::clone(plugin));
             self.required_children(plugin, &entries)
         })?;
         Ok(dependencies)
     }
 
-    /// Check required dependencies and return the validated configuration.
+    /// Check the settings and dependencies of the live activation.
     ///
     /// # Errors
     /// Names what the operator has to do.
-    pub(super) fn check_ready(&self, plugin: &Plugin) -> Result<(SettingsFile, Secrets)> {
-        let configuration = self.check_settings(plugin)?;
+    pub(super) fn check_ready(&self, plugin: &Plugin) -> Result<()> {
+        plugin.configured()?;
+        self.check_dependencies(plugin)
+    }
+
+    pub(super) fn check_dependencies(&self, plugin: &Plugin) -> Result<()> {
         if !plugin
             .package
             .manifest
@@ -476,7 +483,7 @@ impl Engine {
             .iter()
             .any(|need| need.required)
         {
-            return Ok(configuration);
+            return Ok(());
         }
         let entries = self.entries();
         check_graph([&plugin.id], |id| {
@@ -485,29 +492,11 @@ impl Engine {
             } else {
                 let entry = entries.get(id).ok_or_else(|| not_installed(id))?;
                 let found = entry.plugin.as_ref().map_err(Clone::clone)?;
-                self.check_settings(found)?;
+                found.configured()?;
                 found
             };
             self.required_children(parent, &entries)
-        })?;
-        Ok(configuration)
-    }
-
-    fn check_settings(&self, plugin: &Plugin) -> Result<(SettingsFile, Secrets)> {
-        let settings = self.settings(plugin)?;
-        let secrets = self.store.secrets(&plugin.id)?;
-        let problems = settings.problems(&plugin.package, &secrets);
-        if !problems.is_empty() {
-            let problems: Vec<String> = problems
-                .iter()
-                .map(|problem| format!("{} {}", problem.key, problem.message))
-                .collect();
-            return Err(refuse(
-                super::failure::SETTINGS_INVALID,
-                format!("settings of {}: {}", plugin.id, problems.join("; ")),
-            ));
-        }
-        Ok((settings, secrets))
+        })
     }
 
     /// Settings as saved, or none if there is no file.
@@ -570,7 +559,7 @@ impl Engine {
                 Some("Temporarily unavailable while the plugin stops or is replaced".to_owned()),
             );
         }
-        let ready = self.check_ready(plugin).map(drop);
+        let ready = self.check_ready(plugin);
         if !entry.record.enabled {
             return (
                 PluginState::Disabled,
@@ -630,7 +619,7 @@ impl Engine {
             // supervise it, including when a dependency just became unavailable.
             Ok(())
         } else {
-            self.check_ready(plugin).map(drop)
+            self.check_ready(plugin)
         };
         let mut service = lock(&plugin.service);
         if plugin.retiring.is_cancelled() {
@@ -646,21 +635,21 @@ impl Engine {
     /// Stop an activation for good: refuse new calls, let running ones finish,
     /// cancel them, then stop every process.
     pub async fn stop(&self, plugin: &Plugin) {
-        self.stop_within(plugin, DRAIN).await;
+        self.stop_within(plugin, Instant::now() + DRAIN + CANCEL_GRACE + STOP_GRACE)
+            .await;
     }
 
-    async fn stop_within(&self, plugin: &Plugin, drain: Duration) {
+    async fn stop_within(&self, plugin: &Plugin, deadline: Instant) {
+        let remaining = || deadline.saturating_duration_since(Instant::now());
         plugin.retiring.cancel();
         self.monitor.forget(&plugin.id);
         self.scheduler.close(&plugin.id);
         if !plugin.is_persistent() || plugin.current.borrow().is_some() {
             plugin.set_state(PluginState::Stopping, None);
         }
-        if !plugin.finished(drain).await {
+        if !plugin.finished(remaining().min(DRAIN)).await {
             plugin.stopping.cancel();
-            plugin
-                .finished(CANCEL_GRACE.saturating_add(Duration::from_secs(1)))
-                .await;
+            plugin.finished(remaining().min(CANCEL_GRACE)).await;
         }
         plugin.stopping.cancel();
         let service = lock(&plugin.service).take();
@@ -674,19 +663,19 @@ impl Engine {
         // Do not let the manager move the installation until it has left.
         let launches = plugin.launches.write().await;
         drop(launches);
-        plugin.stop_processes(STOP_GRACE).await;
+        plugin.stop_processes(remaining().min(STOP_GRACE)).await;
         plugin.set_state(PluginState::Idle, None);
     }
 
     /// Stop everything within about `patience`.
     pub async fn shutdown(&self, patience: Duration) {
         self.jobs.cancel_all();
-        let drain = patience.min(DRAIN);
+        let deadline = crate::host::runtime::shutdown::deadline(Instant::now(), patience);
         let entries = self.entries();
         let plugins = entries
             .values()
             .filter_map(|entry| entry.plugin.as_ref().ok());
-        join_all(plugins.map(|plugin| self.stop_within(plugin, drain))).await;
+        join_all(plugins.map(|plugin| self.stop_within(plugin, deadline))).await;
     }
 
     /// Start one process of a plugin and hand it its streams.
@@ -700,16 +689,19 @@ impl Engine {
         self.check_ready(plugin)?;
         let record = self.installed(&plugin.id)?.record;
         let started = self
-            .launch(plugin, cancel, values, Some(record), || Ok(()))
+            .launch(plugin, cancel, values, Some(record), None)
             .await;
-        // A required on-demand dependency has no supervisor to report a
-        // failed launch. Keep the application closed until a successful start.
+        // A required dependency stays unavailable until a launch succeeds.
+        // Retry the greeting only, never the operation that failed.
         if !plugin.is_persistent() && !plugin.retiring.is_cancelled() {
             match &started {
                 Ok(_) => plugin.set_state(PluginState::Idle, None),
                 Err(error) if error.code != code::CANCELLED => {
                     plugin.record_failure(&error.message, 0);
                     plugin.set_state(PluginState::Unusable, Some(error.message.clone()));
+                    if self.environment.run_services && plugin.id.as_str() != backup::ID {
+                        service::retry_on_demand(self, plugin);
+                    }
                 }
                 Err(_) => {}
             }
@@ -717,15 +709,38 @@ impl Engine {
         started
     }
 
+    pub(super) async fn retry_worker(
+        self: &Arc<Self>,
+        plugin: &Arc<Plugin>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        self.check_current(plugin)?;
+        self.check_ready(plugin)?;
+        let _permit = self.scheduler.immediate(&plugin.id, Slot::Request)?;
+        let record = self.installed(&plugin.id)?.record;
+        let values = plugin.values();
+        let worker = self
+            .launch(plugin, cancel, &values, Some(record), None)
+            .await?;
+        if let Some(stale) = plugin.keep_idle(worker, &values) {
+            stale.stop(STOP_GRACE).await;
+            return Err(refuse(
+                code::UNAVAILABLE,
+                "Settings changed during the retry",
+            ));
+        }
+        Ok(())
+    }
+
     /// An unpublished activation can negotiate its protocol and answer a
     /// ping, but cannot receive calls, call dependencies or serve ingress.
-    pub(super) async fn probe<G>(
+    pub(super) async fn probe(
         self: &Arc<Self>,
         plugin: &Arc<Plugin>,
         enabled: bool,
         reuse_worker: bool,
         phase: &Phase,
-        before_spawn: impl FnOnce() -> Result<G>,
+        before_spawn: Option<Arc<SpawnApproval>>,
     ) -> Result<Option<Arc<Process>>> {
         let live = enabled && self.environment.run_services && plugin.is_persistent();
         let values = if live {
@@ -829,13 +844,13 @@ impl Engine {
         Ok(())
     }
 
-    async fn launch<G>(
+    async fn launch(
         self: &Arc<Self>,
         plugin: &Arc<Plugin>,
         cancel: &CancellationToken,
         values: &Effective,
         expected: Option<Record>,
-        before_spawn: impl FnOnce() -> Result<G>,
+        before_spawn: Option<Arc<SpawnApproval>>,
     ) -> Result<Arc<Process>> {
         let probing = expected.is_none();
         let guard = tokio::select! {

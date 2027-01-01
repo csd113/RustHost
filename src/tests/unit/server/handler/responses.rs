@@ -76,6 +76,10 @@ pub fn handler(site: &TestSite, config: &Config) -> crate::Result<HandlerConfig>
 async fn every_request_has_exactly_one_counted_outcome() -> TestResult {
     let site = TestSite::new()?;
     site.write("page.html", "hello")?;
+    site.write("favicon.svg", "<svg/>")?;
+    site.write("data.20260101.json", "{}")?;
+    site.write("deadbeef.jpg", "image")?;
+    site.write("main.01bcdef2.css", "body {}")?;
     site.write("data.bin", "0123456789")?;
     let mut config = Config::default();
     config.site.enable_directory_listing = true;
@@ -99,6 +103,18 @@ async fn every_request_has_exactly_one_counted_outcome() -> TestResult {
         (request(Method::GET, "/missing", &[host])?, 404, false),
         (request(Method::GET, "/favicon.ico", &[host])?, 404, false),
         (request(Method::GET, "/favicon.png", &[host])?, 404, false),
+        (request(Method::GET, "/favicon.svg", &[host])?, 200, false),
+        (
+            request(Method::GET, "/data.20260101.json", &[host])?,
+            200,
+            false,
+        ),
+        (request(Method::GET, "/deadbeef.jpg", &[host])?, 200, false),
+        (
+            request(Method::GET, "/main.01bcdef2.css", &[host])?,
+            200,
+            false,
+        ),
         (
             request(Method::GET, "/data.bin", &[host, ("range", "bytes=2-3")])?,
             206,
@@ -124,6 +140,20 @@ async fn every_request_has_exactly_one_counted_outcome() -> TestResult {
         let counted = metrics.snapshot();
         let context = format!("{} {}", request.method(), request.uri());
         assert_eq!(response.status().as_u16(), status, "{context}");
+        if matches!(
+            request.uri().path(),
+            "/data.20260101.json" | "/deadbeef.jpg" | "/main.01bcdef2.css"
+        ) {
+            let cache = response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .ok_or("missing cache policy")?;
+            assert_eq!(
+                cache.to_str()?.contains("immutable"),
+                request.uri().path() == "/main.01bcdef2.css",
+                "{context}"
+            );
+        }
         assert_eq!(
             (counted.requests, counted.errors),
             (u64::from(!is_error), u64::from(is_error)),
@@ -166,12 +196,12 @@ async fn a_dropped_package_is_never_a_fallback_page() -> TestResult {
 async fn failures_before_the_body_share_one_policy() -> TestResult {
     let site = TestSite::new()?;
     site.write("sorry.html", "sorry")?;
-    let request = request(Method::GET, "/favicon.ico", &[])?;
+    let icon = request(Method::GET, "/favicon.ico", &[])?;
     let gone = site.path("gone.ico");
     let linked = site.path("linked.ico");
     std::fs::hard_link(site.path("sorry.html"), &linked)?;
     let file_request = FileRequest {
-        req: &request,
+        req: &icon,
         is_head: false,
         managed: true,
         canonical_root: site.data_dir(),
@@ -211,37 +241,46 @@ async fn failures_before_the_body_share_one_policy() -> TestResult {
     let custom = failure_response(&io::ErrorKind::Other.into(), false, "", page.as_deref());
     assert_eq!(custom.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body(custom).await?, b"sorry");
+    std::fs::create_dir(site.path("images"))?;
+    let server = handler(&site, &config)?;
+    let progress = AtomicU64::new(0);
+    let settings = RouteConfig::for_request(&server, &progress);
+    for (path, expected) in [("/", 503), ("/images/", 404)] {
+        let get = request(Method::GET, path, &[("host", "localhost")])?;
+        let answer = route(&get, nothing(), &settings, &Arc::new(Metrics::new())).await;
+        assert_eq!(answer.status().as_u16(), expected);
+    }
     Ok(())
+}
+
+type Served = Result<(u16, String, Vec<u8>), Box<dyn std::error::Error>>;
+async fn served(source: &Path, root: &Path, headers: &[(&str, &str)]) -> Served {
+    let request = request(Method::GET, "/app.css", headers)?;
+    let response = serve_file(
+        source,
+        &FileRequest {
+            req: &request,
+            is_head: false,
+            managed: true,
+            canonical_root: root,
+            csp: "",
+        },
+    )
+    .await?;
+    let status = response.status().as_u16();
+    let etag = response
+        .headers()
+        .get(header::ETAG)
+        .and_then(|etag| etag.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    Ok((status, etag, body(response).await?))
 }
 
 /// Detects a stale, foreign or unusable sidecar being served, or stopping the
 /// source file from being served.
 #[tokio::test]
 async fn only_fresh_sidecars_inside_the_site_replace_the_source() -> TestResult {
-    type Served = Result<(u16, String, Vec<u8>), Box<dyn std::error::Error>>;
-    async fn served(source: &Path, root: &Path, headers: &[(&str, &str)]) -> Served {
-        let request = request(Method::GET, "/app.css", headers)?;
-        let response = serve_file(
-            source,
-            &FileRequest {
-                req: &request,
-                is_head: false,
-                managed: true,
-                canonical_root: root,
-                csp: "",
-            },
-        )
-        .await?;
-        let status = response.status().as_u16();
-        let etag = response
-            .headers()
-            .get(header::ETAG)
-            .and_then(|etag| etag.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        Ok((status, etag, body(response).await?))
-    }
-
     let site = TestSite::new()?;
     let source = site.write("app.css", "source")?;
     let root = site.path("");
@@ -307,5 +346,54 @@ async fn only_fresh_sidecars_inside_the_site_replace_the_source() -> TestResult 
             std::fs::remove_file(&sidecar)?;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn outstanding_bodies_do_not_block_compression_or_a_fresh_sidecar() -> TestResult {
+    let site = TestSite::new()?;
+    let root = site.path("").canonicalize()?;
+    let hour = Duration::from_secs(3600);
+    let large = site.write("large.css", &"x".repeat(2048))?;
+    let gzip = site.write("large.css.gz", "stored gzip")?;
+    File::options().write(true).open(gzip)?.set_modified(
+        large
+            .metadata()?
+            .modified()?
+            .checked_add(hour)
+            .ok_or("time out of range")?,
+    )?;
+    let both = [("accept-encoding", "br, gzip")];
+    assert_eq!(served(&large, &root, &both).await?.2, b"stored gzip");
+
+    // Leave enough compressed bodies open to exhaust the old lifetime
+    // permits. A subsequent request must still make progress.
+    let req = request(
+        Method::GET,
+        "/large.css",
+        &[("accept-encoding", "br, identity;q=0")],
+    )?;
+    let ctx = FileRequest {
+        req: &req,
+        is_head: false,
+        managed: true,
+        canonical_root: &root,
+        csp: "",
+    };
+    let mut pending = Vec::new();
+    for _ in 0..=std::thread::available_parallelism()?.get() {
+        let reply =
+            tokio::time::timeout(Duration::from_secs(2), serve_file(&large, &ctx)).await??;
+        assert_eq!(
+            reply
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("br")
+        );
+        pending.push(reply);
+    }
+    let compressed = body(pending.pop().ok_or("no response")?).await?;
+    assert_ne!(compressed, b"");
     Ok(())
 }

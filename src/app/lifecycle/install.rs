@@ -12,7 +12,7 @@ use std::{
 };
 
 use rusthost_package::{
-    Error as PackageError,
+    Error as PackageError, Version,
     app::{AppFolder, AppPackage, Edits, edits, edits_to_keep},
     container::Work,
     signature::PublisherKey,
@@ -26,7 +26,7 @@ use super::{
     switch::site_step,
 };
 use crate::app::{
-    data::AppData,
+    data::{AppData, Owner},
     record::{Approved, Declaration, Deployment, Dropped, FromPackage, SiteStep},
     views::{AppPlan, ChangeKind, PlannedPackage, SetAside},
 };
@@ -66,7 +66,7 @@ pub struct AppPackageRequest {
 /// copy of this.
 #[derive(Clone)]
 pub struct Staged {
-    _folder: Arc<StagingFolder>,
+    pub(super) folder: Arc<StagingFolder>,
     pub code: PathBuf,
     pub step: SiteStep,
 }
@@ -76,7 +76,6 @@ pub struct Prepared {
     created: Instant,
     staged: Staged,
     from: FromPackage,
-    kind: ChangeKind,
     /// What was installed when it was checked.
     basis: Option<Deployment>,
     /// Derived from the validated manifest, including the presence of a runtime.
@@ -90,7 +89,7 @@ struct Signer {
     warnings: Vec<String>,
 }
 
-fn cancelled() -> CallError {
+pub(super) fn cancelled() -> CallError {
     refuse(code::CANCELLED, "cancelled. Nothing changed")
 }
 
@@ -158,6 +157,34 @@ fn check_replacement(package: &AppPackage, kind: ChangeKind, before: &Approved) 
     Err(refuse(CONFLICT, problem))
 }
 
+/// Removal keeps the last writer of the data even after the site is empty.
+fn change_versions(
+    kind: ChangeKind,
+    package: &AppPackage,
+    installed: Option<&Approved>,
+    retained: Option<&Owner>,
+) -> Result<(ChangeKind, Option<Version>)> {
+    if let Some(app) = installed {
+        return Ok((kind, Some(app.version.clone())));
+    }
+    if let Some(owner) = retained
+        && package
+            .manifest
+            .version
+            .cmp_precedence(&owner.version)
+            .is_lt()
+    {
+        return Ok((ChangeKind::Downgrade, Some(owner.version.clone())));
+    }
+    if kind == ChangeKind::Downgrade {
+        return Err(refuse(
+            CONFLICT,
+            "a downgrade requires an installed version or data from a newer version",
+        ));
+    }
+    Ok((kind, None))
+}
+
 impl Host {
     /// A new folder below `runtime/app/staging/`, on the filesystem of the site.
     pub(super) fn staging_folder(&self) -> Result<StagingFolder> {
@@ -195,17 +222,28 @@ impl Host {
         }));
     }
 
-    /// Delete a prepared package and leave everything as it is. A package file in
-    /// the site folder stays there.
-    pub fn discard(&self, plan: &str) {
-        drop(lock(&self.shown).take_if(|shown| shown.package.is_some() && shown.plan.plan == plan));
+    /// Release the review lock before removing the private stage. A package
+    /// file in the site folder stays there. Runs on a blocking worker.
+    pub(super) fn discard(&self, plan: Option<&str>) -> Result<bool> {
+        let waiting = lock(&self.shown).take_if(|shown| {
+            shown.package.is_some() && plan.is_none_or(|id| shown.plan.plan == id)
+        });
+        let Some(package) = waiting.and_then(|shown| shown.package) else {
+            return Ok(false);
+        };
+        if let Some(folder) = Arc::into_inner(package.staged.folder) {
+            folder
+                .remove()
+                .map_err(failed("Cannot remove staged application files"))?;
+        }
+        Ok(true)
     }
 
-    /// Delete whatever package waits, and say whether there was one.
-    pub(super) fn discard_waiting(&self) -> bool {
-        self.discard_old();
-        let waiting = lock(&self.shown).take_if(|shown| shown.package.is_some());
-        waiting.is_some()
+    /// Wait for readers of the reviewed package before acknowledging discard.
+    pub async fn discard_review(self: &Arc<Self>, plan: String) -> Result<()> {
+        let _changes = self.changes.lock().await;
+        let host = Arc::clone(self);
+        blocking(move || host.discard(Some(&plan)).map(drop)).await
     }
 
     /// The package that waits in a site without an application, described as it
@@ -262,9 +300,15 @@ impl Host {
         let Some((plan, staged, from, owner)) = found else {
             return Ok(None);
         };
-        let folder = self
-            .check_staged(&staged, &from)
-            .inspect_err(|_| self.discard(&plan))?;
+        let checked = self.check_staged(&staged, &from);
+        drop(staged);
+        let folder = match checked {
+            Ok(folder) => folder,
+            Err(error) => {
+                self.discard(Some(&plan))?;
+                return Err(error);
+            }
+        };
         let data = self.data(&folder.manifest.id);
         Ok(Some((
             plan,
@@ -318,7 +362,9 @@ impl Host {
     /// Whether a new application may be installed, and which file in `site/` it
     /// comes from.
     fn dropped_name(&self, request: &AppPackageRequest) -> Result<Option<String>> {
-        if request.kind != ChangeKind::Install {
+        if request.kind == ChangeKind::Update
+            || (request.kind == ChangeKind::Downgrade && !self.records.is_static())
+        {
             return Ok(None);
         }
         if !self.records.is_static() {
@@ -360,11 +406,11 @@ impl Host {
         release: Option<&super::updates::Release>,
     ) -> Result<AppPlan> {
         // Only one waits at a time. Its folder is deleted here.
-        drop(lock(&self.shown).take_if(|shown| shown.package.is_some()));
+        self.discard(None)?;
         self.recover()?;
         let basis = self.current_record()?;
         let before = basis.as_ref().and_then(|record| record.app.clone());
-        if before.is_none() && (request.kind != ChangeKind::Install || basis.is_some()) {
+        if before.is_none() && (request.kind == ChangeKind::Update || basis.is_some()) {
             return Err(refuse(
                 NOT_FOUND,
                 "no application is installed. Install one before changing versions",
@@ -395,6 +441,8 @@ impl Host {
             .map_or(signer.key.as_ref(), Approved::publisher);
         let owner = self.ownership(&package.manifest.id, owner)?;
 
+        let (kind, previous) =
+            change_versions(request.kind, &package, before.as_ref(), owner.as_ref())?;
         let staged = self.unpack(&package, before.as_ref(), dropped, phase, cancel)?;
         let from = FromPackage {
             update_source: package.manifest.update_source.clone(),
@@ -408,55 +456,76 @@ impl Host {
             drop(self.compile(&folder, None)?);
         }
         let manifest = &folder.manifest;
-        let static_drop = manifest.update_source.is_none()
+        let static_drop = kind == ChangeKind::Install
+            && manifest.update_source.is_none()
             && manifest.module.is_none()
             && manifest.capabilities.is_empty()
             && manifest.plugins.is_empty()
             && manifest.routes.is_empty()
             && manifest.tasks.is_empty();
         data.recheck(owner.as_ref())?;
-        let migrations = self.package_migrations(&folder, &data, request.kind, before.as_ref())?;
+        let migrations = self.package_migrations(&folder, &data, kind, before.as_ref())?;
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let mut shown = self.describe(&folder, before.as_ref(), owner, Some(request.kind))?;
+        let mut shown = self.describe(&folder, before.as_ref(), owner, Some(kind))?;
         let mut planned = PlannedPackage {
-            kind: request.kind,
+            kind,
             digest: package.digest(),
             size: package.size(),
             publisher: signer.key.clone(),
             trust: signer.trust,
-            from: before.as_ref().map(|before| before.version.clone()),
+            from: previous,
+            replaces_installed: before.is_some(),
             added: Vec::new(),
             removed: Vec::new(),
             migrations,
             edited: Vec::new(),
             warnings: signer.warnings,
         };
-        if let Some(source) = &manifest.update_source {
-            planned.warnings.push(format!(
-                "Update source: {source}. Only an explicit check or download contacts this source"
-            ));
-        }
-        if let Some(before) = &before {
-            self.compare(&mut planned, &folder, before)?;
-        } else if shown.plan.keeps_data {
-            planned
-                .warnings
-                .push("This application will reuse data from an earlier installation".to_owned());
-        }
+        self.review_change(
+            &mut planned,
+            &folder,
+            before.as_ref(),
+            shown.plan.keeps_data,
+        )?;
         shown.plan.package = Some(planned);
         shown.package = Some(Prepared {
             created: Instant::now(),
             staged,
             from,
             static_drop,
-            kind: request.kind,
             basis,
         });
         let plan = shown.plan.clone();
         *lock(&self.shown) = Some(shown);
         Ok(plan)
+    }
+
+    fn review_change(
+        &self,
+        planned: &mut PlannedPackage,
+        folder: &AppFolder,
+        before: Option<&Approved>,
+        keeps_data: bool,
+    ) -> Result<()> {
+        if let Some(source) = &folder.manifest.update_source {
+            planned.warnings.push(format!(
+                "Update source: {source}. Only an explicit check or download contacts this source"
+            ));
+        }
+        if let Some(before) = before {
+            self.compare(planned, folder, before)?;
+        } else if let Some(version) = &planned.from {
+            planned.warnings.push(format!(
+                "The kept data was last used by version {version}. Downgrading won’t reverse migrations. The older version may misread or damage this data. Back up your data before downgrading"
+            ));
+        } else if keeps_data {
+            planned
+                .warnings
+                .push("This application will reuse data from an earlier installation".to_owned());
+        }
+        Ok(())
     }
 
     fn unpack(
@@ -475,7 +544,7 @@ impl Host {
         self.check_room(package.size(), "the unpacked application needs")?;
         let staged = Staged {
             code: staging.path().join("site"),
-            _folder: staging,
+            folder: staging,
             step: self.new_step(before, dropped)?,
         };
         let mut work = watch(phase, cancel, "Staging the application package");
@@ -750,7 +819,7 @@ impl Host {
         if !is_same {
             return Err(out_of_date());
         }
-        if package.kind == ChangeKind::Install {
+        if package.basis.is_none() {
             let content = site_folder::content(&self.site_root())
                 .map_err(failed("The site folder could not be read"))?;
             let is_as_shown = match (&content, &package.staged.step.dropped) {

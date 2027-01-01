@@ -199,7 +199,7 @@ pub(in crate::plugins) async fn catalogue(fetcher: &Fetcher) -> Result<VerifiedC
     let bytes = fetcher
         .read(&asset.browser_download_url, asset.size)
         .await?;
-    verify(&release, bytes)
+    super::install::blocking(move || verify(&release, bytes)).await
 }
 
 fn verify(release: &Release, bytes: Vec<u8>) -> Result<VerifiedCatalogue> {

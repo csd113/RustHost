@@ -74,21 +74,22 @@ impl Host {
             format!("Draining requests and jobs before starting {name}"),
             None,
         );
-        if !self.close(DRAIN).await {
-            let error = refuse(
-                code::UNAVAILABLE,
-                "Application work did not stop cleanly. No new version was started. Restart RustHost before retrying",
-            );
-            self.fail(&error, None);
-            return Err(error);
-        }
+        self.close_for_change().await?;
         phase(format!("Restarting {name}"), None);
         let host = Arc::clone(self);
         let is_replaced = ready.staged.is_some();
         let approved = ready.approved.clone();
         let report = Arc::clone(&phase);
         let started = blocking(move || {
+            // Retain the stage through both activation and rollback so
+            // cleanup finishes on this worker before we report the outcome.
+            let staging = ready.staged.as_ref().map(|item| Arc::clone(&item.folder));
             let started = host.start(ready, &report);
+            if let Some(folder) = staging.and_then(Arc::into_inner)
+                && let Err(error) = folder.remove()
+            {
+                log::warn!("The application stage could not be deleted: {error}");
+            }
             started.inspect_err(|error| {
                 if !is_replaced {
                     host.fail(error, Some(approved));
@@ -141,6 +142,18 @@ impl Host {
         };
         error.message = format!("{}. {outcome}", error.message.trim_end_matches('.'));
         error
+    }
+
+    pub(super) async fn close_for_change(&self) -> Result<()> {
+        if self.close(DRAIN).await {
+            return Ok(());
+        }
+        let error = refuse(
+            code::UNAVAILABLE,
+            "Application work did not stop cleanly. Nothing was changed. Restart RustHost before retrying",
+        );
+        self.fail(&error, None);
+        Err(error)
     }
 
     /// Refuse visitors and stop the application, if one runs.
@@ -213,7 +226,7 @@ impl Host {
         };
         let result = result.and_then(|started| {
             phase("Committing the deployment".to_owned(), None);
-            if let Err(error) = self.records.commit(&journal) {
+            if let Err(error) = self.commit(&journal) {
                 if let Ok(database) = started.0.database() {
                     database.close();
                 }
@@ -530,7 +543,8 @@ impl Host {
                 &data.folder,
                 &rollback,
                 step.database.as_ref(),
-                committed || swap_started,
+                swap_started,
+                committed,
             )
             .map_err(failed(fail))?;
         }
@@ -557,11 +571,22 @@ impl Host {
         } else {
             None
         };
-        self.records.clear_journal()?;
-        if let Err(error) = remove_dir(&self.rollback()) {
-            log::warn!("The rollback copy could not be deleted: {error}");
-        }
+        self.retire(journal)?;
         Ok(aside)
+    }
+
+    // Move the rollback folder into staging while the journal can still
+    // identify it. Startup retries deletion after the journal is gone.
+    fn retire(&self, journal: &Journal) -> Result<()> {
+        let retired = self.records.retired(journal)?;
+        site_folder::private_folder(&self.runtime().join("staging"))
+            .and_then(|()| site_folder::rename(&self.rollback(), &retired))
+            .map_err(failed("The rollback folder could not be retired"))?;
+        self.records.clear_journal()?;
+        if let Err(error) = remove_dir(&retired) {
+            log::warn!("The retired rollback copy could not be deleted: {error}");
+        }
+        Ok(())
     }
 
     fn finish_or_warn(&self, journal: &Journal) -> Option<SetAside> {
@@ -634,8 +659,7 @@ impl Host {
         } else {
             None
         };
-        self.records.clear_journal()?;
-        remove_dir(&self.rollback()).map_err(failed("The rollback copy could not be deleted"))?;
+        self.retire(journal)?;
         Ok(aside)
     }
 
@@ -651,6 +675,13 @@ impl Host {
         let Some(journal) = self.records.journal()? else {
             return Ok(None);
         };
+        let rollback = self.rollback();
+        if !files::check_dir(&rollback).map_err(failed("Cannot inspect rollback"))? {
+            // Records::journal verified the receipt. Repeat normal preflight
+            // and cleanup, including preservation of operator edits.
+            site_folder::rename(&self.records.retired(&journal)?, &rollback)
+                .map_err(failed("The interrupted cleanup could not be resumed"))?;
+        }
         if self.records.is_committed(&journal)? {
             if let Err(error) = self.finish(&journal) {
                 log::error!("{}", error.message);

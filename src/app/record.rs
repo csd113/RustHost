@@ -436,6 +436,56 @@ pub struct Restore {
     /// Absence of a deployment must be deliberate. Losing the file of an
     /// application between exchange and restart must never publish its code.
     deployment: RestoredSite,
+    /// Only present until we have observed the result of the exchange.
+    pending: Option<Exchange>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Exchange {
+    previous: Option<files::DirectoryId>,
+    target: RestoreTarget,
+}
+
+/// Only the identity of the preview. Never persist a confirmation or secrets.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum RestoreTarget {
+    Static,
+    App { app: RestoredApp },
+    AppData,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RestoredApp {
+    id: PackageId,
+    version: Version,
+    publisher: Option<PublisherKey>,
+    plugins: Vec<PackageId>,
+}
+
+impl RestoreTarget {
+    fn matches(&self, deployment: Option<&Deployment>) -> bool {
+        match (self, deployment) {
+            (Self::Static, None) => true,
+            (Self::App { app }, Some(record)) => record.app.as_ref().is_some_and(|approved| {
+                approved.id == app.id
+                    && approved.version == app.version
+                    && approved.publisher() == app.publisher.as_ref()
+                    && approved.plugins.keys().eq(&app.plugins)
+            }),
+            // Data-only restores must leave the original deployment intact.
+            _ => false,
+        }
+    }
+}
+
+fn site_id(site: &Path) -> Result<Option<files::DirectoryId>> {
+    match files::DirectoryId::read(site) {
+        Ok(id) => Ok(Some(id)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failed("Cannot identify the restore site")(error)),
+    }
 }
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -443,6 +493,13 @@ pub struct Restore {
 enum RestoredSite {
     Static,
     Application(String),
+}
+
+fn unexpected_restore() -> crate::plugins::failure::CallError {
+    refuse(
+        code::UNAVAILABLE,
+        "Unexpected application change during restore",
+    )
 }
 
 fn encode_record(name: &str, record: &impl Serialize) -> Result<String> {
@@ -548,16 +605,22 @@ impl Records {
         self.read(RESTORE)
     }
 
-    fn restored_site(&self) -> Result<RestoredSite> {
-        match self.restored_deployment()? {
+    fn restored_site(deployment: Option<&Deployment>) -> Result<RestoredSite> {
+        match deployment {
             Some(record) => Ok(RestoredSite::Application(sha256(
-                encode_record(RECORD, &record)?.as_bytes(),
+                encode_record(RECORD, record)?.as_bytes(),
             ))),
             None => Ok(RestoredSite::Static),
         }
     }
 
-    pub fn begin_restore(&self, plugin_digest: String, settings_path: PathBuf) -> Result<()> {
+    pub(crate) fn begin_restore(
+        &self,
+        plugin_digest: String,
+        settings_path: PathBuf,
+        site: &Path,
+        target: RestoreTarget,
+    ) -> Result<()> {
         if self.restore()?.is_some() || self.journal()?.is_some() || self.deletion()?.is_some() {
             return Err(refuse(
                 code::UNAVAILABLE,
@@ -569,26 +632,60 @@ impl Records {
             &Restore {
                 plugin_digest,
                 settings_path,
-                deployment: self.restored_site()?,
+                deployment: Self::restored_site(self.restored_deployment()?.as_ref())?,
+                pending: Some(Exchange {
+                    previous: site_id(site)?,
+                    target,
+                }),
             },
         )
     }
 
-    pub fn published(&self, mut restore: Restore) -> Result<()> {
-        restore.deployment = self.restored_site()?;
+    /// A lost reply is ambiguous. Accept either the untouched previous pair,
+    /// or a new site matching the verified preview. A missing record alone
+    /// is never enough to switch an application to static hosting.
+    pub(crate) fn published(&self, mut restore: Restore, site: &Path) -> Result<()> {
+        let Some(exchange) = restore.pending.take() else {
+            return self.check_restore(&restore);
+        };
+        let deployment = self.restored_deployment()?;
+        let current = Self::restored_site(deployment.as_ref())?;
+        let folder = site_id(site)?;
+        let valid = if folder == exchange.previous {
+            current == restore.deployment
+        } else {
+            folder.is_some() && exchange.target.matches(deployment.as_ref())
+        };
+        if !valid || self.journal()?.is_some() || self.deletion()?.is_some() {
+            return Err(unexpected_restore());
+        }
+        restore.deployment = current;
         self.write(RESTORE, &restore)
     }
 
-    pub fn finish_restore(&self, restore: &Restore) -> Result<()> {
-        if self.restored_site()? != restore.deployment
+    /// No exchange started, or Backup put the original site back.
+    pub(crate) fn discard_unchanged(&self, mut restore: Restore, site: &Path) -> Result<()> {
+        if let Some(exchange) = restore.pending.take()
+            && site_id(site)? != exchange.previous
+        {
+            return Err(unexpected_restore());
+        }
+        self.finish_restore(&restore)
+    }
+
+    fn check_restore(&self, restore: &Restore) -> Result<()> {
+        if restore.pending.is_some()
+            || Self::restored_site(self.restored_deployment()?.as_ref())? != restore.deployment
             || self.journal()?.is_some()
             || self.deletion()?.is_some()
         {
-            return Err(refuse(
-                code::UNAVAILABLE,
-                "Unexpected application change during restore",
-            ));
+            return Err(unexpected_restore());
         }
+        Ok(())
+    }
+
+    pub fn finish_restore(&self, restore: &Restore) -> Result<()> {
+        self.check_restore(restore)?;
         self.remove(RESTORE)
     }
 
@@ -649,13 +746,28 @@ impl Records {
         }
     }
 
+    pub(super) fn retired(&self, journal: &Journal) -> Result<PathBuf> {
+        Ok(self.retired_folder(&sha256(journal.encode()?.as_bytes())))
+    }
+
+    fn retired_folder(&self, digest: &str) -> PathBuf {
+        self.folder
+            .join("staging")
+            .join(format!("retired-{digest}"))
+    }
+
     pub fn journal(&self) -> Result<Option<Journal>> {
         let Some(journal) = self.read::<Journal>(JOURNAL)? else {
             return Ok(None);
         };
         let expected = sha256(journal.encode()?.as_bytes());
-        let folder = self.folder.join("rollback");
-        files::check_dir(&folder).map_err(failed("Unsafe journal rollback directory"))?;
+        let mut folder = self.folder.join("rollback");
+        if !files::check_dir(&folder).map_err(failed("Unsafe journal rollback directory"))? {
+            // Retirement can be interrupted between the rename and removing
+            // the journal. Trust only the exact matching receipt.
+            folder = self.retired_folder(&expected);
+            files::check_dirs(&folder, 2).map_err(failed("Unsafe retired rollback directory"))?;
+        }
         let receipt = files::read_bounded(&folder.join(RECEIPT), 64)
             .map_err(failed("The journal rollback receipt could not be read"))?;
         if receipt != expected.as_bytes() {

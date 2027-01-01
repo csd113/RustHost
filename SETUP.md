@@ -2,7 +2,7 @@
 
 [Home](README.md) · [Operations reference](docs/operations.md) · [Development](CONTRIBUTING.md)
 
-For Engine 2.0.0-alpha.1, [get the matching ZIP](README.md#1-get-rusthost) or [build from source](CONTRIBUTING.md#build-from-source). The downloads of v1.2.1 are the legacy version, with [a guide of its own](https://github.com/csd113/RustHost/blob/v1.2.1/SETUP.md). The commands below assume you are in the folder containing the binary. On Windows, replace `./rusthost-engine` with `.\rusthost-engine.exe`.
+For Engine 2.0.0-alpha.1, [build from source](CONTRIBUTING.md#build-from-source). The downloads of v1.2.1 are the legacy version, with [a guide of its own](https://github.com/csd113/RustHost/blob/v1.2.1/SETUP.md). The commands below assume you are in the folder containing the binary. On Windows, replace `./rusthost-engine` with `.\rusthost-engine.exe`.
 
 ## Keep your site and settings together
 
@@ -62,7 +62,9 @@ To use a PNG as the site icon, edit `[site]`:
 favicon = "assets/site-icon.png"
 ```
 
-The path must stay inside the site folder. The file type decides the address: an `.ico`, `.png` or `.svg` favicon is served at `/favicon.ico`, `/favicon.png` or `/favicon.svg`.
+The path must stay inside the site folder. The file type selects the address. For example, the PNG above answers `/favicon.png`. Other icon types such as `/favicon.svg` are served as ordinary site files.
+
+RustHost sends a fixed `Permissions-Policy` that blocks the camera, microphone and geolocation. Changing the content security policy does not enable those browser APIs.
 
 ## Manage RustHost in the browser
 
@@ -114,7 +116,11 @@ Both paths must stay within the data directory, and each file must be at most 1 
 
 To use the standard ports, set `port = 443` under `[tls]`. To send plain HTTP visitors to HTTPS, also set `redirect_http = true` and `http_port = 80`. The redirect then replaces the normal HTTP listener. It accepts only host names covered by the certificate, plus the bind address and loopback names. Ports below 1024 may need OS privileges or port forwarding.
 
+RustHost sends HTTP Strict Transport Security (HSTS) with a one-year lifetime and `includeSubDomains` on HTTPS responses. Before using a trusted certificate on a parent domain, make sure its subdomains can also serve HTTPS.
+
 RustHost does not request or renew certificates. Get one with a separate certificate client, or put a TLS-terminating proxy in front, and restart RustHost after each renewal.
+
+**Behind a reverse proxy**, visitors reaching RustHost through the same proxy address share the default limit of 16 simultaneous connections. RustHost drops excess connections. Size the proxy’s upstream connection pool and `[server] max_connections_per_ip` together, and enforce individual visitor limits at the proxy.
 
 ## Publish the site over Tor
 

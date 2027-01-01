@@ -26,4 +26,9 @@ fn the_footer_stays_visible_at_every_offset() {
             .map(String::as_str),
         Some("\x1b[31mefgh\x1b[0m")
     );
+    // Both the colored line above the selection and the footer wrap.
+    assert_eq!(
+        rows(&view.compose_selected(body, "foottext", (4, 3), Some(2))),
+        ["two", "foot", "text"]
+    );
 }

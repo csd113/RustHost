@@ -417,7 +417,7 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn private_folder(path: &Path) -> io::Result<()> {
+pub(super) fn private_folder(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path).is_ok_and(|found| !found.is_dir()) {
         return Err(io::Error::new(
             io::ErrorKind::NotADirectory,
@@ -435,7 +435,7 @@ pub fn create_placeholder(folder: &Path) -> io::Result<()> {
 }
 
 /// Rename, and make it last.
-fn rename(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     if exists(to)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,

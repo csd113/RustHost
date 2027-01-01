@@ -17,7 +17,10 @@ use tokio::{
     task::spawn_blocking,
     time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{
+    sync::CancellationToken,
+    task::{TaskTracker, task_tracker::TaskTrackerToken},
+};
 
 use super::tree::{CallContext, NestedGuard, Tree};
 use crate::plugins::{
@@ -158,12 +161,15 @@ impl Engine {
         kind: OperationKind,
         caller: Caller,
     ) -> Arc<Tree> {
+        let cleanup = (kind == OperationKind::Job && caller.kind == CallerKind::Operator.label())
+            .then(TaskTracker::new);
         Tree::new(
             caller,
             time_limit(plugin, kind),
             plugin.values().limit(LimitKey::MaxJobOutput),
             self.environment.config.plugins.clone(),
             Arc::clone(&self.nested_open),
+            cleanup,
         )
     }
 
@@ -255,6 +261,7 @@ impl Engine {
             id: None,
         };
         let tree = self.new_tree(&work.plugin, work.operation.kind, caller);
+        let cleanup = tree.cleanup.clone();
         let out = job.and_then(|(job, out)| {
             job.started(&tree);
             out
@@ -267,18 +274,28 @@ impl Engine {
             nested: None,
             cancel,
         };
-        let finished = self.execute(work, place).await?;
-        let files = match out {
-            Some(out) if !finished.outputs.is_empty() => {
-                let outputs = finished.outputs;
-                on_disk(move || save_outputs(&outputs, &out)).await?
-            }
-            _ => Vec::new(),
-        };
-        Ok(CallAnswer {
-            result: finished.result,
-            files,
-        })
+        let answer = async {
+            let finished = self.execute(work, place).await?;
+            let files = match out {
+                Some(out) if !finished.outputs.is_empty() => {
+                    let outputs = finished.outputs;
+                    on_disk(move || save_outputs(&outputs, &out)).await?
+                }
+                _ => Vec::new(),
+            };
+            Ok(CallAnswer {
+                result: finished.result,
+                files,
+            })
+        }
+        .await;
+        // Wait after the outputs and their last folder handle have been released.
+        // The job list and CLI must agree on when cleanup has finished, even on failure.
+        if let Some(cleanup) = cleanup {
+            cleanup.close();
+            cleanup.wait().await;
+        }
+        answer
     }
 
     /// Run a call of one plugin to another.
@@ -414,8 +431,9 @@ impl Engine {
         let (folder, job) = if operation.kind == OperationKind::Job {
             let root = layout::jobs(&self.environment.data_dir);
             let max_output_bytes = place.tree.output_left();
+            let cleanup = place.tree.cleanup.as_ref().map(TaskTracker::token);
             let (folder, job) =
-                on_disk(move || prepare_folder(&root, &sources, max_output_bytes)).await?;
+                on_disk(move || prepare_folder(&root, &sources, max_output_bytes, cleanup)).await?;
             (Some(folder), Some(job))
         } else {
             (None, None)
@@ -652,9 +670,10 @@ fn prepare_folder(
     root: &std::path::Path,
     sources: &[Source],
     max_output_bytes: u64,
+    cleanup: Option<TaskTrackerToken>,
 ) -> Result<(Arc<JobFolder>, JobMessage)> {
-    let folder =
-        JobFolder::create(root).map_err(failed("The job's folder could not be created"))?;
+    let folder = JobFolder::create(root, cleanup)
+        .map_err(failed("The job's folder could not be created"))?;
     let inputs = folder
         .add_inputs(sources)
         .map_err(failed("An input file could not be read"))?;

@@ -284,7 +284,7 @@ The [manifest parser](../crates/rusthost-package/src/manifest/app.rs), [package 
 
 - Use a stable [ID](../crates/rusthost-package/src/id.rs) of 3–64 lowercase ASCII letters, digits and single internal hyphens, starting with a letter. Reserved names are rejected. Use SemVer for `version`. Put optional `description`, `license`, `homepage`, `settings`, [`update_source`](#optional-release-catalogue) and [`readiness`](#application-startup-check) **before** any TOML table.
 - Keep `[runtime]` for dynamic apps. Its `module` must name the actual component under `handlers/`. The optional `[public]` table accepts `index` (default `"index.html"`), `not_found` relative to `public/` and `spa` (default false). Include the named error page and any SPA index.
-- Each `[[routes]]` needs a unique name, absolute path and nonempty method list. Names and parameter names allow 1–64 lowercase ASCII letters, digits, hyphens or underscores. [Routing](../crates/rusthost-package/src/manifest/routes.rs) prefers literal segments, then `{id}` for one segment, then a final `{path...}` for one or more. Ambiguous overlaps for the same method fail validation.
+- Each `[[routes]]` needs a unique name, absolute path and nonempty method list. Names and parameter names allow 1–64 lowercase ASCII letters, digits, hyphens or underscores. [Routing](../crates/rusthost-package/src/manifest/routes.rs) prefers literal segments, then `{id}` for one nonempty segment, then a final `{path...}` for one or more nonempty segments. Ambiguous overlaps for the same method fail validation.
 - List `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. Core matches HEAD via GET, handles OPTIONS and reserves `/health` and `/ready`. The latter report engine health only. Keep default forgery protection. `cross_origin = true` opts that route out of the host's origin check.
 - The body limit defaults to 1 MiB. Set `max_body` per route, allowing for multipart overhead. The lower of that value and the operator's upload limit applies. See [runtime limits](operations.md#activation-and-operation).
 - The other package directories are `assets/` for private read-only resources and `schemas/` for settings definitions. Root `README.md` and `LICENSE` are allowed. Keep source, builds, native executables, databases, user uploads and credentials out of the package. Anyone holding the archive can read its contents.
@@ -320,6 +320,10 @@ Under the selected data directory, RustHost owns `site/` and [`app-data/<id>/`](
 | `files::keep(&upload.file)`, `files::delete(&file_id)` | Each returns `()`. Retain a standalone upload or retire an unreferenced file. |
 
 Bind `Value::Null`, `Integer(i64)`, `Real(f64)`, `Text(String)` or `Blob(Vec<u8>)`. Page large queries and include the owner in private reads **and** writes. SQLite uses WAL and foreign keys. The [SQL guard](../src/app/database/guard.rs) protects `_rusthost_` objects and restricts pragmas, attached databases and extensions. Verify any FTS5 schema through actual migrations and queries.
+
+**Protect child rows during migrations.** RustHost keeps foreign keys enabled. In SQLite, [dropping a table](https://www.sqlite.org/lang_droptable.html) can trigger [`ON DELETE CASCADE`](https://www.sqlite.org/foreignkeys.html#fk_actions). Rebuilding a parent table by copying it, dropping it and renaming the copy can erase its children even when the migration commits successfully.
+
+Prefer an in-place change such as `ALTER TABLE … ADD COLUMN`. If you must rebuild, create replacement parent and child tables with the new foreign keys pointing to the replacement parent. Copy parents first and children second, preserving IDs. Include every dependent table, then drop the old tables from children to parents and rename the replacements. Recreate indexes and triggers. Test on a disposable database with populated relationships and compare the IDs, row counts and associations before and after the migration.
 
 ### Accounts, sessions and uploads
 

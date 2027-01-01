@@ -47,7 +47,7 @@ function drawFacts(status) {
       ["Website", status.site_url
         ? h("a", { href: status.site_url, target: "_blank", rel: "noreferrer" }, status.site_url)
         : "No local address", h("span", { class: "quiet" }, "RustHost doesn’t check access from other computers.")],
-      ["Site folder", site ? `${count(site.files, "file", "files")}, ${bytes(site.bytes)}` : "Waiting for data"],
+      ["Site folder", site ? `${count(site.files, "file", "files")}, ${bytes(site.bytes)}${site.partial ? " (partial)" : ""}` : "Waiting for data"],
       ...status.listeners.map(listener),
       ["Tor", state(torKind, torLabel), shown.torAge && h("span", { class: "quiet" }, shown.torAge)],
       ["Certificate", certificate

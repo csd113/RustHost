@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures::Stream;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use super::{Hosting, Services, connection_limit, initial_gate, prepare_site, site_reloads};
 use crate::{
@@ -28,28 +29,29 @@ impl Hosting<'_> {
         mut stop: impl Future<Output = ()> + Unpin,
         mut reload: impl Stream<Item = ()> + Unpin,
     ) -> crate::Result<()> {
-        let mut stopping = false;
-        while !stopping {
+        let stopping = CancellationToken::new();
+        while !stopping.is_cancelled() {
             let running = self.context.state.read().ready;
             let job = tokio::select! {
                 biased;
                 () = &mut stop => return Ok(()),
                 result = services.wait_for_failure(&self.context.state), if running => return result,
                 Some(job) = self.requests.recv() => job,
-                () = self.events.run(&mut reload), if running => return Ok(()),
+                () = self.events.run(&mut reload) => return Ok(()),
             };
             // Request cancellation on shutdown, but never detach a worker
             // or drop an exchange that has passed its cancellation point.
             let result = {
-                let work = self.maintain(services, &job);
+                let work = self.maintain(services, &job, &stopping);
                 tokio::pin!(work);
                 tokio::select! {
-                    response = &mut work => response,
+                    biased;
                     () = &mut stop => {
                         job.cancel();
-                        stopping = true;
+                        stopping.cancel();
                         work.await
                     }
+                    response = &mut work => response,
                 }
             };
             job.finish(result);
@@ -57,9 +59,14 @@ impl Hosting<'_> {
         Ok(())
     }
 
-    async fn maintain(&mut self, services: &mut Services, job: &Maintenance) -> Result<Outcome> {
+    async fn maintain(
+        &mut self,
+        services: &mut Services,
+        job: &Maintenance,
+        stopping: &CancellationToken,
+    ) -> Result<Outcome> {
         let running = services.plugins.as_ref().ok_or_else(unavailable)?;
-        if services.drain_failed || !running.started() {
+        if services.app_drain_failed || !running.started() {
             return Err(refuse(
                 code::UNAVAILABLE,
                 "Hosting has not settled. Check startup or restart RustHost",
@@ -78,19 +85,30 @@ impl Hosting<'_> {
         self.events.reloads.drain().await;
         let drained = services.pause(&self.context.state).await;
         let plugins = services.plugins.as_ref().ok_or_else(unavailable)?;
-        let paused = plugins.pause().await;
-        services.drain_failed |= paused.is_err() || drained.is_err();
-        paused?;
-        drained.map_err(failed("Hosting did not drain. Restart before recovery"))?;
-        if services.drain_failed {
-            return Err(refuse(
-                code::UNAVAILABLE,
-                "Hosting did not drain. Restart before recovery",
-            ));
+        if let Err(error) = plugins.pause().await {
+            // An application that did not stop may still own its database.
+            // Never open a second instance or exchange its files.
+            services.app_drain_failed = true;
+            return Err(error);
         }
-        worker_stopped(data)?;
-        job.report("Hosting stopped. Starting Backup");
-        let response = job.dispatch(environment).await;
+        let response = match drained
+            .map_err(failed("Listener shutdown failed"))
+            .and_then(|()| worker_stopped(data))
+        {
+            Ok(()) if !stopping.is_cancelled() => {
+                job.report("Hosting stopped. Starting Backup");
+                job.dispatch(environment).await
+            }
+            Ok(()) => return Err(refuse(code::UNAVAILABLE, "RustHost is shutting down")),
+            Err(error) => Err(error),
+        };
+        if stopping.is_cancelled() {
+            return response.map(|response| Outcome {
+                response,
+                activation: "RustHost is shutting down.".into(),
+                ready: false,
+            });
+        }
         job.report("Checking recovery and restarting hosting");
         if let Err(error) = &response
             && crate::app::record::Records::new(data).restore()?.is_some()
@@ -166,9 +184,15 @@ impl Hosting<'_> {
         let config = Arc::new(config);
         let (gate, _) =
             initial_gate(&data, true).map_err(failed("Restore could not be settled"))?;
-        let site = prepare_site(Arc::clone(&config), data.clone(), Some(settings.clone()))
-            .await
-            .map_err(failed("Site preparation failed"))?;
+        let is_static = matches!(*gate.borrow(), Mode::Static);
+        let site = prepare_site(
+            Arc::clone(&config),
+            data.clone(),
+            Some(settings.clone()),
+            is_static,
+        )
+        .await
+        .map_err(failed("Site preparation failed"))?;
         // Keep all listeners closed to visitors until startup succeeds.
         // An application will publish its own gate only after activation.
         let initial = gate.send_replace(Mode::Closed);

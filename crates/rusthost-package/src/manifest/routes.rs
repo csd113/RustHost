@@ -199,6 +199,9 @@ pub enum RouteMatch<'a> {
 /// Find the most specific route.
 #[must_use]
 pub fn find_route<'a>(routes: &'a [Route], method: &str, path: &[String]) -> RouteMatch<'a> {
+    if path.iter().any(String::is_empty) {
+        return RouteMatch::None;
+    }
     let mut others = Vec::new();
     let mut found: Option<(&Route, Vec<(String, String)>)> = None;
     for route in routes {

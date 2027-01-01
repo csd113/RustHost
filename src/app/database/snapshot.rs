@@ -41,7 +41,11 @@ fn digest(path: &Path) -> io::Result<String> {
 }
 
 pub fn migration(folder: &Path) -> io::Result<DatabaseStep> {
-    digest(&file(folder)).map(DatabaseStep::Migrate)
+    let database = file(folder);
+    if !closed(&database)? {
+        return Err(io::Error::other("the database was not closed cleanly"));
+    }
+    digest(&database).map(DatabaseStep::Migrate)
 }
 
 /// Copy the database of `folder` into `rollback`. Only a complete copy gets its
@@ -74,7 +78,8 @@ pub fn preflight(
     folder: &Path,
     rollback: &Path,
     step: Option<&DatabaseStep>,
-    snapshot_required: bool,
+    swap_started: bool,
+    committed: bool,
 ) -> io::Result<()> {
     let database = file(folder);
     let copy = rollback.join(FILE);
@@ -93,9 +98,11 @@ pub fn preflight(
         }
         // A crash during the initial copy is safe only while the original
         // database is still intact. A committed migration finished its copy.
+        // After publication this copy can never be restored. Still check
+        // its presence and type before cleanup, without reading it in full.
         let original = if has_copy { &copy } else { &database };
-        if (!has_copy && (snapshot_required || !closed(&database)?))
-            || digest(original)? != *expected
+        if (!has_copy && (committed || swap_started || !closed(&database)?))
+            || (!committed && digest(original)? != *expected)
         {
             return Err(io::Error::other(
                 "the rollback database is missing or has changed",

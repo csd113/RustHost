@@ -48,7 +48,7 @@ export function update(status) {
   const reloaded = completed && completed.id !== restart;
   if (completed) restart = completed.id;
   const failed = ["unusable", "unhealthy"].includes(plugin?.state);
-  const key = JSON.stringify([status.ready, plugin?.enabled, plugin?.version, failed, reading?.problem, active?.id]);
+  const key = JSON.stringify([status.ready, Boolean(reading?.value), plugin?.enabled, plugin?.version, failed, reading?.problem, active?.id]);
   if (last === key) return reloaded;
   last = key;
   if (!status.ready) {
@@ -170,7 +170,17 @@ async function restore(archive) {
 }
 
 async function finish(title, type, data) {
-  const result = await activity.run(title, type, data);
+  let result;
+  for (;;) {
+    try {
+      result = await activity.run(title, type, data, type === "backup-restore" ? ["maintenance-busy"] : []);
+      break;
+    } catch (error) {
+      // Only a refused reservation keeps the one-use approval valid. Never
+      // repeat an exchange after a lost reply or without an explicit choice.
+      if (!await confirm("Hosting is busy", [error.message, "You can retry this restore while the approval is valid."], "Retry restore")) return;
+    }
+  }
   // Discard the previous destination and list before another decision.
   last = null;
   replace(body, note("Checking current hosting status…"));

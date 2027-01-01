@@ -118,6 +118,8 @@ fn the_most_specific_route_answers() -> TestResult {
     assert_eq!(answer("GET", "/api/jobs/7/log"), "rest jobs/7/log");
     assert_eq!(answer("POST", "/api/jobs/7"), "only DELETE,GET");
     assert_eq!(answer("GET", "/api"), "none");
+    assert_eq!(answer("GET", "/api/jobs/"), "none");
+    assert_eq!(answer("GET", "/api/jobs//log"), "none");
     assert_eq!(answer("GET", "/api/%2e%2e"), "refused");
     assert_eq!(answer("GET", "/api/%ff"), "refused");
     Ok(())

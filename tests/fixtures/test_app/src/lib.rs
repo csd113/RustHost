@@ -11,14 +11,8 @@ use rusthost::app::{
     types::{Error, Field},
 };
 
-mod bindings {
-    wit_bindgen::generate!({
-        world: "app-with-tasks",
-        path: "../../../wit",
-        pub_export_macro: true,
-    });
-}
 use bindings::{Guest, rusthost};
+use rusthost_fixture_bindings::bindings;
 
 struct App;
 
@@ -27,16 +21,7 @@ bindings::export!(App with_types_in bindings);
 impl Guest for App {
     fn handle(request: Request) -> Result<Response, Error> {
         if request.method == "CHECK" && request.route == "blocked" {
-            // A real application handle would let this candidate queue a task
-            // before the operator's deployment was committed.
-            jobs::start_task("act", r#""log""#)
-                .err()
-                .ok_or_else(|| Error {
-                    code: "unexpected".to_owned(),
-                    message: "started a job".to_owned(),
-                    retryable: false,
-                })?;
-            act("loop", "")?;
+            blocked_startup()?;
         }
         let what = request.params.first().map_or("", |param| &param.value);
         let mut headers = Vec::new();
@@ -114,19 +99,7 @@ impl Guest for App {
                 });
             }
             "large" => "x".repeat(17 * 1024 * 1024),
-            "job" => {
-                let form = request.body.form()?;
-                let inputs: Vec<_> = form
-                    .files
-                    .iter()
-                    .map(|file| jobs::Input {
-                        slot: "source".to_owned(),
-                        file: file.file.clone(),
-                    })
-                    .collect();
-                let operation = query(&request, "operation");
-                jobs::start(&operation, &query(&request, "args"), &inputs, None)?
-            }
+            "job" => start_job(&request)?,
             "task" => jobs::start_task("act", &format!("\"{}\"", query(&request, "do")))?,
             "status" => describe(&jobs::status(&query(&request, "id"))?),
             "cancel" => {
@@ -156,6 +129,38 @@ impl Guest for App {
         }
         act(payload.trim_matches('"'), "task").map(drop)
     }
+}
+
+/// A real application handle would let this candidate queue a task
+/// before the operator's deployment was committed.
+fn blocked_startup() -> Result<(), Error> {
+    jobs::start_task("act", r#""log""#)
+        .err()
+        .ok_or_else(|| Error {
+            code: "unexpected".to_owned(),
+            message: "started a job".to_owned(),
+            retryable: false,
+        })?;
+    act("loop", "")?;
+    Ok(())
+}
+
+fn start_job(request: &Request) -> Result<String, Error> {
+    let form = request.body.form()?;
+    let inputs: Vec<_> = form
+        .files
+        .iter()
+        .map(|file| jobs::Input {
+            slot: "source".to_owned(),
+            file: file.file.clone(),
+        })
+        .collect();
+    jobs::start(
+        &query(request, "operation"),
+        &query(request, "args"),
+        &inputs,
+        None,
+    )
 }
 
 fn outcome<T>(result: Result<T, Error>) -> String {

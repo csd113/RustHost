@@ -31,7 +31,7 @@ use crate::{
 };
 
 pub const FOLDER: &str = "files";
-const INCOMING: &str = "incoming";
+pub(super) const INCOMING: &str = "incoming";
 pub const UNKNOWN_MEDIA: &str = "application/octet-stream";
 const MAX_MEDIA_BYTES: usize = 100;
 

@@ -1,6 +1,6 @@
 # Application integration fixtures
 
-The [Wasm integration tests](../../src/tests/plugins/apps.rs) use guests built locally against the engine's [WIT](../../wit/app.wit). Follow [the contributor guide](../../CONTRIBUTING.md#validate-changes) to build them. Keep the suite independent of other checkouts and downloads of application packages.
+The [Wasm integration tests](../../src/tests/plugins/apps.rs) use guests built locally against the engine's [WIT](../../wit/app.wit). Follow [the contributor guide](../../CONTRIBUTING.md#validate-changes) to build them. The [bindings crate](bindings/src/lib.rs) generates the shared ABI for all four guests. Keep the suite independent of other checkouts and downloads of application packages.
 
 | Guest | Engine behavior exercised |
 | --- | --- |

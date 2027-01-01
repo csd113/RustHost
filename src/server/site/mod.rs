@@ -13,7 +13,7 @@ use crate::{
     AppError, Result,
     host::{
         config::{Config, SiteConfig},
-        runtime::status::ActiveSite,
+        runtime::status::{ActiveSite, SiteCounts},
     },
     platform::storage::layout,
 };
@@ -68,8 +68,7 @@ pub struct SiteSnapshot {
     pub favicon: Arc<FaviconConfig>,
     pub error_404_page: Option<Arc<CustomErrorPage>>,
     pub error_503_page: Option<Arc<CustomErrorPage>>,
-    pub file_count: u32,
-    pub total_bytes: u64,
+    counts: SiteCounts,
 }
 
 impl SiteSnapshot {
@@ -77,16 +76,14 @@ impl SiteSnapshot {
     /// Must run on a blocking thread when used from async code.
     ///
     /// # Errors
-    /// Returns an error if the root, scan, or a configured error page cannot
+    /// Returns an error if the root or a configured error page cannot
     /// be loaded. Reload must retain the previous generation on any error.
     pub fn prepare(config: &Config, data_dir: &Path, settings: Option<&Path>) -> Result<Arc<Self>> {
         let root = match settings {
             Some(path) => crate::platform::storage::managed::site(data_dir, config, path)?,
             None => layout::site_root(data_dir, config).canonicalize()?,
         };
-        let (file_count, total_bytes) = scan::scan_site(&root).map_err(|error| {
-            AppError::ConfigLoad(format!("cannot scan the site directory: {error}"))
-        })?;
+        let counts = scan::scan_site(&root, settings.is_none())?;
         let [error_404_page, error_503_page] =
             configured_error_pages(&config.site).map(|(setting, relative, status)| {
                 relative
@@ -113,8 +110,7 @@ impl SiteSnapshot {
             canonical_root,
             error_404_page: error_404_page?,
             error_503_page: error_503_page?,
-            file_count,
-            total_bytes,
+            counts,
         }))
     }
 
@@ -129,10 +125,10 @@ impl SiteSnapshot {
         } else {
             public.to_owned()
         };
-        let (file_count, total_bytes) = if has_files {
-            scan::scan_site(&root)?
+        let counts = if has_files {
+            scan::scan_site(&root, false)?
         } else {
-            (0, 0)
+            SiteCounts::default()
         };
         let load = |page: &String| {
             error_page::load(&root, page, StatusCode::NOT_FOUND)
@@ -158,8 +154,7 @@ impl SiteSnapshot {
             canonical_root,
             error_404_page,
             error_503_page: None,
-            file_count,
-            total_bytes,
+            counts,
         }))
     }
 
@@ -178,8 +173,7 @@ impl SiteSnapshot {
             canonical_root: root,
             error_404_page: None,
             error_503_page: None,
-            file_count: 0,
-            total_bytes: 0,
+            counts: SiteCounts::default(),
         })
     }
 
@@ -195,8 +189,7 @@ impl SiteSnapshot {
     pub fn active(&self) -> ActiveSite {
         ActiveSite {
             root: Arc::clone(&self.canonical_root),
-            file_count: self.file_count,
-            total_bytes: self.total_bytes,
+            counts: self.counts,
         }
     }
 }

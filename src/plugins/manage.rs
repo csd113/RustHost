@@ -30,7 +30,7 @@ use super::{
         backup,
         tor::{self, TorView},
     },
-    plugin::{Plugin, PluginState, lock},
+    plugin::{Configuration, Plugin, PluginState, lock},
     supervision::monitor::{self, Usage},
     views::{
         AvailablePlugin, Dependent, OperationView, Overview, PackageView, PluginDetails,
@@ -40,7 +40,7 @@ use super::{
 use crate::{
     app::lifecycle::activate::Host,
     host::config::package::{
-        Effective, SettingChange, SettingView, SettingsFile, SettingsText, edit_secret,
+        SettingChange, SettingView, SettingsFile, SettingsText, clear_saved_secret, edit_secret,
     },
 };
 
@@ -51,8 +51,11 @@ pub struct Manager {
     /// exclusive access to the entire store.
     pub(super) changes: tokio::sync::Mutex<()>,
     reserved: Mutex<Vec<Arc<Scope>>>,
-    pub prepared: Mutex<Vec<Prepared>>,
+    pub(super) prepared: Mutex<Vec<Arc<Prepared>>>,
     sources: Arc<Mutex<Sources>>,
+    /// Only blocking workers serialize source writes and trust-sensitive
+    /// handoffs. Calls read the last published snapshot during validation.
+    pub(super) source_changes: Mutex<()>,
     fetcher: OnceLock<Fetcher>,
     found: Found,
 }
@@ -137,6 +140,7 @@ impl Manager {
         let sources = Arc::clone(engine.sources.as_ref().map_err(Clone::clone)?);
         Ok(Arc::new(Self {
             sources,
+            source_changes: Mutex::new(()),
             engine,
             app,
             changes: tokio::sync::Mutex::new(()),
@@ -147,8 +151,29 @@ impl Manager {
         }))
     }
 
-    pub fn sources(&self) -> MutexGuard<'_, Sources> {
+    pub(super) fn sources(&self) -> MutexGuard<'_, Sources> {
         lock(&self.sources)
+    }
+
+    /// Keep the shared snapshot available while verifying and syncing the
+    /// new one. Writers and final publication checks use the same order.
+    pub(super) fn edit_sources(
+        &self,
+        change: impl FnOnce(&mut Sources) -> Result<()>,
+    ) -> Result<()> {
+        let _writing = lock(&self.source_changes);
+        let mut updated = self.sources().clone();
+        change(&mut updated)?;
+        *self.sources() = updated;
+        Ok(())
+    }
+
+    pub async fn update_sources(
+        self: &Arc<Self>,
+        change: impl FnOnce(&mut Sources) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let owner = Arc::clone(self);
+        blocking(move || owner.edit_sources(change)).await
     }
 
     pub(super) fn exclusive(&self) -> Result<tokio::sync::MutexGuard<'_, ()>> {
@@ -225,13 +250,17 @@ impl Manager {
 
     fn plugin(&self, id: &PackageId) -> Result<(Entry, Arc<Plugin>)> {
         let entry = self.checked_entry(id)?;
-        let plugin = if let Some(Inactive::Settings(plugin)) = &entry.inactive {
-            plugin.generation.check_installed()?;
-            Arc::clone(plugin)
-        } else {
-            entry.plugin.clone()?
-        };
+        let plugin = Self::settings_plugin(&entry)?;
         Ok((entry, plugin))
+    }
+
+    fn settings_plugin(entry: &Entry) -> Result<Arc<Plugin>> {
+        if let Some(Inactive::Settings(plugin)) = &entry.inactive {
+            plugin.generation.check_installed()?;
+            Ok(Arc::clone(plugin))
+        } else {
+            entry.plugin.clone()
+        }
     }
 
     pub fn dependents(&self, id: &PackageId) -> Vec<Dependent> {
@@ -349,12 +378,15 @@ impl Manager {
             entry = self.reload(entry).await?;
         }
         let plugin = entry.plugin.clone()?;
-        let (settings, secrets) = self.engine.check_ready(&plugin)?;
+        let settings = self.engine.settings(&plugin)?;
+        let secrets = self.engine.store.secrets(id)?;
+        let configuration = Configuration::new(&plugin.package, &settings, &secrets);
+        configuration.ready.as_ref().map_err(Clone::clone)?;
+        self.engine.check_dependencies(&plugin)?;
         // A disabled activation may still have values from an earlier failed
         // attempt. Launch with exactly the files validated by this attempt.
-        let values = settings.effective(&plugin.package, &secrets);
-        plugin.check_frames(&values)?;
-        plugin.set_values(values);
+        plugin.check_frames(&configuration.values)?;
+        plugin.set_values(configuration);
         entry.record.enabled = true;
         self.engine.store.save_record(&entry.record)?;
         self.engine.set_entry(entry);
@@ -408,9 +440,7 @@ impl Manager {
             let service = if record.enabled {
                 self.engine.check_ready(&plugin)?;
                 phase(format!("Checking startup health of {name}"), None);
-                self.engine
-                    .probe(&plugin, true, true, phase, || Ok(()))
-                    .await?
+                self.engine.probe(&plugin, true, true, phase, None).await?
             } else {
                 None
             };
@@ -470,14 +500,29 @@ impl Manager {
         entry.record.enabled = false;
         entry.record.monitor = false;
         entry.record.approved = Approvals::default();
-        self.engine.monitor.forget(id);
         let (engine, id) = (Arc::clone(&self.engine), id.clone());
         blocking(move || {
-            engine.store.check_record(&id, Some(&installed))?;
-            engine.store.settle_state(&installed)?;
-            // The record first: a package without one is merely "found".
-            engine.store.save_record(&entry.record)?;
+            let removal = engine
+                .store
+                .check_record(&id, Some(&installed))
+                .and_then(|()| engine.store.settle_state(&installed))
+                .and_then(|()| engine.store.save_record(&entry.record));
+            // A write can report a sync error after publishing. Only resume
+            // the old activation when its record is still authoritative.
+            if let Err(error) = &removal
+                && engine.store.check_record(&id, Some(&entry.record)).is_err()
+            {
+                let original = engine.load(installed);
+                if original.record.enabled
+                    && let Ok(plugin) = original.plugin
+                {
+                    engine.start(&plugin);
+                }
+                return Err(error.clone());
+            }
+            engine.monitor.forget(&id);
             engine.load(entry.record);
+            removal?;
             engine.store.remove_package(&id)
         })
         .await
@@ -525,18 +570,31 @@ impl Manager {
         check_only: bool,
     ) -> Result<bool> {
         let _changes = self.change(id).await?;
-        let (entry, plugin) = self.plugin(id)?;
+        let entry = self.checked_entry(id)?;
         // A damaged file can still be reset as a whole.
         let resets = matches!(changes.first(), Some(SettingChange::ResetAll));
-        let mut settings = match self.engine.settings(&plugin) {
+        let mut settings = match self.engine.store.settings(id) {
             Err(_) if resets => SettingsFile::default(),
-            settings => settings?,
+            settings => settings?.unwrap_or_default(),
+        };
+        let plugin = match Self::settings_plugin(&entry) {
+            Ok(plugin) => plugin,
+            Err(_) if entry.plugin.is_err() && !changes.is_empty() => {
+                let file = settings
+                    .repair(changes)
+                    .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
+                if !check_only {
+                    self.engine.store.save_settings(id, &file)?;
+                }
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         };
         let secrets = self.engine.store.secrets(id)?;
         let file = settings
             .edit(&plugin.package, changes, &secrets)
             .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
-        let values = settings.effective(&plugin.package, &secrets);
+        let values = Configuration::new(&plugin.package, &settings, &secrets);
         self.save_values(entry, &plugin, &file, values, check_only)
             .await
     }
@@ -549,12 +607,22 @@ impl Manager {
         value: Option<String>,
     ) -> Result<bool> {
         let _changes = self.change(id).await?;
-        let (entry, plugin) = self.plugin(id)?;
-        let settings = self.engine.settings(&plugin)?;
+        let entry = self.checked_entry(id)?;
         let mut secrets = self.engine.store.secrets(id)?;
+        let plugin = match Self::settings_plugin(&entry) {
+            Ok(plugin) => plugin,
+            Err(_) if entry.plugin.is_err() && value.is_none() => {
+                let file = clear_saved_secret(secrets, name)
+                    .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
+                self.engine.store.save_settings(id, &file)?;
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let settings = self.engine.settings(&plugin)?;
         let file = edit_secret(&plugin.package, &settings, &mut secrets, name, value)
             .map_err(|problem| refuse(SETTINGS_INVALID, problem))?;
-        let values = settings.effective(&plugin.package, &secrets);
+        let values = Configuration::new(&plugin.package, &settings, &secrets);
         self.save_values(entry, &plugin, &file, values, false).await
     }
 
@@ -563,18 +631,18 @@ impl Manager {
         mut entry: Entry,
         plugin: &Arc<Plugin>,
         file: &SettingsText,
-        values: Effective,
+        configuration: Configuration,
         check_only: bool,
     ) -> Result<bool> {
         // A service must either have a startup snapshot for check_frames
         // or take one after both the file and in-memory values are current.
         let guard = plugin.launches.read().await;
-        plugin.check_frames(&values)?;
+        plugin.check_frames(&configuration.values)?;
         if check_only {
             return Ok(false);
         }
         self.engine.store.save_settings(&plugin.id, file)?;
-        let restart_needed = plugin.set_values(values);
+        let restart_needed = plugin.set_values(configuration);
         drop(guard);
         if entry.plugin.is_err() {
             // The rejected values are gone. Keep calls unavailable until
@@ -624,7 +692,7 @@ impl Manager {
 
     /// Ask one source, or all of them, for their catalogue. This and
     /// installing are the only times this host contacts anybody.
-    pub async fn check_sources(&self, name: Option<&str>) -> Result<Vec<SourceCheck>> {
+    pub async fn check_sources(self: &Arc<Self>, name: Option<&str>) -> Result<Vec<SourceCheck>> {
         let names = self.sources().names();
         let mut checks = Vec::new();
         for source in names
@@ -640,29 +708,43 @@ impl Manager {
         Ok(checks)
     }
 
-    async fn check_source(&self, name: &str) -> Result<()> {
-        let (source, address) = {
-            let sources = self.sources();
-            (sources.identity(name)?, sources.address(name)?)
-        };
+    async fn check_source(self: &Arc<Self>, name: &str) -> Result<()> {
+        let sources = self.sources().clone();
+        let name = name.to_owned();
+        let (source, address) =
+            blocking(move || Ok((sources.identity(&name)?, sources.address(&name)?))).await?;
         let result = self.download_catalogue(&source, &address).await;
         if let Err(error) = &result {
-            self.sources().refresh_failed(&source, &error.message);
+            let message = error.message.clone();
+            self.update_sources(move |sources| {
+                sources.refresh_failed(&source, &message);
+                Ok(())
+            })
+            .await?;
         }
         result
     }
 
-    async fn download_catalogue(&self, source: &sources::SourceId, address: &str) -> Result<()> {
+    async fn download_catalogue(
+        self: &Arc<Self>,
+        source: &sources::SourceId,
+        address: &str,
+    ) -> Result<()> {
         if source.is_official() {
             let catalogue = github::catalogue(self.fetcher()?).await?;
-            return self.sources().accept_official(&catalogue);
+            return self
+                .update_sources(move |sources| sources.accept_official(&catalogue))
+                .await;
         }
         let (bytes, signature) = sources::download(self.fetcher()?, address).await?;
-        let mut sources = self.sources();
-        if sources.identity(&source.name)? != *source {
-            return Err(refuse(CONFLICT, "the source changed during download"));
-        }
-        sources.accept(&source.name, &bytes, &signature)
+        let source = source.clone();
+        self.update_sources(move |sources| {
+            if sources.identity(&source.name)? != source {
+                return Err(refuse(CONFLICT, "the source changed during download"));
+            }
+            sources.accept(&source.name, &bytes, &signature)
+        })
+        .await
     }
 
     /// Download the catalogues that `wanted` may come from.
@@ -671,7 +753,7 @@ impl Manager {
     /// publisher could look like the only one. A source without a usable key
     /// offers nothing, so it is not contacted and only matters if it is the last.
     pub async fn refresh(
-        &self,
+        self: &Arc<Self>,
         wanted: &[Wanted],
         phase: &Phase,
         cancel: &CancellationToken,
@@ -704,7 +786,9 @@ impl Manager {
         let mut unusable = None;
         let mut is_checked = false;
         for name in names {
-            let address = self.sources().address(&name);
+            let sources = self.sources().clone();
+            let requested = name.clone();
+            let address = blocking(move || sources.address(&requested)).await;
             if let Err(error) = address {
                 unusable.get_or_insert_with(|| explain(&name, error));
                 continue;

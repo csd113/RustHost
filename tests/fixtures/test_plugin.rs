@@ -91,24 +91,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut plugin = Plugin::from_manifest(&text)?;
     if manifest.id.as_str() == "rusthost-backup" {
-        plugin
-            .job("rusthost-backup.create", snapshot)
-            .job("rusthost-backup.restore", |call, _: Value| {
-                if !call.backup()?.stopped {
-                    return Err(failed("reached a running server"));
-                }
-                // Simulate interruption after publication and before cleanup.
-                fs::write("journal.json", "{}").map_err(failed)?;
-                Err::<Value, _>(failed("interrupted"))
-            })
-            .job("rusthost-backup.recover", |call, _: Value| {
-                if !call.backup()?.stopped {
-                    return Err(failed("reached a running server"));
-                }
-                fs::remove_file("journal.json").map_err(failed)?;
-                Ok(json!({"outcome": "completed"}))
-            })
-            .run_backup()?;
+        backup(plugin).run_backup()?;
         return Ok(());
     }
     for operation in &manifest.operations {
@@ -145,6 +128,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     plugin.run()?;
     Ok(())
+}
+
+fn backup(plugin: Plugin) -> Plugin {
+    plugin
+        .job("rusthost-backup.create", snapshot)
+        .job("rusthost-backup.preview", |_, _: Value| {
+            Ok(json!({
+                "kind": "app", "replaces": [],
+                "app": {"id":"notes","version":"0.1.0","plugins":[]}
+            }))
+        })
+        .job("rusthost-backup.restore", |call, _: Value| {
+            if !call.backup()?.stopped {
+                return Err(failed("reached a running server"));
+            }
+            // Simulate interruption after publication and before cleanup.
+            fs::write("journal.json", "{}").map_err(failed)?;
+            Err::<Value, _>(failed("interrupted"))
+        })
+        .job("rusthost-backup.recover", |call, _: Value| {
+            if !call.backup()?.stopped {
+                return Err(failed("reached a running server"));
+            }
+            fs::remove_file("journal.json").map_err(failed)?;
+            Ok(json!({"outcome": "completed"}))
+        })
 }
 
 fn snapshot(call: &Call, _: Value) -> Result<Value, CallError> {

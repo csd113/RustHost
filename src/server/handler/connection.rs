@@ -197,10 +197,13 @@ async fn preflight_initial_headers<S>(stream: &mut S) -> std::io::Result<Option<
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Ok(result) =
-        tokio::time::timeout(HEADER_READ_TIMEOUT, preflight_initial_headers_inner(stream)).await
-    {
+    let mut received = false;
+    let read = preflight_initial_headers_inner(stream, &mut received);
+    if let Ok(result) = tokio::time::timeout(HEADER_READ_TIMEOUT, read).await {
         result
+    } else if !received {
+        // Browsers can preconnect without ever sending a request.
+        Ok(None)
     } else {
         log::warn!("Timed out reading initial request headers");
         write_simple_response(stream, StatusCode::REQUEST_TIMEOUT, "Request Timeout").await?;
@@ -208,7 +211,10 @@ where
     }
 }
 
-async fn preflight_initial_headers_inner<S>(stream: &mut S) -> std::io::Result<Option<Vec<u8>>>
+async fn preflight_initial_headers_inner<S>(
+    stream: &mut S,
+    received: &mut bool,
+) -> std::io::Result<Option<Vec<u8>>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -221,6 +227,7 @@ where
             return Ok(None);
         }
 
+        *received = true;
         let end = buffered
             .get(start..)
             .and_then(find_header_end)

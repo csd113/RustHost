@@ -230,7 +230,7 @@ impl Session {
         tokio::select! {
             answer = &mut answer => answer,
             _ = tokio::signal::ctrl_c() => {
-                note("Stopping…");
+                note("Interrupt received. Waiting for the result…");
                 stop.cancel();
                 answer.await
             }
@@ -286,7 +286,7 @@ impl Session {
             Command::ChangeKey(name, key) => self.change_key(name, key).await,
             Command::ApproveApp(optional) => {
                 let plan = self.app_plan(Request::PreviewApp).await?;
-                self.approve_app(plan, optional).await
+                self.approve_app(plan, optional, false).await
             }
             Command::InstallApp(request, optional) => self.install_app(request, optional).await,
             Command::RemoveApp(id) => self.remove_app(id).await,
@@ -400,10 +400,11 @@ impl Session {
     }
 
     async fn install_app(&self, request: AppPackageRequest, optional: Optional) -> Outcome {
+        let downgrade = request.kind == ChangeKind::Downgrade;
         let plan = self.app_plan(Request::PrepareApp(request)).await?;
         let id = plan.plan.clone();
         let stays = self.can_wait(&plan);
-        let outcome = self.approve_app(plan, optional).await;
+        let outcome = self.approve_app(plan, optional, downgrade).await;
         if outcome.is_err() && !stays {
             // The unpacked files are also deleted later without this.
             drop(self.ask(Request::DiscardApp { plan: id }).await);
@@ -417,7 +418,7 @@ impl Session {
         self.client.is_remote() && plan.waits_for_settings()
     }
 
-    async fn approve_app(&self, plan: AppPlan, optional: Optional) -> Outcome {
+    async fn approve_app(&self, plan: AppPlan, optional: Optional, downgrade: bool) -> Outcome {
         note(&text::printable(&app_text::plan(&plan)));
         let waiting = if plan.package.is_some() {
             "The application is not approved, and the site is as before."
@@ -439,6 +440,9 @@ impl Session {
             note(&format!("Not approved: {}", without.join(", ")));
         }
         let kind = plan.package.as_ref().map(|package| package.kind);
+        if self.yes && !downgrade && kind == Some(ChangeKind::Downgrade) {
+            return Err("The kept data belongs to a newer version. Use app downgrade <file> --yes to accept the risk explicitly.".to_owned());
+        }
         let question = match kind {
             None => "Allow this and start the application?",
             Some(ChangeKind::Install) => "Allow this and install the application?",
@@ -638,7 +642,7 @@ impl Session {
             self.confirm(match consent {
                 Consent::Unverified => "Trust a package that nobody signed?",
                 Consent::ReuseData => {
-                    "Let it use settings and state that another publisher's plugin may have left?"
+                    "Trust the affected plugins with the saved settings, secrets and state?"
                 }
                 Consent::Downgrade => "Go back to an older version, at the risk described above?",
             })?;

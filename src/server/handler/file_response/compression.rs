@@ -1,14 +1,20 @@
 //! Live-compression limits and response streaming.
 
-use std::sync::OnceLock;
-
-use tokio::{
-    io::AsyncReadExt as _,
-    sync::{Semaphore, SemaphorePermit},
+use std::{
+    sync::{Arc, OnceLock},
+    task::{Poll, ready},
 };
 
+use futures::{TryStreamExt as _, stream};
+use http_body_util::{BodyExt as _, StreamBody};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _},
+    sync::Semaphore,
+};
+use tokio_util::{io::ReaderStream, sync::PollSemaphore};
+
 use super::encoding::Encoding;
-use super::{BoxBody, identity_reader_body, reader_body};
+use super::{BoxBody, identity_reader_body};
 
 const LIVE_COMPRESSION_CPU_NUMERATOR: usize = 3;
 const LIVE_COMPRESSION_CPU_DENOMINATOR: usize = 4;
@@ -16,8 +22,8 @@ const LIVE_COMPRESSION_CPU_DENOMINATOR: usize = 4;
 /// Live compression is CPU-bound and runs on the async runtime's worker
 /// threads. Reserve a quarter of the available parallelism so unrelated
 /// requests retain service capacity while large compressed responses are built.
-fn live_compression_semaphore() -> &'static Semaphore {
-    static SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+fn live_compression_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEMAPHORE.get_or_init(|| {
         let limit = std::thread::available_parallelism()
             .map_or(1, |count| {
@@ -26,24 +32,26 @@ fn live_compression_semaphore() -> &'static Semaphore {
             })
             .max(1);
         log::info!("Live compression concurrency limit: {limit}");
-        Semaphore::new(limit)
+        Arc::new(Semaphore::new(limit))
     })
 }
 
-pub(super) async fn acquire_live_compression_permit(
-    is_head: bool,
-    encoding: Encoding,
-) -> std::io::Result<Option<SemaphorePermit<'static>>> {
-    if is_head || encoding == Encoding::Identity {
-        return Ok(None);
-    }
-    let permit = live_compression_semaphore()
-        .acquire()
-        .await
-        .map_err(|error| {
-            std::io::Error::other(format!("live compression semaphore closed: {error}"))
-        })?;
-    Ok(Some(permit))
+pub(super) fn available() -> bool {
+    live_compression_semaphore().available_permits() > 0
+}
+
+fn reader_body(reader: impl AsyncRead + Send + Sync + Unpin + 'static) -> BoxBody {
+    let mut permits = PollSemaphore::new(Arc::clone(live_compression_semaphore()));
+    let mut encoded = ReaderStream::new(reader);
+    // Limit encoder work only. Release the permit before waiting for disk
+    // input or handing a frame to a potentially slow network writer.
+    let frames = stream::poll_fn(move |cx| {
+        let Some(_permit) = ready!(permits.poll_acquire(cx)) else {
+            return Poll::Ready(Some(Err(std::io::Error::other("Compression stopped"))));
+        };
+        futures::StreamExt::poll_next_unpin(&mut encoded, cx)
+    });
+    StreamBody::new(frames.map_ok(hyper::body::Frame::data)).boxed()
 }
 
 /// Read up to `len` bytes from `file`, compressing according to `encoding`.

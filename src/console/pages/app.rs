@@ -15,7 +15,7 @@ use crate::{
     console::{
         ConsoleHandle,
         keys::{Action, KeyEvent},
-        state::Selection,
+        state::{Screen, Selection},
         ui,
         viewport::Viewport,
     },
@@ -328,8 +328,8 @@ impl AppPage {
         }
     }
 
-    /// A package that nobody wants is deleted. One that waits for a setting of a
-    /// new application stays for a while.
+    /// Declining a new submission can release it. A previously waiting
+    /// package stays until the operator explicitly discards it.
     fn decline(&mut self) -> Action {
         let question = std::mem::take(&mut self.question);
         self.ask(Question::None);
@@ -337,8 +337,9 @@ impl AppPage {
             return self.start(Request::AppSettings);
         }
         if let Question::Approve(review) = question
+            && review.submitted
             && let Some(package) = &review.plan.package
-            && (review.plan.problems.is_empty() || package.kind != ChangeKind::Install)
+            && (review.plan.problems.is_empty() || package.replaces_installed)
         {
             return self.start(Request::DiscardApp {
                 plan: review.plan.plan,
@@ -357,7 +358,9 @@ impl AppPage {
             Err(error) => Err(error),
         };
         match answer {
-            Ok(Response::AppPlan(plan)) => self.ask(Question::Approve(Review::new(plan))),
+            Ok(Response::AppPlan(plan)) => {
+                self.ask(Question::Approve(Review::new(plan, checked.is_some())));
+            }
             Ok(Response::Settings(items)) => {
                 self.setting.clamp(items.len());
                 self.ask(Question::Settings(items));
@@ -536,6 +539,9 @@ pub async fn load(console: &ConsoleHandle, management: &Management) {
     let answer = management.handle(Request::App, quiet, CancellationToken::new());
     if let Ok(Response::App(view)) = answer.await {
         console.update(|state| state.app.view = Some(view));
+    }
+    if !console.update(|state| state.screen == Screen::Page(super::Page::App)) {
+        return;
     }
     let quiet = Arc::new(|_, _| {});
     let answer = management.handle(Request::KeptAppData, quiet, CancellationToken::new());

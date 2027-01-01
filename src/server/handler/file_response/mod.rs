@@ -6,15 +6,12 @@ use bytes::Bytes;
 use futures::TryStreamExt as _;
 use http_body_util::{BodyExt as _, Full, StreamBody};
 use hyper::{Request, Response, StatusCode, header};
-use tokio::{
-    io::{AsyncReadExt as _, AsyncSeekExt as _},
-    sync::SemaphorePermit,
-};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio_util::io::ReaderStream;
 
 use super::super::mime;
 
-use self::compression::{acquire_live_compression_permit, encoding_header, stream_body};
+use self::compression::{encoding_header, stream_body};
 use self::encoding::{
     Encoding, MIN_COMPRESS_BYTES, accepted_encodings, is_compressible_content_type,
 };
@@ -50,13 +47,6 @@ pub(super) fn full_body(data: impl Into<Bytes>) -> BoxBody {
 
 pub(super) fn empty_body() -> BoxBody {
     full_body(Bytes::new())
-}
-
-fn reader_body<R>(reader: R) -> BoxBody
-where
-    R: tokio::io::AsyncRead + Send + Sync + 'static,
-{
-    StreamBody::new(ReaderStream::new(reader).map_ok(hyper::body::Frame::data)).boxed()
 }
 
 fn identity_reader_body<R>(reader: R) -> BoxBody
@@ -182,7 +172,7 @@ pub(super) async fn serve_favicon(
     ctx: &FileRequest<'_>,
     url_path: &str,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
-    let (file, metadata) = open_regular_file(abs_path, ctx.managed).await?;
+    let (file, metadata) = open_regular_file(abs_path, ctx).await?;
     if !accepted_encodings(ctx.req).any(|encoding| encoding == Encoding::Identity) {
         return not_acceptable();
     }
@@ -218,10 +208,20 @@ pub(super) async fn serve_favicon(
 /// second (blocking-pool) `fstat` on the same descriptor.
 async fn open_regular_file(
     path: &Path,
-    managed: bool,
+    request: &FileRequest<'_>,
 ) -> std::io::Result<(tokio::fs::File, std::fs::Metadata)> {
     let path = path.to_owned();
+    let managed = request.managed;
+    let standalone = (!managed).then(|| request.canonical_root.to_owned());
     let (file, metadata) = tokio::task::spawn_blocking(move || {
+        // Covers ordinary files, configured icons and compressed sidecars.
+        if let Some(root) = standalone
+            && !path.parent().is_some_and(|dir| {
+                crate::platform::storage::managed::standalone_directory(&root, dir)
+            })
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         crate::platform::storage::files::open_regular(&path, managed)
     })
     .await
@@ -246,28 +246,39 @@ pub(super) async fn serve_file(
     abs_path: &std::path::Path,
     ctx: &FileRequest<'_>,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
-    let (file, metadata) = open_regular_file(abs_path, ctx.managed).await?;
+    let (file, metadata) = open_regular_file(abs_path, ctx).await?;
 
     let file_len = metadata.len();
     let content_type = file_content_type(abs_path);
     let compressible = is_compressible_content_type(content_type);
     let mut accepted = accepted_encodings(ctx.req);
+    let mut live = None;
     let (preferred_encoding, sidecar) = loop {
-        let Some(encoding) = accepted.next() else {
-            return not_acceptable();
-        };
-        if encoding == Encoding::Identity {
-            break (encoding, None);
+        match accepted.next() {
+            Some(Encoding::Identity) => {
+                // Never substitute identity if the visitor has excluded it.
+                let encoding = live
+                    .filter(|_| compression::available())
+                    .unwrap_or(Encoding::Identity);
+                break (encoding, None);
+            }
+            Some(encoding) if compressible => {
+                if let Some(variant) =
+                    open_precompressed_variant(abs_path, &metadata, encoding, ctx).await
+                {
+                    break (encoding, Some(variant));
+                }
+                // Prefer any acceptable fresh sidecar over live compression.
+                if file_len >= MIN_COMPRESS_BYTES {
+                    live.get_or_insert(encoding);
+                }
+            }
+            Some(_) => {}
+            None => match live {
+                Some(encoding) => break (encoding, None),
+                None => return not_acceptable(),
+            },
         }
-        if !compressible {
-            continue;
-        }
-        let sidecar = open_precompressed_variant(abs_path, &metadata, encoding, ctx).await;
-        if sidecar.is_some() || file_len >= MIN_COMPRESS_BYTES {
-            break (encoding, sidecar);
-        }
-        // Small files have no live compression. Try the next acceptable
-        // representation, which may have a fresh sidecar of its own.
     };
 
     // ── Conditional request ──────────────────────────────────────────────────
@@ -309,14 +320,7 @@ pub(super) async fn serve_file(
     }
 
     // ── Full-file response ────────────────────────────────────────────────────
-    let live_permit = acquire_live_compression_permit(ctx.is_head, preferred_encoding).await?;
-    build_full_response(
-        preferred_encoding,
-        file,
-        file_len,
-        &response_ctx,
-        live_permit,
-    )
+    build_full_response(preferred_encoding, file, file_len, &response_ctx)
 }
 
 fn build_full_response(
@@ -324,23 +328,12 @@ fn build_full_response(
     file: tokio::fs::File,
     file_len: u64,
     ctx: &FileResponseContext<'_>,
-    live_permit: Option<SemaphorePermit<'static>>,
 ) -> std::result::Result<Response<BoxBody>, std::io::Error> {
     let content_encoding = encoding_header(encoding);
     let body = if ctx.is_head {
         empty_body()
     } else {
-        let body = stream_body(file, file_len, encoding);
-        match live_permit {
-            // Hold the permit until the body finishes or the client disconnects.
-            Some(permit) => body
-                .map_frame(move |frame| {
-                    let _ = &permit;
-                    frame
-                })
-                .boxed(),
-            None => body,
-        }
+        stream_body(file, file_len, encoding)
     };
 
     let mut builder = ctx

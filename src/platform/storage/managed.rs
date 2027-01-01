@@ -11,6 +11,39 @@ use crate::{AppError, Result, host::config::Config};
 
 const PRIVATE: [&str; 5] = ["runtime", "plugins", "app-data", "settings.toml", "backups"];
 
+/// A standalone server may point directly at a public site, but must never
+/// descend through an instance root or start inside one of its private trees.
+/// Both paths are canonical. Recheck on access because an instance can be
+/// created below an already running folder server.
+pub fn standalone_directory(root: &Path, dir: &Path) -> bool {
+    if !dir.starts_with(root) {
+        return false;
+    }
+    for data in dir.ancestors() {
+        if !data.starts_with(root) {
+            let Some(Component::Normal(first)) = root
+                .strip_prefix(data)
+                .ok()
+                .and_then(|path| path.components().next())
+            else {
+                return false;
+            };
+            if !PRIVATE.iter().any(|name| first.eq_ignore_ascii_case(*name)) {
+                continue;
+            }
+        }
+        match layout::instance_lock(data).symlink_metadata() {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Ok(_) | Err(_) => return false,
+        }
+    }
+    true
+}
+
 pub fn site_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains(['\0', '\\', ':'])

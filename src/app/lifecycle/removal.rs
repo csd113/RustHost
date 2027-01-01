@@ -13,7 +13,7 @@ use std::{
 
 use rusthost_package::id::PackageId;
 
-use super::{activate::Host, switch::DRAIN};
+use super::activate::Host;
 use crate::app::{
     Mode,
     data::AppData,
@@ -85,7 +85,7 @@ impl Host {
         // Before anything is stopped.
         let host = Arc::clone(self);
         blocking(move || host.recover()).await?;
-        self.close(DRAIN).await;
+        self.close_for_change().await?;
         let host = Arc::clone(self);
         let removed = blocking(move || host.remove_code(&app)).await;
         let aside = match removed {

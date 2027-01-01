@@ -401,6 +401,17 @@ fn an_application_uses_and_can_recover_its_indirect_dependency() -> TestResult {
             if disable_caller {
                 scratch.ok(&["plugin", "enable", "thing"])?;
             }
+            if required && !disable_caller {
+                // A failed on-demand launch closes the app. Once the transient
+                // fault clears it must reopen without another operator action.
+                let state = scratch.path("data/plugins/leaf/state");
+                let offline = scratch.path("leaf-offline");
+                fs::rename(&state, &offline)?;
+                assert_ne!(visitor.get(call)?.status, 200);
+                assert_eq!(visitor.get("/probe/ok")?.status, 503);
+                fs::rename(offline, state)?;
+                wait_for_page(&mut visitor, "/probe/ok", "done")?;
+            }
             wait_for_page(&mut visitor, call, "\"bops\":2")?;
         }
     }

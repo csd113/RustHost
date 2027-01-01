@@ -15,7 +15,7 @@ use std::{
 use rusthost_package::{id::PackageId, manifest::OperationKind};
 use rusthost_plugin::protocol::Caller;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::host::config::PluginsConfig;
 use crate::plugins::{
@@ -39,6 +39,8 @@ pub struct Tree {
     /// Calls between plugins open in the whole instance.
     instance: Arc<AtomicU32>,
     usage: Mutex<Usage>,
+    /// All temporary directories of one operator job, including nested calls.
+    pub(super) cleanup: Option<TaskTracker>,
 }
 
 /// One running or waiting call in a tree.
@@ -62,6 +64,7 @@ impl Tree {
         max_output: u64,
         limits: PluginsConfig,
         instance: Arc<AtomicU32>,
+        cleanup: Option<TaskTracker>,
     ) -> Arc<Self> {
         let now = Instant::now();
         Arc::new(Self {
@@ -71,6 +74,7 @@ impl Tree {
             limits,
             instance,
             usage: Mutex::default(),
+            cleanup,
         })
     }
 

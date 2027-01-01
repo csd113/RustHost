@@ -42,7 +42,11 @@ Start with the generated `settings.toml`. The required top-level sections are `[
 
 The [types and defaults](../src/host/config/mod.rs), [validation](../src/host/config/loader.rs), and [generated settings](../src/host/config/defaults.rs) define exact accepted values. Unknown fields are rejected. Restart for all settings changes.
 
-Under `[site]`, use one folder name such as `site` or `pages` for `directory`. Keep it separate from `app-data`, `backups`, `plugins`, `runtime`, settings, log files and the TLS private key. RustHost checks the resolved paths before startup and rescan. If two missing paths have names that the filesystem might treat as identical, create the intended site directory first and keep private files elsewhere. Run `doctor` to diagnose a rejected location. A failed static rescan keeps the last valid snapshot.
+Under `[site]`, use one folder name such as `site` or `pages` for `directory`. Keep it separate from `app-data`, `backups`, `plugins`, `runtime`, settings, log files and the TLS private key. RustHost checks the resolved paths before startup and rescan. If two missing paths have names that the filesystem might treat as identical, create the intended site directory first and keep private files elsewhere. Run `doctor` to diagnose a rejected location. A failed static rescan keeps the last valid snapshot. Incomplete file counts are marked partial and do not block a reload.
+
+Standalone `--serve` rejects a recognized RustHost data directory and its private subfolders. When serving a parent directory, RustHost skips nested data roots in listings and refuses downloads from them. Point it directly at the intended public folder.
+
+For non-HTML assets, a name like `site.9c30a1fe.css` requests one year of immutable caching. The token immediately before the extension must contain 8–16 hexadecimal characters including a letter, with a nonempty name before it. Change that token whenever you change the file. Names like `20240315.jpg` and `data.20260101.json` require revalidation.
 
 Add exact-path redirects with array entries:
 
@@ -68,7 +72,7 @@ The dashboard's Home, Logs, Doctor, Network, Site, Settings, Application, Tor, P
 
 The site does not depend on the terminal. If its window is paused, the dashboard waits and later shows the current state. If the terminal disappears on macOS or Linux, the dashboard closes and the server keeps running; stop it with SIGTERM, for example `kill <pid>`. On Windows, closing the console window ends RustHost. Use `--headless` for anything that should run in the background.
 
-For a static site, `R` and SIGHUP prepare a new snapshot, including the favicon and custom error pages. Each request selects one complete generation, even on existing keep-alive connections. A failed scan keeps the previous generation. RustHost cannot undo external file changes. Retain old deployment directories until in-flight requests finish, and switch a stable symlink or equivalent when publishing a new tree. Editing files in place is not a filesystem snapshot.
+For a static site, `R` and SIGHUP prepare a new snapshot, including the favicon and custom error pages. Each request selects one complete generation, even on existing keep-alive connections. A failed root or error-page check keeps the previous generation. RustHost cannot undo external file changes. Retain old deployment directories until in-flight requests finish, and switch a stable symlink or equivalent when publishing a new tree. Editing files in place is not a filesystem snapshot.
 
 For an application, the same controls reload the application and its public files. Manual and timed reloads share one schedule. Requests during a reload trigger at most one follow-up run. The next automatic interval starts when the work finishes.
 
@@ -105,7 +109,7 @@ Local package operations work offline. Review the ID, version, content digest, s
 | `app install <file>` | Only into an empty site: nothing but the untouched starter page. Existing files are never replaced. RustHost checks a copy, shows who made the package, what it may do and which plugins it uses, and asks. The site stays as it is until you agree, and also if anything fails. Missing plugins are named, never installed for you. If only settings or secrets are missing, the package waits for ten minutes: set them with `app settings` and `app secret`, then run `app approve`. RustHost has to be running for that |
 | Dropped file | One `.rha` file in an otherwise empty `site/` is found at the next start. Only a static package without an update source, handler, routes, tasks, capabilities or plugin requests qualifies for automatic installation. A handler alone requires approval. So does adopting earlier application data. For a waiting package, approve it with `app approve` or discard it with `app cancel`. With several files, an invalid one or other content, nothing changes and the log says why. Such a file is never served. After installation the original is in `runtime/app/imported/`. Cancellation leaves it in place for the next start. Move it out to prevent rediscovery. Dropping an archive into an installed application never updates it. The extra private file can cause a 503 on reload. Move it outside the site, reload, then use Update |
 | `app update <file>` | Needs a higher version of the same application ID, from the same publisher. The name of the file does not matter. Shows new permissions, changes to the database and files that you edited. Optional parts that you refused before stay refused unless you add `--with <name>` |
-| `app downgrade <file>` | Back to an older version, with a confirmation of its own. Only if both versions have the same database schema. Otherwise it is refused, because RustHost never reverses a migration |
+| `app downgrade <file>` | Back to an older version, with a confirmation of its own. This also applies to data kept after removal. Use `app downgrade <file> --yes` for an unattended downgrade. Both versions must use the same database schema. Otherwise it is refused, because RustHost never reverses a migration |
 | If a change fails | The old version, its database and its settings are back, also when RustHost or the computer stopped in the middle: the next start finishes or undoes the change before anything is served. Files that you added or changed in the new version until then are not in the restored site. They are in `runtime/app/removed/`, and the log names the folder. If they cannot be moved there, the site stays closed and nothing is deleted: `app status` says why, and `app approve` or a restart tries again. The copy of the database exists only during the change. It is no backup. A change that is complete is never undone. If files of yours could not be moved to `runtime/app/removed/` after it, the application keeps running, but nothing else can be changed until RustHost can read and move them: the log and every refused change say so |
 | New required setting | If a newer version requires a setting without a default, the review says so and nothing changes. Add it to `app-data/<app-id>/settings.toml` and try again |
 | Signatures | An unsigned package is installed after a warning. A signed one needs the publisher's full key once, with `--trust-key <key>` or when the console or page asks for it. After that, only packages with this signature can replace it or use its data |
@@ -194,9 +198,9 @@ rusthost-engine plugin disable thing
 | A custom publisher’s new key | `source change-key <name> --key <public key>` shows both keys and asks for confirmation once per source. No installation or update under the new key proceeds until you accept |
 | Revoked keys | `source revoke-key <public key>`. Nothing signed with it is installed or updated any more, and accepting a successor does not change that. What is installed keeps running and is marked "signed by a revoked key" |
 | Dependencies | Review the publisher, source, version range and operations. An optional install uses `--with <id>`. A later replacement still has to match the grant or an explicitly confirmed key change for that source |
-| Updates | `plugin update` checks the new version by starting it. If that fails, the previous version, its settings and its state stay in use. If it works, the version it replaced stays in `plugins/<id>/package.previous/`, and any older one is deleted. An update never installs an older version |
+| Updates | `plugin update` checks the new version by starting it. If that fails, the previous version, its settings and its state stay in use. If a new required setting is missing, disable the plugin, update it while disabled, set the value and enable it again. If it works, the version it replaced stays in `plugins/<id>/package.previous/`, and any older one is deleted. An update never installs an older version |
 | Going back | `plugin install <id>@<version> --downgrade`, or the same with a package file. The plan shows both versions, the publisher, who else uses the plugin and settings that the older version does not know. `--yes` does not cover it. Another publisher, a revoked key, a plugin that needs the newer version, or settings that the older one rejects are refused. **RustHost cannot check whether the older version understands the plugin's state.** Disable the plugin and copy `plugins/<id>/state/` first. The older version is tried on a copy: if it does not start, version, settings and state are as before. Once it runs, only your own copy brings the old state back |
-| Settings | In `plugins/<id>/settings.toml`, kept when a plugin is updated or removed. Limits have the prefix `limits.`. New values apply to the next job unless a restart is asked for. A persistent plugin reads secrets and `limits.worker_threads` at startup. Each save tells you if any saved change still needs a restart. To apply it, run `plugin restart <id>` |
+| Settings | In `plugins/<id>/settings.toml`, kept when a plugin is updated or removed. Limits have the prefix `limits.`. New values apply to the next job unless a restart is asked for. A persistent plugin reads secrets and `limits.worker_threads` at startup. Each save tells you if any saved change still needs a restart. To apply it, run `plugin restart <id>`. If an upgrade rejects a saved setting, use `plugin settings <id> --reset <key>` to clear that override and review the upgrade again. This also works when the installed package is damaged. `--reset-all` clears all saved settings and limits |
 | Status | `plugin show <id>` prints what a persistent plugin reports about itself, and, while it is not running, why it ended. RustHost does not check these reports: they do not prove that anybody outside can reach something |
 | Secrets | `plugin secret <id> <name>` reads the value from the terminal or a pipe and stores it in `secrets.toml`. It is never shown again |
 | Removal | `plugin remove` keeps settings, secrets and state. `plugin delete-data` deletes them |
@@ -238,7 +242,7 @@ Keep sensitive content outside the site root. Dotfiles are blocked by default, i
 
 Forwarded client addresses are ignored. CSP defaults to `off`; `relaxed` permits external resources and eval, while `strict` uses same-origin resources but still permits inline scripts/styles. `Referrer-Policy: no-referrer` is always sent.
 
-Files support GET, HEAD, and OPTIONS. An application route also takes the methods it declares. RustHost reads all `Accept-Encoding` fields and checks for fresh `.br` and `.gz` sidecars in preference order. Live compression is available for compressible files of at least 1 KiB. If the client rules out all available representations, the server returns `406` with no body. Metadata ETags are not proof of byte identity: `If-Range` conservatively returns full content, and HEAD ignores ranges. Keep sidecars synchronized with their source files.
+Files support GET, HEAD, and OPTIONS. An application route also takes the methods it declares. RustHost reads all `Accept-Encoding` fields and checks for fresh `.br` and `.gz` sidecars in preference order. Live compression is available for compressible files of at least 1 KiB. When all encoders are busy, RustHost can send the original file if the client accepts it. If the client rules out all available representations, the server returns `406` with no body. Metadata ETags are not proof of byte identity: `If-Range` conservatively returns full content, and HEAD ignores ranges. Keep sidecars synchronized with their source files.
 
 
 ## Administration page
@@ -265,13 +269,13 @@ Open `http://127.0.0.1:9080` on the computer that runs RustHost. The dashboard's
 
 ![The review of an application update, in the dark theme](images/admin-app-update-dark.jpg)
 
-![A plugin that failed, and one that is ready, in the dark theme](images/admin-plugins-dark.jpg)
+![A plugin with an invalid setting alongside a ready plugin in the dark theme](images/admin-plugins-dark.jpg)
 
-![Details and settings of a test plugin with an update available](images/admin-plugin-settings-dark.jpg)
+![Details and editable settings of a locally installed test plugin](images/admin-plugin-settings-dark.jpg)
 
 Before any plugin is installed:
 
-![The empty plugin lists and the offer to install the Arti plugin](images/admin-empty.jpg)
+![Empty plugin lists and the installation options for Backup and Arti](images/admin-empty.jpg)
 
 On a narrow screen everything is in one column:
 
@@ -307,7 +311,7 @@ To switch the page off, set `enabled = false` under `[admin]` and restart.
 | Response inactivity | 60 seconds without a byte taken (`[server] response_idle_secs`, 5 to 3600, provisional), also for visitors behind a plugin. Each stalled visitor keeps one of the connections above that long |
 | Total connection lifetime | 24 hours, even with continuing trickle traffic |
 | HTTP redirect write | Ten seconds |
-| Site scan | 64 directory levels, one million entries, 4,096 pending directories; unreadable entries reject the scan |
+| Site statistics | Up to 64 directory levels, one million entries and 4,096 pending directories. A limit or unreadable entry marks the counts as partial. Hosting continues for accessible files. |
 | Directory listing | At most 512 entries |
 | Logs | Rotated at 100 MiB with five backups. If rotation or writing fails, lines are dropped, retried about once a second, and reported on standard error and in the console log view |
 | Access logs / display / key input | Bounded queues of 4,096 records / 1,000 messages / 64 keys |

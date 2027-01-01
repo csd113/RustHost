@@ -13,14 +13,8 @@ use rusthost::app::{
     types::{Error, Field},
 };
 
-mod bindings {
-    wit_bindgen::generate!({
-        world: "app-with-tasks",
-        path: "../../../wit",
-        pub_export_macro: true,
-    });
-}
 use bindings::{Guest, rusthost};
+use rusthost_fixture_bindings::bindings;
 
 const MIN_PASSWORD_CHARS: usize = 10;
 const MAX_NOTE_BYTES: usize = 100_000;
