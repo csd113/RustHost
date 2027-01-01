@@ -274,5 +274,5 @@ impl Drop for ActiveCall {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/sdk.rs"]
+#[path = "../tests/unit/sdk.rs"]
 mod tests;

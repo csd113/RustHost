@@ -81,5 +81,5 @@ fn add(path: &Path, hasher: &mut DefaultHasher) -> io::Result<SystemTime> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/plugins/found.rs"]
+#[path = "../tests/unit/plugins/found.rs"]
 mod tests;

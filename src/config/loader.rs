@@ -271,5 +271,5 @@ fn validate(cfg: &Config) -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/config/loader.rs"]
+#[path = "../tests/unit/config/loader.rs"]
 mod tests;

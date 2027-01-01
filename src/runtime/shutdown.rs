@@ -78,5 +78,5 @@ pub async fn drain_tasks(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/runtime/shutdown.rs"]
+#[path = "../tests/unit/runtime/shutdown.rs"]
 mod tests;

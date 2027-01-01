@@ -56,8 +56,10 @@ zip      = { version = "9.10.1", default-features = false, features = ["deflate-
 
 [[test]]
 name = "packages"
+path = "src/tests/packages.rs"
 required-features = ["pack"]
 
 [[test]]
 name = "applications"
+path = "src/tests/applications.rs"
 required-features = ["pack"]

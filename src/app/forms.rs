@@ -414,5 +414,5 @@ fn find(buffer: &[u8], wanted: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/app/forms.rs"]
+#[path = "../tests/unit/app/forms.rs"]
 mod tests;

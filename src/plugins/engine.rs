@@ -1004,5 +1004,5 @@ async fn serve_streams<F: Future<Output = io::Result<LocalStream>>>(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/plugins/engine.rs"]
+#[path = "../tests/unit/plugins/engine.rs"]
 mod tests;

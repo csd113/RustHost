@@ -62,5 +62,5 @@ impl SiteReloads {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/lifecycle/reload.rs"]
+#[path = "../tests/unit/lifecycle/reload.rs"]
 mod tests;

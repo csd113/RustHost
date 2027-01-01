@@ -304,5 +304,5 @@ async fn wait_for_bind(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/lifecycle/services.rs"]
+#[path = "../tests/unit/lifecycle/services.rs"]
 mod tests;

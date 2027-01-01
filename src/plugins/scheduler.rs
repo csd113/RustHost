@@ -496,5 +496,5 @@ fn next_waiter(queue: &mut VecDeque<Waiter>, free: bool) -> Option<Waiter> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/plugins/scheduler.rs"]
+#[path = "../tests/unit/plugins/scheduler.rs"]
 mod tests;

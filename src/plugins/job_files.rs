@@ -348,5 +348,5 @@ fn folder_size(folder: &Path) -> io::Result<u64> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/plugins/job_files.rs"]
+#[path = "../tests/unit/plugins/job_files.rs"]
 mod tests;

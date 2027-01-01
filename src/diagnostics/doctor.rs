@@ -373,5 +373,5 @@ fn check_creatable(section: &mut Section, label: &str, path: &Path) {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/diagnostics/doctor.rs"]
+#[path = "../tests/unit/diagnostics/doctor.rs"]
 mod tests;

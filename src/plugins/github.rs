@@ -246,5 +246,5 @@ pub(super) async fn check(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/plugins/github.rs"]
+#[path = "../tests/unit/plugins/github.rs"]
 mod tests;

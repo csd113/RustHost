@@ -58,9 +58,6 @@ where
     let Some(prefetched) = prefetched else {
         return Ok(());
     };
-    let cfg = Arc::new(config);
-    let working = Arc::clone(&progress);
-
     let io = TokioIo::new(PrefixedStream::new(prefetched, stream));
 
     let mut builder = hyper::server::conn::http1::Builder::new();
@@ -71,14 +68,14 @@ where
         .max_buf_size(MAX_REQUEST_BUFFER_BYTES)
         .serve_connection(
             io,
-            hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                let cfg = RouteConfig::for_request(&cfg, &working);
-                let met = Arc::clone(&metrics);
+            hyper::service::service_fn(|req: Request<hyper::body::Incoming>| {
+                let cfg = RouteConfig::for_request(&config, &progress);
+                let met = &metrics;
                 let (parts, body) = req.into_parts();
                 let req = Request::from_parts(parts, ());
                 // Only a route of an application reads the body.
                 let body = body.boxed_unsync();
-                async move { Ok::<_, std::convert::Infallible>(route(&req, body, &cfg, &met).await) }
+                async move { Ok::<_, std::convert::Infallible>(route(&req, body, &cfg, met).await) }
             }),
         );
     let connection = async {
@@ -94,7 +91,7 @@ where
     };
     let served = tokio::time::timeout(
         MAX_CONNECTION_AGE,
-        with_idle_timeout(connection, progress, response_idle),
+        with_idle_timeout(connection, Arc::clone(&progress), response_idle),
     )
     .await
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, e))?;
@@ -224,23 +221,11 @@ where
             return Ok(None);
         }
 
-        if let Some(end) = buffered.get(start..).and_then(find_header_end) {
-            if start.saturating_add(end) > MAX_REQUEST_BUFFER_BYTES {
-                log::warn!(
-                    "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
-                );
-                write_simple_response(
-                    stream,
-                    StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
-                    "Request Header Fields Too Large",
-                )
-                .await?;
-                return Ok(None);
-            }
-            return Ok(Some(buffered));
-        }
-
-        if buffered.len() > MAX_REQUEST_BUFFER_BYTES {
+        let end = buffered
+            .get(start..)
+            .and_then(find_header_end)
+            .map(|offset| start.saturating_add(offset));
+        if end.unwrap_or(buffered.len()) > MAX_REQUEST_BUFFER_BYTES {
             log::warn!(
                 "Rejected request with oversized headers (limit: {MAX_REQUEST_BUFFER_BYTES} bytes)"
             );
@@ -250,8 +235,13 @@ where
                 "Request Header Fields Too Large",
             )
             .await?;
-            drain_rejected_headers(stream, buffered).await;
+            if end.is_none() {
+                drain_rejected_headers(stream, buffered).await;
+            }
             return Ok(None);
+        }
+        if end.is_some() {
+            return Ok(Some(buffered));
         }
     }
 }
@@ -306,5 +296,5 @@ where
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/server/handler/connection.rs"]
+#[path = "../../tests/unit/server/handler/connection.rs"]
 mod tests;

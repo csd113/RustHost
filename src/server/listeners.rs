@@ -150,13 +150,7 @@ fn handler_settings(role: ListenerRole, context: &ListenerContext) -> handler::H
         mode: context.gate.subscribe(),
         // Replaced for a visitor whose address is known.
         visitor: context.visitors.key(None).into(),
-        index_file: Arc::from(config.site.index_file.as_str()),
-        flags: handler::FeatureFlags {
-            is_https: role == ListenerRole::Https,
-            dir_listing: config.site.enable_directory_listing,
-            expose_dotfiles: config.site.expose_dotfiles,
-            spa_routing: config.site.spa_routing,
-        },
+        is_https: role == ListenerRole::Https,
         state: context.state.clone(),
         readiness: handler::ReadinessConfig {
             data_dir: Arc::from(context.data_dir.as_path()),
@@ -165,7 +159,7 @@ fn handler_settings(role: ListenerRole, context: &ListenerContext) -> handler::H
                 .enabled
                 .then(|| Arc::from(layout::log_dir(&context.data_dir, config))),
         },
-        csp: Arc::from(config.server.csp_level.as_header_value()),
+        csp: config.server.csp_level.as_header_value(),
         redirects: Arc::new(config.redirects.clone()),
         response_idle: Duration::from_secs(config.server.response_idle_secs),
     }

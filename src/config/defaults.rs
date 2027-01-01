@@ -178,5 +178,5 @@ pub fn write_default_config(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/config/defaults.rs"]
+#[path = "../tests/unit/config/defaults.rs"]
 mod tests;

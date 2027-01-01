@@ -152,5 +152,5 @@ fn pulse_visible() -> bool {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/console/pages.rs"]
+#[path = "../../tests/unit/console/pages.rs"]
 mod tests;

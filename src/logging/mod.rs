@@ -165,5 +165,5 @@ fn format_line(level: Level, message: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/logging/privacy.rs"]
+#[path = "../tests/unit/logging/privacy.rs"]
 mod privacy_tests;

@@ -133,7 +133,7 @@ pub fn empty_site() -> TestResult<Scratch> {
     Ok(scratch)
 }
 
-pub fn install<'a>(action: &'a str, file: &'a str) -> [&'a str; 4] {
+pub const fn install<'a>(action: &'a str, file: &'a str) -> [&'a str; 4] {
     ["app", action, file, "--yes"]
 }
 

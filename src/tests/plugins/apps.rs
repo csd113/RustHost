@@ -51,7 +51,7 @@ struct Visitor {
 }
 
 impl Visitor {
-    fn new(scratch: &Scratch) -> Self {
+    const fn new(scratch: &Scratch) -> Self {
         Self {
             port: scratch.port(),
             cookie: String::new(),

@@ -429,5 +429,5 @@ async fn append(mut file: std::fs::File, bytes: Bytes) -> Result<std::fs::File> 
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/admin/uploads.rs"]
+#[path = "../tests/unit/admin/uploads.rs"]
 mod tests;

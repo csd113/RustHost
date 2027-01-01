@@ -409,5 +409,5 @@ fn visit_graph<'a>(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/plugins/resolve.rs"]
+#[path = "../tests/unit/plugins/resolve.rs"]
 mod tests;

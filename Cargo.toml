@@ -155,7 +155,7 @@ path = "tests/fixtures/test_plugin.rs"
 
 [[test]]
 name = "plugins"
-path = "tests/plugins/main.rs"
+path = "src/tests/plugins/main.rs"
 
 [profile.dev.package."*"]
 opt-level = 1  # dependency builds: faster compile, smaller debug symbols

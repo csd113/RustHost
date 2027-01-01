@@ -193,5 +193,5 @@ fn is_onion_address(text: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/plugins/tor.rs"]
+#[path = "../tests/unit/plugins/tor.rs"]
 mod tests;

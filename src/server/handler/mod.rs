@@ -15,29 +15,15 @@ use crate::{
 };
 pub use connection::handle;
 
-/// Independent site and transport settings for a connection.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Keep the public flags for independent site and TLS policies."
-)]
-#[derive(Clone, Copy, Debug)]
-pub struct FeatureFlags {
-    pub dir_listing: bool,
-    pub expose_dotfiles: bool,
-    pub spa_routing: bool,
-    pub is_https: bool,
-}
-
 #[derive(Clone)]
 pub struct HandlerConfig {
     pub site_watch: tokio::sync::watch::Receiver<Arc<SiteSnapshot>>,
     /// Whether the site folder, nothing or an application is served.
     pub mode: ModeWatch,
-    pub index_file: Arc<str>,
-    pub flags: FeatureFlags,
+    pub is_https: bool,
     pub state: RuntimeState,
     pub readiness: ReadinessConfig,
-    pub csp: Arc<str>,
+    pub csp: &'static str,
     pub redirects: Arc<Vec<crate::config::RedirectRule>>,
     /// How long a visitor may take nothing of a response.
     pub response_idle: Duration,
@@ -52,5 +38,5 @@ pub struct ReadinessConfig {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/server/handler/responses.rs"]
+#[path = "../../tests/unit/server/handler/responses.rs"]
 mod response_tests;

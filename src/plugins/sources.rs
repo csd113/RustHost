@@ -728,5 +728,5 @@ fn now() -> u64 {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/plugins/sources.rs"]
+#[path = "../tests/unit/plugins/sources.rs"]
 mod tests;

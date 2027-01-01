@@ -29,8 +29,8 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_rusthost-engine");
 pub const PATIENCE: Duration = Duration::from_secs(60);
 pub const RETRY: Duration = Duration::from_millis(50);
 
-const AMOUNT: &str = include_str!("../fixtures/thing/schemas/amount.json");
-const ANSWER: &str = include_str!("../fixtures/thing/schemas/answer.json");
+const AMOUNT: &str = include_str!("../../../tests/fixtures/thing/schemas/amount.json");
+const ANSWER: &str = include_str!("../../../tests/fixtures/thing/schemas/answer.json");
 const STATUS: &str = r#"{"type":"object","additionalProperties":false,
 "properties":{"page":{"type":"string"},"threads":{"type":"integer"}}}"#;
 /// `LIMIT` is replaced.

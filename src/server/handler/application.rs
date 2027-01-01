@@ -91,21 +91,23 @@ pub(super) async fn route_app(
     app: &Arc<App>,
     req: &Request<()>,
     body: Body,
-    cfg: &RouteConfig,
+    cfg: &RouteConfig<'_>,
 ) -> std::io::Result<Option<Response<BoxBody>>> {
     let Some(path) = path_segments(req.uri().path()) else {
         return Ok(None);
     };
     let is_read = matches!(*req.method(), Method::GET | Method::HEAD);
     let (route, params) = match find_route(&app.manifest.routes, req.method().as_str(), &path) {
-        RouteMatch::Found { route, params } => (route.clone(), params),
+        RouteMatch::Found { route, params } => (route, params),
         // A public file can have the same path.
         RouteMatch::OtherMethods(_) if is_read => return Ok(None),
         RouteMatch::OtherMethods(methods) => return Ok(Some(allow(req.method(), &methods))),
         RouteMatch::None => return Ok(None),
     };
     let request = Matched {
-        route,
+        route: route.name.clone(),
+        max_body: route.max_body,
+        cross_origin: route.cross_origin,
         params,
         // The body is left out below, so the handler needs only one of them.
         method: if *req.method() == Method::HEAD {
@@ -113,11 +115,10 @@ pub(super) async fn route_app(
         } else {
             req.method().clone()
         },
-        path: req.uri().path().to_owned(),
-        query: req.uri().query().unwrap_or_default().to_owned(),
+        uri: req.uri().clone(),
         headers: req.headers().clone(),
-        is_https: cfg.flags.is_https,
-        visitor_key: cfg.visitor.to_string(),
+        is_https: cfg.connection.is_https,
+        visitor_key: Arc::clone(&cfg.connection.visitor),
     };
     let body = Lent(Arc::new(Mutex::new(body)));
     let mut answer = std::pin::pin!(app.answer(request, body.clone().boxed_unsync()));
@@ -130,7 +131,7 @@ pub(super) async fn route_app(
     body.discard().await;
     let answer = match answer {
         Ok(answer) => answer,
-        Err(refusal) => return Ok(Some(refuse(refusal, cfg))),
+        Err(refusal) => return Ok(Some(refuse(refusal))),
     };
     let omits_body = *req.method() == Method::HEAD;
     let has_content = !matches!(
@@ -180,21 +181,20 @@ fn allow(method: &Method, methods: &[&str]) -> Response<BoxBody> {
 }
 
 /// Visitors learn no reason. The operator finds it in the application's log.
-fn refuse(refusal: Refusal, cfg: &RouteConfig) -> Response<BoxBody> {
+fn refuse(refusal: Refusal) -> Response<BoxBody> {
     let (status, text) = match refusal {
         Refusal::Forbidden => (StatusCode::FORBIDDEN, "Forbidden"),
         Refusal::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large"),
-        Refusal::Busy => return unavailable(cfg),
+        Refusal::Busy => return unavailable(),
         Refusal::Failed => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"),
     };
-    no_store(text_response(status, text, &cfg.csp, ""))
+    no_store(text_response(status, text, ""))
 }
 
-pub(super) fn unavailable(cfg: &RouteConfig) -> Response<BoxBody> {
+pub(super) fn unavailable() -> Response<BoxBody> {
     let mut response = no_store(text_response(
         StatusCode::SERVICE_UNAVAILABLE,
         "Service Unavailable",
-        &cfg.csp,
         "",
     ));
     response

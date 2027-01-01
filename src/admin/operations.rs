@@ -260,5 +260,5 @@ impl Known {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/admin/operations.rs"]
+#[path = "../tests/unit/admin/operations.rs"]
 mod tests;

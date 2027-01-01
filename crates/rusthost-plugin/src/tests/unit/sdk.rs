@@ -10,7 +10,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// wrong kind of work or silently replace a previously registered handler.
 #[test]
 fn registration_requires_one_handler_of_the_declared_kind() -> TestResult {
-    let manifest = include_str!("../../../../tests/fixtures/thing/plugin.toml");
+    let manifest = include_str!("../../../../../tests/fixtures/thing/plugin.toml");
     let handler = |_: &crate::Call, value: Value| Ok(value);
     let plugin = || Plugin::from_manifest(manifest).map(|plugin| plugin.job("thing.copy", handler));
     let valid = plugin()?.request("thing.bops", handler);

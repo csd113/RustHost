@@ -418,5 +418,5 @@ pub fn publish_new(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/storage/files.rs"]
+#[path = "../tests/unit/storage/files.rs"]
 mod tests;

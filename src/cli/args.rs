@@ -346,5 +346,5 @@ fn parse_valid_args(mut args: impl Iterator<Item = String>) -> Result<ParseOutco
 }
 
 #[cfg(all(test, unix))]
-#[path = "../../tests/unit/cli/args.rs"]
+#[path = "../tests/unit/cli/args.rs"]
 mod tests;

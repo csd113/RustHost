@@ -26,40 +26,28 @@ impl CustomErrorPage {
         &self,
         is_head: bool,
         csp: &str,
-        url_path: &str,
     ) -> Response<BoxBody> {
-        let mut builder = Response::builder()
-            .status(self.status)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(header::CONTENT_LENGTH, self.body.len())
-            .header(
-                "Cache-Control",
-                cache_control_for("text/html; charset=utf-8", url_path),
-            );
-        builder = security_headers(builder, csp, "text/html; charset=utf-8");
-        let body = if is_head {
-            empty_body()
-        } else {
-            full_body(self.body.clone())
-        };
-        build_or_500(builder, body)
+        html_response(self.status, self.body.clone(), is_head, csp)
     }
 }
 
-pub(in crate::server::handler) fn external_redirect_response(
-    location: &str,
-    status: u16,
-    csp: &str,
-) -> std::result::Result<Response<BoxBody>, std::io::Error> {
+fn redirect(location: &str, status: u16) -> (hyper::http::response::Builder, BoxBody) {
     let data = Bytes::from(format!("Redirecting to {location}"));
-    let mut builder = Response::builder()
+    let builder = Response::builder()
         .status(status)
         .header(header::LOCATION, location)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CONTENT_LENGTH, data.len())
         .header("Cache-Control", "no-cache");
-    builder = security_headers(builder, csp, "text/plain");
-    finalize_response(builder, full_body(data), "operator redirect response")
+    (builder, full_body(data))
+}
+
+pub(in crate::server::handler) fn external_redirect_response(
+    location: &str,
+    status: u16,
+) -> std::io::Result<Response<BoxBody>> {
+    let (builder, body) = redirect(location, status);
+    finalize_response(builder, body, "operator redirect response")
 }
 
 pub(super) fn finalize_response(
@@ -75,73 +63,55 @@ pub(super) fn finalize_response(
 pub(in crate::server::handler) fn text_response(
     status: StatusCode,
     body: &'static str,
-    csp: &str,
     url_path: &str,
 ) -> Response<BoxBody> {
-    let mut builder = Response::builder()
+    let builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CONTENT_LENGTH, body.len())
         .header("Cache-Control", cache_control_for("text/plain", url_path));
-    builder = security_headers(builder, csp, "text/plain");
     build_or_500(builder, full_body(body))
 }
 
 pub(in crate::server::handler) fn html_response(
     status: StatusCode,
-    body: &str,
-    suppress: bool,
+    body: Bytes,
+    is_head: bool,
     csp: &str,
-    url_path: &str,
 ) -> Response<BoxBody> {
     const CT: &str = "text/html; charset=utf-8";
-    let mut builder = Response::builder()
+    let builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, CT)
         .header(header::CONTENT_LENGTH, body.len())
-        .header("Cache-Control", cache_control_for(CT, url_path));
-    builder = security_headers(builder, csp, CT);
-    let body = if suppress {
+        .header("Cache-Control", cache_control_for(CT, ""));
+    let body = if is_head {
         empty_body()
     } else {
-        full_body(Bytes::copy_from_slice(body.as_bytes()))
+        full_body(body)
     };
-    build_or_500(builder, body)
+    build_or_500(security_headers(builder, csp, CT), body)
 }
 
-pub(in crate::server::handler) fn redirect_response(
-    location: &str,
-    csp: &str,
-) -> Response<BoxBody> {
-    // Security headers on a redirect keep this URL out of the Referer header
-    // when the browser follows it.
-    let data = Bytes::from(format!("Redirecting to {location}"));
-    let mut builder = Response::builder()
-        .status(StatusCode::MOVED_PERMANENTLY)
-        .header(header::LOCATION, location)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::CONTENT_LENGTH, data.len())
-        .header("Cache-Control", "no-cache");
-    builder = security_headers(builder, csp, "text/plain");
-    build_or_500(builder, full_body(data))
+pub(in crate::server::handler) fn redirect_response(location: &str) -> Response<BoxBody> {
+    let (builder, body) = redirect(location, StatusCode::MOVED_PERMANENTLY.as_u16());
+    build_or_500(builder, body)
 }
 
 pub(in crate::server::handler) fn operational_text_response(
     status: StatusCode,
-    body: &str,
+    body: Bytes,
     is_head: bool,
-    csp: &str,
 ) -> Response<BoxBody> {
-    let mut builder = Response::builder()
+    let builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CONTENT_LENGTH, body.len())
         .header("Cache-Control", "no-store, no-cache, max-age=0");
-    builder = security_headers(builder, csp, "text/plain");
     let body = if is_head {
         empty_body()
     } else {
-        full_body(Bytes::copy_from_slice(body.as_bytes()))
+        full_body(body)
     };
     build_or_500(builder, body)
 }
@@ -183,7 +153,7 @@ pub(in crate::server::handler) fn failure_response(
         kind => {
             log::error!("A request failed unexpectedly ({kind:?})");
             if let Some(page) = error_503_page {
-                return page.response(is_head, csp, "");
+                return page.response(is_head, csp);
             }
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
         }
@@ -194,9 +164,9 @@ pub(in crate::server::handler) fn failure_response(
             error.kind()
         );
     }
-    text_response(status, body, csp, "")
+    text_response(status, body, "")
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/unit/server/handler/file_response/replies.rs"]
+#[path = "../../../tests/unit/server/handler/file_response/replies.rs"]
 mod tests;

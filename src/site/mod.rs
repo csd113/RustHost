@@ -31,6 +31,25 @@ pub fn is_public_path(resolved: &Path, root: &Path) -> bool {
                 .is_some_and(crate::app::site_folder::is_package))
 }
 
+#[derive(Debug)]
+pub struct FileRouting {
+    pub index_file: String,
+    pub dir_listing: bool,
+    pub expose_dotfiles: bool,
+    pub spa_routing: bool,
+}
+
+impl From<&SiteConfig> for FileRouting {
+    fn from(config: &SiteConfig) -> Self {
+        Self {
+            index_file: config.index_file.clone(),
+            dir_listing: config.enable_directory_listing,
+            expose_dotfiles: config.expose_dotfiles,
+            spa_routing: config.spa_routing,
+        }
+    }
+}
+
 /// Immutable routing state shared by HTTP and HTTPS.
 ///
 /// Configuration itself remains restart-only. The underlying site files must
@@ -40,6 +59,7 @@ pub struct SiteSnapshot {
     /// Only the standalone, loopback-only folder server is unmanaged.
     pub managed: bool,
     pub canonical_root: Arc<Path>,
+    pub routing: FileRouting,
     /// The application was activated without a public directory. A directory
     /// that disappears from an existing generation is still a failure.
     pub handler_only: bool,
@@ -82,6 +102,7 @@ impl SiteSnapshot {
         let canonical_root: Arc<Path> = root.into();
         Ok(Arc::new(Self {
             managed: settings.is_some(),
+            routing: FileRouting::from(&config.site),
             handler_only: false,
             favicon: Arc::new(FaviconConfig {
                 path: canonical_root.join(&config.site.favicon),
@@ -121,6 +142,13 @@ impl SiteSnapshot {
         Ok(Arc::new(Self {
             managed: true,
             handler_only: !has_files,
+            // The site's settings must never expose more than the app declares.
+            routing: FileRouting {
+                index_file: pages.index.clone(),
+                dir_listing: false,
+                expose_dotfiles: false,
+                spa_routing: pages.spa,
+            },
             favicon: Arc::new(FaviconConfig {
                 path: canonical_root.join(favicon),
                 site_root: Arc::clone(&canonical_root),
@@ -140,6 +168,7 @@ impl SiteSnapshot {
         Arc::new(Self {
             managed: true,
             handler_only: false,
+            routing: FileRouting::from(&config.site),
             favicon: Arc::new(FaviconConfig {
                 path: root.join(&config.site.favicon),
                 site_root: Arc::clone(&root),

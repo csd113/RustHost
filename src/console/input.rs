@@ -208,5 +208,5 @@ mod windows {
 }
 
 #[cfg(all(test, unix))]
-#[path = "../../tests/unit/console/input.rs"]
+#[path = "../tests/unit/console/input.rs"]
 mod tests;

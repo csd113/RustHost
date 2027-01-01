@@ -130,5 +130,5 @@ pub fn render(state: &mut ConsoleState, size: (u16, u16)) -> String {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/console/tor.rs"]
+#[path = "../../tests/unit/console/tor.rs"]
 mod tests;

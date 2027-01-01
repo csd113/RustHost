@@ -70,5 +70,5 @@ impl<R: Send + 'static, T: Send + 'static> SingleFlight<R, T> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/runtime/single_flight.rs"]
+#[path = "../tests/unit/runtime/single_flight.rs"]
 mod tests;

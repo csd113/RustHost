@@ -1,6 +1,7 @@
 //! # Handler Path Helpers
 
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     fmt::Write as _,
     path::{Path, PathBuf},
@@ -8,7 +9,7 @@ use std::{
 };
 
 use super::CustomErrorPage;
-use crate::app::site_folder::is_package;
+use crate::{app::site_folder::is_package, site::SiteSnapshot};
 
 const MAX_DIRECTORY_LISTING_ENTRIES: usize = 512;
 
@@ -29,14 +30,19 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 fn resolved_path_has_dotfile(resolved: &Path, root: &Path) -> bool {
-    resolved
-        .strip_prefix(root)
-        .unwrap_or(resolved)
-        .components()
-        .any(|c| {
-            matches!(c, std::path::Component::Normal(name)
-                if name.to_str().is_some_and(|s| s.starts_with('.')))
-        })
+    has_dotfile(resolved.strip_prefix(root).unwrap_or(resolved))
+}
+
+fn has_dotfile(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(c, std::path::Component::Normal(name)
+            if name.to_str().is_some_and(|s| s.starts_with('.')))
+    })
+}
+
+fn public_file(site: &SiteSnapshot, path: &Path) -> bool {
+    crate::site::is_public_path(path, &site.canonical_root)
+        && (site.routing.expose_dotfiles || !resolved_path_has_dotfile(path, &site.canonical_root))
 }
 
 #[derive(Debug, PartialEq)]
@@ -45,44 +51,17 @@ pub(super) enum Resolved {
     NotFound,
     Fallback,
     Forbidden,
-    DirectoryListing(PathBuf),
+    DirectoryListing(String),
     Redirect(String),
     CustomError(Arc<CustomErrorPage>),
 }
 
-pub(super) struct ResolveOptions<'a> {
-    pub canonical_root: &'a Path,
-    pub url_path: &'a str,
-    pub index_file: &'a str,
-    pub dir_listing: bool,
-    pub expose_dotfiles: bool,
-    pub spa_routing: bool,
-    pub error_404_page: Option<Arc<CustomErrorPage>>,
-}
+pub(super) fn resolve_path(site: &SiteSnapshot, url_path: &str) -> std::io::Result<Resolved> {
+    let canonical_root = site.canonical_root.as_ref();
+    let expose_dotfiles = site.routing.expose_dotfiles;
 
-#[must_use]
-pub(super) fn resolve_path(opts: &ResolveOptions<'_>) -> Resolved {
-    let ResolveOptions {
-        canonical_root,
-        url_path,
-        index_file,
-        dir_listing,
-        expose_dotfiles,
-        spa_routing,
-        error_404_page,
-    } = opts;
-    let dir_listing = *dir_listing;
-    let expose_dotfiles = *expose_dotfiles;
-    let spa_routing = *spa_routing;
-
-    if !expose_dotfiles {
-        for component in Path::new(url_path).components() {
-            if let std::path::Component::Normal(name) = component
-                && name.to_str().is_some_and(|s| s.starts_with('.'))
-            {
-                return Resolved::Forbidden;
-            }
-        }
+    if !expose_dotfiles && has_dotfile(Path::new(url_path)) {
+        return Ok(Resolved::Forbidden);
     }
 
     let relative = url_path.trim_start_matches('/');
@@ -90,23 +69,27 @@ pub(super) fn resolve_path(opts: &ResolveOptions<'_>) -> Resolved {
 
     let target = if candidate.is_dir() {
         let Ok(canonical_dir) = candidate.canonicalize() else {
-            return Resolved::Fallback;
+            return Ok(Resolved::Fallback);
         };
         if !canonical_dir.starts_with(canonical_root)
             || (!expose_dotfiles && resolved_path_has_dotfile(&canonical_dir, canonical_root))
         {
-            return Resolved::Forbidden;
+            return Ok(Resolved::Forbidden);
         }
         if !url_path.ends_with('/') {
-            return Resolved::Redirect(format!("{}/", encode_url_path(url_path)));
+            return Ok(Resolved::Redirect(format!(
+                "{}/",
+                encode_url_path(url_path)
+            )));
         }
-        let idx = canonical_dir.join(index_file);
+        let idx = canonical_dir.join(&site.routing.index_file);
         if idx.exists() {
             idx
-        } else if dir_listing {
-            return Resolved::DirectoryListing(canonical_dir);
+        } else if site.routing.dir_listing {
+            return build_directory_listing(&canonical_dir, url_path, expose_dotfiles)
+                .map(Resolved::DirectoryListing);
         } else {
-            return Resolved::Fallback;
+            return Ok(Resolved::Fallback);
         }
     } else {
         candidate
@@ -114,51 +97,30 @@ pub(super) fn resolve_path(opts: &ResolveOptions<'_>) -> Resolved {
 
     let Ok(canonical) = target.canonicalize() else {
         if !canonical_root.exists() {
-            return Resolved::Fallback;
+            return Ok(Resolved::Fallback);
         }
         let normalized = normalize_path(&target);
-        return if normalized.starts_with(canonical_root) {
-            resolve_not_found(
-                canonical_root,
-                index_file,
-                spa_routing,
-                expose_dotfiles,
-                error_404_page.as_ref(),
-            )
+        return Ok(if normalized.starts_with(canonical_root) {
+            resolve_not_found(site)
         } else {
             Resolved::Forbidden
-        };
+        });
     };
 
-    if !crate::site::is_public_path(&canonical, canonical_root) {
-        return Resolved::Forbidden;
+    if !public_file(site, &canonical) {
+        return Ok(Resolved::Forbidden);
     }
 
-    if !expose_dotfiles && resolved_path_has_dotfile(&canonical, canonical_root) {
-        return Resolved::Forbidden;
-    }
-
-    Resolved::File(canonical)
+    Ok(Resolved::File(canonical))
 }
 
-fn resolve_not_found(
-    canonical_root: &Path,
-    index_file: &str,
-    spa_routing: bool,
-    expose_dotfiles: bool,
-    error_404_page: Option<&Arc<CustomErrorPage>>,
-) -> Resolved {
-    if spa_routing {
-        let spa_index = canonical_root.join(index_file);
+fn resolve_not_found(site: &SiteSnapshot) -> Resolved {
+    if site.routing.spa_routing {
+        let canonical_root = site.canonical_root.as_ref();
+        let spa_index = canonical_root.join(&site.routing.index_file);
         if spa_index.exists() {
             match spa_index.canonicalize() {
-                Ok(resolved)
-                    if crate::site::is_public_path(&resolved, canonical_root)
-                        && (expose_dotfiles
-                            || !resolved_path_has_dotfile(&resolved, canonical_root)) =>
-                {
-                    return Resolved::File(resolved);
-                }
+                Ok(resolved) if public_file(site, &resolved) => return Resolved::File(resolved),
                 Ok(_) => {
                     log::warn!("Refusing a private or out-of-site SPA fallback");
                     return Resolved::Forbidden;
@@ -170,13 +132,13 @@ fn resolve_not_found(
         }
     }
 
-    if let Some(page) = error_404_page {
+    if let Some(page) = &site.error_404_page {
         return Resolved::CustomError(Arc::clone(page));
     }
     Resolved::NotFound
 }
 
-pub(super) fn build_directory_listing(
+fn build_directory_listing(
     dir: &Path,
     url_path: &str,
     expose_dotfiles: bool,
@@ -282,22 +244,14 @@ fn encode_url_path(path: &str) -> String {
 }
 
 #[must_use]
-pub(super) fn percent_decode(input: &str) -> String {
-    use percent_encoding::percent_decode_str;
-
-    percent_decode_str(input)
+pub(super) fn percent_decode(input: &str) -> Cow<'_, str> {
+    percent_encoding::percent_decode_str(input)
         .decode_utf8()
         .ok()
-        .and_then(|decoded| {
-            if decoded.contains('\0') {
-                None
-            } else {
-                Some(decoded.into_owned())
-            }
-        })
-        .unwrap_or_else(|| input.to_owned())
+        .filter(|decoded| !decoded.contains('\0'))
+        .unwrap_or(Cow::Borrowed(input))
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/server/handler/site_paths.rs"]
+#[path = "../../tests/unit/server/handler/site_paths.rs"]
 mod tests;

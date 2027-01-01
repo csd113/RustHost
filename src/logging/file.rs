@@ -290,5 +290,5 @@ impl fmt::Display for Notice {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/logging/rotation.rs"]
+#[path = "../tests/unit/logging/rotation.rs"]
 mod tests;

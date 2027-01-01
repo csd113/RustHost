@@ -468,5 +468,5 @@ fn storage(data_dir: &Path, app: Option<&str>) -> Value {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/admin/watch.rs"]
+#[path = "../tests/unit/admin/watch.rs"]
 mod tests;

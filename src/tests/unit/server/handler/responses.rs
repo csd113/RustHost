@@ -1,13 +1,19 @@
 //! Whole requests against real files, without a socket.
 
-use std::{fs::File, io, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs::File,
+    io,
+    path::Path,
+    sync::{Arc, atomic::AtomicU64},
+    time::Duration,
+};
 
 use http_body_util::{BodyExt as _, Empty};
 use hyper::{Method, Request, Response, StatusCode, header};
 use tokio::sync::watch;
 
 use super::{
-    FeatureFlags, HandlerConfig, ReadinessConfig,
+    HandlerConfig, ReadinessConfig,
     file_response::{BoxBody, FileRequest, failure_response, serve_favicon, serve_file},
     routes::{RouteConfig, route},
 };
@@ -50,19 +56,13 @@ pub fn handler(site: &TestSite, config: &Config) -> crate::Result<HandlerConfig>
         site_watch,
         mode: watch::Sender::new(Mode::Static).subscribe(),
         visitor: "".into(),
-        index_file: config.site.index_file.as_str().into(),
-        flags: FeatureFlags {
-            dir_listing: config.site.enable_directory_listing,
-            expose_dotfiles: false,
-            spa_routing: config.site.spa_routing,
-            is_https: false,
-        },
+        is_https: false,
         state: RuntimeState::default(),
         readiness: ReadinessConfig {
             data_dir: Arc::from(site.data_dir()),
             log_dir: None,
         },
-        csp: "".into(),
+        csp: "",
         redirects: Arc::default(),
         response_idle: Duration::from_secs(config.server.response_idle_secs),
     })
@@ -112,10 +112,11 @@ async fn every_request_has_exactly_one_counted_outcome() -> TestResult {
         (request(Method::GET, "/ready", &[host])?, 503, true),
         (request(Method::GET, "/", &[])?, 400, true),
     ];
+    let progress = AtomicU64::new(0);
     for (request, status, is_error) in cases {
         let metrics = Arc::new(Metrics::new());
         let response = {
-            let settings = RouteConfig::for_request(&handler, &Arc::default());
+            let settings = RouteConfig::for_request(&handler, &progress);
             route(&request, nothing(), &settings, &metrics).await
         };
         let counted = metrics.snapshot();
@@ -141,7 +142,8 @@ async fn a_dropped_package_is_never_a_fallback_page() -> TestResult {
     config.site.index_file = "waiting.RHA".to_owned();
     let app = handler(&site, &config)?;
     let request = request(Method::GET, "/missing", &[("host", "localhost")])?;
-    let settings = RouteConfig::for_request(&app, &Arc::default());
+    let progress = AtomicU64::new(0);
+    let settings = RouteConfig::for_request(&app, &progress);
     let response = route(&request, nothing(), &settings, &Arc::new(Metrics::new())).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     config.site.error_404 = Some("waiting.RHA".to_owned());
@@ -150,7 +152,7 @@ async fn a_dropped_package_is_never_a_fallback_page() -> TestResult {
     config.site.error_404 = Some("fallback.html".to_owned());
     config.site.index_file = "fallback.html".to_owned();
     let app = handler(&site, &config)?;
-    let settings = RouteConfig::for_request(&app, &Arc::default());
+    let settings = RouteConfig::for_request(&app, &progress);
     let response = route(&request, nothing(), &settings, &Arc::new(Metrics::new())).await;
     assert_eq!(body(response).await?, b"public fallback");
     Ok(())

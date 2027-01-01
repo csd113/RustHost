@@ -27,6 +27,7 @@ use crate::plugins::{
     failure::{Result, code, failed, refuse},
     plugin::lock,
 };
+use crate::server::cookies;
 
 const COOKIE: &str = "rusthost_session";
 /// Browsers accept this name only over HTTPS and only for the whole host.
@@ -103,7 +104,7 @@ pub enum Subject {
 pub struct Visitor {
     pub is_https: bool,
     /// Stands for the address, and differs after each start.
-    key: String,
+    key: Arc<str>,
     token: Option<Token>,
     subject: Subject,
     change: Change,
@@ -112,7 +113,7 @@ pub struct Visitor {
 }
 
 impl Visitor {
-    pub fn new(headers: &HeaderMap, is_https: bool, key: String) -> Self {
+    pub fn new(headers: &HeaderMap, is_https: bool, key: Arc<str>) -> Self {
         let wanted = if is_https { SECURE_COOKIE } else { COOKIE };
         let token = cookies(headers)
             .find(|(name, _)| *name == wanted)
@@ -248,29 +249,26 @@ pub fn check_origin(method: &Method, headers: &HeaderMap, visitor: &Visitor) -> 
     }
 }
 
-fn cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|pair| pair.trim().split_once('='))
-}
-
 pub fn is_reserved_cookie(name: &str) -> bool {
-    let name = name.trim().to_ascii_lowercase();
-    RESERVED_COOKIES
-        .iter()
-        .any(|reserved| name.starts_with(reserved))
+    let name = name.trim().as_bytes();
+    RESERVED_COOKIES.iter().any(|reserved| {
+        name.get(..reserved.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(reserved.as_bytes()))
+    })
 }
 
 /// The cookies of the application itself, as one header.
 pub fn own_cookies(headers: &HeaderMap) -> Option<String> {
-    let own: Vec<String> = cookies(headers)
-        .filter(|(name, _)| !is_reserved_cookie(name))
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect();
-    (!own.is_empty()).then(|| own.join("; "))
+    let mut own = String::new();
+    for (name, value) in cookies(headers).filter(|(name, _)| !is_reserved_cookie(name)) {
+        if !own.is_empty() {
+            own.push_str("; ");
+        }
+        own.push_str(name);
+        own.push('=');
+        own.push_str(value);
+    }
+    (!own.is_empty()).then_some(own)
 }
 
 /// Who is signed in with this session.
@@ -502,5 +500,5 @@ impl VisitorKeys {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/app/sessions.rs"]
+#[path = "../tests/unit/app/sessions.rs"]
 mod tests;

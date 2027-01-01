@@ -92,5 +92,5 @@ fn replace(text: &str, folder: &str, name: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/admin/folders.rs"]
+#[path = "../tests/unit/admin/folders.rs"]
 mod tests;

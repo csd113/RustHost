@@ -409,5 +409,5 @@ async fn next_key(keys: &mut Option<mpsc::Receiver<KeyEvent>>) -> Option<KeyEven
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/lifecycle/instance.rs"]
+#[path = "../tests/unit/lifecycle/instance.rs"]
 mod tests;

@@ -143,5 +143,5 @@ pub async fn with_idle_timeout<F: Future>(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/runtime/transfer.rs"]
+#[path = "../tests/unit/runtime/transfer.rs"]
 mod tests;

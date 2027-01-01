@@ -6,8 +6,7 @@
 use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use hyper::{HeaderMap, Method, StatusCode, header};
-use rusthost_package::manifest::routes::Route;
+use hyper::{HeaderMap, Method, StatusCode, Uri, header};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -63,15 +62,16 @@ const SERVER_HEADERS: [&str; 11] = [
 
 /// A request that matched a route.
 pub struct Matched {
-    pub route: Route,
+    pub route: String,
+    pub max_body: u64,
+    pub cross_origin: bool,
     pub params: Vec<(String, String)>,
     pub method: Method,
-    pub path: String,
-    pub query: String,
+    pub uri: Uri,
     pub headers: HeaderMap,
     pub is_https: bool,
     /// Stands for the visitor's address.
-    pub visitor_key: String,
+    pub visitor_key: Arc<str>,
 }
 
 pub enum Content {
@@ -116,10 +116,7 @@ impl App {
         request: Matched,
         body: Body,
     ) -> std::result::Result<Answer, Refusal> {
-        let max_body = request
-            .route
-            .max_body
-            .min(self.values.limit(AppLimit::MaxUpload));
+        let max_body = request.max_body.min(self.values.limit(AppLimit::MaxUpload));
         let announced = request
             .headers
             .get(header::CONTENT_LENGTH)
@@ -159,14 +156,14 @@ impl App {
         let visitor = Visitor::new(
             &request.headers,
             request.is_https,
-            request.visitor_key.clone(),
+            Arc::clone(&request.visitor_key),
         );
         let kind = request
             .headers
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .and_then(FormKind::of);
-        let origin = if request.route.cross_origin {
+        let origin = if request.cross_origin {
             Origin::Trusted
         } else {
             check_origin(&request.method, &request.headers, &visitor)
@@ -184,7 +181,7 @@ impl App {
                 RequestBody::Parsed(form)
             }
         };
-        let name = request.route.name.clone();
+        let name = request.route.clone();
         let call = Call::new(Some(Arc::clone(&self)), Some(visitor), cancel);
         let Ok(dynamic) = self.dynamic() else {
             return Err(Refusal::Failed);
@@ -222,11 +219,11 @@ impl App {
         log::warn!("A request to the application failed; runtime/logs/app.log says why");
     }
 
-    fn refuse_body(&self, route: &Route, body: &BodyReader, error: &CallError) -> Refusal {
+    fn refuse_body(&self, route: &str, body: &BodyReader, error: &CallError) -> Refusal {
         if body.is_too_large {
             return Refusal::TooLarge;
         }
-        self.report(&route.name, &error.message);
+        self.report(route, &error.message);
         if error.code == code::INVALID_ARGUMENTS {
             Refusal::Forbidden
         } else {
@@ -397,15 +394,15 @@ fn to_guest(
         .collect();
     headers.extend(own_cookies(&request.headers).map(|cookies| field("cookie", cookies)));
     move |body| GuestRequest {
-        route: request.route.name,
+        route: request.route,
         method: request.method.as_str().to_owned(),
-        path: request.path,
+        path: request.uri.path().to_owned(),
         params: request
             .params
             .into_iter()
             .map(|(name, value)| field(name, value))
             .collect(),
-        query: parse_query(request.query.as_bytes())
+        query: parse_query(request.uri.query().unwrap_or_default().as_bytes())
             .map(|(name, value)| field(name, value))
             .collect(),
         headers,

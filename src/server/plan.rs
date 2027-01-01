@@ -119,5 +119,5 @@ impl ListenerPlan {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/server/plan.rs"]
+#[path = "../tests/unit/server/plan.rs"]
 mod tests;

@@ -12,7 +12,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 fn visitor(cookie: &str, is_https: bool) -> Result<Visitor, Box<dyn std::error::Error>> {
     let mut headers = HeaderMap::new();
     headers.insert(COOKIE_HEADER, cookie.parse()?);
-    Ok(Visitor::new(&headers, is_https, "key".to_owned()))
+    Ok(Visitor::new(&headers, is_https, "key".into()))
 }
 
 /// Detects a session that is sent without encryption, or one that somebody set

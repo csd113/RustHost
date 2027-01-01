@@ -641,5 +641,5 @@ async fn run<T: Send + 'static>(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/unit/app/database.rs"]
+#[path = "../../tests/unit/app/database.rs"]
 mod tests;

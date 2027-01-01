@@ -109,5 +109,5 @@ pub fn format_uptime(duration: Duration) -> String {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/runtime/metrics.rs"]
+#[path = "../tests/unit/runtime/metrics.rs"]
 mod tests;

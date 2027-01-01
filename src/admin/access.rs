@@ -701,5 +701,5 @@ impl State {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/admin/access.rs"]
+#[path = "../tests/unit/admin/access.rs"]
 mod tests;

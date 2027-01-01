@@ -30,5 +30,5 @@ pub use error::AppError;
 pub type Result<T, E = AppError> = std::result::Result<T, E>;
 
 #[cfg(test)]
-#[path = "../tests/unit/support.rs"]
+#[path = "tests/unit/support.rs"]
 mod test_support;

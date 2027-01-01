@@ -107,12 +107,7 @@ impl Cookie {
     /// Another server on this host can add cookies of the same name, so there
     /// may be several. Only one of them is a session.
     fn values<'a>(&self, headers: &'a HeaderMap) -> impl Iterator<Item = &'a str> {
-        headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(';'))
-            .filter_map(|pair| pair.trim().split_once('='))
+        crate::server::cookies(headers)
             .filter(|(name, _)| *name == self.name)
             .map(|(_, value)| value)
     }
@@ -186,40 +181,41 @@ async fn route(
     peer: IpAddr,
     request: Request<Incoming>,
 ) -> Result<Response<Body>> {
-    let path = request.uri().path().to_owned();
-    if matches!(*request.method(), Method::GET | Method::HEAD) {
-        return match path.as_str() {
+    let (parts, body) = request.into_parts();
+    let headers = &parts.headers;
+    let path = parts.uri.path();
+    if matches!(parts.method, Method::GET | Method::HEAD) {
+        return match path {
             path if path.starts_with("/api/") => {
-                session(admin, cookie, request.headers())?;
+                session(admin, cookie, headers)?;
                 if let Some(part) = path.strip_prefix("/api/downloads/") {
                     return download(admin, part).await;
                 }
-                read(admin, request.uri())
+                read(admin, &parts.uri)
             }
             path => file(path).ok_or_else(not_found),
         };
     }
-    if *request.method() != Method::POST {
+    if parts.method != Method::POST {
         return Ok(text(
             StatusCode::METHOD_NOT_ALLOWED,
             "text/plain; charset=utf-8",
             "Method Not Allowed\n",
         ));
     }
-    if !entrance.accepts_origin(request.headers()) {
+    if !entrance.accepts_origin(headers) {
         return Err(refuse(FOREIGN, "requests must come from this page"));
     }
     if path == "/api/sign-in" {
-        let SignIn { username, password } = read_json(request).await?;
+        let SignIn { username, password } = read_json(headers, body).await?;
         let signed_in = admin.access.sign_in(peer, &username, password).await?;
         admin.watch.wake();
         return with_cookie(admin, cookie, &signed_in);
     }
-    let headers = request.headers().clone();
-    let own = session(admin, cookie, &headers)?;
+    let own = session(admin, cookie, headers)?;
     // The session may have ended while a body arrived.
-    let is_signed_in = || session(admin, cookie, &headers).map(drop);
-    match path.as_str() {
+    let is_signed_in = || session(admin, cookie, headers).map(drop);
+    match path {
         "/api/sign-out" => {
             admin.access.sign_out(&own);
             let mut response = json_response(admin, Value::Null);
@@ -231,7 +227,7 @@ async fn route(
                 current,
                 username,
                 password,
-            } = read_json(request).await?;
+            } = read_json(headers, body).await?;
             is_signed_in()?;
             let access = Arc::clone(&admin.access);
             let change = async move { access.change(peer, current, username, password).await };
@@ -239,7 +235,7 @@ async fn route(
             with_cookie(admin, cookie, &signed_in)
         }
         "/api/actions" => {
-            let action: Action = read_json(request).await?;
+            let action: Action = read_json(headers, body).await?;
             is_signed_in()?;
             // It was given to one session, which the service cannot tell.
             if let Some(approval) = action.approval()
@@ -254,7 +250,7 @@ async fn route(
             show(admin, &operation)
         }
         "/api/authorize" => {
-            let Confirmation { password, action } = read_json(request).await?;
+            let Confirmation { password, action } = read_json(headers, body).await?;
             is_signed_in()?;
             let session = Some((peer, own.as_str()));
             let approval = admin.access.authorize(session, password, action).await?;
@@ -273,7 +269,7 @@ async fn route(
                     setting: "max_app_size",
                 }
             };
-            let id = admin.uploads.receive(request.into_body(), limit).await?;
+            let id = admin.uploads.receive(body, limit).await?;
             Ok(json_response(admin, json!({ "upload": id })))
         }
         path => {
@@ -358,16 +354,15 @@ fn with_cookie(admin: &Admin, cookie: &Cookie, signed_in: &SignedIn) -> Result<R
     Ok(response)
 }
 
-async fn read_json<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T> {
+async fn read_json<T: DeserializeOwned>(headers: &HeaderMap, body: Incoming) -> Result<T> {
     let invalid = || refuse(code::INVALID_ARGUMENTS, "invalid request");
-    let is_json = request
-        .headers()
+    let is_json = headers
         .get(header::CONTENT_TYPE)
         .is_some_and(|kind| kind == "application/json");
     if !is_json {
         return Err(invalid());
     }
-    let body = Limited::new(request.into_body(), MAX_JSON_BYTES).collect();
+    let body = Limited::new(body, MAX_JSON_BYTES).collect();
     let body = tokio::time::timeout(JSON_TIMEOUT, body)
         .await
         .map_err(|_elapsed| refuse(code::INVALID_ARGUMENTS, "the request timed out"))?

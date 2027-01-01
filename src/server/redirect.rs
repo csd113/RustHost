@@ -374,5 +374,5 @@ async fn write_status_response(
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/server/redirect.rs"]
+#[path = "../tests/unit/server/redirect.rs"]
 mod tests;

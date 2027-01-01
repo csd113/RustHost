@@ -136,5 +136,5 @@ pub const fn is_local(peer: IpAddr) -> bool {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/admin/policy.rs"]
+#[path = "../tests/unit/admin/policy.rs"]
 mod tests;
