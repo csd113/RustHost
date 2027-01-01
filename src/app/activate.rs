@@ -772,7 +772,7 @@ impl Host {
             data.recheck(owner.as_ref())?;
             let values = data.values(&folder)?;
             let site = host.snapshot_site(&folder)?;
-            let program = host.compile(&folder)?;
+            let program = host.compile(&folder, Some(&values))?;
             // Before the running version is stopped.
             match host.check_database(&folder, &data) {
                 // Unpacked code was changed where it is, so its old version
@@ -796,12 +796,16 @@ impl Host {
 
     /// Compile the handler and check what it imports and exports. No code of it
     /// runs.
-    pub(super) fn compile(&self, folder: &AppFolder) -> Result<Option<Program>> {
+    pub(super) fn compile(
+        &self,
+        folder: &AppFolder,
+        limits: Option<&Effective<AppLimit>>,
+    ) -> Result<Option<Program>> {
         let cache = layout::app_runtime(self.data_dir()).join("cache");
         let has_tasks = !folder.manifest.tasks.is_empty();
         let module = folder.module.as_ref();
         module
-            .map(|module| Program::compile(module, has_tasks, Some(&cache)))
+            .map(|module| Program::compile(module, has_tasks, Some(&cache), limits))
             .transpose()
     }
 

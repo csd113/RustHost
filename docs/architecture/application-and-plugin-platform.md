@@ -141,7 +141,8 @@ Constraints that follow from this repository's rules:
 
 - **Precompiled code.** `Component::deserialize` is an `unsafe fn`, so core cannot load its own precompiled files. Use Wasmtime's built-in compilation cache (`Config::cache`), pointed at `runtime/app/cache/`. Packages always contain portable WASM, never native code.
 - **Generated bindings.** Wasmtime's `bindgen!` macro passes the lint, so core uses it for the typed interface. Had it tripped `unsafe_code = "forbid"`, the dynamic API (`func_new_async` with `Val`) would have been the way, which needs no generated code. The lint must not be relaxed.
-- **Features.** Disable default features. Enable only the runtime, Cranelift, component model, async, cache and `std`.
+- **Features.** Disable default features. Enable only the runtime, Cranelift, component model, async, cache, `std` and `pooling-allocator`.
+- **Allocation.** A static site starts no engine. Package validation allocates on demand. At activation, each dynamic application gets its own pool sized for `max_concurrent_requests` plus `max_active_jobs` if it declares tasks. Each call still gets a fresh store and instance. The pool reserves `handler_memory` per slot plus guards, tables and stacks. When the configured limits or component layout do not fit the pool, or the reservation fails, the application uses on-demand allocation. Both paths enforce the same admission limits, memory accounting and deadlines.
 - **Licence.** Wasmtime is `Apache-2.0 WITH LLVM-exception`. That exact expression is approved for `deny.toml`. It is added together with the dependency, and no other licence is implied.
 
 ### 2.2 WASI
@@ -1325,7 +1326,9 @@ Calls from an application are checked at checkpoint 3.
 - whether generated bindings satisfy the lint policy;
 - whether a plain `wasm32-wasip2` handler imports only what 2.2 provides.
 
-A6 in [section 14.2](#142-amendments) records Connor’s acceptance of the Apple Silicon Mac measurements on 2026-12-24. This supersedes the original desktop and Raspberry Pi measurement gate. No Raspberry Pi test is required. Native Linux ARM64 checks continue independently. Evaluation of the pooling allocator remains open in [#71](https://github.com/csd113/RustHost/issues/71).
+A6 in [section 14.2](#142-amendments) records Connor’s acceptance of the Apple Silicon Mac measurements on 2026-12-24. This supersedes the original desktop and Raspberry Pi measurement gate. No Raspberry Pi test is required. Native Linux ARM64 checks continue independently.
+
+For [#71](https://github.com/csd113/RustHost/issues/71), matched Rust 1.101.0 release builds on an Apple M2 Pro served [Postboard](../../tests/fixtures/rustpost-demo/README.md) with 12 posts. With 32 connections and 100,000 requests to `GET /posts`, pooling raised throughput from 21,077 to 23,561 requests/s and reduced p99 latency from 2.53 to 1.71 ms. The default 32 requests and four jobs reserved about 3.5 GiB more virtual address space at idle. Peak resident memory including the overload check rose from 42.8 to 47.9 MiB. These are single-run Mac measurements.
 
 **Build:** `app.toml` and unpacked applications; the activation state of 7.1; approval; routes and bodies; the host API; database, migrations and their recovery; files, sessions and tasks; plugin calls through the broker.
 
@@ -1464,6 +1467,12 @@ Connor requested GitHub-native release provenance and SHA-256 checks for officia
 | # | Topic | Decision | Replaces | Section | State |
 | --- | --- | --- | --- | --- | --- |
 | A12 | Official plugin publishing | Use immutable GitHub releases and verify their attestations during publication. RustHost checks the pinned repository over HTTPS, immutable release metadata and package SHA-256 at installation without a client tool or login. Keep custom-source key approval, local warnings, operator controls and ordinary CI | Official catalogue and official signing in 14.1, official-key provisions of A2. P5 and P9 no longer apply | 10.1–10.6 | Implementation in the private alpha. Live publication remains separate |
+
+On 2026-12-31 Connor requested adoption of pooling if a matched application trial showed a meaningful benefit at reasonable cost ([#71](https://github.com/csd113/RustHost/issues/71)).
+
+| # | Topic | Decision | Replaces | Section | State |
+| --- | --- | --- | --- | --- | --- |
+| A13 | WASM allocation | Enable Wasmtime pooling for eligible dynamic applications with on-demand fallback. Static hosting remains independent | Deferral in A6 | 2.1, checkpoint 3 | Implemented, measured on Apple Silicon |
 
 ### 14.3 Edits after the approval
 

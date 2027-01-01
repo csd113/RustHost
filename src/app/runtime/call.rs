@@ -38,8 +38,8 @@ pub use http::{Content, Request as GuestRequest, Response as GuestResponse};
 /// still there. Only then is it stopped, which must not be cut off.
 pub const CLEAN_UP: Duration = Duration::from_secs(12);
 /// Tables, and the parts a component consists of. Provisional.
-const MAX_TABLE_ELEMENTS: usize = 100_000;
-const MAX_PARTS: usize = 100;
+pub(super) const MAX_TABLE_ELEMENTS: usize = 100_000;
+pub(super) const MAX_PARTS: usize = 100;
 
 /// What one call may use.
 #[derive(Debug, Clone, Copy)]

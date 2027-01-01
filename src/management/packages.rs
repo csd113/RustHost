@@ -155,7 +155,7 @@ fn describe(manifest: &AppManifest) -> AppPackageView {
 
 fn check_handler(module: Option<&[u8]>, manifest: &AppManifest) -> Result<()> {
     module.map_or(Ok(()), |module| {
-        Program::compile(module, !manifest.tasks.is_empty(), None).map(drop)
+        Program::compile(module, !manifest.tasks.is_empty(), None, None).map(drop)
     })
 }
 

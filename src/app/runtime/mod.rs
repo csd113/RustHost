@@ -18,7 +18,7 @@ use std::{
 };
 
 use wasmtime::{
-    Cache, CacheConfig, Config, Engine,
+    Cache, CacheConfig, Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig,
     component::{Component, HasSelf, InstancePre, Linker},
 };
 
@@ -28,7 +28,11 @@ pub use call::{
     RequestBody,
 };
 
-use crate::plugins::failure::{Result, code, failed, refuse};
+use super::limits::AppLimit;
+use crate::{
+    config::package::Effective,
+    plugins::failure::{Result, code, failed, refuse},
+};
 
 /// The typed host interface, generated from the WIT files.
 mod bindings {
@@ -124,15 +128,36 @@ impl Program {
     ///
     /// # Errors
     /// Names an import that is not provided or an export that is missing.
-    pub fn compile(module: &[u8], has_tasks: bool, cache: Option<&Path>) -> Result<Self> {
+    pub fn compile(
+        module: &[u8],
+        has_tasks: bool,
+        cache: Option<&Path>,
+        limits: Option<&Effective<AppLimit>>,
+    ) -> Result<Self> {
         let unusable = |error: wasmtime::Error| {
             refuse(
                 code::INCOMPATIBLE,
                 format!("the handler cannot be used: {error:#}"),
             )
         };
-        let engine = engine(cache).map_err(failed("The application runtime could not start"))?;
-        let component = Component::new(&engine, module).map_err(unusable)?;
+        let start_failed = || failed("The application runtime could not start");
+        let config = config(cache).map_err(start_failed())?;
+        let on_demand = || {
+            let engine = Engine::new(&config).map_err(start_failed())?;
+            Component::new(&engine, module).map_err(unusable)
+        };
+        // Package checks need no pool. At activation, fall back before linking
+        // or running guest code if the reservation or component does not fit.
+        let pool = limits.and_then(|values| pooled(&config, values, has_tasks));
+        let component = pool.map_or_else(on_demand, |pool| {
+            Engine::new(&pool)
+                .and_then(|engine| Component::new(&engine, module))
+                .or_else(|error| {
+                    log::debug!("Using on-demand application allocation: {error:#}");
+                    on_demand()
+                })
+        })?;
+        let engine = component.engine().clone();
         let mut linker = Linker::new(&engine);
         let ready = add_host(&mut linker)
             .and_then(|()| linker.instantiate_pre(&component))
@@ -157,7 +182,7 @@ impl Entry {
     }
 }
 
-fn engine(cache: Option<&Path>) -> wasmtime::Result<Engine> {
+fn config(cache: Option<&Path>) -> wasmtime::Result<Config> {
     let mut config = Config::new();
     config.epoch_interruption(true);
     if let Some(cache) = cache {
@@ -168,7 +193,44 @@ fn engine(cache: Option<&Path>) -> wasmtime::Result<Engine> {
         settings.with_directory(std::path::absolute(cache)?);
         config.cache(Some(Cache::new(settings)?));
     }
-    Engine::new(&config)
+    Ok(config)
+}
+
+fn pooled(config: &Config, values: &Effective<AppLimit>, has_tasks: bool) -> Option<Config> {
+    const TABLES_PER_CALL: u32 = 2;
+    let mut pool = PoolingAllocationConfig::new();
+    let requests = values.limit(AppLimit::MaxConcurrentRequests).max(1);
+    let jobs = if has_tasks {
+        values.limit(AppLimit::MaxActiveJobs)
+    } else {
+        0
+    };
+    let slots = u32::try_from(requests.checked_add(jobs)?).ok()?;
+    let memory = values.limit(AppLimit::HandlerMemory);
+    let bytes = usize::try_from(memory).ok()?;
+    // Large operator limits must not force an unbounded up-front allocation.
+    if slots > pool.get_total_stacks() || bytes > pool.get_max_memory_size() {
+        return None;
+    }
+
+    // Reserve for every admitted call, including tasks. A typical WASI
+    // component has one memory and tables for the guest and its adapter.
+    let parts = u32::try_from(call::MAX_PARTS).ok()?;
+    pool.total_component_instances(slots)
+        .total_stacks(slots)
+        .max_core_instances_per_component(parts)
+        .total_core_instances(slots.checked_mul(parts)?)
+        .max_memories_per_component(1)
+        .total_memories(slots)
+        .max_memory_size(bytes)
+        .max_tables_per_component(TABLES_PER_CALL)
+        .total_tables(slots.checked_mul(TABLES_PER_CALL)?)
+        .table_elements(call::MAX_TABLE_ELEMENTS);
+    let mut config = config.clone();
+    config
+        .memory_reservation(memory)
+        .allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
+    Some(config)
 }
 
 fn add_host(linker: &mut Linker<Call>) -> wasmtime::Result<()> {

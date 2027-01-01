@@ -133,7 +133,7 @@ sysinfo            = { version = "0.40.5", default-features = false, features = 
 # Applications: the WebAssembly runtime, their database and password hashing.
 # Wasmtime follows its long-term releases. Only what section 2.1 of the platform
 # specification lists is enabled.
-wasmtime = { version = "=48.0.12", default-features = false, features = ["runtime", "cranelift", "component-model", "async", "cache", "std"] }
+wasmtime = { version = "=48.0.12", default-features = false, features = ["runtime", "cranelift", "component-model", "async", "cache", "std", "pooling-allocator"] }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "hooks", "limits"] }
 # 0.6 needs a second line of the digest crates that Wasmtime uses.
 argon2   = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash"] }

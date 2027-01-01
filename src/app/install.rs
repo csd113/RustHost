@@ -401,7 +401,7 @@ impl Host {
         // A dropped component waits for explicit approval even to compile.
         if staged.step.dropped.is_none() {
             phase("Checking the handler".to_owned(), None);
-            drop(self.compile(&folder)?);
+            drop(self.compile(&folder, None)?);
         }
         let manifest = &folder.manifest;
         let static_drop = manifest.update_source.is_none()
