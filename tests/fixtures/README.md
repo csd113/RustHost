@@ -9,4 +9,4 @@ The [Wasm integration tests](../../src/tests/plugins/apps.rs) use guests built l
 | [Media Workshop](media-workshop/) | Ownership and cleanup of stored conversion results after restart |
 | [Postboard](rustpost-demo/) | Publishing and access controls with unavailable converters |
 
-The media and feed tests call handlers directly. Notes retains its private template and a public stylesheet for page and recovery checks. Maintain the complete applications, interactive [Playground](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/README.md) and operator guides in [RustHost-Apps](https://github.com/csd113/RustHost-Apps).
+The media and feed tests call handlers directly. Notes retains its private template and a public stylesheet for page and recovery checks. Maintain the complete applications, interactive [Playground](https://github.com/csd113/RustHost-Apps/blob/main/playground/README.md) and operator guides in [RustHost-Apps](https://github.com/csd113/RustHost-Apps).

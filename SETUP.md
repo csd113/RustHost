@@ -144,7 +144,7 @@ Your site needs no other change: the plugin publishes the files that RustHost se
 
 ## Run an application
 
-A site can also be a program that answers requests, with a database, sign-in and uploads. It comes as one file that ends in `.rha`, compiled by its author. The [Playground](https://github.com/csd113/RustHost-Apps/blob/main/apps/playground/README.md) starts without plugins. Install optional plugins separately to try operations with local samples.
+A site can also be a program that answers requests, with a database, sign-in and uploads. It comes as one file that ends in `.rha`, compiled by its author. The [Playground](https://github.com/csd113/RustHost-Apps/blob/main/playground/README.md) starts without plugins. Install optional plugins separately to try operations with local samples.
 
 Your site folder must still be empty, apart from the starter page. Drop the file on the [administration page](#manage-rusthost-in-the-browser), or run:
 
