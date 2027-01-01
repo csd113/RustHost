@@ -25,7 +25,7 @@ These guarantees apply to new records. Older installs may still have identifying
 
 ### 1. Get RustHost
 
-Look for the `v2.0.0-alpha.1` prerelease under [Releases](https://github.com/csd113/RustHost/releases). Choose the ZIP for your operating system and processor. Compare its SHA-256 with `SHA256SUMS.txt` from the same release, then extract the ZIP into a new folder. The builds are unsigned and macOS builds are not notarized. You can also [build from source](https://github.com/csd113/RustHost/blob/main/CONTRIBUTING.md#build-from-source).
+For the private engine alpha, [build from source](CONTRIBUTING.md#build-from-source) using this branch. The release build is in `target/release/`.
 
 Open a terminal (PowerShell on Windows) in the folder containing `rusthost-engine` or `rusthost-engine.exe`.
 
@@ -78,7 +78,7 @@ You can point `--serve` at an existing website folder instead of `first-site`. P
 - **Keep old links working.** Set a redirect to send visitors from an old address to its replacement, or set a custom page for missing files. RustHost can also serve the main page for sites whose JavaScript handles navigation. [Configuration reference](https://github.com/csd113/RustHost/blob/main/docs/operations.md#configuration-reference)
 - **Use HTTPS.** Set up HTTPS for encrypted browser connections, with your own certificate or a generated one for local development. [HTTPS setup](https://github.com/csd113/RustHost/blob/main/SETUP.md#enable-https)
 - **Publish over Tor.** An optional plugin can give the same site a `.onion` address. [Tor hosting](https://github.com/csd113/RustHost/blob/main/docs/operations.md#tor-hosting)
-- **Run an application.** A site can have code on the server, a database, sign-in and uploads, in a sandbox and without a separate service. An application comes as one file, and nothing in it runs before you have seen what it may do. You can update it, and remove it without losing its data. This is for developers, and the format may still change. [Applications](docs/operations.md#applications) · [Plugin Playground](demos/playground/README.md) · [RHA agent development guide](docs/rha-agent-guide.md)
+- **Build or run an application.** [Build your first `.rha`](docs/rha-agent-guide.md) walks developers and coding agents through a SQLite-backed site. Run it from an approved folder or install the portable package for managed updates. [Application operations](docs/operations.md#applications) · [Plugin Playground](demos/playground/README.md)
 - **Manage it in the browser.** With a settings file, RustHost has an administration page of its own, separate from your website and open only to your computer. It shows how things are going and manages plugins, an application and Tor hosting. [Administration page](https://github.com/csd113/RustHost/blob/main/SETUP.md#manage-rusthost-in-the-browser)
 - **Check on a site you leave running.** The terminal dashboard shows addresses, activity, and logs. With a settings file, you can run on a server without the dashboard and check whether RustHost is ready to serve requests. [Monitoring](https://github.com/csd113/RustHost/blob/main/docs/operations.md#monitoring-and-reloads)
 

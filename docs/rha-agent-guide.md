@@ -1,72 +1,105 @@
-# Build a RustHost application (.rha): agent reference
+# Build a RustHost application (.rha)
 
-**Audience:** coding agents and developers building applications for RustHost Engine 2.0.0-alpha.1. This guide uses the implemented application API 1.0, package format 1, and Rust toolchain pinned by this repository. It is a practical companion to the [WIT contract](../wit/app.wit), [application platform specification](architecture/application-and-plugin-platform.md) and [operator reference](operations.md#applications), not a new specification. Inspect the actual source and the target engine revision if any detail differs. Do not apply the legacy RustHost 1.x documentation to the engine alpha.
+Build **Shelf**, a book lookup with a static home page and a SQLite-backed route, and package it as `shelf-0.1.0.rha`. It needs no plugins. This guide targets the private Engine 2.0.0-alpha.1 on `rusthost-engine-alpha-1`. Use the engine and [WIT contract](../wit/app.wit) from the same revision. The separate v1.2.1 host cannot run this application.
 
-## 1. Start with these decisions
+[Choose a mode](#choose-a-mode) · [Build Shelf](#build-shelf) · [Run locally](#install-and-run-locally) · [Guest API](#guest-api) · [Plugins](#optional-plugins-and-jobs) · [Update and recover](#update-and-recover) · [Acceptance](#acceptance-and-handoff)
 
-- **Static application:** HTML, CSS, browser JavaScript and optional browser WebAssembly in `public/`. No server handler, database or plugin required.
-- **Dynamic application:** compile the backend to a WebAssembly **component**, with the `rusthost:app@1.0.0` world, and package the browser assets alongside it. RustHost is the HTTP server, database provider, file store, session provider and job supervisor. Do not create a second web server or assume direct access to the host OS.
-- **Native plugins:** separate `.rhp` packages for the host OS/CPU, installed and approved by the operator. Applications request specific operations; they do not bundle or launch plugin executables.
-- Choose a stable application ID, the smallest necessary grants, a database schema if needed, and clear behavior when an optional plugin is missing. Keep business rules, role checks, data ownership and presentation in the application.
-- Rust with `wasm32-wasip2` and `wit-bindgen` is the demonstrated server-side toolchain. Other languages may generate browser Wasm, or a compatible server component if their tooling supports the exact WIT and allowed imports. A raw .wasm module or renamed native executable is not automatically a server component. Do not claim another language works until package validation and actual execution succeed.
-- Approved RHA language priorities: Rust (demonstrated), C/C++ (WASI SDK and WIT bindings), TinyGo (WASI Preview 2), and TypeScript (JavaScript componentization with WIT bindings). Go, JavaScript, Python, C# and Blood are additional candidates. These are priorities for SDK examples and verification, not claims that every toolchain currently works with RustHost. Keep the engine language-agnostic; do not add a host-side interpreter or relax component imports just to accommodate a language.
+## Choose a mode
 
-## 2. Source of truth and examples
+| What the site needs | What to build | How to run it |
+| --- | --- | --- |
+| Files and browser code only, including WebGPU or browser Wasm | An ordinary directory with `index.html` and assets | Put files directly in the default `rusthost-data/site/` or use `rusthost-engine --serve ./first-site`. No manifest, guest, database or GPU plugin required. |
+| Server routes, private state or host operations during development | An unpacked application with `app.toml`, `public/` and a compiled handler | Put its contents in an empty, stopped instance's `site/` and [approve before starting](#unpacked-development). |
+| A portable install, review and managed updates | Package that same compiled folder as one `.rha`. For a static package, use just `public/` and an `app.toml` with `format`, `id`, `name` and `version`. | Inspect and install into a dedicated instance. One instance hosts at most one application. |
 
-| Need | Reference |
-| --- | --- |
-| Exact functions, records, resources and world names | [wit/app.wit](../wit/app.wit) |
-| Manifest fields, package layout and lifecycle | [Platform specification](architecture/application-and-plugin-platform.md#5-applications), [manifest parser](../crates/rusthost-package/src/manifest/app.rs) |
-| Built-in limits and CLI commands | [Operations](operations.md#applications), `rusthost-engine --help` (global help) |
-| Interactive plugin debugger, optional operations, local samples and bounded stress runs | [Playground](../demos/playground/README.md), [registry](../demos/playground/src/operations.json), [manifest](../demos/playground/app/app.toml) |
-| Login, transactional uploads, private records, optional plugin and tasks | [Notes source](../tests/fixtures/notes/src/lib.rs), [manifest](../tests/fixtures/notes/app/app.toml), [migration](../tests/fixtures/notes/app/migrations/0001_init.sql) |
-| Image/video jobs, progress, cancel and durable results | [Media Workshop](../tests/fixtures/media-workshop/README.md) |
-| A public feed with private drafts and optional media | [Postboard](../tests/fixtures/rustpost-demo/README.md) |
-| Native operations and their argument/result schemas | [RustHost-Plugins](https://github.com/csd113/RustHost-Plugins), each plugin's `plugin.toml` and `schemas/` |
-| Existing real-host integration evidence | [Contributing](../CONTRIBUTING.md#validate-changes), [application integration tests](../tests/plugins/apps/) |
+**An unactivated site is public.** Merely adding `app.toml` leaves the site in static mode. Never use `--serve` on the project or compiled app directory. Once activated, the host exposes routes and `public/` only. A native plugin (`.rhp`) is a separately installed provider for the host OS and CPU.
 
-If a requested capability is not present in WIT or the compatible installed plugin's manifest, report the gap instead of inventing a binding, shell command, or direct database/file access.
+### From a description to a design
 
-## 3. Application layout and manifest
+For each user action, write down the method and path, who may perform it, the inputs and limits, the data read or changed, and the expected response. Map each server requirement to a [WIT import](../wit/app.wit) or an actual app-callable plugin operation. Keep roles, ownership checks, registration and recovery policy in the app. If a requirement has no matching interface, flag that gap before promising the feature.
 
-Keep guest source and its Cargo files **outside** the compiled application input directory. Copy the WIT from the matching engine revision into the guest's source tree, or reference it there. Do not edit the engine WIT to make an application compile.
+| Example action | Route and authority | Observable result |
+| --- | --- | --- |
+| Browse Shelf | Public `GET /`, static file | A link to a book |
+| Look up a book | Public `GET /books/{id}`, one bound SQLite lookup | Title as plain text, 400 for malformed IDs, 404 for absent books |
+| Download a private attachment in [Notes](../tests/fixtures/notes/README.md) | `GET /notes/{id}/file`, session subject and matching owner row, files grant | Only the owner receives the file |
+
+For a coding agent, use a brief like this and fill in the brackets.
+
+> Read `docs/rha-agent-guide.md` and the matching `wit/app.wit`. Build [description] for [users and visibility]. Deliver [static files, unpacked app or .rha] under [destination]. Use [approved identity and version] and [allowed dependencies]. Plan routes, permissions, persistence and failure behavior. Implement the smallest complete user flow, verify it locally with synthetic data, and report the commands, outputs and anything unverified. Keep operator decisions explicit. Do not change the engine contract or publish anything.
+
+## Build Shelf
+
+### Prepare the tools and folders
+
+Use a macOS or Linux shell at the RustHost checkout root. Keep the same working directory and shell variables throughout. You need a native engine for this revision, [native build tools](../CONTRIBUTING.md#build-from-source) if building it, rustup, the [pinned Rust toolchain](../rust-toolchain.toml) and its `wasm32-wasip2` target. The operator running the finished archive needs only a compatible engine and any required providers.
+
+The demonstrated guest is a Rust 2024 `cdylib` with [wit-bindgen as used in Notes](../tests/fixtures/notes/Cargo.toml). Wasmtime loads a **WebAssembly component** implementing package `rusthost:app@1.0.0`, world `app` or `app-with-tasks`. A core Wasm module, native program or source script cannot serve as the handler. C/C++, TinyGo and TypeScript via JavaScript componentization are candidates for tooling, as are Go, JavaScript, Python, C# and Blood. Verify generated bindings, allowed imports, validation and execution before choosing another toolchain. There is no guest JavaScript interpreter here.
+
+If you need a debug binary, run `cargo build --locked --bin rusthost-engine`. For a release build, adjust `engine` below to point at `target/release/rusthost-engine`. If needed, run `rustup target add wasm32-wasip2`. Compare the binary's commit with the checkout. Choose a **new private directory** outside the checkout for `TRIAL`.
+
+```sh
+set -e
+umask 077
+engine="$PWD/target/debug/rusthost-engine"
+"$engine" --version
+git rev-parse HEAD
+TRIAL="$HOME/Downloads/GitHub/codex-scratch/RustHost/shelf-trial"
+mkdir -p "$(dirname "$TRIAL")"
+mkdir "$TRIAL"
+project="$TRIAL/shelf"
+app="$project/app"
+mkdir -p "$project/src" "$project/wit" "$app/public" "$app/handlers" "$app/migrations"
+cp wit/app.wit "$project/wit/app.wit"
+```
+
+If `mkdir "$TRIAL"` fails, stop and choose a fresh path. For a real project, retain your source and lockfile separately from disposable instance data. Save the following files relative to `$project`.
 
 ```text
-my-app/                         source project (not packaged)
+shelf/
   Cargo.toml
-  Cargo.lock
+  Cargo.lock                   generated by Cargo
   src/lib.rs
-  wit/app.wit                   exact engine contract
-  app/                          compiled package input
+  wit/app.wit                  copied from this engine
+  app/                         only this directory goes into the builder
     app.toml
-    public/
-      index.html
-      style.css
-    handlers/app.wasm           compiled server component; dynamic only
-    assets/                     private read-only templates/data
-    migrations/0001_init.sql    database only
-    schemas/settings.json       optional operator settings
-    LICENSE                     recommended
-    README.md                   recommended
+    public/index.html
+    migrations/0001_init.sql
+    handlers/app.wasm          copied after compilation
 ```
 
-Only permitted root entries are accepted. The builder generates `package.sums` and, if separately requested, packaging tools can sign it. Do not handcraft checksum files, put native executables in the package, or include guest sources, local data, build files or credentials. Public browser WebAssembly belongs in `public/`, not `handlers/`.
+### Define the application
 
-Minimal static `app.toml`:
+**`Cargo.toml`** builds the guest independently of the native workspace.
 
 ```toml
-format = 1
-id = "hello"
-name = "Hello"
+[workspace]
+
+[package]
+name = "shelf"
 version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "=0.64.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
 ```
 
-Minimal dynamic manifest:
+**`app/app.toml`** defines what RustHost installs. The application version comes from this file. The package format, host API and application database schema are independent numbers.
 
 ```toml
 format = 1
-id = "hello"
-name = "Hello"
+id = "shelf"
+name = "Shelf"
 version = "0.1.0"
 
 [runtime]
@@ -75,64 +108,35 @@ api = "1.0"
 module = "handlers/app.wasm"
 
 [[routes]]
-name = "home"
-path = "/"
+name = "book"
+path = "/books/{id}"
 methods = ["GET"]
-```
 
-Add only the relevant blocks. Example for uploads, authentication, a database and an optional Image operation:
-
-```toml
 [database]
 provider = "sqlite"
 schema = 1
-
-[[routes]]
-name = "upload"
-path = "/uploads"
-methods = ["POST"]
-max_body = "65 MiB"
-
-[[routes]]
-name = "item"
-path = "/uploads/{id}"
-methods = ["GET"]
-
-[[capabilities]]
-name = "files"
-required = true
-reason = "Accept uploads and keep approved results"
-
-[[capabilities]]
-name = "sessions"
-required = true
-reason = "Sign in and restrict each account's files"
-
-[[tasks]]
-name = "record-result"
-
-[[tasks]]
-name = "maintain"
-every = "10 min"
-
-[[plugins]]
-id = "rusthost-image"
-version = "^0.1"
-operations = ["rusthost-image.convert"]
-required = false
-reason = "Offer optional image conversion"
 ```
 
-- `[database]` and `[[tasks]]` imply their own capabilities. Migrations start at 1, run in order without gaps, and the schema number is the last migration. Never edit a migration already applied; make a later one for an approved app schema change.
-- Routes have unique names; literal segments beat parameters. `{id}` matches one segment; a final `{name...}` can match the remaining path. Equally specific overlapping routes for the same method are invalid. `/health` and `/ready` belong to the engine. Default request body limit is 1 MiB, capped by the operator's limit. Keep normal same-origin forgery protection.
-- Declare an explicit compatible plugin version range, operation IDs and whether each dependency is required. Only approved operations are callable. A missing required dependency can close the entire app; make genuinely optional features optional.
-- Optional `settings = "schemas/settings.json"` belongs at the top level of the manifest; see [the actual schema](../tests/fixtures/notes/app/schemas/settings.json). Use operator settings for configuration and secret settings for credentials. No secrets in package files, fixture data or output logs.
+**`app/public/index.html`** is served at `/`. URLs omit the `public/` prefix.
 
-## 4. Compile the server component (Rust)
+```html
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Shelf</title>
+<h1>Shelf</h1>
+<a href="/books/1">Look up book 1</a>
+</html>
+```
 
-For a standalone Rust guest, use a Cargo library with `crate-type = ["cdylib"]`, Rust edition 2024, the repository's current Rust version, and the proven `wit-bindgen` dependency from [Notes' Cargo.toml](../tests/fixtures/notes/Cargo.toml). A new guest should have its own lockfile and a local copy of the matching `wit/app.wit`. Keep it separate from the native engine workspace.
+**`app/migrations/0001_init.sql`** initializes synthetic data during activation. RustHost manages the migration transaction.
 
-The following shows the minimal component entrypoint using the `app` world (no tasks). Use world `app-with-tasks` and implement `run_task(name, payload)` if the manifest declares tasks.
+```sql
+CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL) STRICT;
+INSERT INTO books (id, title) VALUES (1, 'The Wind in the Willows');
+```
+
+**`src/lib.rs`** exports the handler. Dispatch on the manifest route name. Read the decoded parameter, validate it and bind it as a typed value. Returning plain text keeps the title out of HTML markup.
 
 ```rust
 mod bindings {
@@ -142,145 +146,84 @@ mod bindings {
         pub_export_macro: true,
     });
 }
-use bindings::{Guest, rusthost::app::{http::{Content, Request, Response}, types::{Error, Field}}};
 
-struct App;
-bindings::export!(App with_types_in bindings);
+use bindings::{
+    Guest,
+    rusthost::app::{
+        database::{self, Value},
+        http::{Content, Request, Response},
+        types::{Error, Field},
+    },
+};
 
-impl Guest for App {
+struct Shelf;
+bindings::export!(Shelf with_types_in bindings);
+
+fn plain(status: u16, text: &str) -> Response {
+    Response {
+        status,
+        headers: vec![Field {
+            name: "content-type".into(),
+            value: "text/plain; charset=utf-8".into(),
+        }],
+        content: Content::Bytes(text.as_bytes().to_vec()),
+    }
+}
+
+impl Guest for Shelf {
     fn handle(request: Request) -> Result<Response, Error> {
-        let (status, body) = match request.route.as_str() {
-            "home" => (200, "Hello from RustHost"),
-            _ => (404, "Not found"),
+        if request.route != "book" {
+            return Ok(plain(404, "Unknown route"));
+        }
+        let id = request.params.iter()
+            .find(|field| field.name == "id")
+            .and_then(|field| field.value.parse::<i64>().ok())
+            .filter(|id| *id > 0);
+        let Some(id) = id else {
+            return Ok(plain(400, "Use a positive book number"));
         };
-        Ok(Response {
-            status,
-            headers: vec![Field {
-                name: "content-type".into(),
-                value: "text/plain; charset=utf-8".into(),
-            }],
-            content: Content::Bytes(body.as_bytes().to_vec()),
+        let found = database::query(
+            "SELECT title FROM books WHERE id = ?1",
+            &[Value::Integer(id)],
+        )?;
+        Ok(match found.rows.first().map(Vec::as_slice) {
+            Some([Value::Text(title)]) => plain(200, title),
+            None => plain(404, "Book not found"),
+            Some(_) => plain(500, "Unexpected book data"),
         })
     }
 }
 ```
 
-Build the actual guest and copy its component to the manifest path. Example from the RustHost checkout for the existing runnable Notes guest:
+### Compile, validate and package
+
+Generate the lockfile once for this new crate. Keep it for subsequent `--locked` builds. Cargo may need to fetch dependencies on the first build. RustHost's package commands work offline.
 
 ```sh
-rustup target add wasm32-wasip2   # only if absent
+cargo generate-lockfile --manifest-path "$project/Cargo.toml"
 cargo build --locked --release --target wasm32-wasip2 \
-  --manifest-path tests/fixtures/notes/Cargo.toml --target-dir target/apps
-```
+  --manifest-path "$project/Cargo.toml" --target-dir "$PWD/target/apps"
+cp target/apps/wasm32-wasip2/release/shelf.wasm "$app/handlers/app.wasm"
 
-Use the target WASM artifact, not the native artifact. For a new application, replace the manifest path and resulting crate artifact name. The engine does not invoke Cargo during packaging. A native engine build is necessary only when a compatible engine binary is not already available; see [building RustHost](../CONTRIBUTING.md#build-and-run).
-
-## 5. Complete guest API map
-
-All signatures below are the WIT names; generated Rust bindings usually translate hyphens to underscores. Use the generated types, not a hand-written ABI. Functions returning an error use `Error { code, message, retryable }`. Implement expectation failures explicitly, and handle errors without exposing host details or sensitive data to visitors.
-
-### HTTP and routing
-
-The host calls `handle(request) -> result<response, error>` for a declared route. Read `request.route` for its manifest name; `method`, `path`, `params`, `query`, `headers` and `https` describe the request. Host cookies and visitor addresses are not available. Return a status, headers, and one of `Content::Empty`, `Content::Bytes` or `Content::File`.
-
-| Interface | Use |
-| --- | --- |
-| `http.body.read(max)` | Consume the next bounded byte chunk; empty means EOF. Use for JSON or other supported raw bodies. |
-| `http.body.form()` | Read URL-encoded/multipart form fields and opaque upload records. Use either read or form once, not both. |
-| `http.response` | Status, permitted headers, and content. Use real HTTP statuses, correct content types and escaped or safely serialized user content. |
-
-A file ID is not a filesystem path. `Content::File` streams a stored file through the engine (including range support); select it only after the app's authorization check. Do not return raw guest pathnames or implement a duplicate HTTP listener.
-
-### SQLite
-
-| Function | Use |
-| --- | --- |
-| `database.query(sql, params)` | Query using bound values and read the typed columns/rows. |
-| `database.execute(sql, params)` | Perform a statement and return changed-row count. |
-| `database.begin()` | Start one transaction. |
-| `transaction.query(sql, params)` | Query in the same transaction, including supported statements that return rows, as in Notes. |
-| `transaction.execute(sql, params)` | Execute within the transaction. |
-| `transaction.keep-file(file)` | Retain a file atomically with the application's database change. |
-| `transaction.commit()` | Commit; dropping without commit rolls back. |
-
-Values are null, integer, real, text or blob. Use bound placeholders, parameterized owner/role predicates and bounded paginated queries. Host-managed SQLite uses WAL and foreign keys. Do not access reserved `_rusthost_` tables, attach other databases, load extensions or change protected pragmas. FTS5 is permitted by the host authorizer ([source](../src/app/database/guard.rs)); verify actual migrations, triggers and queries through the guest API for a search feature.
-
-### Files
-
-| Function | Use |
-| --- | --- |
-| `files.keep(file)` | Make a request's upload permanent. Prefer the transaction form for related rows. |
-| `files.delete(file)` | Retire an unused file after updating the authoritative application records. |
-
-Uploads arrive as `field`, `file-name`, `media-type`, `size` and opaque `file`. Filename and declared media type are claims, not proof. Files remain immutable. Temporary uploads disappear unless retained or used as a queued job input. Job output files have host IDs; keep an application-owned mapping of those IDs and their owner. Use a durable retirement list for failed deletes as shown in Notes. Never expose private files solely because a caller knows their IDs.
-
-### Accounts and sessions
-
-| Function | Use |
-| --- | --- |
-| `sessions.hash-password(password)` | Host password hashing (Argon2id). Store the hash, not the password. |
-| `sessions.verify-password(password, hash)` | Check a submitted password. |
-| `sessions.create(subject)` | Create a session for an application-defined account identifier after authentication. |
-| `sessions.current()` | Return the current account subject, or none. |
-| `sessions.revoke()` | Sign out the current session. |
-| `sessions.revoke-all(subject)` | Revoke the account's sessions, for example after an authorized password change. |
-| `sessions.form-token()` | Render a forgery-protection token for forms or same-site API requests; creates an anonymous session if needed. |
-| `sessions.allow(action, max, window-seconds)` | Apply an attempt limit for the current visitor/action; handle false with an appropriate refusal. |
-
-The host manages cookies and forgery checks; use the hidden `_token` field or `X-CSRF-Token` header for mutations, including login forms. Account creation, authorization, roles, moderation and password reset policy belong to the application. Never log passwords, tokens, addresses, or unnecessary personal data. There is no raw visitor-address API.
-
-### Jobs, optional plugins and background tasks
-
-| Function | Use |
-| --- | --- |
-| `jobs.call(operation, args-json)` | Immediate, small approved operation; returns JSON text. |
-| `jobs.start(operation, args-json, inputs, then)` | Queue a plugin operation with authorized input file slots and an optional completion task. |
-| `jobs.start-task(task, payload-json)` | Queue an app task declared in the manifest. |
-| `jobs.status(job)` | Retrieve state, optional progress, result JSON, output file IDs and error. |
-| `jobs.cancel(job)` | Request cancellation; read final state before claiming it cancelled. |
-| `jobs.retry(job)` | Retry an ended job as a new job, not an update to the old ID. |
-
-The selected plugin's operation schema determines argument JSON and file slots. Pass `jobs::Input { slot: "source".into(), file: upload.file.clone() }` for Image/Transcode, not a host path or binary data in JSON. Use only operation IDs and parameters defined by the matching plugin version. Store the application's own submission/job relationship before exposing status, cancel or output routes. Do not treat the job ID as permission.
-
-A completion callback receives `{"job":"<job-id>"}` whether work succeeded, failed or was cancelled. Implement reconciliation idempotently; both polling and callback may observe the result. Never publish a failed/partial output. Use app-owned durable rows for history rather than relying on indefinite host job retention. Poll with modest intervals; progress may be a stage with no percentage. Interrupted running jobs can become `host-restarted`; queued work can resume. Scheduled tasks skip overlapping runs.
-
-A guest cannot enumerate installed plugins or control the operator's plugin manager. It can call declared optional operations and handle `not-approved`, `not-installed`, `disabled`, `incompatible`, `unavailable` and `unknown-operation` as unavailable features. Separate these from `unsupported-input`, resource-limit, job and data errors. Do not use optional errors to grant more permissions or install anything implicitly. Verify installation, version, state and grants through the operator CLI or console. Arti is an operator hosting service, not a guest-callable conversion. Backup is operator-owned; don't invent a guest backup endpoint.
-
-Use the [Playground extension steps](../demos/playground/README.md#add-an-operation) to try new app-callable operations. Confirm the provider manifest, parameter and result schemas, caller kind, version range and file slots first. A missing plugin at initial approval can surface as `not-approved` because the grant check runs first. Keep development contracts labelled and stress runs manual. Never expose arbitrary operation names, arguments or raw diagnostics to a visitor.
-
-### Assets, settings and logs
-
-| Function | Use |
-| --- | --- |
-| `assets.read(path)` | Read a packaged private file relative to `assets/`. |
-| `settings.get(name)` | Read an operator setting as JSON. |
-| `settings.secret(name)` | Read a declared secret value; never expose it in page HTML or logs. |
-| `log.write(level, message)` | Bounded application log; use concise non-sensitive diagnostics. |
-
-Each handler/task uses a fresh guest instance. Persist state through SQLite or approved files, not global memory. The guest has restricted WASI: clocks/random and bounded logging are supported; no ambient filesystem, networking, host environment, external processes or outbound HTTP. WebSockets, SSE, and streaming generated responses are not supported by this runtime yet. Use ordinary HTTP and polling. Keep heavy conversions in native plugins.
-
-## 6. Build, inspect, activate and try on a disposable instance
-
-From the engine repository, with the Notes guest built as above, set `TRIAL` to a **new absolute, private directory** (on Connor's Mac, under the approved repository-specific scratch root). Use a verified engine binary and two unused loopback ports. Never use an existing operator's `rusthost-data` folder.
-
-```sh
-set -e
-umask 077
-mkdir "${TRIAL:?Set TRIAL to a new absolute directory}"
-engine="$PWD/target/release/rusthost-engine"
-"$engine" --version
-cp -R tests/fixtures/notes/app "$TRIAL/app"
-mkdir "$TRIAL/app/handlers"
-cp target/apps/wasm32-wasip2/release/notes.wasm "$TRIAL/app/handlers/app.wasm"
-
-"$engine" --data-dir "$TRIAL/tools" package validate "$TRIAL/app"
-"$engine" --data-dir "$TRIAL/tools" package build "$TRIAL/app" --out "$TRIAL/dist"
-archive="$TRIAL/dist/notes-0.1.0.rha"
+"$engine" --data-dir "$TRIAL/tools" package validate "$app"
+"$engine" --data-dir "$TRIAL/tools" package build "$app" --out "$TRIAL/dist"
+archive="$TRIAL/dist/shelf-0.1.0.rha"
 "$engine" --data-dir "$TRIAL/tools" package inspect "$archive"
 shasum -a 256 "$archive"
+```
 
-mkdir "$TRIAL/data" "$TRIAL/data/site"
-cat >"$TRIAL/data/settings.toml" <<'TOML'
+Expect `shelf`, version `0.1.0`, the Wasm handler, `GET /books/{id}`, schema 1 and a database request. No plugin or task should appear. `package inspect` and `package validate` [share the same command](../src/cli/commands.rs). Both accept a compiled folder or archive and [check the component](../src/management/packages.rs). They cannot prove that SQL runs or a route works.
+
+The [builder](../crates/rusthost-package/src/app/build.rs) writes an unsigned `<id>-<version>.rha` with `package.sums`. It never runs Cargo. Keep output outside the input tree and preserve earlier builds you need. The package digest covers the checksum list. The SHA-256 above covers the transferred archive. Neither authenticates an unsigned publisher.
+
+## Install and run locally
+
+Use two free loopback ports. Keep the instance separate from the source, build output and any real data. The following settings apply only to this new trial. If you change ports, change the URLs below too. Both installation and unpacked development start with this setup.
+
+```sh
+data="$TRIAL/data"
+mkdir "$data" "$data/site"
+cat >"$data/settings.toml" <<'TOML'
 [server]
 bind = "127.0.0.1"
 port = 31153
@@ -294,61 +237,277 @@ port = 31154
 [console]
 [identity]
 TOML
-"$engine" --data-dir "$TRIAL/data" package validate "$archive"
-"$engine" --data-dir "$TRIAL/data" app install "$archive" --without thing
-"$engine" --data-dir "$TRIAL/data" app status
-"$engine" --data-dir "$TRIAL/data" --headless
 ```
 
-Review the expected identity, origin, digest, declared capabilities and optional grants before confirming the install. This example deliberately declines the Notes test plugin. Use the same data directory for all actions. App traffic is on `http://127.0.0.1:31153/`; operator admin uses port 31154 and different credentials. Use synthetic accounts and files. Stop the engine with Ctrl+C. For an automated report, use the read-only CLI command `app status --json` and a second terminal to query status, and check the actual HTTP response, not just process existence.
+For an [unpacked trial](#unpacked-development), skip the package installation below. For a package, validate it under the instance's limits. Install only into an empty site or one containing just the untouched starter page. Before confirming, compare the unsigned local origin, package digest, routes, migration and grant with the inspected archive.
 
-For unpacked development, copy the compiled app folder into a fresh, stopped site's empty `site/`, invoke `app approve`, review the grants, verify active status, then start. Never start an unapproved dynamic folder as a static site: its contents may be public. Do not use `--serve` for a server-side RHA; that is one-shot static hosting. Reload unpacked code as documented. For a packaged install use a separately built, reviewed update; do not edit its private installed handler or migration.
+```sh
+"$engine" --data-dir "$data" package validate "$archive"
+"$engine" --data-dir "$data" app install "$archive"
+"$engine" --data-dir "$data" app status
+```
 
-### Operator CLI quick reference
+Look for `Site: active`, `Application: shelf 0.1.0`, `Approved: database` and `Database schema: 1`. If any differ, check [activation and recovery](#update-and-recover) before starting. Use the same `--data-dir` for management and startup. The following runs the server in the foreground without the interactive dashboard. There is no separate `app start` step.
 
-| Task | Command (prepend `rusthost-engine --data-dir <private-data>`) |
+```sh
+"$engine" --data-dir "$data" --headless
+```
+
+Open [Shelf](http://127.0.0.1:31153/) and follow the link, or use another terminal.
+
+```sh
+curl -i http://127.0.0.1:31153/
+curl -i http://127.0.0.1:31153/books/1
+curl -i http://127.0.0.1:31153/books/2
+curl -i http://127.0.0.1:31153/books/no
+```
+
+Expect 200 with the index, 200 with `The Wind in the Willows`, 404 with `Book not found` and 400 with `Use a positive book number`. Port 31154 is for [operator administration](operations.md#administration-page). Stop with Ctrl+C. Restart with the same `--headless` command and confirm the book still loads.
+
+### Unpacked development
+
+With the [trial settings](#install-and-run-locally) and an empty, stopped instance, copy the compiled contents, including the manifest directly under `site/`. Skip this section if you already installed the package.
+
+```sh
+cp -R "$app/." "$data/site/"
+"$engine" --data-dir "$data" app approve
+"$engine" --data-dir "$data" app status
+```
+
+After confirming activation, use the same `--headless` command and HTTP checks above. Recompile and copy changed files, then restart or reload with `R` in the console. Review new grants. Cancelling an unpacked app can make the entire folder public again. Preserve private files outside the served directory before switching back to static hosting. For an installed package, use [a reviewed update](#update-and-recover).
+
+## Guest API
+
+The [manifest parser](../crates/rusthost-package/src/manifest/app.rs), [package layout checks](../crates/rusthost-package/src/app/mod.rs), [WIT](../wit/app.wit) and [host implementation](../src/app/runtime/host.rs) define the working interface. The [platform specification](architecture/application-and-plugin-platform.md#5-applications) also includes future work. Generate Rust bindings from WIT as Shelf does. The native plugin SDK is for writing providers.
+
+### Manifest and routes
+
+- Use a stable [ID](../crates/rusthost-package/src/id.rs) of 3–64 lowercase ASCII letters, digits and single internal hyphens, starting with a letter. Reserved names are rejected. Use SemVer for `version`. Put optional `description`, `license`, `homepage`, `settings`, [`update_source`](#optional-release-catalogue) and [`readiness`](#application-startup-check) **before** any TOML table.
+- Keep `[runtime]` for dynamic apps. Its `module` must name the actual component under `handlers/`. The optional `[public]` table accepts `index` (default `"index.html"`), `not_found` relative to `public/` and `spa` (default false). Include the named error page and any SPA index.
+- Each `[[routes]]` needs a unique name, absolute path and nonempty method list. Names and parameter names allow 1–64 lowercase ASCII letters, digits, hyphens or underscores. [Routing](../crates/rusthost-package/src/manifest/routes.rs) prefers literal segments, then `{id}` for one segment, then a final `{path...}` for one or more. Ambiguous overlaps for the same method fail validation.
+- List `GET`, `POST`, `PUT`, `PATCH` or `DELETE`. Core matches HEAD via GET, handles OPTIONS and reserves `/health` and `/ready`. The latter report engine health only. Keep default forgery protection. `cross_origin = true` opts that route out of the host's origin check.
+- The body limit defaults to 1 MiB. Set `max_body` per route, allowing for multipart overhead. The lower of that value and the operator's upload limit applies. See [runtime limits](operations.md#activation-and-operation).
+- The other package directories are `assets/` for private read-only resources and `schemas/` for settings definitions. Root `README.md` and `LICENSE` are allowed. Keep source, builds, native executables, databases, user uploads and credentials out of the package. Anyone holding the archive can read its contents.
+
+### Request and response
+
+Each request or task gets a fresh guest instance. The [restricted WASI environment](../src/app/runtime/wasi.rs) provides clocks, a hash seed and bounded log output, with no ambient files, environment, subprocesses, sockets or outbound HTTP. Use ordinary requests and polling. This runtime has no WebSocket, SSE or generated response streaming API.
+
+Below, names use the generated Rust spelling under `bindings::rusthost::app`. WIT hyphens become underscores. Except for `log::write`, fallible imports return `Result<T, types::Error>`. The tables show the successful value. `Error` has `code: String`, `message: String` and `retryable: bool`. Branch on the code. Return expected client errors as `Ok(Response { ... })`. An unhandled `Err` becomes a host failure and can put its message in the app log. Keep diagnostics free of private data.
+
+| Rust type or call | Contract |
 | --- | --- |
-| Validate compiled folder/package | `package validate <folder-or-file>` |
-| Build finished RHA | `package build <folder> --out <other-folder>` |
-| Show package and requested permissions | `package inspect <file-or-folder>` |
-| Install/review application | `app install <file.rha>` |
-| View active app / review optional grant | `app status`, `app approve --with <name>`, `app approve --without <name>` |
-| Read/set app settings | `app settings`, `app settings --set <key>=<value>` |
-| Update / explicit downgrade | `app update <file.rha>`, `app downgrade <file.rha>` |
-| Review installed plugins | `plugin list`, `plugin show <id>`, `plugin settings <id>` |
-| Check official catalogue at operator request | `plugin check-updates --source official`, `plugin available` |
-| Install compatible official plugin | `plugin install <id> --source official` |
-| Manage approved plugin | `plugin enable <id>`, `plugin disable <id>` |
-| Exercise a real operator-only/plugin operation | `plugin call <operation> --args <json> --input <slot>=<file> --out <folder>` |
-| Operator jobs | `job list`, `job cancel <number>`, `job retry <number>` |
+| `http::Request` | `route`, `method` and `path` are strings. Path excludes the query. `params` contains decoded captures. `params`, `query` and `headers` are each `Vec<Field>`, where `Field` holds string `name` and `value`. Also `https: bool` and a `body` resource. No host cookies or visitor address API. |
+| `request.body.read(65536)?` | `Vec<u8>`. Read bounded chunks with a positive `u32` until empty, enforcing a total limit. |
+| `request.body.form()?` | Use once **instead of** raw reads for URL-encoded or multipart data. `Form { fields: Vec<Field>, files: Vec<Upload> }`. Validate required fields and reject ambiguous duplicates. |
+| `http::Upload` | String fields `field`, `file_name`, `media_type`, `file` and `size: u64`. Only `file` identifies the host object. Treat names and claimed types as untrusted. |
+| `http::Response` | `status: u16`, `headers: Vec<Field>`, and `content` as `Content::Empty`, `Content::Bytes(Vec<u8>)` or `Content::File(String)`. Set an appropriate content type. Let RustHost handle connection headers, lengths and file ranges. |
 
-Inspect packages and verify trusted origin/checksums before installation. Install plugins only when explicitly authorized; for offline development use a verified target-specific local package and the [offline workflow](../tests/fixtures/README.md#offline-development-packages). Operator job numbers are not guest job IDs. Destructive management and settings/secret actions require their normal authorization. Never automate around an approval or use actual service credentials.
+See [request handling](../src/app/requests.rs) and [Playground's form and output checks](../demos/playground/src/playground.rs). Escape untrusted HTML and serialize structured data. Only return a file after checking the caller's access to the associated record.
 
-## 7. Acceptance checklist for agents
+### Private state and SQLite
 
-Select the checks relevant to the app; do not generate an exhaustive test matrix for a simple site.
+Under the selected data directory, RustHost owns `site/` and [`app-data/<id>/`](../src/app/data.rs). The latter holds `owner.toml`, `database.sqlite`, `files/`, `settings.toml` and `secrets.toml` as needed. Guests use imports, never these paths. Keep mutable state out of globals. Sessions and jobs can use host storage without granting the app access to SQL.
 
-- Confirm the intended engine build/version, current WIT, dependency manifests, compilation target, package validation, and distinct app and admin ports. Use the existing working examples and synthetic data.
-- On a fresh instance, inspect/install the package, approve only intended capabilities, check active app status, visit the real routes and use the actual UI. A compile or successful package does not prove a working app.
-- Exercise normal user operations: create, read, edit and delete relevant records; check persistence after a normal restart. For private content verify a second synthetic account cannot access the first account's records/files/jobs. Confirm account switching and useful errors.
-- If plugins are involved, first run the app with none installed (all intended optional features should be unavailable without breaking the rest). Then install/enable the compatible authorized plugin, review grants, submit a representative file, observe real progress and output. Verify absent/declined/disabled plugin behavior, cancel/failure and successful result download. For service/operator-only plugins, check them through CLI/admin separately, never through a fictional guest call.
-- If updating an application, use a real compatible newer package and check that existing app data persists. Never edit live private files to make an acceptance check pass.
-- Use focused formatting, compilation and relevant existing checks. Add a permanent test only for a distinct meaningful contract or regression. For core/app host changes use [the existing guest integration suite](../CONTRIBUTING.md#validate-changes). Do not run unrelated builds, benchmarks, CI retries or invent project-wide policies.
-- Report the exact archive SHA-256, app ID/version, target host revision, implemented features, actual checks and separately unverified constraints. Keep requested deliverables in the intended location and clean disposable test data after the engine has stopped.
+`[database]` implies a required `database` grant unless explicitly listed. Use `provider = "sqlite"` and set `schema` to the highest migration number. Supply four-digit files like `0001_init.sql` in order from 1, without gaps or duplicates. Pending SQL needs the grant. Keep the unpublished baseline simple. For an approved change to a deployed schema, append a numbered migration and preserve applied SQL. RustHost [checks and applies migrations](../src/app/database/migrations.rs) before admitting traffic.
 
-## 8. Distribute and maintain
+| Call | Success value and use |
+| --- | --- |
+| `database::query(sql, params)` | Read-only `Rows { columns: Vec<String>, rows: Vec<Vec<Value>> }`. Pass `&str` and `&[Value]`. |
+| `database::execute(sql, params)` | Changed row count as `u64`. |
+| `database::begin()` | One `Transaction` resource. Use `tx.query(sql, params)` for rows including `INSERT … RETURNING`, or `tx.execute(sql, params)` for a count. |
+| `tx.keep_file(&upload.file)`, `tx.commit()` | Each returns `()` on success. A retained upload and its row commit together. Dropping an uncommitted transaction rolls it back. |
+| `files::keep(&upload.file)`, `files::delete(&file_id)` | Each returns `()`. Retain a standalone upload or retire an unreferenced file. |
 
-Publish the compiled, portable `.rha`, SHA-256, minimum compatible engine/API and a list of required/optional plugin versions with your application's release. Native plugins are separate packages per platform; use their official release/approval flow. No compiler, SDK, source checkout or media tools are required on an operator's machine to run a completed compatible RHA. An app-specific distribution may bundle a verified engine binary, its RHA and verified native plugin packages for one OS/architecture; keep them separate inside the distribution and use ordinary install/review, not a second platform implementation.
+Bind `Value::Null`, `Integer(i64)`, `Real(f64)`, `Text(String)` or `Blob(Vec<u8>)`. Page large queries and include the owner in private reads **and** writes. SQLite uses WAL and foreign keys. The [SQL guard](../src/app/database/guard.rs) protects `_rusthost_` objects and restricts pragmas, attached databases and extensions. Verify any FTS5 schema through actual migrations and queries.
 
-The [operations guide](operations.md#activation-and-operation) covers maintenance and recovery. The current engine alpha has no promise of legacy application or plugin compatibility. Preserve app identity, keep private data outside the public tree, use explicit version and migration decisions and follow the actual contract rather than assuming a roadmap item is implemented.
+### Accounts, sessions and uploads
+
+The following are **extensions**, separate from Shelf. Declare each capability you use. The [Notes manifest](../tests/fixtures/notes/app/app.toml) has the matching routes and [migration](../tests/fixtures/notes/app/migrations/0001_init.sql).
+
+```toml
+[[routes]]
+name = "notes"
+path = "/notes"
+methods = ["GET", "POST"]
+max_body = "20 MiB"
+
+[[capabilities]]
+name = "sessions"
+required = true
+reason = "Restrict notes to their owners"
+
+[[capabilities]]
+name = "files"
+required = true
+reason = "Store private attachments"
+```
+
+Use `sessions` from the generated bindings. [Notes](../tests/fixtures/notes/src/lib.rs) shows registration, login, sign-out and owner-scoped queries.
+
+| Call | Success value and use |
+| --- | --- |
+| `sessions::allow("sign-in", 10, 900)` | `bool`. Count an attempt for this visitor and action, with a `u32` maximum and window in seconds. Return 429 on refusal. |
+| `sessions::hash_password(password)` | A hash string to store on registration. Never store the password. |
+| `sessions::verify_password(password, hash)` | `bool`. Authenticate against the stored hash. Give a generic refusal on failure. |
+| `sessions::create(&id.to_string())` | `()`. Use a stable account subject after successful authentication. The host adds the cookie. |
+| `sessions::current()` | `Option<String>`. Require a valid subject on every protected route and check the account's right to act. |
+| `sessions::revoke()`, `sessions::revoke_all(subject)` | `()`. Sign out this session or end all sessions of an authorized subject. |
+| `sessions::form_token()` | Token string for a hidden `_token` form field or `X-CSRF-Token` request header. Can create an anonymous session. |
+
+Include the token on mutations, including login. The host [checks origin and token](../src/app/sessions.rs) and strips the reserved form field before returning the form. The app owns account policy, role checks and password recovery. Operator accounts are separate.
+
+For example, inside a handler returning `Result<Response, Error>`, after authenticating `owner: i64` and validating `text: &str` and one `upload: &Upload` from `request.body.form()?`, the Notes schema supports this write.
+
+```rust
+let tx = database::begin()?;
+tx.keep_file(&upload.file)?;
+tx.execute(
+    "INSERT INTO notes (owner, text, file, file_name) VALUES (?1, ?2, ?3, ?4)",
+    &[
+        Value::Integer(owner),
+        Value::Text(text.to_owned()),
+        Value::Text(upload.file.clone()),
+        Value::Text(upload.file_name.clone()),
+    ],
+)?;
+tx.commit()?;
+```
+
+Read the body before opening a transaction. Finish the transaction before starting a job or another writer. Temporary uploads disappear unless kept or accepted as queued job inputs. Files are immutable. Store the opaque ID with its owner and arrange cleanup for abandoned inputs and outputs. See [Notes' retirement and retry logic](../tests/fixtures/notes/src/copies.rs).
+
+### Assets, settings and logging
+
+- `assets::read("page.html")?` returns bytes from `assets/page.html`. See [Notes' template](../tests/fixtures/notes/app/assets/page.html).
+- Set top-level `settings = "schemas/settings.json"` and supply a [settings schema](../tests/fixtures/notes/app/schemas/settings.json). `settings::get("open_registration")?` returns JSON text. `settings::secret(name)?` returns a declared secret string. Only the operator supplies secrets. Never package, display or log them.
+- `log::write(log::Level::Info, "Cleanup complete")` returns directly. Levels are `Debug`, `Info`, `Warn` and `Error`. Output is bounded and goes to `runtime/logs/app.log`.
+
+## Optional plugins and jobs
+
+### Declare a specific operation
+
+Start with the provider's `plugin.toml` and argument and result schemas for the target version. Check that `callers` includes `"app"`, the operation kind, and the file slots and media types. Each `[[plugins]]` entry needs a unique provider ID, compatible version range, nonempty list of its operations, `required` and a reason. An optional `publisher` can pin the provider. Use the [plugin repository](https://github.com/csd113/RustHost-Plugins) for provider details.
+
+Here is a subset of [Playground's manifest](../demos/playground/app/app.toml) for a video feature. It also needs the `files` grant above for input and output. Use the sessions grant for owner checks. The app's database can track each submission.
+
+```toml
+[[routes]]
+name = "run"
+path = "/runs"
+methods = ["POST"]
+max_body = "17 MiB"
+
+[[plugins]]
+id = "rusthost-transcode"
+version = "^0.1"
+operations = ["rusthost-transcode.video"]
+required = false
+reason = "Offer a WebM copy of an uploaded video"
+```
+
+**Discovery belongs to the operator.** The guest cannot list, install or enable providers. A requested range or successful past call cannot establish today's installed version. For an instance with the above app, use these commands to inspect the host and, after a compatible trusted provider is enabled, review access.
+
+```sh
+"$engine" --data-dir "$data" plugin list
+"$engine" --data-dir "$data" plugin show rusthost-transcode
+"$engine" --data-dir "$data" app status
+"$engine" --data-dir "$data" app approve --with plugin:rusthost-transcode
+```
+
+To decline, use `--without plugin:rusthost-transcode` on installation or approval. Use `capability:files` to identify a capability if names collide. Plain `app approve` makes a fresh decision about available optional requests. Explicit `--with` preserves other declines. See [reviewing plugin access](operations.md#reviewing-plugin-access). Required dependencies block approval when missing. Losing one can close the whole site with 503. Keep mandatory protections required.
+
+### Call from a guest
+
+Use `bindings::rusthost::app::jobs`. For an immediate request, [Notes](../tests/fixtures/notes/app/app.toml) declares the [test provider](../tests/fixtures/thing/plugin.toml) and calls `jobs::call("thing.bops", r#"{"count":3}"#)?`. This returns JSON text. Parse it and expose only expected values. The fixture is for local development.
+
+For a queued job, adapt the [Playground presets](../demos/playground/src/operations.json) and [submission flow](../demos/playground/src/storage.rs). The following helper returns the opaque job ID. Call it only after checking the submitting user's rights, form field, file count and size. Use a fixed operation and preset. Do not forward arbitrary browser-supplied operation IDs or paths.
+
+```rust
+use bindings::rusthost::app::{http::Upload, jobs};
+
+fn start_webm(upload: &Upload) -> Result<String, Error> {
+    let input = jobs::Input {
+        slot: "source".into(),
+        file: upload.file.clone(),
+    };
+    jobs::start(
+        "rusthost-transcode.video",
+        r#"{"profile":"webm-vp9"}"#,
+        &[input],
+        None,
+    )
+}
+```
+
+1. Reserve an application row for the owner and commit before calling `start_webm`. Handle admission errors immediately. Record the returned job ID against that row and return an application reference, for example with HTTP 202. Reconcile registration failures and jobs that finish before registration. [Notes](../tests/fixtures/notes/src/copies.rs) handles this race.
+2. Look up the caller's row before polling, cancelling, retrying or downloading. `jobs::status(&job)?` returns `JobStatus` with `state`, optional `progress`, optional `result_json`, `outputs` and optional `error`. `State` is `Queued`, `Running`, `Succeeded`, `Failed` or `Cancelled`. Poll at modest intervals. Show the stage when available. `fraction: Option<f64>` can be absent.
+3. On success, validate the result against the selected operation. For this preset expect one `media` output of type `video/webm`. Each `Output` holds string `slot`, `file`, `media_type` and `size: u64`. Associate the file with its owner before offering `Content::File(output.file.clone())`. Publish no partial output.
+4. `jobs::cancel(&job)?` returns `()`. Check the terminal state. `jobs::retry(&job)?` returns a new job ID for an ended job. Keep separate attempts and durable application history. The host retains a bounded job history. Waiting work can resume after restart and interrupted running jobs can fail with `host-restarted`.
+
+### Handle missing providers and other failures
+
+Check both immediate `Err(error)` and the terminal `JobStatus.error`. [The host checks the grant first](../src/plugins/app_calls.rs). A plugin absent at initial approval can therefore yield `not-approved`. Map [error codes](../crates/rusthost-plugin/src/protocol.rs) to safe explanations for the affected feature, as in [Notes](../tests/fixtures/notes/src/lib.rs).
+
+| Observed code or state | App response |
+| --- | --- |
+| `not-approved`, `not-installed`, `disabled`, `incompatible`, `unavailable`, `unknown-operation` | Keep unrelated features usable. Explain that conversion is unavailable and retain access to the authorized original. Have the operator check provider, version, operation and grants. |
+| `unsupported-input`, `invalid-arguments` | Explain supported input to the user. Check the preset, operation kind and slot names for integration errors. |
+| `queue-full`, `limit-exceeded` | Explain capacity or size limits. Avoid automatic resubmission. Consider `retryable` and whether repeating the action is safe. |
+| `timed-out`, `plugin-crashed`, cancellation, missing or malformed result | Record the outcome, reconcile files and offer only appropriate recovery actions. Do not disclose host messages or treat an unknown outcome as success. |
+
+[Playground](../demos/playground/README.md) is a private loopback debugger for Image, Transcode and the **development contracts** for Documents and Search. These examples establish no release availability. Arti and Backup are operator concerns with no guest API. Check the actual provider before promising any integration. For a fuller app see [Media Workshop](../tests/fixtures/media-workshop/README.md) or [Postboard](../tests/fixtures/rustpost-demo/README.md).
+
+### Background tasks
+
+Use world `app-with-tasks` when declaring tasks. That adds `fn run_task(name: String, payload_json: String) -> Result<(), Error>` to the same `Guest` implementation as `handle`. See the [Playground entry point](../demos/playground/src/lib.rs), [exports](../demos/playground/src/playground.rs) and [task handling](../demos/playground/src/storage.rs).
+
+```toml
+[[tasks]]
+name = "finish"
+
+[[tasks]]
+name = "cleanup"
+every = "5 min"
+```
+
+Tasks imply the `tasks` capability unless explicitly listed. Pass `Some("finish")` in place of `None` in `jobs::start` for a completion task. Its JSON payload is `{"job":"<job-id>"}` after success, failure or cancellation. Fetch the actual state and make processing idempotent. A task has no visitor. For independent work, `jobs::start_task("cleanup", "{}")?` returns a job ID. Implement both names and handle their payloads. Scheduled runs skip overlaps.
+
+## Update and recover
+
+For an **authorized** higher version of the same application, rebuild from the reviewed source, keeping the ID, publisher and update source consistent. For example, if your next approved package is `shelf-0.1.1.rha`, use the following commands. Keep the previous archive and a [consistent backup](operations.md#manual-copies) first.
+
+```sh
+next="$TRIAL/dist/shelf-0.1.1.rha"
+"$engine" --data-dir "$data" package inspect "$next"
+"$engine" --data-dir "$data" app update "$next"
+"$engine" --data-dir "$data" app status --json
+```
+
+Review changed grants, migrations, settings and local edits. Previous optional declines persist on update unless granted explicitly. RustHost drains work, applies pending SQL and checks startup before committing. A brief 503 is possible. Confirm the new version serves real routes with existing data. For a concrete walkthrough see [Notes package replacement](../tests/fixtures/notes/README.md#4-replace-the-package-without-replacing-its-data).
+
+| Symptom | What to do |
+| --- | --- |
+| Folder rejected or `handler-unusable` | Check that the input root contains `app.toml`, the module path matches the copied component, WIT matches the engine, the world matches the tasks and imports are supported. |
+| Installation needs settings | With a running host, a first install can wait ten minutes. Check `app settings`, supply the requested values using the [operator workflow](operations.md#packages), then `app approve`. A new required setting without a default on update must be provided before retrying. |
+| Static files visible unexpectedly or app returns 503 | Check `app status`, the selected data directory, activation, required plugins and `runtime/logs/app.log`. Stop serving an unapproved source tree. Repair and review grants before retrying. |
+| Activation failed or was interrupted | Keep the entire instance, including `runtime/app/rollback/` and the deployment record, together. Restart with the same data directory. [Recovery](../src/app/switch.rs) restores an uncommitted change or finishes a committed one. Inspect status and logs if blocked. Preserve files set aside under `runtime/app/removed/`. |
+| Need the earlier code after a successful update | The temporary snapshot is gone. Only for the same database schema, use a separately confirmed `"$engine" --data-dir "$data" app downgrade "$archive"` with the older archive. RustHost never reverses application SQL. |
+| Retiring an app | `app remove shelf` requires operator authorization and keeps private data. Check `app kept-data`. Permanent deletion is separate and irreversible. |
+
+## Acceptance and handoff
+
+- Verify the actual package with a native engine on a fresh private instance. Compare the identity, version, digest, grants and routes. Check real pages and API responses as in [Shelf](#install-and-run-locally). Compilation and `Site: active` alone cannot confirm the user flow.
+- For writable apps, create a synthetic record, restart and retrieve it. For private data, use a second synthetic account to verify ownership checks for records, downloads and jobs. For updates, check data and settings after the change.
+- For optional operations, first exercise the app without a provider. With an authorized compatible provider, check one representative operation, reported progress, usable output and a relevant failure or cancellation. Keep untested combinations explicit.
+- Hand over the source and lockfile, archive path, SHA-256, app ID and version, engine revision, granted capabilities, provider requirements, commands run, observed results and limitations. Stop the trial and keep deliverables outside disposable data. See [existing integration checks](../tests/plugins/apps/) and [how the fixtures are built](../CONTRIBUTING.md#validate-changes).
+- For authorized distribution, attach the finished `.rha` and archive checksum to the application's own release or trusted host. Include engine/API compatibility and required and optional plugin versions. GitHub's automatic source ZIP cannot be installed. Native providers stay separate. See [offline signing](../crates/rusthost-package/README.md#signing) for publisher verification.
 
 ### Optional release catalogue
 
-Put these optional fields at the top level of `app.toml`, before the first table.
+For a new app that offers [operator-initiated update checks](../src/app/updates.rs), put `update_source` at the top level of `app.toml` before the first table. Omit it for an offline-only package. Choose the source before the first installation.
 
 ```toml
 update_source = "example/notes"
-readiness = "check-startup" # dynamic apps only
 ```
 
 For GitHub, put `catalogue/catalogue.json` on the default branch of `example/notes` and publish each archive at a URL such as `https://github.com/example/notes/releases/download/v0.2.0/notes.rha`. For a hosted catalogue use `update_source = "https://downloads.example.org/notes/catalogue.json"` instead. Keep archives on the same HTTPS origin. Use simple filenames without credentials, query strings or fragments.
@@ -374,6 +533,6 @@ Keep the JSON within 512 KiB. List each version once. Use SemVer requirements fo
 
 ### Application startup check
 
-RustHost validates the public files and instantiates a dynamic component under its normal resource limits with a five-second ceiling for the guest check. With `readiness` set, handle a private request through the existing request export. Match method `CHECK` and the configured route selector, for example `check-startup`. The path, parameters, query and headers are empty. There is no readable body, visitor or application service access. Check internal initialization and return a 2xx response. Do not register a public route for this check or depend on settings, SQLite, files, jobs or plugins in it.
+RustHost validates the public files and instantiates a dynamic component under its normal resource limits with a five-second ceiling for the [guest startup check](../src/app/runtime/call.rs). Only add top-level `readiness = "check-startup"` if you also implement that selector in `handle`. Match method `CHECK` and route `check-startup` before normal dispatch. The path, parameters, query and headers are empty. There is no readable body, visitor or application service access. Check internal initialization and return a 2xx response. Do not register a public route for this check or depend on settings, SQLite, files, jobs or plugins in it.
 
 The check runs after migrations. An error, trap, timeout or other response status fails activation. RustHost keeps normal requests, queued work and schedules closed until the deployment is committed. Without a selector the guest check ends after instantiation. Static packages need no selector.
