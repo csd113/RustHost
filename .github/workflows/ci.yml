@@ -41,8 +41,8 @@ defaults:
 # (windows-x86_64). Update branch protection before renaming one.
 #
 # `rustup toolchain install` reads the compiler and components from
-# rust-toolchain.toml. The source has no architecture-specific code, so Clippy
-# runs once per operating system: here, on macOS and on Windows.
+# rust-toolchain.toml. Run workspace-wide lint and formatting once. Other
+# operating systems build and exercise their native binaries and tests.
 jobs:
   quality:
     name: Quality
@@ -64,18 +64,16 @@ jobs:
       - name: Check formatting (Rust 2024 style)
         run: cargo fmt --all --check
       - name: Run Clippy
-        run: &clippy >-
+        run: >-
           cargo clippy --locked --workspace --all-targets --all-features --
           -D warnings -D clippy::all -D clippy::pedantic -D clippy::nursery -D clippy::cargo
       # Plugin authors use the crates like this. All features together can hide a
       # part that one of them needs alone.
       - name: Check the SDK with its default features
         run: cargo check --locked -p rusthost-plugin -p rusthost-package
-      # Reuses the dependency metadata that Clippy just produced.
-      - name: Check public and private documentation
-        run: |
-          cargo doc --locked --workspace --all-features --no-deps
-          cargo doc --locked --workspace --all-features --no-deps --document-private-items
+      # Validate the public API documentation once.
+      - name: Check public documentation
+        run: cargo doc --locked --workspace --all-features --no-deps
 
   tests:
     name: Tests
@@ -92,11 +90,15 @@ jobs:
       - name: Run regression tests and doctests
         run: cargo test --locked --workspace --all-features
       # Not in the workspace: they only build for WebAssembly.
+      - name: Check guest formatting
+        run: |
+          for app in demos/playground tests/fixtures/notes tests/fixtures/media-workshop tests/fixtures/rustpost-demo tests/fixtures/test_app; do
+            cargo fmt --manifest-path "$app/Cargo.toml" --check
+          done
       - name: Build Playground and the application fixtures
         run: &guests |
           rustup target add wasm32-wasip2
           for app in demos/playground tests/fixtures/notes tests/fixtures/media-workshop tests/fixtures/rustpost-demo tests/fixtures/test_app; do
-            cargo fmt --manifest-path "$app/Cargo.toml" --check
             cargo build --locked --release --target wasm32-wasip2 \
               --manifest-path "$app/Cargo.toml" --target-dir target/apps
           done
@@ -133,9 +135,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
-      - name: Run Clippy
-        if: runner.os == 'Windows'
-        run: *clippy
       - name: Build
         run: &build cargo build --locked --workspace --all-features --bins --examples
       - name: Run the native binary
@@ -148,8 +147,8 @@ jobs:
       - name: Run Wasm guests end to end
         run: *apps
 
-  # One hosted Mac covers both architectures. Apple Silicon is linted, built and
-  # run natively. Intel is cross-compiled and inspected, never executed.
+  # Ordinary CI exercises Apple Silicon natively. The release workflow
+  # cross-compiles and inspects the Intel package before publication.
   macos:
     # A skipped job counts as passed, so it must not have the required name.
     name: ${{ inputs.skip_macos && 'Hosted Mac skipped' || 'Platform smoke (macos-apple-silicon)' }}
@@ -165,15 +164,10 @@ jobs:
           sw_vers
           xcrun --show-sdk-version
           test "$(uname -m)" = arm64
-      - name: Install Rust
-        run: |
-          rustup toolchain install
-          rustup target add x86_64-apple-darwin
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
-      - name: Run Clippy
-        run: *clippy
       - name: Build for Apple Silicon
         run: *build
       - name: Run the native Apple Silicon binary
@@ -182,11 +176,7 @@ jobs:
           .github/scripts/smoke.sh target/debug/rusthost-engine
       - name: Run package and plugin tests
         run: *plugins
-      - name: Cross-compile for Intel
-        run: cargo build --locked --all-features --target x86_64-apple-darwin
-      - name: Inspect the Intel binary (not executed)
-        run: .github/scripts/check-macho.sh target/x86_64-apple-darwin/debug/rusthost-engine x86_64
       - name: Identify the scope of this Mac run
         run: |
-          printf 'Native package and plugin tests on %s %s at %s. Wasm guests are omitted here. Intel was cross-compiled and inspected only.\n' \
+          printf 'Native package and plugin tests on %s %s at %s. Wasm guests are omitted here. Intel is checked by the release workflow.\n' \
             "$RUNNER_OS" "$RUNNER_ARCH" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

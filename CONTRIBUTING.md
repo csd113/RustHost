@@ -77,15 +77,15 @@ CI runs on pull requests to `main` and `rusthost-engine-alpha-1` and on pushes t
 
 | Required check | What it verifies |
 | --- | --- |
-| `Quality` | Compiler pins agree, formatting, Clippy and documentation on Linux x86_64 |
-| `Tests` | Regression tests, doctests and the application tests on Linux x86_64 |
+| `Quality` | Compiler pins agree, workspace formatting, full strict Clippy and public API documentation on Linux x86_64 |
+| `Tests` | Regression tests, doctests, guest formatting and application tests on Linux x86_64 |
 | `Platform smoke (linux-arm64)` | Native build checked with the smoke script, package and plugin tests and the Wasm guest suite |
-| `Platform smoke (windows-x86_64)` | Clippy, then a native build checked with the smoke script (without signals), package and plugin tests and the Wasm guest suite |
-| `Platform smoke (macos-apple-silicon)` | Clippy, then a native Apple Silicon build checked with the smoke script, package and plugin tests, and Intel cross-compilation and inspection. This job omits the Wasm guests |
+| `Platform smoke (windows-x86_64)` | Native build checked with the smoke script (without signals), package and plugin tests and the Wasm guest suite |
+| `Platform smoke (macos-apple-silicon)` | Native Apple Silicon build checked with the smoke script and package and plugin tests. This job omits the Wasm guests; Intel cross-compilation and inspection occur during release verification |
 
 `.github/scripts/smoke.sh <binary>` runs the same checks locally: exit codes, Doctor, health and readiness, GET and HEAD, a custom error page, a port conflict, successful and failed reloads, shutdown and restart. It uses no public network.
 
-The source has no architecture-specific code, so Clippy runs once per operating system. Lint each architecture separately if that changes. The Intel binary is built on the ARM64 `macos-26` runner with the macOS SDK. CI checks its architecture and does not execute it. It also checks the minimum macOS version that the linker recorded, 10.12 for Intel and 11.0 for Apple Silicon. That number is a property of the file, not a promise: RustHost runs in CI on the systems in the table only.
+The source has no architecture-specific code. Routine CI runs full strict Clippy once on Linux; native builds enforce compiler diagnostics and exercise operating-system-specific code through tests. Run the same strict Clippy command locally on platforms affected by platform-specific changes. The release workflow builds the Intel binary on the ARM64 `macos-26` runner with the macOS SDK, checks its architecture and does not execute it. Release verification also checks the minimum macOS version that the linker recorded, 10.12 for Intel and 11.0 for Apple Silicon. That number is a property of the file, not a promise: RustHost runs in CI on the systems in the table only.
 
 The native Linux ARM64 runner covers that platform. Checkpoint 3’s [accepted Mac measurements](docs/architecture/application-and-plugin-platform.md#142-amendments) supersede the earlier Raspberry Pi wording, including the historical checklist in [#64](https://github.com/csd113/RustHost/issues/64). No Raspberry Pi test is required. Pooling remains a separate [evaluation](https://github.com/csd113/RustHost/issues/71).
 
